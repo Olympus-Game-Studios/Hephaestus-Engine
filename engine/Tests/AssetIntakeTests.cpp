@@ -450,6 +450,145 @@ bool TestRejections(const fs::path& scratch) {
 
 } // namespace
 
+size_t FileCount(const fs::path& folder) {
+    size_t count = 0;
+    for (const auto& entry : fs::recursive_directory_iterator(folder)) {
+        count += entry.is_regular_file() ? 1 : 0;
+    }
+    return count;
+}
+
+// A folder as the Hephaestus Bridge Unreal plugin writes it: PNG textures, a mesh and the manifest.
+void WriteUnrealExport(const fs::path& folder, const json& wallColor) {
+    fs::create_directories(folder / "Game" / "Props");
+    auto write = [](const fs::path& path, const std::vector<uint8_t>& bytes) {
+        std::ofstream(path, std::ios::binary | std::ios::trunc)
+            .write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+    write(folder / "Game/Props/T_Wall_D.png", Rgba(10, 20, 30, 255));
+    write(folder / "Game/Props/T_Wall_N.png", Rgba(128, 200, 255, 255));
+    write(folder / "Game/Props/T_Wall_ORM.png", Rgba(255, 128, 0, 255));
+    WriteTestGlb(folder / "Game/Props/SM_Props.glb");
+    const json manifest = {
+        {"schema", "HephaestusUnrealExport"},
+        {"version", 1},
+        {"textures",
+         {{{"id", "/Game/Props/T_Wall_D"}, {"file", "Game/Props/T_Wall_D.png"}},
+          {{"id", "/Game/Props/T_Wall_N"}, {"file", "Game/Props/T_Wall_N.png"}, {"normalMap", true}},
+          {{"id", "/Game/Props/T_Wall_ORM"}, {"file", "Game/Props/T_Wall_ORM.png"}},
+          {{"id", "/Game/../../Escaped"}, {"file", "Game/Props/T_Wall_D.png"}},
+          {{"id", "/Game/Props/T_Outside"}, {"file", "../outside.png"}}}},
+        {"materials",
+         {{{"id", "/Game/Props/MI_Wall"},
+           {"baseColor", wallColor},
+           {"baseColorTexture", {{"texture", "/Game/Props/T_Wall_D"}}},
+           {"normalTexture", {{"texture", "/Game/Props/T_Wall_N"}}},
+           {"roughnessTexture", {{"texture", "/Game/Props/T_Wall_ORM"}, {"channel", 1}}},
+           {"metallicTexture", {{"texture", "/Game/Props/T_Wall_ORM"}, {"channel", 2}}},
+           {"aoTexture", {{"texture", "/Game/Props/T_Wall_ORM"}, {"channel", 0}}},
+           {"unreal", {{"graph", {{"nodes", json::array()}}}}}},
+          {{"id", "/Game/Other/MI_Wall"}, {"baseColor", {0.0, 1.0, 0.0}}},
+          {{"id", "/Game/Props/M_Glass"}, {"blend", "translucent"}, {"opacity", 0.25}}}},
+        {"meshes",
+         {{{"id", "/Game/Props/SM_Props"},
+           {"file", "Game/Props/SM_Props.glb"},
+           {"slots", {{{"name", "Glass"}, {"material", "/Game/Props/M_Glass"}},
+                      {{"name", "Painted Metal"}, {"material", "/Game/Props/MI_Wall"}}}}}}},
+        {"warnings", {"/Game/Props/SK_Hero is a skeletal mesh; only static meshes are sent for now."}},
+    };
+    std::ofstream(folder / "hephaestus-export.json", std::ios::trunc) << manifest.dump(2);
+}
+
+bool HasWarning(const AssetIntakeResult& result, const std::string& text) {
+    for (const std::string& warning : result.warnings) {
+        if (warning.find(text) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TestUnrealExport(const fs::path& scratch) {
+    bool ok = true;
+    const fs::path project = scratch / "UnrealProject";
+    fs::create_directories(project / "assets");
+    const fs::path exported = scratch / "UnrealExport";
+    WriteUnrealExport(exported, {1.0, 1.0, 1.0});
+    AssetIntakeRequest request;
+    request.source = exported;
+    request.projectRoot = project;
+    request.targetFolder = "assets/Imported/Fab/Ignored";
+    AssetIntakeResult result;
+    std::string error;
+    ok &= Check(AssetIntake::Import(request, result, error), "Unreal export imports: " + error);
+    const fs::path root = project / "assets/Imported/Unreal/Game";
+    ok &= Check(result.folder == "assets/Imported/Unreal" && !fs::exists(project / "assets/Imported/Fab"),
+                "an Unreal export keeps its own folder, whatever target was asked for");
+    ok &= Check(fs::exists(root / "Props/MI_Wall.hematerial") && fs::exists(root / "Other/MI_Wall.hematerial"),
+                "materials with the same name in different Unreal folders become different files");
+    ok &= Check(fs::exists(root / "Props/MI_Wall.unreal.json"), "the Unreal graph is kept beside the material");
+    ok &= Check(result.materials.size() == 3 &&
+                    result.models == std::vector<std::string>{"assets/Imported/Unreal/Game/Props/SM_Props.glb"},
+                "three materials and the mesh");
+    ok &= Check(!fs::exists(project / "Escaped.png") && !fs::exists(project / "assets/Escaped.png") &&
+                    HasWarning(result, "/Game/../../Escaped") && HasWarning(result, "/Game/Props/T_Outside"),
+                "paths leaving the import or export folder are refused");
+    ok &= Check(HasWarning(result, "SK_Hero"), "the Unreal plugin's own warnings are passed on");
+    if (!ok) {
+        return false;
+    }
+    const json wall = json::parse(ReadText(root / "Props/MI_Wall.hematerial"));
+    ok &= Check(wall["albedoTexturePath"] == "assets/Imported/Unreal/Game/Props/T_Wall_D.png" &&
+                    wall["roughnessTexturePath"] == "assets/Imported/Unreal/Game/Props/T_Wall_ORM.png" &&
+                    wall["roughnessChannel"] == 1 && wall["metallicChannel"] == 2 && !wall.contains("aoChannel"),
+                "packed ORM channels are referenced, not split");
+    ok &= Check(FirstPixel(project, "assets/Imported/Unreal/Game/Props/T_Wall_N.png", 3) ==
+                    std::vector<int>({128, 55, 255}),
+                "Unreal (DirectX) normal maps are flipped to OpenGL");
+    const json glass = json::parse(ReadText(root / "Props/M_Glass.hematerial"));
+    ok &= Check(glass["blendMode"] == "alphaBlend" && std::abs(glass["opacity"].get<double>() - 0.25) < 1e-6,
+                "translucent materials blend");
+    const json mesh = json::parse(ReadText(root / "Props/SM_Props.glb.hpmesh"));
+    ok &= Check(mesh["appliedMaterialPaths"] == json({"assets/Imported/Unreal/Game/Props/MI_Wall.hematerial",
+                                                       "assets/Imported/Unreal/Game/Props/M_Glass.hematerial"}),
+                "mesh slots get their Unreal materials by name");
+
+    const size_t files = FileCount(project / "assets");
+    AssetIntakeResult again;
+    ok &= Check(AssetIntake::Import(request, again, error), "re-import succeeds: " + error);
+    ok &= Check(FileCount(project / "assets") == files && !HasWarning(again, "was kept"),
+                "re-importing updates in place without copies or warnings");
+
+    // The user edits one material; the next export changes both.
+    json edited = json::parse(ReadText(root / "Props/MI_Wall.hematerial"));
+    edited["roughness"] = 0.123;
+    std::ofstream(root / "Props/MI_Wall.hematerial", std::ios::trunc) << edited.dump(2);
+    const std::string userText = ReadText(root / "Props/MI_Wall.hematerial");
+    WriteUnrealExport(exported, {0.5, 0.5, 0.5});
+    json manifest = json::parse(ReadText(exported / "hephaestus-export.json"));
+    manifest["materials"][1]["baseColor"] = {0.0, 0.0, 1.0};
+    std::ofstream(exported / "hephaestus-export.json", std::ios::trunc) << manifest.dump(2);
+    std::ofstream(root / "Props/M_Glass.unreal.json") << "{}"; // a file the importer never wrote
+    manifest["materials"][2]["unreal"] = {{"graph", json::object()}};
+    std::ofstream(exported / "hephaestus-export.json", std::ios::trunc) << manifest.dump(2);
+    AssetIntakeResult third;
+    ok &= Check(AssetIntake::Import(request, third, error), "import after an edit succeeds: " + error);
+    ok &= Check(ReadText(root / "Props/MI_Wall.hematerial") == userText &&
+                    HasWarning(third, "Game/Props/MI_Wall.hematerial was changed in Hephaestus"),
+                "a material edited in Hephaestus is kept and reported");
+    ok &= Check(ReadText(root / "Props/M_Glass.unreal.json") == "{}" && HasWarning(third, "M_Glass.unreal.json"),
+                "a file the importer did not write is never replaced");
+    ok &= Check(json::parse(ReadText(root / "Other/MI_Wall.hematerial"))["albedo"] == json({0.0, 0.0, 1.0}),
+                "unedited materials are updated");
+
+    std::ofstream(exported / "hephaestus-export.json", std::ios::trunc)
+        << json{{"schema", "HephaestusUnrealExport"}, {"version", 99}}.dump();
+    AssetIntakeResult newer;
+    ok &= Check(!AssetIntake::Import(request, newer, error) && error.find("different version") != std::string::npos,
+                "exports from another plugin version are refused");
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "Usage: AssetIntakeTests <repo_root>\n";
@@ -465,6 +604,7 @@ int main(int argc, char** argv) {
     ok &= TestDuplicateModelsAndEngineTextures(scratch);
     ok &= TestUntexturedPackWarns(scratch);
     ok &= TestRejections(scratch);
+    ok &= TestUnrealExport(scratch);
     std::cout << (ok ? "AssetIntakeTests passed\n" : "AssetIntakeTests FAILED\n");
     return ok ? 0 : 1;
 }

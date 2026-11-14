@@ -12,6 +12,7 @@
 #include "MeshSettings.h"
 #include "ModelImporter.h"
 #include "ModelMaterialImport.h"
+#include "UnrealExportImport.h"
 #include "../Scene/PrefabComponentIO.h"
 #include "../Scene/PrefabOverrideSystem.h"
 #include "../Scene/PrefabSerializer.h"
@@ -505,6 +506,9 @@ bool AssetIntake::Import(const AssetIntakeRequest& request, AssetIntakeResult& o
     if (projectRoot.empty() || !fs::is_directory(projectRoot, ec)) {
         outError = "Open a project before importing assets.";
         return false;
+    }
+    if (fs::is_directory(request.source, ec) && UnrealExportImport::IsExport(request.source)) {
+        return UnrealExportImport::Import(projectRoot, request.source, outResult, outError);
     }
     const fs::path relativeTarget = fs::path(request.targetFolder).lexically_normal();
     if (relativeTarget.empty() || *relativeTarget.begin() != "assets" ||

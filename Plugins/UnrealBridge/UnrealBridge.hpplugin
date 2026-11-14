@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "apiVersion": 1,
+  "id": "com.hephaestus.unrealbridge",
+  "name": "Unreal Bridge",
+  "description": "Receive static meshes, materials and textures sent from Unreal Editor with the Hephaestus Bridge Unreal plugin.",
+  "author": "Hephaestus Engine",
+  "pluginVersion": "1.0.0",
+  "engineVersion": ">=2026.11.12",
+  "type": "editor",
+  "entry": "bin/HephaestusUnrealBridge.dll",
+  "icon": "Resources/unreal-bridge.svg"
+}

@@ -462,6 +462,7 @@ add_library(HephaestusEditorCore STATIC
     engine/Assets/EditorAssetPipeline.cpp
     engine/Assets/EditorAssetImportService.cpp
     engine/Assets/AssetIntake.cpp
+    engine/Assets/UnrealExportImport.cpp
     engine/Assets/EditorViewState.cpp
     engine/Assets/FileWatcher.cpp
     engine/Assets/RecoveryStore.cpp
@@ -791,7 +792,7 @@ if(HEPHAESTUS_USE_QT)
 
         # Asset store plugins: Fab (packs from disk and Fab in Launcher's socket export) and Sketchfab over its
         # Download API. Both need Qt Network.
-        foreach(_store Fab Sketchfab)
+        foreach(_store Fab Sketchfab UnrealBridge)
             if(NOT TARGET Qt6::Network)
                 message(WARNING "Qt6 Network not found; the ${_store} plugin is not built.")
                 continue()

@@ -260,15 +260,12 @@ std::string MaterialAssetWriter::WriteTexture(const SourceTexture& texture, cons
     return portable;
 }
 
-std::string MaterialAssetWriter::Write(const SourceMaterial& material, const std::string& stem,
-                                       std::string& outError) {
-    const std::string albedo = WriteTexture(material.baseColorTexture, stem + "_BaseColor", false);
-    const std::string normal = WriteTexture(material.normalTexture, stem + "_Normal", false);
-    const std::string roughness =
-        WriteTexture(material.roughnessTexture, StemFor(material.roughnessTexture, stem, "_Roughness"), true);
-    const std::string metallic =
-        WriteTexture(material.metallicTexture, StemFor(material.metallicTexture, stem, "_Metallic"), true);
-    const std::string ao = WriteTexture(material.aoTexture, StemFor(material.aoTexture, stem, "_AO"), true);
+std::string MaterialDocument(const SourceMaterial& material, const MaterialTexturePaths& textures) {
+    const std::string& albedo = textures.baseColor;
+    const std::string& normal = textures.normal;
+    const std::string& roughness = textures.roughness;
+    const std::string& metallic = textures.metallic;
+    const std::string& ao = textures.ao;
     const float emissiveStrength =
         std::max({material.emissive.x, material.emissive.y, material.emissive.z}) > 0.0f ? 1.0f : 0.0f;
     json out = {
@@ -300,11 +297,25 @@ std::string MaterialAssetWriter::Write(const SourceMaterial& material, const std
     if (material.blend == SourceBlend::Blend) {
         out["blendMode"] = "alphaBlend";
     }
+    return out.dump(2) + '\n';
+}
+
+std::string MaterialAssetWriter::Write(const SourceMaterial& material, const std::string& stem,
+                                       std::string& outError) {
+    MaterialTexturePaths textures;
+    textures.baseColor = WriteTexture(material.baseColorTexture, stem + "_BaseColor", false);
+    textures.normal = WriteTexture(material.normalTexture, stem + "_Normal", false);
+    textures.roughness =
+        WriteTexture(material.roughnessTexture, StemFor(material.roughnessTexture, stem, "_Roughness"), true);
+    textures.metallic =
+        WriteTexture(material.metallicTexture, StemFor(material.metallicTexture, stem, "_Metallic"), true);
+    textures.ao = WriteTexture(material.aoTexture, StemFor(material.aoTexture, stem, "_AO"), true);
+    const std::string document = MaterialDocument(material, textures);
     std::error_code ec;
     std::filesystem::create_directories(m_folder, ec);
     const std::filesystem::path file = m_folder / (stem + ".hematerial");
     std::ofstream stream(file, std::ios::trunc);
-    stream << out.dump(2) << '\n';
+    stream << document;
     if (!stream) {
         outError = "Could not write " + file.string();
         return {};

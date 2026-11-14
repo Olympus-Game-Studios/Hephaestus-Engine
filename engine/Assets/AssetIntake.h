@@ -26,7 +26,8 @@ struct AssetCredit {
 struct AssetIntakeRequest {
     std::filesystem::path source;      ///< .zip, folder, or one .fbx/.glb/.gltf/.obj
     std::filesystem::path projectRoot;
-    std::string targetFolder;          ///< portable folder under assets/; made unique when it already exists
+    std::string targetFolder;          ///< portable folder under assets/; made unique when it already exists.
+                                       ///< Ignored for an Unreal export, which keeps its Unreal paths.
     AssetCredit credit;                ///< no credits.json when title, author and license are all empty
 };
 

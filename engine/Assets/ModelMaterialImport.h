@@ -53,6 +53,14 @@ bool ReadGltfMaterials(const std::filesystem::path& path, std::vector<SourceMate
 
 SourceMaterial SourceMaterialFromFbx(const FbxMaterialInfo& info);
 
+/// Portable paths of a material's textures, already in the project; empty for none.
+struct MaterialTexturePaths {
+    std::string baseColor, normal, roughness, metallic, ao;
+};
+
+/// The .hematerial document (JSON text) for a material whose textures are already in the project.
+std::string MaterialDocument(const SourceMaterial& material, const MaterialTexturePaths& textures);
+
 /// Writes .hematerial files and their textures into one folder; a texture used by several materials is written once.
 class MaterialAssetWriter {
 public:
