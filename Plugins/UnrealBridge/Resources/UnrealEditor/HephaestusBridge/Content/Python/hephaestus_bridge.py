@@ -39,6 +39,12 @@ def output_name(result):
     return result if isinstance(result, str) else ""
 
 
+def has_source(texture):
+    """UTexture::Blueprint_GetTextureSourceIdString fails exactly when Source.IsValid() is false."""
+    result = texture.blueprint_get_texture_source_id_string()
+    return bool(result[0]) if isinstance(result, tuple) else bool(result)
+
+
 def prop(obj, name, default=None):
     try:
         return obj.get_editor_property(name)
@@ -77,6 +83,12 @@ class Exporter:
         asset_id = package_path(texture)
         if asset_id in self.textures:
             return asset_id
+        if not has_source(texture):
+            # UTextureExporterGeneric asserts (and Unreal crashes) on a texture without source pixels.
+            self.warnings.append(f"{asset_id} has no source image in Unreal (only its compressed GPU data), so it "
+                                 "was skipped.")
+            self.textures[asset_id] = None
+            return None
         filename = self.file_for(asset_id, ".png")
         if not self.run_export(texture, filename):
             self.warnings.append(f"{asset_id} could not be exported as PNG (HDR textures are not supported yet).")
