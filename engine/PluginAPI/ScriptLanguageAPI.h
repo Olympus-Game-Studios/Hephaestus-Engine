@@ -441,6 +441,12 @@ typedef struct HPScriptHostAPI {
     uint32_t (*videoPlay)(void* host, const char* path, const char* imageId, float volume, char* error, size_t errorSize);
     int32_t (*videoUpdate)(void* host, uint32_t video);
     void (*videoStop)(void* host, uint32_t video);
+
+    /* An entity's Key Values component: check structSize. Copies its pairs
+       in order as key, NUL, value, NUL, ..., then one more NUL, and returns
+       the size that takes, so a call with bufferSize 0 sizes the buffer.
+       Returns 0 when the entity has no Key Values component. */
+    size_t (*getKeyValues)(void* host, HPEntityId entity, char* buffer, size_t bufferSize);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

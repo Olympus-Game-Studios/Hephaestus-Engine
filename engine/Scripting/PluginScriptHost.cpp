@@ -947,6 +947,22 @@ struct PluginScriptHost::HostApi {
         api.videoPlay = &VideoPlay;
         api.videoUpdate = &VideoUpdate;
         api.videoStop = &VideoStop;
+        api.getKeyValues = &GetKeyValues;
+    }
+
+    static size_t GetKeyValues(void* host, HPEntityId entity, char* buffer, size_t bufferSize) {
+        if (!Valid(host, entity)) return 0;
+        const auto* keyValues =
+            Host(host).m_Scene->GetRegistry().try_get<KeyValuesComponent>(static_cast<entt::entity>(ToEntityId(entity)));
+        if (!keyValues) return 0;
+        std::string packed;
+        for (const auto& [key, value] : keyValues->values) {
+            packed.append(key).push_back('\0');
+            packed.append(value).push_back('\0');
+        }
+        packed.push_back('\0');
+        if (buffer && bufferSize >= packed.size()) std::memcpy(buffer, packed.data(), packed.size());
+        return packed.size();
     }
 
     // Video

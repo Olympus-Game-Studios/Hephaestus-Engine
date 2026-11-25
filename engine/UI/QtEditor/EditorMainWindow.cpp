@@ -33,6 +33,7 @@
 #include "PhysicsInspectors.h"
 #include "CameraInspector.h"
 #include "AudioSourceInspector.h"
+#include "KeyValuesInspector.h"
 #include "ParticleEmitterInspector.h"
 #include "CharacterInspector.h"
 #include "CharacterControllerInspector.h"
@@ -7923,6 +7924,14 @@ void EditorMainWindow::registerComponentInspectors()
             return new AudioSourceInspector(ctx, e, parent);
         });
 
+    reg.Register("KeyValues", 43,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<KeyValuesComponent>(e);
+        },
+        [](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            return new KeyValuesInspector(ctx, e, parent);
+        });
+
     reg.Register("ParticleEmitter", 44,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<ParticleEmitterComponent>(e);
@@ -8212,6 +8221,9 @@ void EditorMainWindow::resetInspectorComponent(const std::string& type)
         PrefabComponentIO::RemoveComponent(entity, type);
         if (type == "AudioSource" && entity.HasComponent<AudioSourceComponent>()) {
             entity.RemoveComponent<AudioSourceComponent>();
+        }
+        if (type == "KeyValues" && entity.HasComponent<KeyValuesComponent>()) {
+            entity.RemoveComponent<KeyValuesComponent>();
         }
         if (type == "Environment" && entity.HasComponent<EnvironmentComponent>()) {
             entity.RemoveComponent<EnvironmentComponent>();

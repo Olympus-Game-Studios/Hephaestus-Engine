@@ -745,6 +745,8 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/QtEditor/AddComponentPopup.h
             engine/UI/QtEditor/AudioSourceInspector.cpp
             engine/UI/QtEditor/AudioSourceInspector.h
+            engine/UI/QtEditor/KeyValuesInspector.cpp
+            engine/UI/QtEditor/KeyValuesInspector.h
             engine/UI/QtEditor/ParticleEmitterInspector.cpp
             engine/UI/QtEditor/ParticleEmitterInspector.h
             engine/UI/QtEditor/EditorUndoCommand.cpp
@@ -2084,6 +2086,13 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(PostProcessSettingsTests PRIVATE HephaestusRuntime)
     target_include_directories(PostProcessSettingsTests PRIVATE engine extern extern/entt/single_include)
     add_test(NAME PostProcessSettings COMMAND PostProcessSettingsTests)
+
+    add_executable(KeyValuesComponentTests
+        engine/Tests/KeyValuesComponentTests.cpp
+    )
+    target_link_libraries(KeyValuesComponentTests PRIVATE HephaestusRuntime)
+    target_include_directories(KeyValuesComponentTests PRIVATE engine extern extern/entt/single_include)
+    add_test(NAME KeyValuesComponent COMMAND KeyValuesComponentTests)
 
     add_executable(EditorIconsTests
         engine/Tests/EditorIconsTests.cpp

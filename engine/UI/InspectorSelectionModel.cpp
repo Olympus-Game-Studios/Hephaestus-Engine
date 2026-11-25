@@ -92,6 +92,7 @@ const std::vector<InspectorComponentDesc>& InspectorAddableComponents()
         { "CharacterController", "Character Controller", "Physics", false },
         { "LuaScript", "Lua Script", "Scripting", false },
         { "ScriptComponent", "Script Component", "Scripting", false },
+        { "KeyValues", "Key Values", "Scripting", false },
     };
     return kTypes;
 }
@@ -151,6 +152,9 @@ bool InspectorEntityHasComponent(const entt::registry& reg, entt::entity entity,
     if (type == "AudioSource" || type == "Audio Source") {
         return reg.all_of<AudioSourceComponent>(entity);
     }
+    if (type == "KeyValues" || type == "Key Values") {
+        return reg.all_of<KeyValuesComponent>(entity);
+    }
     if (type == "ParticleEmitter") {
         return reg.all_of<ParticleEmitterComponent>(entity);
     }
@@ -180,7 +184,7 @@ std::vector<std::string> InspectorComponentsOn(const entt::registry& reg, entt::
     static const char* kInspectable[] = {
         "MeshRenderer", "MeshCollider", "PhysicsShape", "RigidBody",
         "Light", "Camera", "LuaScript", "ScriptComponent", "AudioSource", "Character",
-        "CharacterController", "Environment", "ProbeVolume", "ParticleEmitter"
+        "CharacterController", "Environment", "ProbeVolume", "ParticleEmitter", "KeyValues"
     };
     std::vector<std::string> out;
     for (const char* type : kInspectable) {
@@ -345,6 +349,8 @@ BatchComponentResult BatchAddComponent(Scene& scene, const std::vector<entt::ent
             !InspectorEntityHasComponent(scene.GetRegistry(), handle, type)) {
             if (type == "AudioSource") {
                 entity.AddComponent<AudioSourceComponent>();
+            } else if (type == "KeyValues") {
+                entity.AddComponent<KeyValuesComponent>();
             } else if (type == "Environment") {
                 entity.AddComponent<EnvironmentComponent>();
             } else if (type == "ProbeVolume") {
@@ -390,6 +396,11 @@ BatchComponentResult BatchRemoveComponent(Scene& scene, const std::vector<entt::
         }
         if (type == "AudioSource" && entity.HasComponent<AudioSourceComponent>()) {
             entity.RemoveComponent<AudioSourceComponent>();
+            ++result.added;
+            continue;
+        }
+        if (type == "KeyValues" && entity.HasComponent<KeyValuesComponent>()) {
+            entity.RemoveComponent<KeyValuesComponent>();
             ++result.added;
             continue;
         }

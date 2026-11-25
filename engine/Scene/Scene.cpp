@@ -392,6 +392,7 @@ struct EntitySnapshot {
     std::optional<TransformComponent> transform;
     std::vector<PrefabComponentEntry> components;
     std::optional<AudioSourceComponent> audio;
+    std::optional<KeyValuesComponent> keyValues;
     std::optional<FolderComponent> folder;
     std::optional<PrefabInstanceComponent> prefabInstance;
     std::vector<EntitySnapshot> children;
@@ -439,6 +440,9 @@ EntitySnapshot CaptureSnapshot(Scene& scene, Entity source)
         snapshot.transform = source.GetComponent<TransformComponent>();
     }
     PrefabComponentIO::CaptureFromEntity(source, snapshot.components);
+    if (source.HasComponent<KeyValuesComponent>()) {
+        snapshot.keyValues = source.GetComponent<KeyValuesComponent>();
+    }
     if (source.HasComponent<AudioSourceComponent>()) {
         AudioSourceComponent audio = source.GetComponent<AudioSourceComponent>();
         audio.runtimeHandle = 0;
@@ -489,6 +493,9 @@ Entity InstantiateSnapshot(Scene& scene, const EntitySnapshot& snapshot, Entity 
     }
     if (snapshot.audio) {
         duplicate.AddComponent<AudioSourceComponent>(*snapshot.audio);
+    }
+    if (snapshot.keyValues) {
+        duplicate.AddComponent<KeyValuesComponent>(*snapshot.keyValues);
     }
     if (snapshot.folder) {
         duplicate.AddComponent<FolderComponent>(*snapshot.folder);

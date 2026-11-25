@@ -951,6 +951,14 @@ using BlueprintNodeOverride = PrefabNodeOverride;
 using BlueprintInstanceComponent = PrefabInstanceComponent;
 using BlueprintNodeComponent = PrefabNodeComponent;
 
+/**
+ * Key values component - free-form string pairs that a game module reads, in order, such as an imported level
+ * entity's keys ("classname", "targetname", "spawnflags"). The engine itself gives them no meaning.
+ */
+struct KeyValuesComponent {
+    std::vector<std::pair<std::string, std::string>> values;
+};
+
 // Editor-only marker to hide helper entities from hierarchy/selection.
 struct EditorOnlyComponent {
     bool hidden = true;
