@@ -175,6 +175,9 @@ bool TestEngine(const fs::path& folder)
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     audio.Update();
     ok &= Check(audio.IsPlaying(looped), "a sound looping over a region keeps playing past its length");
+    const float level = audio.GetLevel(looped);
+    ok &= Check(level > 0.2f && level < 0.3f && audio.GetLevel(AudioEngine::InvalidHandle) == 0.0f,
+                "a playing sound's level is the peak of its file there (the tone peaks at 8000 of 32768)");
     ok &= Check(audio.Stop(looped, 0.1f) && audio.GetActiveVoiceCount() == 1,
                 "a faded stop keeps the voice while it fades");
     std::this_thread::sleep_for(std::chrono::milliseconds(400));

@@ -447,6 +447,12 @@ typedef struct HPScriptHostAPI {
        the size that takes, so a call with bufferSize 0 sizes the buffer.
        Returns 0 when the entity has no Key Values component. */
     size_t (*getKeyValues)(void* host, HPEntityId entity, char* buffer, size_t bufferSize);
+
+    /* How loud a sound from audioPlay is where it is playing now, 0 to 1 (the
+       peak of 20 ms of its file around the playback position), such as for a
+       talking character's lip flaps: check structSize. 0 when it is not
+       playing. */
+    float (*audioGetLevel)(void* host, uint32_t sound);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

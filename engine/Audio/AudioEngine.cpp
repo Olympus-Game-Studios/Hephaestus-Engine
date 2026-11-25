@@ -50,6 +50,7 @@ struct AudioEngine::Impl {
         bool paused = false;
         bool fadingOut = false; ///< stopping with a fade; released once it has stopped
         uint64_t startOrder = 0;
+        std::string source; ///< the cache key of its file, for GetLevel
     };
 
     ma_context context{};
@@ -59,6 +60,11 @@ struct AudioEngine::Impl {
     std::unordered_map<std::string, std::unique_ptr<ma_sound_group>> buses;
     std::unordered_map<std::string, float> busVolumes;
     std::unordered_map<std::string, std::unique_ptr<ma_sound>> cache;
+    struct Envelope {
+        ma_uint32 framesPerWindow = 1;
+        std::vector<float> peaks; ///< one per window, 0 to 1
+    };
+    std::unordered_map<std::string, Envelope> envelopes; ///< by cache key, made on the first GetLevel
     std::unordered_map<SoundHandle, std::unique_ptr<Voice>> voices;
     SoundHandle nextHandle = 1;
     uint64_t nextStartOrder = 1;
@@ -319,6 +325,7 @@ AudioEngine::SoundHandle AudioEngine::Play(const std::string& path, const PlayPa
 
     auto voice = std::make_unique<Impl::Voice>();
     voice->params = params;
+    voice->source = resolved.generic_string();
     if (impl.buses.find(voice->params.bus) == impl.buses.end()) voice->params.bus = "sfx";
     if (ma_sound_init_copy(&impl.engine, source, MA_SOUND_FLAG_NO_SPATIALIZATION, impl.Bus(voice->params.bus),
                            &voice->sound) != MA_SUCCESS) {
@@ -428,6 +435,43 @@ bool AudioEngine::IsPlaying(SoundHandle handle) const
     const auto it = m_Impl->voices.find(handle);
     if (it == m_Impl->voices.end() || it->second->paused) return false;
     return ma_sound_is_playing(&it->second->sound) == MA_TRUE;
+}
+
+float AudioEngine::GetLevel(SoundHandle handle)
+{
+    if (!m_Impl) return 0.0f;
+    Impl& impl = *m_Impl;
+    const auto it = impl.voices.find(handle);
+    if (it == impl.voices.end() || ma_sound_is_playing(&it->second->sound) != MA_TRUE) return 0.0f;
+    Impl::Voice& voice = *it->second;
+    auto envelope = impl.envelopes.find(voice.source);
+    if (envelope == impl.envelopes.end()) {
+        Impl::Envelope made;
+        // Mono at the file's own rate, so the sound's cursor indexes it directly.
+        const ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 1, 0);
+        ma_decoder decoder;
+#ifdef _WIN32
+        const ma_result opened = ma_decoder_init_file_w(std::filesystem::u8path(voice.source).wstring().c_str(), &config, &decoder);
+#else
+        const ma_result opened = ma_decoder_init_file(voice.source.c_str(), &config, &decoder);
+#endif
+        if (opened == MA_SUCCESS) {
+            made.framesPerWindow = std::max<ma_uint32>(1, decoder.outputSampleRate / 50);
+            std::vector<float> window(made.framesPerWindow);
+            ma_uint64 read = 0;
+            while (ma_decoder_read_pcm_frames(&decoder, window.data(), made.framesPerWindow, &read) == MA_SUCCESS && read > 0) {
+                float peak = 0.0f;
+                for (ma_uint64 i = 0; i < read; ++i) peak = std::max(peak, std::fabs(window[static_cast<size_t>(i)]));
+                made.peaks.push_back(std::min(peak, 1.0f));
+            }
+            ma_decoder_uninit(&decoder);
+        }
+        envelope = impl.envelopes.emplace(voice.source, std::move(made)).first;
+    }
+    ma_uint64 cursor = 0;
+    if (ma_sound_get_cursor_in_pcm_frames(&voice.sound, &cursor) != MA_SUCCESS) return 0.0f;
+    const size_t index = static_cast<size_t>(cursor / envelope->second.framesPerWindow);
+    return index < envelope->second.peaks.size() ? envelope->second.peaks[index] : 0.0f;
 }
 
 void AudioEngine::StopAll()

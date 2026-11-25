@@ -696,6 +696,11 @@ struct PluginScriptHost::HostApi {
         return audio && audio->SetVolume(sound, volume);
     }
 
+    static float AudioGetLevel(void* host, uint32_t sound) {
+        AudioEngine* audio = Audio(host);
+        return audio ? audio->GetLevel(sound) : 0.0f;
+    }
+
     static int32_t AudioIsPlaying(void* host, uint32_t sound) {
         AudioEngine* audio = Audio(host);
         return audio && audio->IsPlaying(sound);
@@ -948,6 +953,7 @@ struct PluginScriptHost::HostApi {
         api.videoUpdate = &VideoUpdate;
         api.videoStop = &VideoStop;
         api.getKeyValues = &GetKeyValues;
+        api.audioGetLevel = &AudioGetLevel;
     }
 
     static size_t GetKeyValues(void* host, HPEntityId entity, char* buffer, size_t bufferSize) {
