@@ -147,6 +147,15 @@ static int QtKeyToGLFW(int qtKey) {
         { 0x5c,       GLFW_KEY_BACKSLASH },
         { 0x5d,       GLFW_KEY_RIGHT_BRACKET },
         { 0x60,       GLFW_KEY_GRAVE_ACCENT },
+        { 0x27,       GLFW_KEY_APOSTROPHE },
+        // Shift turns Qt's key into the symbol (Shift+` is Key_AsciiTilde) where GLFW reports the physical key; map
+        // them back so a key held with Shift is down, and released, as one key (US layout).
+        { 0x7e, GLFW_KEY_GRAVE_ACCENT }, { 0x21, GLFW_KEY_1 }, { 0x40, GLFW_KEY_2 }, { 0x23, GLFW_KEY_3 },
+        { 0x24, GLFW_KEY_4 }, { 0x25, GLFW_KEY_5 }, { 0x5e, GLFW_KEY_6 }, { 0x26, GLFW_KEY_7 }, { 0x2a, GLFW_KEY_8 },
+        { 0x28, GLFW_KEY_9 }, { 0x29, GLFW_KEY_0 }, { 0x5f, GLFW_KEY_MINUS }, { 0x2b, GLFW_KEY_EQUAL },
+        { 0x7b, GLFW_KEY_LEFT_BRACKET }, { 0x7d, GLFW_KEY_RIGHT_BRACKET }, { 0x7c, GLFW_KEY_BACKSLASH },
+        { 0x3a, GLFW_KEY_SEMICOLON }, { 0x22, GLFW_KEY_APOSTROPHE }, { 0x3c, GLFW_KEY_COMMA },
+        { 0x3e, GLFW_KEY_PERIOD }, { 0x3f, GLFW_KEY_SLASH },
     };
 
     auto it = kMap.find(qtKey);
