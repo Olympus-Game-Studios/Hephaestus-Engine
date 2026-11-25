@@ -245,14 +245,14 @@ int main(int argc, char** argv)
         const auto* renderer = stats.meshEntity ? scene.GetRegistry().try_get<MeshRendererComponent>(meshEntity) : nullptr;
         pass &= Check(renderer && uploads.size() == 3 && uploadedIndices == 3 && renderer->meshHandle == 40 &&
                           renderer->submeshCount == 1 && renderer->appliedMaterialPaths.size() == 1 &&
-                          renderer->appliedMaterialPaths[0] == "materials/floor.hematerial" &&
                           renderer->localBounds.min.z == -1.0f,
                       "a game module creates a mesh entity with its material slots and bounds");
-        pass &= Check(stats.meshUpdated == 1 && replaced.size() == 1 && replaced[0] == 40 && uploadedMaxX == 2.0f &&
+        pass &= Check(stats.meshUpdated == 1 && replaced.size() == 2 && replaced[0] == 40 && replaced[1] == 40 && uploadedMaxX == 2.0f &&
                           renderer && renderer->localBounds.max.x == 2.0f &&
-                          renderer->appliedMaterialPaths[0] == "materials/floor.hematerial",
-                      "meshUpdate replaces the geometry in the same slot, with new bounds and the same materials");
-        pass &= Check(stats.meshUpdateCountRejected == 1 && replaced.size() == 1,
+                          stats.meshRematerialed == 1 && renderer->appliedMaterialPaths[0] == "materials/wall.hematerial",
+                      "meshUpdate replaces the geometry in the same slot, with new bounds; a section's material "
+                      "replaces its slot's, and a NULL one keeps it");
+        pass &= Check(stats.meshUpdateCountRejected == 1 && replaced.size() == 2,
                       "meshUpdate refuses a different section count and uploads nothing");
         pass &= Check(stats.badMeshRejected == 1 && uploads.size() == 3, "a mesh with an index past its vertices is rejected");
         const auto gunEntity = static_cast<entt::entity>(static_cast<uint32_t>(stats.gunEntity - 1));

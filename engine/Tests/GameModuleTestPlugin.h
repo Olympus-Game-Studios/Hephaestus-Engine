@@ -20,6 +20,7 @@ typedef struct GameModuleTestStats {
     int hullsAdded;
     int badHullRejected;
     int meshUpdated;
+    int meshRematerialed;
     int meshUpdateCountRejected;
     int viewModelSet;
     int meshDestroyed;

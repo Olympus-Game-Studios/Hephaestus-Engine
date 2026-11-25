@@ -1195,8 +1195,8 @@ struct PluginScriptHost::HostApi {
             return 0;
         }
         MeshData mesh;
-        std::vector<std::string> ignored;
-        if (!BuildMesh(sections, sectionCount, mesh, ignored, error, errorSize)) {
+        std::vector<std::string> materials;
+        if (!BuildMesh(sections, sectionCount, mesh, materials, error, errorSize)) {
             return 0;
         }
         const auto* tag = self.m_Scene->GetRegistry().try_get<TagComponent>(handleEntity);
@@ -1206,6 +1206,10 @@ struct PluginScriptHost::HostApi {
             return 0;
         }
         renderer->localBounds = mesh.bounds;
+        renderer->appliedMaterialPaths.resize(sectionCount);
+        for (uint32_t s = 0; s < sectionCount; ++s) {
+            if (sections[s].material) renderer->appliedMaterialPaths[s] = materials[s];
+        }
         return 1;
     }
 

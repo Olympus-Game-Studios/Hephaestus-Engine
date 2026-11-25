@@ -407,9 +407,10 @@ typedef struct HPScriptHostAPI {
                                       uint32_t hullCount, char* error, size_t errorSize);
 
     /* Replaces the geometry of a mesh made by meshCreate, for vertex animation:
-       check structSize. The sections must keep the mesh's section count;
-       their materials are ignored and the mesh keeps its own. Returns 1, or 0
-       with a message in `error` and the mesh unchanged. */
+       check structSize. The sections must keep the mesh's section count. A
+       section with a material replaces that slot's (a talking face's
+       texture); a NULL material keeps it. Returns 1, or 0 with a message in
+       `error` and the mesh unchanged. */
     int32_t (*meshUpdate)(void* host, HPEntityId entity, const HPMeshSection* sections, uint32_t sectionCount,
                           char* error, size_t errorSize);
 

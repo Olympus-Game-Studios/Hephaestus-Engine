@@ -67,6 +67,9 @@ static void* BeginPlay(const HPScriptHostAPI* host) {
                 {{0, 0, -1}, {0, 1, 0}, {1, 1, 1}, {0, 1}}};
             HPMeshSection frame = {sizeof(HPMeshSection), moved, 3, indices, 3, NULL};
             HPMeshSection two[2] = {frame, frame};
+            HPMeshSection walled = frame;
+            walled.material = "materials/wall.hematerial";
+            g_Stats.meshRematerialed = host->meshUpdate(host->host, g_Stats.meshEntity, &walled, 1, error, sizeof error);
             g_Stats.meshUpdated = host->meshUpdate(host->host, g_Stats.meshEntity, &frame, 1, error, sizeof error);
             g_Stats.meshUpdateCountRejected = host->meshUpdate(host->host, g_Stats.meshEntity, two, 2, error, sizeof error) == 0 &&
                                               strstr(error, "sections") != NULL;

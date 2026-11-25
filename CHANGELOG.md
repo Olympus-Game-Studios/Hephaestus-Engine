@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- 2026-11-26: `meshUpdate` changes materials. A section passed with a material now replaces that slot's material on a runtime mesh (a NULL material keeps it), so a game module can swap a face texture as a character talks without making a new mesh.
 - 2026-11-26: Sound levels for game modules. `AudioEngine::GetLevel` and `audioGetLevel` on `HPScriptHostAPI` (appended; check `structSize`) report how loud a playing sound is at its playback position, 0 to 1, from a 20 ms peak envelope of its file made the first time it is asked, so a module can move a talking character's mouth with its voice.
 - 2026-11-26: EditorOnly asset folders. Files under any folder named `EditorOnly` inside `assets/` are left out of packaged games, like Blender scenes, so a project can keep editor-only content (such as generated level previews a scene draws with `hideInGame`) at a portable `assets/...` path.
 - 2026-11-26: glTF lightmaps and vertex colours. The glTF importer reads `TEXCOORD_1` as a mesh's lightmap UVs and `COLOR_0` (VEC3 or VEC4; alpha is not kept) as its vertex colours, so a lightmapped level exported as a `.glb` draws with its `.hematerial` lightmap layers. glTF files with `COLOR_0` now show those colours where they were drawn white before.
