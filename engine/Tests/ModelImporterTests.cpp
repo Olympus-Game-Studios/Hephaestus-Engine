@@ -37,6 +37,37 @@ void PadTo4(std::vector<uint8_t>& out, uint8_t pad) {
     }
 }
 
+bool WriteGlb(const fs::path& path, const std::string& json, const std::vector<uint8_t>& bin) {
+    std::vector<uint8_t> jsonBytes(json.begin(), json.end());
+    PadTo4(jsonBytes, static_cast<uint8_t>(' '));
+
+    std::vector<uint8_t> file;
+    const uint32_t magic = 0x46546C67;
+    const uint32_t version = 2;
+    const uint32_t jsonLen = static_cast<uint32_t>(jsonBytes.size());
+    const uint32_t jsonType = 0x4E4F534A;
+    const uint32_t binLen = static_cast<uint32_t>(bin.size());
+    const uint32_t binType = 0x004E4942;
+    const uint32_t length = 12 + 8 + jsonLen + 8 + binLen;
+    AppendBytes(file, &magic, 4);
+    AppendBytes(file, &version, 4);
+    AppendBytes(file, &length, 4);
+    AppendBytes(file, &jsonLen, 4);
+    AppendBytes(file, &jsonType, 4);
+    file.insert(file.end(), jsonBytes.begin(), jsonBytes.end());
+    AppendBytes(file, &binLen, 4);
+    AppendBytes(file, &binType, 4);
+    file.insert(file.end(), bin.begin(), bin.end());
+
+    std::ofstream out(path, std::ios::binary);
+    if (!out) {
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(file.data()),
+              static_cast<std::streamsize>(file.size()));
+    return static_cast<bool>(out);
+}
+
 bool WriteTriangleGlb(const fs::path& path, const char* nodeRotationJson) {
     // Positions: (1,0,0), (0,1,0), (0,0,0). 90° X maps (0,1,0) -> (0,0,1).
     const float positions[] = {
@@ -79,34 +110,7 @@ bool WriteTriangleGlb(const fs::path& path, const char* nodeRotationJson) {
         "\"buffers\":[{\"byteLength\":" +
         std::to_string(bin.size()) + "}]}";
 
-    std::vector<uint8_t> jsonBytes(json.begin(), json.end());
-    PadTo4(jsonBytes, static_cast<uint8_t>(' '));
-
-    std::vector<uint8_t> file;
-    const uint32_t magic = 0x46546C67;
-    const uint32_t version = 2;
-    const uint32_t jsonLen = static_cast<uint32_t>(jsonBytes.size());
-    const uint32_t jsonType = 0x4E4F534A;
-    const uint32_t binLen = static_cast<uint32_t>(bin.size());
-    const uint32_t binType = 0x004E4942;
-    const uint32_t length = 12 + 8 + jsonLen + 8 + binLen;
-    AppendBytes(file, &magic, 4);
-    AppendBytes(file, &version, 4);
-    AppendBytes(file, &length, 4);
-    AppendBytes(file, &jsonLen, 4);
-    AppendBytes(file, &jsonType, 4);
-    file.insert(file.end(), jsonBytes.begin(), jsonBytes.end());
-    AppendBytes(file, &binLen, 4);
-    AppendBytes(file, &binType, 4);
-    file.insert(file.end(), bin.begin(), bin.end());
-
-    std::ofstream out(path, std::ios::binary);
-    if (!out) {
-        return false;
-    }
-    out.write(reinterpret_cast<const char*>(file.data()),
-              static_cast<std::streamsize>(file.size()));
-    return static_cast<bool>(out);
+    return WriteGlb(path, json, bin);
 }
 
 bool AlmostEqual(float a, float b, float eps = 1e-4f) {
@@ -181,6 +185,40 @@ bool TestCameraUpright(const fs::path& repoRoot) {
 
 } // namespace
 
+bool TestLightmapUvsAndColours(const fs::path& scratch) {
+    // One triangle with TEXCOORD_1 (lightmap) and a VEC4 COLOR_0, as a BSP level export writes them.
+    const float positions[] = {0, 0, 0, 1, 0, 0, 0, 1, 0};
+    const float lightmap[] = {0.25f, 0.5f, 0.75f, 0.5f, 0.25f, 1.0f};
+    const float colours[] = {0.5f, 0.25f, 1.0f, 1.0f, 0.5f, 0.25f, 1.0f, 1.0f, 0.5f, 0.25f, 1.0f, 1.0f};
+    std::vector<uint8_t> bin;
+    AppendBytes(bin, positions, sizeof(positions));
+    AppendBytes(bin, lightmap, sizeof(lightmap));
+    AppendBytes(bin, colours, sizeof(colours));
+    const std::string json =
+        "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":"
+        "{\"POSITION\":0,\"TEXCOORD_1\":1,\"COLOR_0\":2}}]}],\"accessors\":["
+        "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},"
+        "{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},"
+        "{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}],\"bufferViews\":["
+        "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":24},"
+        "{\"buffer\":0,\"byteOffset\":60,\"byteLength\":48}],\"buffers\":[{\"byteLength\":108}]}";
+    const fs::path path = scratch / "lightmapped_triangle.glb";
+    if (!WriteGlb(path, json, bin)) {
+        return Check(false, "write lightmapped triangle glb");
+    }
+    MeshData mesh;
+    std::string error;
+    bool ok = Check(ModelImporter::LoadGLTF(path, mesh, error), "load lightmapped triangle: " + error);
+    ok &= Check(mesh.vertices.size() == 3, "lightmapped triangle has three vertices");
+    if (mesh.vertices.size() == 3) {
+        const Vertex& v = mesh.vertices[1];
+        ok &= Check(AlmostEqual(v.lightmapUV[0], 0.75f) && AlmostEqual(v.lightmapUV[1], 0.5f), "TEXCOORD_1 is the lightmap UV");
+        ok &= Check(AlmostEqual(v.color[0], 0.5f) && AlmostEqual(v.color[1], 0.25f) && AlmostEqual(v.color[2], 1.0f),
+                    "COLOR_0 is the vertex colour");
+    }
+    return ok;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << "Usage: ModelImporterTests <repo_root>\n";
@@ -196,6 +234,7 @@ int main(int argc, char** argv) {
 
     bool ok = true;
     ok &= TestNodeRotationBake(scratch);
+    ok &= TestLightmapUvsAndColours(scratch);
     ok &= TestCapsuleStandsUp(root);
     ok &= TestCameraUpright(root);
 
