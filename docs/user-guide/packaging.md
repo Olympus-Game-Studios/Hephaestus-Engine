@@ -30,7 +30,7 @@ Then click **Package**, or **Package & Run** to launch the game as soon as it's 
 
 For a quick test, **Play > Build and Run** (`Ctrl+B`, or a click on the **Build & Run** button) skips this window: it packages the scene you have open with your project's settings into `Saved/BuildAndRun/Development` (or `Release`, whichever is ticked in the Play menu) and starts the game. It doesn't change the settings above or your usual output folder. If the scene has unsaved changes, you choose between saving first and building the last saved version.
 
-**Report possibly unused assets** lists files nothing seems to reference. It's only advice: Hephaestus packages everything in your `assets` folder anyway, because scripts can load files by name and there's no way to know for sure what they'll ask for.
+**Report possibly unused assets** lists files nothing seems to reference. It's only advice: Hephaestus packages everything in your `assets` folder anyway, because scripts can load files by name and there's no way to know for sure what they'll ask for. Two kinds of file are left out: Blender and Maya scenes, and anything inside a folder named `EditorOnly`. Put content only the editor needs there, such as a preview mesh an entity draws with **Hide in Game**.
 
 ## What's in the package
 

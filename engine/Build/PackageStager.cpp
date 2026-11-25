@@ -40,7 +40,18 @@ bool IsAuthoringOnlyFile(const std::filesystem::path& file) {
     std::string extension = file.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return extension == ".blend" || extension == ".blend1" || extension == ".ma" || extension == ".mb";
+    if (extension == ".blend" || extension == ".blend1" || extension == ".ma" || extension == ".mb") {
+        return true;
+    }
+    // Anything under a folder named EditorOnly is for the editor alone, such as generated previews.
+    for (const auto& part : file.parent_path()) {
+        std::string name = part.string();
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (name == "editoronly") {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool SameFile(const std::filesystem::path& left, const std::filesystem::path& right) {
@@ -101,7 +112,7 @@ bool CopyTree(const std::filesystem::path& source,
     for (std::filesystem::recursive_directory_iterator it(
              source, std::filesystem::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
-        if (it->is_regular_file(ec) && !it->is_symlink(ec) && !IsAuthoringOnlyFile(it->path())) {
+        if (it->is_regular_file(ec) && !it->is_symlink(ec) && !IsAuthoringOnlyFile(it->path().lexically_relative(source))) {
             files.push_back(it->path());
         }
     }

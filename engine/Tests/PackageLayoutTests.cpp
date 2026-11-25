@@ -67,6 +67,7 @@ int main(int argc, char** argv) {
     Write(project / "assets" / "characters" / ".source" / "Cultist" / "CultistCharacter.lua",
           "function onUpdate(dt) end");
     Write(project / "assets" / "ui" / "Hud.hui", "{}");
+    Write(project / "assets" / "EditorOnly" / "Levels" / "level.glb", "editor preview");
     Write(project / "assets" / "audio" / "engine.wav", "audio");
     Write(project / "assets" / "input" / "Default.hpinput",
           R"({"version":1,"actions":[],"axes":[]})");
@@ -142,6 +143,8 @@ int main(int argc, char** argv) {
                 "character assets are packaged");
     ok &= Check(!fs::exists(content / "assets" / "characters" / ".source" / "Cultist" / "Cultist.blend"),
                 "Blender scenes are not packaged");
+    ok &= Check(!fs::exists(content / "assets" / "EditorOnly" / "Levels" / "level.glb"),
+                "files under an EditorOnly folder are not packaged");
     ok &= Check(fs::exists(content / "assets" / "characters" / ".source" / "Cultist" / "mesh.glb"),
                 "owned character sources are packaged");
     ok &= Check(fs::exists(content / "assets" / "characters" / ".source" / "Cultist" /
