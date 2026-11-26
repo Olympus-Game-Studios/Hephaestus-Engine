@@ -7762,6 +7762,10 @@ bool LuaScriptEngine::UIGetLayoutSize(float& width, float& height) const {
     return true;
 }
 
+float LuaScriptEngine::UIGetScale() const {
+    return m_UIContext ? m_UIContext->GetScale() : 0.0f;
+}
+
 size_t LuaScriptEngine::UIGetDrawCommandCount() const {
     return m_UIRenderer ? m_UIRenderer->GetDrawCommands().size() : 0;
 }

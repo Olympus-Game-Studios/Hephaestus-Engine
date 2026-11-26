@@ -388,6 +388,8 @@ public:
     bool UISetViewportSize(float width, float height);
     /// The UI's size in layout units; false without a UI.
     bool UIGetLayoutSize(float& width, float& height) const;
+    /// Viewport pixels per UI layout unit; 0 without a UI.
+    float UIGetScale() const;
     size_t UIGetDrawCommandCount() const;
     /// Positions and sizes are Vec2, colours Vec4 (r, g, b, a), padding and
     /// margin a number or Vec4 (top, right, bottom, left), enums strings.

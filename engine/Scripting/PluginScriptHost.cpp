@@ -961,6 +961,14 @@ struct PluginScriptHost::HostApi {
             *height = h;
             return 1;
         };
+        api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
+            const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
+            if (!x || !y || scale <= 0.0f) return 0;
+            const HPVec2 mouse = GetMousePosition(host);
+            *x = mouse.x / scale;
+            *y = mouse.y / scale;
+            return 1;
+        };
     }
 
     static size_t GetKeyValues(void* host, HPEntityId entity, char* buffer, size_t bufferSize) {

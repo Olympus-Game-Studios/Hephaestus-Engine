@@ -459,6 +459,11 @@ typedef struct HPScriptHostAPI {
        window's shape makes it), for laying a UI out by aspect ratio: check
        structSize. Returns 0 and leaves both alone when there is no UI. */
     int32_t (*uiGetLayoutSize)(void* host, float* width, float* height);
+
+    /* The mouse in the game UI's layout units (the units uiSet positions
+       widgets in), for menus a module draws and hit tests itself: check
+       structSize. Returns 0 and leaves both alone when there is no UI. */
+    int32_t (*uiGetMousePosition)(void* host, float* x, float* y);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script
