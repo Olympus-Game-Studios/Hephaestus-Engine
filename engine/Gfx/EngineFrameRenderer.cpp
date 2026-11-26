@@ -899,6 +899,8 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     m_lastPacedTime = pacedNow;
     m_hasPacedTime = true;
     flushPendingTextureDescriptorUpdates(imageIndex);
+    // Before anything binds this frame's set: the frame's new textures are loaded and written now.
+    warmFrameTextures(scene, config, imageIndex);
     
     vkResetFences(m_device->device, 1, &m_inFlightFences[m_currentFrame]);
     
@@ -4576,6 +4578,39 @@ void EngineFrameRenderer::updateTextureSlotInDescriptors(uint32_t slotIndex, uin
     write.pImageInfo = &imageInfo;
 
     vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
+}
+
+void EngineFrameRenderer::warmMaterialTextures(const MaterialComponent* material)
+{
+    if (!material || !m_warmedMaterials.insert(material).second) return;
+    const MaterialComponent& mat = *material;
+    if (mat.useAlbedoTexture && !mat.albedoTexturePath.empty()) ensureMaterialTextureSlot(mat.albedoTexturePath);
+    if (mat.useNormalTexture && !mat.normalTexturePath.empty()) ensureMaterialTextureSlot(mat.normalTexturePath, true);
+    if (mat.useRoughnessTexture && !mat.roughnessTexturePath.empty()) ensureMaterialTextureSlot(mat.roughnessTexturePath, true);
+    if (mat.useMetallicTexture && !mat.metallicTexturePath.empty()) ensureMaterialTextureSlot(mat.metallicTexturePath, true);
+    if (mat.useAoTexture && !mat.aoTexturePath.empty()) ensureMaterialTextureSlot(mat.aoTexturePath, true);
+    if (mat.useLightmap && !mat.lightmapTexturePath.empty()) ensureMaterialTextureSlot(mat.lightmapTexturePath);
+    for (size_t i = 0; i < std::min(mat.layers.size(), kMaxMaterialLayers); ++i) {
+        const MaterialLayer& layer = mat.layers[i];
+        for (size_t f = 0; f < std::min(layer.frames.size(), MaterialLayer::kMaxFrames); ++f) {
+            ensureMaterialTextureSlot(layer.frames[f]);
+        }
+    }
+}
+
+void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex)
+{
+    if (!scene) return;
+    if (++m_warmFrames % 600 == 0) m_warmedMaterials.clear();
+    auto view = scene->GetRegistry().view<MeshRendererComponent>();
+    for (entt::entity handle : view) {
+        auto& renderer = view.get<MeshRendererComponent>(handle);
+        if (!renderer.HasValidMesh() || (config.isPlaying && renderer.hideInGame)) continue;
+        Entity entity(handle, scene);
+        const int slots = std::max(1, std::max(renderer.submeshCount, static_cast<int>(renderer.appliedMaterialPaths.size())));
+        for (int slot = 0; slot < slots; ++slot) warmMaterialTextures(resolveMaterialForSlot(entity, renderer, slot));
+    }
+    flushPendingTextureDescriptorUpdates(imageIndex); // called before recording: this frame's set is not bound yet
 }
 
 void EngineFrameRenderer::flushPendingTextureDescriptorUpdates(uint32_t imageIndex)

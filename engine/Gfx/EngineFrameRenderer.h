@@ -24,6 +24,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <filesystem>
 
@@ -660,6 +661,13 @@ private:
     void updateEnvironmentReflectionDescriptor(uint32_t imageIndex);
     EnvironmentComponent* findEnvironment(Scene* scene);
     const MaterialComponent* resolveMaterialForSlot(Entity& entity, const MeshRendererComponent& renderer, int slot);
+    // Loads every texture a frame's materials use before the frame is recorded, and writes the new ones into this
+    // frame's descriptor set, so a texture is never sampled before its descriptor is written (a first use, such as a
+    // face swapping skins, drew the default white for a frame or two).
+    void warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
+    void warmMaterialTextures(const MaterialComponent* material);
+    std::unordered_set<const MaterialComponent*> m_warmedMaterials; // cleared now and then: pointers can be reused
+    uint32_t m_warmFrames = 0;
     void prepareEnvironment(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
     void updateTextureSlotInDescriptors(uint32_t slotIndex, uint32_t imageIndex);
     void flushPendingTextureDescriptorUpdates(uint32_t imageIndex);
