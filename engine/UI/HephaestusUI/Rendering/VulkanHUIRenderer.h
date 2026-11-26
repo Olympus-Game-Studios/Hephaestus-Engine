@@ -78,6 +78,15 @@ public:
      */
     void RecordDraw(VkCommandBuffer cmd, uint32_t imageIndex);
 
+    /**
+     * Show a GPU image the caller owns, such as a render target, wherever the UI asks for `imageId`. It must be in
+     * SHADER_READ_ONLY_OPTIMAL layout whenever the UI draws, and outlive its use here (RemoveExternalImage first).
+     * Setting it again replaces the image.
+     */
+    void SetExternalImage(const std::string& imageId, VkImage image, VkImageView view, VkSampler sampler,
+                          uint32_t width, uint32_t height);
+    void RemoveExternalImage(const std::string& imageId);
+
 private:
     struct UITextureEntry {
         VulkanTexture texture;
@@ -85,6 +94,7 @@ private:
         uint32_t width = 1;
         uint32_t height = 1;
         bool valid = false;
+        bool external = false; // the image belongs to the caller (SetExternalImage): never destroyed here
     };
 
     struct AtlasEntry {
@@ -182,6 +192,7 @@ private:
     };
     std::unordered_map<std::string, DynamicTextureEntry> m_DynamicTextures;
     std::unordered_map<std::string, uint32_t> m_TextureLookup;
+    std::unordered_map<std::string, uint32_t> m_ExternalImages; // imageId -> slot
     std::unordered_map<std::string, bool> m_MissingAssetsLogged;
 
     // Font atlas cache

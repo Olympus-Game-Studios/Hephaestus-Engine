@@ -7,6 +7,7 @@
 #include "../Assets/MeshAsset.h"
 #include "../Audio/AudioEngine.h"
 #include "../Core/EngineLog.h"
+#include "../Gfx/RenderTargets.h"
 #include "../Input/InputMap.h"
 #include "../Input/InputSystem.h"
 #include "../Physics/PhysicsContactEvents.h"
@@ -969,6 +970,8 @@ struct PluginScriptHost::HostApi {
             const CameraBinding* camera = ViewCamera(host);
             return camera && camera->getFieldOfView ? camera->getFieldOfView() : 0.0f;
         };
+        api.renderTargetSet = &RenderTargetSet;
+        api.meshSetRenderTarget = &MeshSetRenderTarget;
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;
@@ -1174,6 +1177,41 @@ struct PluginScriptHost::HostApi {
         renderer.appliedMaterialPaths = std::move(materials);
         renderer.materialIndices.assign(sectionCount, -1);
         return ToHandle(static_cast<uint32_t>(static_cast<entt::entity>(entity)));
+    }
+
+    static int32_t RenderTargetSet(void* host, const char* imageId, uint32_t width, uint32_t height, HPVec3 eye,
+                                   HPVec3 target, float fovDegrees) {
+        if (!imageId || !*imageId) return 0;
+        PluginScriptHost& self = Host(host);
+        if (width == 0 || height == 0) {
+            Hephaestus::RenderTargetRequests::Instance().Remove(imageId);
+            self.m_SessionRenderTargets.erase(imageId);
+            return 1;
+        }
+        if (width > 4096 || height > 4096 || !(fovDegrees > 1.0f && fovDegrees < 179.0f)) return 0;
+        Hephaestus::RenderTargetRequest request;
+        request.width = width;
+        request.height = height;
+        request.eye = Vec3(eye.x, eye.y, eye.z);
+        request.target = Vec3(target.x, target.y, target.z);
+        request.fovDegrees = fovDegrees;
+        Hephaestus::RenderTargetRequests::Instance().Set(imageId, request);
+        self.m_SessionRenderTargets.insert(imageId);
+        return 1;
+    }
+
+    static int32_t MeshSetRenderTarget(void* host, HPEntityId entity, const char* imageId) {
+        PluginScriptHost& self = Host(host);
+        const auto handleEntity = static_cast<entt::entity>(ToEntityId(entity));
+        auto* renderer = self.m_Scene && Valid(host, entity)
+                             ? self.m_Scene->GetRegistry().try_get<MeshRendererComponent>(handleEntity)
+                             : nullptr;
+        if (!renderer || std::find(self.m_SessionMeshes.begin(), self.m_SessionMeshes.end(), renderer->meshHandle) ==
+                             self.m_SessionMeshes.end()) {
+            return 0;
+        }
+        renderer->renderTarget = imageId ? imageId : "";
+        return 1;
     }
 
     static int32_t MeshSetViewModel(void* host, HPEntityId entity, int32_t viewModel, char* error, size_t errorSize) {
@@ -1647,6 +1685,8 @@ void PluginScriptHost::StopGameModules() {
     }
     m_SessionMeshes.clear();
     m_SessionColliders.clear();
+    for (const std::string& imageId : m_SessionRenderTargets) Hephaestus::RenderTargetRequests::Instance().Remove(imageId);
+    m_SessionRenderTargets.clear();
 }
 
 void PluginScriptHost::OnSimulationStopped() {

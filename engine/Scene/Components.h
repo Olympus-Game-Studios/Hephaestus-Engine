@@ -139,6 +139,9 @@ struct MeshRendererComponent {
     bool showHiddenOutline = false;
     bool backfaceCulling = false;
     bool previewGhost = false;  // drawn as a plain see-through tint, for editor previews (never saved)
+    /// A render target's UI image id (engine/Gfx/RenderTargets.h): the mesh is drawn only into that off-screen image,
+    /// unlit, and not in the view, its shadows or editor picking. Empty: drawn as usual.
+    std::string renderTarget;
     static constexpr size_t InvalidMesh = std::numeric_limits<size_t>::max();
     size_t meshHandle = InvalidMesh;
     std::string meshAssetPath;

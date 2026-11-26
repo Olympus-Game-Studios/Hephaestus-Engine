@@ -226,10 +226,11 @@ void VulkanHUIRenderer::Shutdown() {
     destroyWhiteTexture();
 
     for (auto& entry : m_Textures) {
-        entry.texture.Destroy(m_Allocator, m_Device->device);
+        if (!entry.external) entry.texture.Destroy(m_Allocator, m_Device->device);
     }
     m_Textures.clear();
     m_TextureLookup.clear();
+    m_ExternalImages.clear();
     m_MissingAssetsLogged.clear();
 
     for (auto& retired : m_RetiredTextures) {
@@ -377,6 +378,51 @@ void VulkanHUIRenderer::ReapRetiredTextures() {
 // Texture cache
 // ─────────────────────────────────────────────────────────────────────────────
 
+void VulkanHUIRenderer::SetExternalImage(const std::string& imageId, VkImage image, VkImageView view, VkSampler sampler,
+                                         uint32_t width, uint32_t height) {
+    if (!m_Device || imageId.empty() || image == VK_NULL_HANDLE) return;
+    uint32_t slot = 0;
+    if (const auto found = m_ExternalImages.find(imageId); found != m_ExternalImages.end()) {
+        slot = found->second;
+        vkDeviceWaitIdle(m_Device->device); // its descriptor set is rewritten in place below
+    } else {
+        slot = ReserveTextureSlot(width, height);
+        m_ExternalImages[imageId] = slot;
+    }
+    UITextureEntry& entry = m_Textures[slot];
+    entry.texture = VulkanTexture{};
+    entry.texture.image = image;
+    entry.texture.imageView = view;
+    entry.texture.sampler = sampler;
+    entry.width = width;
+    entry.height = height;
+    entry.valid = true;
+    entry.external = true;
+    if (entry.set == VK_NULL_HANDLE) {
+        WriteDescriptorSet(slot);
+        return;
+    }
+    VkDescriptorImageInfo imageInfo{};
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    imageInfo.imageView = view;
+    imageInfo.sampler = sampler;
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = entry.set;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.descriptorCount = 1;
+    write.pImageInfo = &imageInfo;
+    vkUpdateDescriptorSets(m_Device->device, 1, &write, 0, nullptr);
+}
+
+void VulkanHUIRenderer::RemoveExternalImage(const std::string& imageId) {
+    const auto found = m_ExternalImages.find(imageId);
+    if (found == m_ExternalImages.end()) return;
+    UITextureEntry& entry = m_Textures[found->second];
+    entry.texture = VulkanTexture{}; // the caller's: not destroyed
+    entry.valid = false;
+    m_ExternalImages.erase(found);
+}
+
 uint32_t VulkanHUIRenderer::ReserveTextureSlot(uint32_t width, uint32_t height) {
     const uint32_t slot = static_cast<uint32_t>(m_Textures.size());
     m_Textures.push_back({});
@@ -392,6 +438,10 @@ std::string VulkanHUIRenderer::ResolveAssetPath(const std::string& imageId) cons
 UITextureInfo VulkanHUIRenderer::ResolveTexture(const std::string& imageId) {
     if (imageId.empty()) {
         return {-1, 1, 1};
+    }
+    if (const auto external = m_ExternalImages.find(imageId); external != m_ExternalImages.end()) {
+        const UITextureEntry& entry = m_Textures[external->second];
+        return {static_cast<int32_t>(external->second), entry.width, entry.height};
     }
     if (UIDynamicImages::Instance().Version(imageId) != 0) {
         return ResolveDynamicTexture(imageId);

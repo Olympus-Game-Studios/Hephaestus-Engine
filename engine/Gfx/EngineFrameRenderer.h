@@ -718,6 +718,38 @@ private:
     bool createMaskedShadowPipeline();
     void destroyMaskedShadowPipeline();
 
+    // Render targets (RenderTargets.h): off-screen images the UI shows, drawn unlit after the main pass from their
+    // own cameras with only the meshes sent to them, so the UI shows the previous frame's picture.
+    struct RenderTargetGpu {
+        uint32_t width = 0, height = 0;
+        VkImage colour = VK_NULL_HANDLE;
+        VmaAllocation colourAllocation = VK_NULL_HANDLE;
+        VkImageView colourView = VK_NULL_HANDLE;
+        VkImage depth = VK_NULL_HANDLE;
+        VmaAllocation depthAllocation = VK_NULL_HANDLE;
+        VkImageView depthView = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    };
+    struct RenderTargetDraw {
+        std::string target;
+        const MeshGPU* mesh = nullptr;
+        Mat4 model;
+        uint32_t indexOffset = 0, indexCount = 0, materialSlot = 0;
+    };
+    std::unordered_map<std::string, RenderTargetGpu> m_renderTargets;
+    std::vector<RenderTargetDraw> m_renderTargetDraws; // gathered by recordMainPass, drawn by recordRenderTargets
+    VkRenderPass m_renderTargetPass = VK_NULL_HANDLE;
+    VkFormat m_renderTargetFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineLayout m_renderTargetLayout = VK_NULL_HANDLE;
+    VkPipeline m_renderTargetPipeline = VK_NULL_HANDLE;
+    VkSampler m_renderTargetSampler = VK_NULL_HANDLE;
+    bool createRenderTargetPipeline();
+    void destroyRenderTargetPipeline(); // and every render target
+    bool createRenderTarget(const std::string& imageId, uint32_t width, uint32_t height);
+    void destroyRenderTarget(const std::string& imageId);
+    void syncRenderTargets();
+    void recordRenderTargets(VkCommandBuffer cmd, uint32_t imageIndex);
+
     std::chrono::steady_clock::time_point m_startTime = std::chrono::steady_clock::now();  // material graph Time
     ProbeGI m_probeGI;  // set 2 of the main and skinned surface pipelines
     void recordProbeGISunPass(VkCommandBuffer cmd, Scene* scene);

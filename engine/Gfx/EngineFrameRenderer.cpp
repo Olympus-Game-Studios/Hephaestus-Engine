@@ -15,6 +15,7 @@
 #include "../Scene/ActiveCameraSync.h"
 #include "../Scene/EditorIcons.h"
 #include "../UI/HephaestusUI/Rendering/VulkanHUIRenderer.h"
+#include "RenderTargets.h"
 
 #include <nlohmann/json.hpp>
 #include "../Scene/MaterialLayersJson.h"
@@ -327,6 +328,9 @@ static bool MeshIncludedInIdPick(const MeshRendererComponent& renderer,
     if (config.isPlaying && renderer.hideInGame) {
         return false;
     }
+    if (!renderer.renderTarget.empty()) {
+        return false;
+    }
     if (renderer.visible) {
         return true;
     }
@@ -483,6 +487,9 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
     }
     if (m_directionalShadow.IsValid() && !createMaskedShadowPipeline()) {
         std::cerr << "[EngineFrameRenderer] Warning: Failed to create masked shadow pipeline (cutouts cast solid shadows)\n";
+    }
+    if (!createRenderTargetPipeline()) {
+        std::cerr << "[EngineFrameRenderer] Warning: Failed to create the render target pipeline (render targets stay empty)\n";
     }
     if (!createToneMapResources()) {
         std::cerr << "[EngineFrameRenderer] Failed to create tone map resources\n";
@@ -779,6 +786,9 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         if (m_directionalShadow.IsValid() && !createMaskedShadowPipeline()) {
             std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate masked shadow pipeline\n";
         }
+        if (!createRenderTargetPipeline()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate the render target pipeline\n";
+        }
         for (auto& pending : m_pendingTextureSlotUpdates) {
             for (uint32_t slotIndex = 0;
                  slotIndex < static_cast<uint32_t>(m_materialTextureSlots.size());
@@ -908,7 +918,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
             for (entt::entity handle : view) {
                 auto& renderer = view.get<MeshRendererComponent>(handle);
                 if (!renderer.visible || renderer.hideInGame || renderer.viewModel || !renderer.HasValidMesh() ||
-                    scene->GetRegistry().all_of<CharacterComponent>(handle)) {
+                    !renderer.renderTarget.empty() || scene->GetRegistry().all_of<CharacterComponent>(handle)) {
                     continue;
                 }
                 Entity entity(handle, scene);
@@ -1980,6 +1990,378 @@ void EngineFrameRenderer::destroyMaskedShadowPipeline()
     if (!m_device || !m_device->device) return;
     DestroyPipeline(m_device->device, m_maskedShadowPipeline);
     DestroyPipelineLayout(m_device->device, m_maskedShadowLayout);
+}
+
+// Layout must match shaders/render_target.vert:RenderTargetPush.
+struct RenderTargetPushConstants {
+    Mat4 modelViewProj;
+    uint32_t encodeSrgb = 0;
+    uint32_t pad[3] = {};
+};
+
+bool EngineFrameRenderer::createRenderTargetPipeline()
+{
+    if (!m_device || !m_pipeline || !m_swapchain) {
+        return false;
+    }
+    destroyRenderTargetPipeline();
+    // The UI samples its images as it does its own: sRGB when the swapchain is.
+    m_renderTargetFormat = IsSrgbFormat(m_swapchain->format) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+
+    VkAttachmentDescription attachments[2]{};
+    attachments[0].format = m_renderTargetFormat;
+    attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    attachments[1].format = VK_FORMAT_D32_SFLOAT;
+    attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference colourRef{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference depthRef{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &colourRef;
+    subpass.pDepthStencilAttachment = &depthRef;
+    // In: the UI's sampling of last frame's image is done before it is drawn again. Out: the drawing is done before
+    // the UI samples it, in the next frame's main pass.
+    VkSubpassDependency dependencies[2]{};
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    dependencies[0].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    VkRenderPassCreateInfo passInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    passInfo.attachmentCount = 2;
+    passInfo.pAttachments = attachments;
+    passInfo.subpassCount = 1;
+    passInfo.pSubpasses = &subpass;
+    passInfo.dependencyCount = 2;
+    passInfo.pDependencies = dependencies;
+    if (vkCreateRenderPass(m_device->device, &passInfo, nullptr, &m_renderTargetPass) != VK_SUCCESS) {
+        return false;
+    }
+
+    VkPushConstantRange push{};
+    push.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    push.size = sizeof(RenderTargetPushConstants);
+    VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &m_pipeline->descriptorSetLayout;
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &push;
+    if (vkCreatePipelineLayout(m_device->device, &layoutInfo, nullptr, &m_renderTargetLayout) != VK_SUCCESS) {
+        destroyRenderTargetPipeline();
+        return false;
+    }
+
+    VkShaderModule vert = LoadSpvModule(m_device->device, "render_target.vert.spv");
+    VkShaderModule frag = LoadSpvModule(m_device->device, "render_target.frag.spv");
+    if (!vert || !frag) {
+        if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
+        if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
+        destroyRenderTargetPipeline();
+        return false;
+    }
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vert;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = frag;
+    stages[1].pName = "main";
+
+    const VkVertexInputBindingDescription binding = Vertex::getBindingDescription();
+    std::vector<VkVertexInputAttributeDescription> attribs;
+    for (const VkVertexInputAttributeDescription& attribute : Vertex::getAttributeDescriptions()) {
+        if (attribute.location == 0 || attribute.location == 2 || attribute.location == 3 || attribute.location == 4) {
+            attribs.push_back(attribute);
+        }
+    }
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vertexInput.vertexBindingDescriptionCount = 1;
+    vertexInput.pVertexBindingDescriptions = &binding;
+    vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(attribs.size());
+    vertexInput.pVertexAttributeDescriptions = attribs.data();
+    VkPipelineInputAssemblyStateCreateInfo inputAssembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewportState{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewportState.viewportCount = 1;
+    viewportState.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rasterizer{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+    rasterizer.lineWidth = 1.0f;
+    rasterizer.cullMode = VK_CULL_MODE_NONE;
+    rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkPipelineMultisampleStateCreateInfo multisampling{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depthStencil.depthTestEnable = VK_TRUE;
+    depthStencil.depthWriteEnable = VK_TRUE;
+    depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                           VK_COLOR_COMPONENT_A_BIT;
+    blend.blendEnable = VK_TRUE; // straight alpha over the transparent clear, as the UI expects
+    blend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend.colorBlendOp = VK_BLEND_OP_ADD;
+    blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    VkPipelineColorBlendStateCreateInfo colorBlending{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    colorBlending.attachmentCount = 1;
+    colorBlending.pAttachments = &blend;
+    VkDynamicState dynamicStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamicState{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamicState.dynamicStateCount = 2;
+    dynamicState.pDynamicStates = dynamicStates;
+    VkGraphicsPipelineCreateInfo pipelineInfo{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pipelineInfo.stageCount = 2;
+    pipelineInfo.pStages = stages;
+    pipelineInfo.pVertexInputState = &vertexInput;
+    pipelineInfo.pInputAssemblyState = &inputAssembly;
+    pipelineInfo.pViewportState = &viewportState;
+    pipelineInfo.pRasterizationState = &rasterizer;
+    pipelineInfo.pMultisampleState = &multisampling;
+    pipelineInfo.pDepthStencilState = &depthStencil;
+    pipelineInfo.pColorBlendState = &colorBlending;
+    pipelineInfo.pDynamicState = &dynamicState;
+    pipelineInfo.layout = m_renderTargetLayout;
+    pipelineInfo.renderPass = m_renderTargetPass;
+    const VkResult result = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr,
+                                                      &m_renderTargetPipeline);
+    vkDestroyShaderModule(m_device->device, vert, nullptr);
+    vkDestroyShaderModule(m_device->device, frag, nullptr);
+    if (result != VK_SUCCESS) {
+        destroyRenderTargetPipeline();
+        return false;
+    }
+
+    VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sampler.magFilter = VK_FILTER_LINEAR;
+    sampler.minFilter = VK_FILTER_LINEAR;
+    sampler.addressModeU = sampler.addressModeV = sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler.maxLod = 0.0f;
+    if (vkCreateSampler(m_device->device, &sampler, nullptr, &m_renderTargetSampler) != VK_SUCCESS) {
+        destroyRenderTargetPipeline();
+        return false;
+    }
+    return true;
+}
+
+void EngineFrameRenderer::destroyRenderTargetPipeline()
+{
+    if (!m_device || !m_device->device) return;
+    while (!m_renderTargets.empty()) {
+        destroyRenderTarget(m_renderTargets.begin()->first);
+    }
+    m_renderTargetDraws.clear();
+    DestroyPipeline(m_device->device, m_renderTargetPipeline);
+    DestroyPipelineLayout(m_device->device, m_renderTargetLayout);
+    if (m_renderTargetPass) vkDestroyRenderPass(m_device->device, m_renderTargetPass, nullptr);
+    m_renderTargetPass = VK_NULL_HANDLE;
+    if (m_renderTargetSampler) vkDestroySampler(m_device->device, m_renderTargetSampler, nullptr);
+    m_renderTargetSampler = VK_NULL_HANDLE;
+}
+
+bool EngineFrameRenderer::createRenderTarget(const std::string& imageId, uint32_t width, uint32_t height)
+{
+    RenderTargetGpu target;
+    target.width = width;
+    target.height = height;
+    VmaAllocationCreateInfo alloc{};
+    alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image.imageType = VK_IMAGE_TYPE_2D;
+    image.extent = {width, height, 1};
+    image.mipLevels = 1;
+    image.arrayLayers = 1;
+    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.format = m_renderTargetFormat;
+    image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    bool ok = vmaCreateImage(m_device->allocator, &image, &alloc, &target.colour, &target.colourAllocation, nullptr) ==
+              VK_SUCCESS;
+    image.format = VK_FORMAT_D32_SFLOAT;
+    image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    ok = ok && vmaCreateImage(m_device->allocator, &image, &alloc, &target.depth, &target.depthAllocation, nullptr) ==
+                   VK_SUCCESS;
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    if (ok) {
+        view.image = target.colour;
+        view.format = m_renderTargetFormat;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        ok = vkCreateImageView(m_device->device, &view, nullptr, &target.colourView) == VK_SUCCESS;
+    }
+    if (ok) {
+        view.image = target.depth;
+        view.format = VK_FORMAT_D32_SFLOAT;
+        view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+        ok = vkCreateImageView(m_device->device, &view, nullptr, &target.depthView) == VK_SUCCESS;
+    }
+    if (ok) {
+        const VkImageView views[2] = {target.colourView, target.depthView};
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.renderPass = m_renderTargetPass;
+        fb.attachmentCount = 2;
+        fb.pAttachments = views;
+        fb.width = width;
+        fb.height = height;
+        fb.layers = 1;
+        ok = vkCreateFramebuffer(m_device->device, &fb, nullptr, &target.framebuffer) == VK_SUCCESS;
+    }
+    m_renderTargets[imageId] = target;
+    if (!ok) {
+        destroyRenderTarget(imageId);
+        return false;
+    }
+    // The UI may sample it before its first drawing: transparent and readable from the start.
+    VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cmdAlloc.commandPool = m_device->commandPool;
+    cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cmdAlloc.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    vkAllocateCommandBuffers(m_device->device, &cmdAlloc, &cmd);
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cmd, &begin);
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = target.colour;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                         1, &barrier);
+    const VkClearColorValue clear{{0.0f, 0.0f, 0.0f, 0.0f}};
+    vkCmdClearColorImage(cmd, target.colour, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1, &barrier.subresourceRange);
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &barrier);
+    vkEndCommandBuffer(cmd);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cmd;
+    vkQueueSubmit(m_device->graphicsQueue, 1, &submit, VK_NULL_HANDLE);
+    vkQueueWaitIdle(m_device->graphicsQueue);
+    vkFreeCommandBuffers(m_device->device, m_device->commandPool, 1, &cmd);
+    if (m_uiOverlay) {
+        m_uiOverlay->SetExternalImage(imageId, target.colour, target.colourView, m_renderTargetSampler, width, height);
+    }
+    return true;
+}
+
+void EngineFrameRenderer::destroyRenderTarget(const std::string& imageId)
+{
+    const auto found = m_renderTargets.find(imageId);
+    if (found == m_renderTargets.end()) return;
+    vkDeviceWaitIdle(m_device->device); // the UI or a frame in flight may still use it
+    if (m_uiOverlay) m_uiOverlay->RemoveExternalImage(imageId);
+    RenderTargetGpu& target = found->second;
+    if (target.framebuffer) vkDestroyFramebuffer(m_device->device, target.framebuffer, nullptr);
+    if (target.colourView) vkDestroyImageView(m_device->device, target.colourView, nullptr);
+    if (target.depthView) vkDestroyImageView(m_device->device, target.depthView, nullptr);
+    if (target.colour) vmaDestroyImage(m_device->allocator, target.colour, target.colourAllocation);
+    if (target.depth) vmaDestroyImage(m_device->allocator, target.depth, target.depthAllocation);
+    m_renderTargets.erase(found);
+}
+
+// The GPU targets follow what game code asked for: made, remade at a new size, or dropped.
+void EngineFrameRenderer::syncRenderTargets()
+{
+    if (!m_renderTargetPipeline) return;
+    const std::map<std::string, RenderTargetRequest> wanted = RenderTargetRequests::Instance().Snapshot();
+    std::vector<std::string> dropped;
+    for (const auto& [id, target] : m_renderTargets) {
+        const auto request = wanted.find(id);
+        if (request == wanted.end() || request->second.width != target.width || request->second.height != target.height) {
+            dropped.push_back(id);
+        }
+    }
+    for (const std::string& id : dropped) destroyRenderTarget(id);
+    for (const auto& [id, request] : wanted) {
+        if (m_renderTargets.count(id) || request.width == 0 || request.height == 0) continue;
+        if (!createRenderTarget(id, std::min(request.width, 4096u), std::min(request.height, 4096u))) {
+            std::cerr << "[EngineFrameRenderer] Could not make render target '" << id << "'\n";
+        }
+    }
+}
+
+void EngineFrameRenderer::recordRenderTargets(VkCommandBuffer cmd, uint32_t imageIndex)
+{
+    if (m_renderTargets.empty() || !m_renderTargetPipeline) return;
+    const std::map<std::string, RenderTargetRequest> requests = RenderTargetRequests::Instance().Snapshot();
+    constexpr float kDegreesToRadians = 3.14159265f / 180.0f;
+    for (const auto& [id, target] : m_renderTargets) {
+        const auto request = requests.find(id);
+        if (request == requests.end()) continue;
+        VkClearValue clears[2]{};
+        clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        clears[1].depthStencil = {1.0f, 0};
+        VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        begin.renderPass = m_renderTargetPass;
+        begin.framebuffer = target.framebuffer;
+        begin.renderArea.extent = {target.width, target.height};
+        begin.clearValueCount = 2;
+        begin.pClearValues = clears;
+        vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+        const VkViewport viewport{0.0f, 0.0f, static_cast<float>(target.width), static_cast<float>(target.height), 0.0f, 1.0f};
+        const VkRect2D scissor{{0, 0}, {target.width, target.height}};
+        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetScissor(cmd, 0, 1, &scissor);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_renderTargetPipeline);
+        const RenderTargetRequest& camera = request->second;
+        const Mat4 view = Mat4::LookAt(camera.eye, camera.target, Vec3(0.0f, 1.0f, 0.0f));
+        const Mat4 projection = Mat4::Perspective(camera.fovDegrees * kDegreesToRadians,
+                                                  static_cast<float>(target.width) / static_cast<float>(target.height),
+                                                  camera.nearPlane, camera.farPlane);
+        const Mat4 viewProj = Mat4::Multiply(projection, view);
+        uint32_t boundSlot = UINT32_MAX;
+        for (const RenderTargetDraw& draw : m_renderTargetDraws) {
+            if (draw.target != id) continue;
+            if (draw.materialSlot != boundSlot) {
+                const uint32_t dynOffset = static_cast<uint32_t>(static_cast<VkDeviceSize>(draw.materialSlot) * m_materialStride);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_renderTargetLayout, 0, 1,
+                                        &m_descriptorSets[imageIndex], 1, &dynOffset);
+                boundSlot = draw.materialSlot;
+            }
+            const VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &draw.mesh->vertexBuffer.buffer, &offset);
+            vkCmdBindIndexBuffer(cmd, draw.mesh->indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+            RenderTargetPushConstants push{};
+            push.modelViewProj = Mat4::Multiply(viewProj, draw.model);
+            push.encodeSrgb = m_renderTargetFormat == VK_FORMAT_R8G8B8A8_UNORM ? 1u : 0u;
+            vkCmdPushConstants(cmd, m_renderTargetLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof(push), &push);
+            vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.indexOffset, 0, 0);
+        }
+        vkCmdEndRenderPass(cmd);
+    }
 }
 
 bool EngineFrameRenderer::createSkinnedOutlinePipelines()
@@ -3565,7 +3947,7 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
             if (!IsEditorEntityVisible(static_cast<uint32_t>(entity), config)) continue;
             if (!meshComp.HasValidMesh() || !meshComp.visible) continue;
             if (config.isPlaying && meshComp.hideInGame) continue;
-            if (meshComp.viewModel || !meshComp.castShadows) continue;
+            if (meshComp.viewModel || !meshComp.castShadows || !meshComp.renderTarget.empty()) continue;
             Entity owner(entity, scene);
             const MaterialComponent* surface = resolveMaterialForSlot(owner, meshComp, 0);
 
@@ -4386,7 +4768,8 @@ const std::vector<std::string>& EngineFrameRenderer::meshDefaultMaterials(const 
 // Static geometry the probes bake against and the probe sun map draws.
 static bool IsProbeStaticMesh(Scene& scene, entt::entity handle, const MeshRendererComponent& renderer)
 {
-    if (!renderer.visible || renderer.hideInGame || renderer.viewModel || !renderer.HasValidMesh()) {
+    if (!renderer.visible || renderer.hideInGame || renderer.viewModel || !renderer.HasValidMesh() ||
+        !renderer.renderTarget.empty()) {
         return false;
     }
     const auto& registry = scene.GetRegistry();
@@ -4534,6 +4917,7 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
 void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, 
                                           Scene* scene, const FrameRenderConfig& config)
 {
+    syncRenderTargets();
     VkClearValue clearValues[3];
     clearValues[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
     clearValues[1].depthStencil = {1.0f, 0};
@@ -4892,12 +5276,11 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         // Each material is uploaded once a frame and every draw that uses it shares its slot, so the frame's limit
         // is on distinct materials, not on draws.
         std::unordered_map<const MaterialComponent*, uint32_t> frameMaterialSlots;
-        auto drawWithMaterial = [&](const MaterialComponent* material,
-                                    uint32_t indexOffset, uint32_t indexCount,
-                                    const char* entityName, int submeshIdx, int submeshMatSlot) {
-            if (indexCount == 0) return;
+        auto materialSlotFor = [&](const MaterialComponent* material, const char* entityName, int submeshIdx,
+                                   int submeshMatSlot) -> uint32_t {
             uint32_t slot = 0; // slot 0 is the default material, the fallback when the frame runs out of slots
             if (const auto cached = frameMaterialSlots.find(material); cached != frameMaterialSlots.end()) {
+
                 slot = cached->second;
             } else if (matSlotNext >= kMaxMaterialsPerFrame) {
                 if (!materialOverflowLogged) {
@@ -4926,6 +5309,13 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 }
             }
 
+            return slot;
+        };
+        auto drawWithMaterial = [&](const MaterialComponent* material,
+                                    uint32_t indexOffset, uint32_t indexCount,
+                                    const char* entityName, int submeshIdx, int submeshMatSlot) {
+            if (indexCount == 0) return;
+            const uint32_t slot = materialSlotFor(material, entityName, submeshIdx, submeshMatSlot);
             const uint32_t dynOffset = static_cast<uint32_t>(static_cast<VkDeviceSize>(slot) * m_materialStride);
             if (currentBoneSet != VK_NULL_HANDLE) {
                 VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], currentBoneSet};
@@ -4939,10 +5329,36 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
             drawnCount++;
         };
 
+        m_renderTargetDraws.clear();
         for (auto entityHandle : renderView) {
             Entity entity(entityHandle, scene);
             auto& transform = entity.GetComponent<TransformComponent>();
             auto& renderer = entity.GetComponent<MeshRendererComponent>();
+            if (!renderer.renderTarget.empty()) { // drawn into its render target after this pass, not here
+                if (!renderer.HasValidMesh() || !m_renderTargets.count(renderer.renderTarget)) continue;
+                const Mat4 model = CharacterAwareModelMatrix(scene, entity, renderer);
+                for (size_t handle : MeshHandlesForDraw(renderer)) {
+                    if (handle >= m_meshLibrary.size()) continue;
+                    const MeshGPU& mesh = m_meshLibrary[handle];
+                    if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
+                        mesh.indexBuffer.buffer == VK_NULL_HANDLE || mesh.skinned) {
+                        continue;
+                    }
+                    const auto add = [&](uint32_t offset, uint32_t count, int materialSlot) {
+                        const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, materialSlot);
+                        m_renderTargetDraws.push_back({renderer.renderTarget, &mesh, model, offset, count,
+                                                       materialSlotFor(material, nullptr, 0, materialSlot)});
+                    };
+                    if (mesh.submeshes.empty()) {
+                        add(0, mesh.indexCount, 0);
+                    } else {
+                        for (const auto& submesh : mesh.submeshes) {
+                            if (submesh.indexCount != 0) add(submesh.indexOffset, submesh.indexCount, submesh.materialSlot);
+                        }
+                    }
+                }
+                continue;
+            }
             if (!IsEditorEntityVisible(static_cast<uint32_t>(entityHandle), config)) {
                 skippedCount++;
                 continue;
@@ -5314,6 +5730,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     recordHUIOverlay(cmd, imageIndex);
 
     vkCmdEndRenderPass(cmd);
+    recordRenderTargets(cmd, imageIndex);
 }
 
 void EngineFrameRenderer::recordGizmo(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene)
@@ -5620,6 +6037,7 @@ void EngineFrameRenderer::cleanupSwapchainResources()
 
     cleanupSkinnedGraphicsPipelines();
     destroyMaskedShadowPipeline();
+    destroyRenderTargetPipeline();
     destroyMaterialShaderPipelines();
     cleanupToneMapResources();
     m_probeGI.DestroySwapchainResources();
@@ -5856,6 +6274,7 @@ void EngineFrameRenderer::destroyAllResources()
 
     // Cleanup shadow map resources
     destroyMaskedShadowPipeline();
+    destroyRenderTargetPipeline();
     if (m_directionalShadow.pipeline != VK_NULL_HANDLE) {
         vkDestroyPipeline(m_device->device, m_directionalShadow.pipeline, nullptr);
         m_directionalShadow.pipeline = VK_NULL_HANDLE;

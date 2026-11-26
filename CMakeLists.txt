@@ -386,6 +386,7 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/VulkanSwapchain.cpp
     engine/Gfx/VulkanPipeline.cpp
     engine/Gfx/VulkanTexture.cpp
+    engine/Gfx/RenderTargets.cpp
     engine/Gfx/VulkanGizmo.cpp
     engine/Gfx/VulkanLightGizmo.cpp
     engine/Gfx/BuiltinMeshes.cpp
@@ -1324,6 +1325,8 @@ if (GLSLC_EXECUTABLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/shadowmap_skinned.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/shadowmap_masked.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/shadowmap_masked.frag
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/render_target.vert
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/render_target.frag
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/grid.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/grid.frag
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/hui.vert
@@ -1862,6 +1865,16 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     add_test(
         NAME ModelImporter
         COMMAND ModelImporterTests ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+
+    add_executable(RenderTargetTests
+        engine/Tests/RenderTargetTests.cpp
+        engine/Gfx/RenderTargets.cpp
+    )
+    target_include_directories(RenderTargetTests PRIVATE engine extern)
+    add_test(
+        NAME RenderTargets
+        COMMAND RenderTargetTests
     )
 
     add_executable(InputSystemTests

@@ -470,6 +470,19 @@ typedef struct HPScriptHostAPI {
        has no lens to change): check structSize. Get returns 0 without one. */
     void (*viewCameraSetFieldOfView)(void* host, float degrees);
     float (*viewCameraGetFieldOfView)(void* host);
+
+    /* Render targets: check structSize. renderTargetSet asks for an
+       off-screen image of width x height, drawn every frame from a camera at
+       `eye` looking at `target` (engine units, +Y up) with a vertical field of
+       view in degrees, over a transparent background, with only the meshes
+       sent to it. The UI shows it wherever an Image widget's image id is
+       `imageId` (one frame behind the world). Width or height 0 removes it.
+       meshSetRenderTarget sends a mesh made by meshCreate to the target
+       `imageId` (drawn there unlit, and no longer in the view), or back to the
+       view with NULL or "". Both return 1, or 0 with nothing changed. */
+    int32_t (*renderTargetSet)(void* host, const char* imageId, uint32_t width, uint32_t height, HPVec3 eye,
+                               HPVec3 target, float fovDegrees);
+    int32_t (*meshSetRenderTarget)(void* host, HPEntityId entity, const char* imageId);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

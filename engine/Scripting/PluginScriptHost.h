@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -147,6 +148,7 @@ private:
     bool m_GameModulesStarted = false;
     MeshSink m_MeshSink;
     std::vector<size_t> m_SessionMeshes;
+    std::set<std::string> m_SessionRenderTargets; // renderTargetSet's, dropped when the modules stop
     std::unordered_map<uint32_t, std::vector<uint32_t>> m_SessionColliders; // owner entity -> its hull colliders
     Hephaestus::ArchiveFileSystem m_Archives;
     std::unordered_map<uint32_t, std::unique_ptr<Hephaestus::VideoPlayer>> m_Videos; // videoPlay handles
