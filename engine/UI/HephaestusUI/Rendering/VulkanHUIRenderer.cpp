@@ -283,6 +283,7 @@ void VulkanHUIRenderer::PrepareFrame() {
     };
     m_Data = m_GeometryBuilder.Build(*m_Commands, m_Viewport, resolver, *this);
     UploadDirtyAtlases();
+    EvictIdleAtlases();
     m_GeometryReady = true;
 }
 
@@ -293,6 +294,7 @@ void VulkanHUIRenderer::PrepareFrame() {
 UIFontAtlas* VulkanHUIRenderer::GetOrCreateAtlas(const UIFontKey& key) {
     auto it = m_Atlases.find(key);
     if (it != m_Atlases.end()) {
+        it->second.lastUsedFrame = m_FrameCounter;
         return it->second.atlas.get();
     }
 
@@ -322,6 +324,7 @@ UIFontAtlas* VulkanHUIRenderer::GetOrCreateAtlas(const UIFontKey& key) {
     AtlasEntry entry;
     entry.atlas = std::move(atlas);
     entry.slot = slot;
+    entry.lastUsedFrame = m_FrameCounter;
 
     auto result = m_Atlases.emplace(key, std::move(entry));
     std::cout << "[HUI] Font atlas created: '" << key.family << "' " << key.size
@@ -339,16 +342,7 @@ void VulkanHUIRenderer::UploadDirtyAtlases() {
 
         // Retire the previous GPU atlas texture so it is only destroyed after
         // in-flight frames that sample it have completed.
-        if (texEntry.valid && texEntry.texture.image != VK_NULL_HANDLE) {
-            RetiredTexture retired;
-            retired.texture = texEntry.texture;
-            retired.set = texEntry.set;
-            retired.retireFrame = m_FrameCounter;
-            m_RetiredTextures.push_back(retired);
-            texEntry.texture = VulkanTexture{};
-            texEntry.set = VK_NULL_HANDLE;
-            texEntry.valid = false;
-        }
+        if (texEntry.valid && texEntry.texture.image != VK_NULL_HANDLE) RetireSlotTexture(entry.slot);
 
         if (!UploadPixelsToTexture(texEntry.texture, entry.atlas->GetPixels(),
                                    UIFontAtlas::kAtlasSize, UIFontAtlas::kAtlasSize)) {
@@ -362,11 +356,40 @@ void VulkanHUIRenderer::UploadDirtyAtlases() {
     }
 }
 
+// The slot's texture and descriptor set go once in-flight frames are done with them; the slot is left empty.
+void VulkanHUIRenderer::RetireSlotTexture(uint32_t slot) {
+    UITextureEntry& entry = m_Textures[slot];
+    RetiredTexture retired;
+    if (!entry.external) retired.texture = entry.texture; // an external image is its owner's to destroy
+    retired.set = entry.set;
+    retired.retireFrame = m_FrameCounter;
+    m_RetiredTextures.push_back(retired);
+    entry.texture = VulkanTexture{};
+    entry.set = VK_NULL_HANDLE;
+    entry.valid = false;
+}
+
+// Each text size has its own atlas (a 2048 x 2048 texture and a descriptor set): free the ones no text uses any more,
+// or text that changes size (resizing the window, text fitted to its box) runs the descriptor pool dry.
+void VulkanHUIRenderer::EvictIdleAtlases() {
+    for (auto it = m_Atlases.begin(); it != m_Atlases.end();) {
+        if (m_FrameCounter > it->second.lastUsedFrame + kAtlasIdleFrames) {
+            if (it->second.slot < m_Textures.size()) RetireSlotTexture(it->second.slot);
+            it = m_Atlases.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void VulkanHUIRenderer::ReapRetiredTextures() {
     if (!m_Device) return;
     for (auto it = m_RetiredTextures.begin(); it != m_RetiredTextures.end();) {
         if (m_FrameCounter >= it->retireFrame + kMaxFramesInFlight) {
             it->texture.Destroy(m_Allocator, m_Device->device);
+            if (it->set != VK_NULL_HANDLE && m_DescriptorPool != VK_NULL_HANDLE) {
+                vkFreeDescriptorSets(m_Device->device, m_DescriptorPool, 1, &it->set);
+            }
             it = m_RetiredTextures.erase(it);
         } else {
             ++it;
@@ -417,9 +440,7 @@ void VulkanHUIRenderer::SetExternalImage(const std::string& imageId, VkImage ima
 void VulkanHUIRenderer::RemoveExternalImage(const std::string& imageId) {
     const auto found = m_ExternalImages.find(imageId);
     if (found == m_ExternalImages.end()) return;
-    UITextureEntry& entry = m_Textures[found->second];
-    entry.texture = VulkanTexture{}; // the caller's: not destroyed
-    entry.valid = false;
+    RetireSlotTexture(found->second); // frees its descriptor set; the image is the caller's
     m_ExternalImages.erase(found);
 }
 
@@ -497,17 +518,10 @@ UITextureInfo VulkanHUIRenderer::ResolveDynamicTexture(const std::string& imageI
             uint32_t slot;
             if (found != m_DynamicTextures.end()) { // a new size: retire the old texture, as atlases do
                 slot = found->second.slot;
-                UITextureEntry& old = m_Textures[slot];
-                if (old.valid && old.texture.image != VK_NULL_HANDLE) {
-                    RetiredTexture retired;
-                    retired.texture = old.texture;
-                    retired.set = old.set;
-                    retired.retireFrame = m_FrameCounter;
-                    m_RetiredTextures.push_back(retired);
-                }
-                old.texture = VulkanTexture{};
-                old.set = VK_NULL_HANDLE;
-                old.valid = false;
+                if (m_Textures[slot].valid && m_Textures[slot].texture.image != VK_NULL_HANDLE) RetireSlotTexture(slot);
+                m_Textures[slot].texture = VulkanTexture{};
+                m_Textures[slot].set = VK_NULL_HANDLE;
+                m_Textures[slot].valid = false;
             } else {
                 slot = ReserveTextureSlot(image.width, image.height);
             }
@@ -571,6 +585,7 @@ bool VulkanHUIRenderer::createDescriptorResources() {
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT; // retired textures give their sets back
     poolInfo.maxSets = kMaxSets;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;

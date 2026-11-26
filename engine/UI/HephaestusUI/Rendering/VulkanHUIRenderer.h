@@ -100,6 +100,7 @@ private:
     struct AtlasEntry {
         std::unique_ptr<UIFontAtlas> atlas;
         uint32_t slot = 0;
+        uint32_t lastUsedFrame = 0;
     };
 
     /** A GPU texture (and its descriptor set) that was replaced and must be
@@ -111,6 +112,10 @@ private:
     };
 
     static constexpr uint32_t kMaxFramesInFlight = 2;
+    /// Frames a font atlas may go unused before it is freed (text resized to a new size leaves the old one behind).
+    static constexpr uint32_t kAtlasIdleFrames = 600;
+    void RetireSlotTexture(uint32_t slot);
+    void EvictIdleAtlases();
 
     struct FrameBuffers {
         VulkanBuffer vertex;
