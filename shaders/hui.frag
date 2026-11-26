@@ -34,7 +34,7 @@ void main() {
         vec2 center = (vRect.xy + vRect.zw) * 0.5;
         vec2 halfSize = (vRect.zw - vRect.xy) * 0.5;
         float r = min(vParams.x, min(halfSize.x, halfSize.y));
-        float d = sdRoundedBox(gl_FragCoord.xy - center, halfSize - vec2(r), r);
+        float d = sdRoundedBox(gl_FragCoord.xy - center, halfSize, r); // b is the whole half-extent: sdRoundedBox insets by r
         rounded = clamp(0.5 - d, 0.0, 1.0);
     }
 

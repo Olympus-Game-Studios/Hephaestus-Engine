@@ -254,6 +254,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 2026-08-28: Prefab Editor Inspector is no longer read-only labels; it hosts the same component inspectors as the Scene Editor against the preview entity and syncs edits back into the `PrefabAsset`.
 
 ### Fixed
+- 2026-11-26: Rounded UI corners. A panel or button with a corner radius drew inset by that radius, so one rounded to half its height (a pill or LCARS bar end) did not draw at all; `hui.frag` now rounds the whole rect.
 - 2026-11-26: Shifted keys in Editor Play. A key pressed with Shift (Shift+` is Qt's `~`, Shift+1 its `!`) was not the game's key, so it never went down and could stay stuck down when Shift was let go first; Editor Play now reports the physical key, as packaged games do (US layout). The apostrophe key is reported too.
 - 2026-11-17: Walls drawn with Draw Wall line up. A side within 6 degrees of running along X or Z is made exactly straight (Ctrl turns this off), corners snap to the corners of other walls and rooms within 30 cm, and starting a wall on the end of an open wall carries that wall on (a mitred corner, openings kept on their segments) instead of making a second wall whose square end leaves a notch or a sliver at the join.
 - 2026-11-18: Moving objects with the gizmo snaps their sides flush to nearby objects. A side within 20 cm of touching another object's side, or of lining up with it, moves the rest of the way, only along the axes being dragged. `Ctrl` turns it off and `Shift` keeps surface sliding.
