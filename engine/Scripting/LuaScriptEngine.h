@@ -66,6 +66,9 @@ struct CameraBinding {
     std::function<void(const Vec3&)> setRotation;
     std::function<Vec3()> getRotation;
     std::function<void(const Vec3&)> translate;
+    /// The view camera's vertical field of view in degrees, when no Camera entity is active.
+    std::function<void(float)> setFieldOfView;
+    std::function<float()> getFieldOfView;
 };
 
 struct PhysicsRaycastHit {

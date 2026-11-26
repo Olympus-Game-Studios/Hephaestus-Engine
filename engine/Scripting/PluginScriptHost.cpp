@@ -961,6 +961,14 @@ struct PluginScriptHost::HostApi {
             *height = h;
             return 1;
         };
+        api.viewCameraSetFieldOfView = [](void* host, float degrees) {
+            const CameraBinding* camera = ViewCamera(host);
+            if (camera && camera->setFieldOfView && degrees > 1.0f && degrees < 179.0f) camera->setFieldOfView(degrees);
+        };
+        api.viewCameraGetFieldOfView = [](void* host) -> float {
+            const CameraBinding* camera = ViewCamera(host);
+            return camera && camera->getFieldOfView ? camera->getFieldOfView() : 0.0f;
+        };
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;

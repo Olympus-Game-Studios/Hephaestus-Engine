@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- 2026-11-26: View camera field of view for game modules. `viewCameraSetFieldOfView` and `viewCameraGetFieldOfView` on `HPScriptHostAPI` (appended; check `structSize`) set and read the view camera's vertical field of view, so a module driving the view with no Camera entity can zoom it or honour a field of view setting.
 - 2026-11-26: UI mouse position for game modules. `uiGetMousePosition` on `HPScriptHostAPI` (appended; check `structSize`) reports the mouse in the game UI's layout units, so a module can hit test the menus it draws with `uiSet` positions.
 - 2026-11-26: UI layout size for game modules. `uiGetLayoutSize` on `HPScriptHostAPI` (appended; check `structSize`) reports the game UI's size in layout units, 1080 tall and as wide as the window's shape makes it, so a module can lay its menus out for 16:9, 21:9 or any other aspect ratio.
 - 2026-11-26: `meshUpdate` changes materials. A section passed with a material now replaces that slot's material on a runtime mesh (a NULL material keeps it), so a game module can swap a face texture as a character talks without making a new mesh.

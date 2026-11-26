@@ -885,6 +885,10 @@ int main(int argc, char* argv[]) {
             g_GameCameraPtr->position = vadd(g_GameCameraPtr->position, delta);
         }
     };
+    cameraBinding.setFieldOfView = [](float degrees) {
+        if (g_GameCameraPtr) g_GameCameraPtr->fovDeg = degrees;
+    };
+    cameraBinding.getFieldOfView = []() { return g_GameCameraPtr ? g_GameCameraPtr->fovDeg : 0.0f; };
     luaEngine.SetCameraBinding(std::move(cameraBinding));
     
     // Hydrate script components

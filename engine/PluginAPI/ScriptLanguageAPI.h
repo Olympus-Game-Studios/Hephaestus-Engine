@@ -464,6 +464,12 @@ typedef struct HPScriptHostAPI {
        widgets in), for menus a module draws and hit tests itself: check
        structSize. Returns 0 and leaves both alone when there is no UI. */
     int32_t (*uiGetMousePosition)(void* host, float* x, float* y);
+
+    /* The view camera's vertical field of view in degrees, for a module
+       that drives the view camera with no Camera entity (where getCameraLens
+       has no lens to change): check structSize. Get returns 0 without one. */
+    void (*viewCameraSetFieldOfView)(void* host, float degrees);
+    float (*viewCameraGetFieldOfView)(void* host);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

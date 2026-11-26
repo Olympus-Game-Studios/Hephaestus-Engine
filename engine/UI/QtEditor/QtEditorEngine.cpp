@@ -3530,6 +3530,8 @@ void QtEditorEngine::StartPlayMode()
         cam.posY += delta.y;
         cam.posZ += delta.z;
     };
+    camBinding.setFieldOfView = [this](float degrees) { m_playModeManager.GetRuntimeCamera().fov = degrees; };
+    camBinding.getFieldOfView = [this]() { return m_playModeManager.GetRuntimeCamera().fov; };
     m_luaScriptEngine->SetCameraBinding(std::move(camBinding));
     m_luaScriptEngine->SetUIBindings(runtimeUI.system.get(), runtimeUI.context.get(), runtimeUI.renderer.get());
 
