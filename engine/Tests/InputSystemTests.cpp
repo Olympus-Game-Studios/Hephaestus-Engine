@@ -170,6 +170,28 @@ bool TestRuntimeRebinding()
     return ok;
 }
 
+bool TestMouseWheelActions()
+{
+    using Hephaestus::InputBinding;
+    using Hephaestus::InputBindingType;
+    bool ok = true;
+    Hephaestus::InputSystem input;
+    std::string error;
+    InputBinding down;
+    down.type = InputBindingType::MouseWheel;
+    down.control = "Y";
+    down.scale = -1.0f;
+    ok &= Check(input.SetBindings("Jump", {down}, error), "Jump binds to the wheel turned down: " + error);
+    input.BeginFrame();
+    input.AddScrollDelta(0.0, -1.0);
+    ok &= Check(input.IsActionDown("Jump") && input.IsActionPressed("Jump"), "a notch of the wheel presses its action");
+    input.BeginFrame();
+    ok &= Check(!input.IsActionDown("Jump") && input.IsActionReleased("Jump"), "the press lasts the frame of the notch");
+    input.AddScrollDelta(0.0, 1.0);
+    ok &= Check(!input.IsActionDown("Jump"), "the wheel turned the other way does not");
+    return ok;
+}
+
 bool TestTypedText()
 {
     bool ok = true;
@@ -196,6 +218,7 @@ int main()
     ok &= TestAxesAndMultipleBindings();
     ok &= TestMapRoundTrip();
     ok &= TestRuntimeRebinding();
+    ok &= TestMouseWheelActions();
     ok &= TestTypedText();
     if (ok) {
         std::cout << "InputSystemTests passed\n";

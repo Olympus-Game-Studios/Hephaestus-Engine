@@ -406,7 +406,8 @@ bool InputSystem::EvaluateAction(const InputActionDefinition& action,
             if (state.gamepadConnected && InRange(state.gamepadButtons, binding.controlCode) &&
                 state.gamepadButtons[static_cast<std::size_t>(binding.controlCode)]) return true;
             break;
-        default:
+        default: // the mouse wheel, mouse movement and stick axes: down at half a unit, as a notch of the wheel is one
+            if (EvaluateBinding(binding, state) >= 0.5f) return true;
             break;
         }
     }
