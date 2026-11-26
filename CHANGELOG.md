@@ -256,6 +256,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 2026-08-28: Prefab Editor Inspector is no longer read-only labels; it hosts the same component inspectors as the Scene Editor against the preview entity and syncs edits back into the `PrefabAsset`.
 
 ### Fixed
+- 2026-11-26: Mouse position in Editor Play on scaled displays. Scripts and game modules got the mouse in Qt's device-independent units while the game UI lays out in viewport pixels, so on a display scaled above 100% clicks landed off target; Editor Play now reports viewport pixels, as packaged games do.
 - 2026-11-26: Mouse wheel actions. An action bound to the mouse wheel (or to mouse movement or a stick axis) was never down, so `mouse_wheel` bindings such as next and previous weapon did nothing; such a binding now holds its action down while it reads half a unit or more, so one notch of the wheel presses it for that frame.
 - 2026-11-26: Rounded UI corners. A panel or button with a corner radius drew inset by that radius, so one rounded to half its height (a pill or LCARS bar end) did not draw at all; `hui.frag` now rounds the whole rect.
 - 2026-11-26: Shifted keys in Editor Play. A key pressed with Shift (Shift+` is Qt's `~`, Shift+1 its `!`) was not the game's key, so it never went down and could stay stuck down when Shift was let go first; Editor Play now reports the physical key, as packaged games do (US layout). The apostrophe key is reported too.

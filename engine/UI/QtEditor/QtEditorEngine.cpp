@@ -1822,7 +1822,9 @@ void QtEditorEngine::populateGameplayInput()
             m_runtimeMouseY = static_cast<double>(m_viewport->GetVirtualMouseY());
         }
     }
-    m_gameplayInput.SetMousePosition(m_runtimeMouseX, m_runtimeMouseY);
+    // In viewport pixels, as a packaged game reports it: Qt's positions are in device-independent units.
+    const double mouseScale = m_viewport ? static_cast<double>(m_viewport->devicePixelRatio()) : 1.0;
+    m_gameplayInput.SetMousePosition(m_runtimeMouseX * mouseScale, m_runtimeMouseY * mouseScale);
     m_gameplayInput.AddMouseDelta(m_runtimeMouseDeltaX, m_runtimeMouseDeltaY);
     m_gameplayInput.AddScrollDelta(0.0, m_runtimeScrollDeltaY);
     m_gameplayInput.AddTypedText(m_runtimeTypedText);
