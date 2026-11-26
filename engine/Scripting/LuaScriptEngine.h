@@ -386,6 +386,8 @@ public:
     bool UISetScreenVisible(const std::string& name, bool visible);
     bool UISetScreenActive(const std::string& name, bool active);
     bool UISetViewportSize(float width, float height);
+    /// The UI's size in layout units; false without a UI.
+    bool UIGetLayoutSize(float& width, float& height) const;
     size_t UIGetDrawCommandCount() const;
     /// Positions and sizes are Vec2, colours Vec4 (r, g, b, a), padding and
     /// margin a number or Vec4 (top, right, bottom, left), enums strings.

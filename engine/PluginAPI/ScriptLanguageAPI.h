@@ -454,6 +454,11 @@ typedef struct HPScriptHostAPI {
        talking character's lip flaps: check structSize. 0 when it is not
        playing. */
     float (*audioGetLevel)(void* host, uint32_t sound);
+
+    /* The game UI's size in layout units (1080 tall in games, as wide as the
+       window's shape makes it), for laying a UI out by aspect ratio: check
+       structSize. Returns 0 and leaves both alone when there is no UI. */
+    int32_t (*uiGetLayoutSize)(void* host, float* width, float* height);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

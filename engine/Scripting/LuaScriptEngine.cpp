@@ -7754,6 +7754,14 @@ bool LuaScriptEngine::UISetViewportSize(float width, float height) {
     return true;
 }
 
+bool LuaScriptEngine::UIGetLayoutSize(float& width, float& height) const {
+    if (!m_UIContext) return false;
+    const Hephaestus::HephaestusUI::UIVec2 size = m_UIContext->GetLayoutSize();
+    width = size.x;
+    height = size.y;
+    return true;
+}
+
 size_t LuaScriptEngine::UIGetDrawCommandCount() const {
     return m_UIRenderer ? m_UIRenderer->GetDrawCommands().size() : 0;
 }

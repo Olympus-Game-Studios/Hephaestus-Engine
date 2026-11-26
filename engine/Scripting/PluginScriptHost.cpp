@@ -954,6 +954,13 @@ struct PluginScriptHost::HostApi {
         api.videoStop = &VideoStop;
         api.getKeyValues = &GetKeyValues;
         api.audioGetLevel = &AudioGetLevel;
+        api.uiGetLayoutSize = [](void* host, float* width, float* height) -> int32_t {
+            float w = 0.0f, h = 0.0f;
+            if (!width || !height || !Lua(host) || !Lua(host)->UIGetLayoutSize(w, h) || h <= 0.0f) return 0;
+            *width = w;
+            *height = h;
+            return 1;
+        };
     }
 
     static size_t GetKeyValues(void* host, HPEntityId entity, char* buffer, size_t bufferSize) {
