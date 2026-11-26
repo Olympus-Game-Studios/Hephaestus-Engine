@@ -17,6 +17,7 @@
 #include "Scene/Scene.h"
 #include "Scripting/LuaScriptComponent.h"
 #include "Scripting/LuaScriptEngine.h"
+#include "UI/HephaestusUI/UICanvas.h"
 #include "UI/HephaestusUI/UIContext.h"
 #include "UI/HephaestusUI/UISystem.h"
 #include "UI/HephaestusUI/UIRenderer.h"
@@ -434,6 +435,20 @@ assert(Storage.save("bad", { f = print }) == false)
 )lua") && std::filesystem::exists(storage / "settings.json") && !std::filesystem::exists(storage.parent_path() / "escape.json"),
                     "Storage saves and loads tables per name and refuses unsafe names and values");
         std::filesystem::remove_all(storage, ec);
+    }
+
+    {
+        const std::size_t screens = uiSystem.GetScreens().size();
+        const uint32_t probe = engine.UICreateScreen("DestroyProbe");
+        const uint32_t panel = engine.UICreateWidget(engine.UIGetRoot(probe), LuaScriptEngine::UIWidgetKind::Panel, "");
+        const bool destroyed = engine.UIDestroy(probe);
+        const uint32_t again = engine.UICreateScreen("DestroyProbe");
+        ok &= Check(panel != 0 && destroyed && engine.UIGetRoot(again) != 0 &&
+                        engine.UICreateWidget(panel, LuaScriptEngine::UIWidgetKind::Panel, "") == 0 &&
+                        uiSystem.FindScreenByName("DestroyProbe")->GetRootCanvas()->GetChildren().empty() &&
+                        uiSystem.GetScreens().size() == screens + 1,
+                    "UIDestroy drops a screen made in code, so its name makes a new, empty one");
+        engine.UIDestroy(again);
     }
 
     engine.OnSimulationStopped();

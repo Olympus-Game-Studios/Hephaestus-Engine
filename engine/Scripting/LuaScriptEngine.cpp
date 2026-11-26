@@ -8245,7 +8245,33 @@ uint32_t LuaScriptEngine::UIDisplay(const std::string& filePath, std::string& ou
 }
 
 bool LuaScriptEngine::UIDestroy(uint32_t screenHandle) {
-    return destroyHUI(screenHandle);
+    if (destroyHUI(screenHandle)) return true;
+    // A screen made in code (UICreateScreen): drop it and the handles of everything on it, so the next
+    // UICreateScreen of its name makes a new, empty one.
+    const std::shared_ptr<Hephaestus::HephaestusUI::UIScreen> screen = ResolveUIScreen(screenHandle);
+    if (!screen) return false;
+    std::vector<Hephaestus::HephaestusUI::UIElement*> pending{screen->GetRootCanvas()};
+    while (!pending.empty()) {
+        Hephaestus::HephaestusUI::UIElement* element = pending.back();
+        pending.pop_back();
+        if (!element) continue;
+        for (const auto& child : element->GetChildren()) pending.push_back(child.get());
+        const auto handle = m_UIElementReverseHandles.find(element);
+        if (handle == m_UIElementReverseHandles.end()) continue;
+#if LUA_AVAILABLE
+        for (auto* callbacks : {&m_UIButtonClickCallbacks, &m_UIHoverCallbacks}) {
+            const auto callback = callbacks->find(handle->second);
+            if (callback == callbacks->end()) continue;
+            if (m_State) luaL_unref(m_State, LUA_REGISTRYINDEX, callback->second);
+            callbacks->erase(callback);
+        }
+#endif
+        m_UIElementHandles.erase(handle->second);
+        m_UIElementReverseHandles.erase(handle);
+    }
+    if (m_UISystem) m_UISystem->RemoveScreen(screen);
+    m_UIScreenHandles.erase(screenHandle);
+    return true;
 }
 
 bool LuaScriptEngine::UIDestroyCurrent() {

@@ -1508,8 +1508,10 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
             break;
         }
 
-        // Escape exits play mode in the editor (releases cursor clip so Stop is reachable).
-        if (event.key == 0x01000000 && !m_playModeManager.IsEditor()) { // Qt::Key_Escape
+        // Escape exits play mode in the editor (releases cursor clip so Stop is reachable). A Play window has its own
+        // close button, so there Escape is the game's (a pause menu) and Shift+Escape stops.
+        if (event.key == 0x01000000 && !m_playModeManager.IsEditor() &&
+            (!IsPresentingToPlayWindow() || m_inputState.shiftDown)) { // Qt::Key_Escape
             if (m_viewport && m_viewport->IsCursorCaptured()) {
                 m_viewport->ReleaseCursor();
             }
