@@ -418,13 +418,15 @@ bool AudioEngine::SetPitch(SoundHandle handle, float pitch)
     return true;
 }
 
-bool AudioEngine::SetPosition(SoundHandle handle, const Vec3& position)
+bool AudioEngine::SetPosition(SoundHandle handle, const Vec3& position, float minDistance, float maxDistance)
 {
     if (!m_Impl) return false;
     const auto it = m_Impl->voices.find(handle);
     if (it == m_Impl->voices.end()) return false;
     it->second->params.spatial = true;
     it->second->params.position = position;
+    if (minDistance > 0.0f) it->second->params.minDistance = minDistance;
+    if (maxDistance > 0.0f) it->second->params.maxDistance = maxDistance;
     m_Impl->ApplyVoiceVolume(*it->second);
     return true;
 }

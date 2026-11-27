@@ -487,6 +487,13 @@ typedef struct HPScriptHostAPI {
        (1) or both sides (0, the default), as id Tech 3 culls every surface whose shader does not say "cull none".
        Returns 1, or 0 with nothing changed. */
     int32_t (*meshSetBackfaceCulling)(void* host, HPEntityId entity, int32_t cull);
+    /* Appended; check structSize. 3D sound for a module that keeps its own view. audioSetPosition makes a sound from
+       audioPlay 3D at `position` (metres): louder near it, panned to its side, duller far off, full volume inside
+       minDistance and silent at maxDistance (0 or less keeps the sound's own). Its volume still scales the result.
+       audioSetListener puts the ears at `position` facing `forward` with `up`; an active Camera entity moves them
+       back each frame. Both return 1, or 0 with nothing changed. */
+    int32_t (*audioSetPosition)(void* host, uint32_t sound, HPVec3 position, float minDistance, float maxDistance);
+    int32_t (*audioSetListener)(void* host, HPVec3 position, HPVec3 forward, HPVec3 up);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

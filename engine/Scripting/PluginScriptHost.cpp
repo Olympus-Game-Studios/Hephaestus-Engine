@@ -697,6 +697,18 @@ struct PluginScriptHost::HostApi {
         return audio && audio->SetVolume(sound, volume);
     }
 
+    static int32_t AudioSetPosition(void* host, uint32_t sound, HPVec3 position, float minDistance, float maxDistance) {
+        AudioEngine* audio = Audio(host);
+        return audio && audio->SetPosition(sound, Vec3(position.x, position.y, position.z), minDistance, maxDistance);
+    }
+
+    static int32_t AudioSetListener(void* host, HPVec3 position, HPVec3 forward, HPVec3 up) {
+        AudioEngine* audio = Audio(host);
+        if (!audio) return 0;
+        audio->SetListener(Vec3(position.x, position.y, position.z), Vec3(forward.x, forward.y, forward.z), Vec3(up.x, up.y, up.z));
+        return 1;
+    }
+
     static float AudioGetLevel(void* host, uint32_t sound) {
         AudioEngine* audio = Audio(host);
         return audio ? audio->GetLevel(sound) : 0.0f;
@@ -973,6 +985,8 @@ struct PluginScriptHost::HostApi {
         api.renderTargetSet = &RenderTargetSet;
         api.meshSetRenderTarget = &MeshSetRenderTarget;
         api.meshSetBackfaceCulling = &MeshSetBackfaceCulling;
+        api.audioSetPosition = &AudioSetPosition;
+        api.audioSetListener = &AudioSetListener;
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;

@@ -161,6 +161,9 @@ bool TestEngine(const fs::path& folder)
     ok &= Check(shot != AudioEngine::InvalidHandle && audio.SetPosition(shot, Vec3(0.0f, 0.0f, 3.0f)) &&
                     audio.SetPitch(shot, 1.2f),
                 "a 3D voice plays and can be moved");
+    ok &= Check(audio.SetPosition(shot, Vec3(0.0f, 0.0f, 3.0f), 2.0f, 50.0f) &&
+                    !audio.SetPosition(AudioEngine::InvalidHandle, Vec3(0.0f, 0.0f, 0.0f), 2.0f, 50.0f),
+                "a voice's 3D range can be set as it is moved");
     ok &= Check(audio.Play("missing.wav") == AudioEngine::InvalidHandle, "a missing file does not play");
 
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
