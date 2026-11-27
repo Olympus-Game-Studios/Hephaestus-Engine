@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- 2026-11-27: Hiding a game module's mesh with `setMeshVisible` turns off the colliders `colliderAddConvexHulls` and `colliderAddMesh` gave it, and showing it turns them back on (a door or breakable a module removes stops blocking physics bodies).
 - 2026-11-27: Engine physics for game modules with their own collision: `colliderAddMesh` on `HPScriptHostAPI` (appended; check `structSize`) gives an entity one static triangle-mesh collider, so a whole level is one Jolt body instead of thousands of hull entities, and `bodyCreateSphere` makes a dynamic sphere body with its own mass, bounce and friction (a bouncing grenade), read back with `getPosition` and removed with `destroyEntity`.
 - 2026-11-27: 3D sound for game modules: `audioSetPosition` and `audioSetListener` on `HPScriptHostAPI` (appended; check `structSize`) make a sound from `audioPlay` 3D at a point with its own full-volume and silent distances, and put the listener where a module's own view is (a module that drives the view with no Camera entity). `AudioEngine::SetPosition` takes the distances too.
 - 2026-11-27: Material layers can take environment UVs (`"environment": true`): the view reflected off the surface picks the texel, as id Tech 3's `tcGen environment`, for glass and screen shines that move as you look.

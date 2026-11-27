@@ -102,6 +102,9 @@ static void Update(void* session, float deltaTime) {
     (void)session;
     g_Stats.updates++;
     g_Stats.lastDelta = deltaTime;
+    if (g_Session.host && (g_Stats.updates == 1 || g_Stats.updates == 2)) { /* hidden after the first update, back after the second */
+        g_Session.host->setMeshVisible(g_Session.host->host, g_Stats.meshEntity, g_Stats.updates == 2);
+    }
     if (g_Stats.updates == 3 && g_Session.host) {
         g_Stats.meshDestroyed = g_Session.host->destroyEntity(g_Session.host->host, g_Stats.meshEntity);
     }

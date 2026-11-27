@@ -271,7 +271,28 @@ struct PluginScriptHost::HostApi {
 
     static int32_t SetMeshVisible(void* host, HPEntityId entity, int32_t visible) {
         LuaScriptEngine* lua = Lua(host);
-        return lua && Valid(host, entity) && lua->SetMeshVisible(ToEntityId(entity), visible != 0);
+        if (!lua || !Valid(host, entity) || !lua->SetMeshVisible(ToEntityId(entity), visible != 0)) return 0;
+        // The colliders colliderAddConvexHulls and colliderAddMesh gave it go and come back with it (a door a game
+        // module removes, a breakable that broke): a hidden one keeps its shape but loses its body.
+        PluginScriptHost& self = Host(host);
+        if (const auto colliders = self.m_SessionColliders.find(ToEntityId(entity)); colliders != self.m_SessionColliders.end()) {
+            auto& registry = self.m_Scene->GetRegistry();
+            for (const uint32_t id : colliders->second) {
+                const auto collider = static_cast<entt::entity>(id);
+                if (!registry.valid(collider)) continue;
+                if (!visible) {
+                    registry.remove<RigidBodyComponent>(collider);
+                } else if (!registry.all_of<RigidBodyComponent>(collider)) {
+                    auto& body = registry.emplace<RigidBodyComponent>(collider);
+                    body.isStatic = true;
+                    body.motion = RigidBodyMotion::Static;
+                    body.mass = 0.0f;
+                    body.useGravity = false;
+                    body.layer = 1;
+                }
+            }
+        }
+        return 1;
     }
 
     static int32_t IsMeshVisible(void* host, HPEntityId entity) {

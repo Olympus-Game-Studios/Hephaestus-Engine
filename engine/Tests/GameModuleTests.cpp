@@ -234,7 +234,17 @@ int main(int argc, char** argv)
         step.lua = &lua;
         step.pluginScripts = &host;
         Hephaestus::RunSimulationStep(step, 0.25f);
+        const auto collidersWithBodies = [&] {
+            int bodies = 0;
+            for (auto [handle, shape] : scene.GetRegistry().view<PhysicsShapeComponent>().each()) {
+                bodies += (shape.type == PhysicsShapeType::ConvexHull || shape.type == PhysicsShapeType::Mesh) &&
+                          scene.GetRegistry().all_of<RigidBodyComponent>(handle);
+            }
+            return bodies;
+        };
+        pass &= Check(collidersWithBodies() == 0, "hiding a game module's mesh turns off the colliders it was given");
         Hephaestus::RunSimulationStep(step, 0.25f);
+        pass &= Check(collidersWithBodies() == 2, "and showing it again turns them back on");
         pass &= Check(stats.begins == 1 && stats.updates == 2 && stats.lastDelta == 0.25f,
                       "a game module starts once per session and updates every frame");
         pass &= Check(stats.mounted == 1 && stats.files == 2 && stats.scriptBytes == static_cast<int>(kScriptText.size()),
