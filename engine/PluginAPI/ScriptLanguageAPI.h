@@ -483,6 +483,10 @@ typedef struct HPScriptHostAPI {
     int32_t (*renderTargetSet)(void* host, const char* imageId, uint32_t width, uint32_t height, HPVec3 eye,
                                HPVec3 target, float fovDegrees);
     int32_t (*meshSetRenderTarget)(void* host, HPEntityId entity, const char* imageId);
+    /* Appended; check structSize. meshSetBackfaceCulling: a mesh made by meshCreate drawn with its back faces culled
+       (1) or both sides (0, the default), as id Tech 3 culls every surface whose shader does not say "cull none".
+       Returns 1, or 0 with nothing changed. */
+    int32_t (*meshSetBackfaceCulling)(void* host, HPEntityId entity, int32_t cull);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

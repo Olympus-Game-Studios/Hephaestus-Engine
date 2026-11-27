@@ -972,6 +972,7 @@ struct PluginScriptHost::HostApi {
         };
         api.renderTargetSet = &RenderTargetSet;
         api.meshSetRenderTarget = &MeshSetRenderTarget;
+        api.meshSetBackfaceCulling = &MeshSetBackfaceCulling;
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;
@@ -1211,6 +1212,20 @@ struct PluginScriptHost::HostApi {
             return 0;
         }
         renderer->renderTarget = imageId ? imageId : "";
+        return 1;
+    }
+
+    static int32_t MeshSetBackfaceCulling(void* host, HPEntityId entity, int32_t cull) {
+        PluginScriptHost& self = Host(host);
+        const auto handleEntity = static_cast<entt::entity>(ToEntityId(entity));
+        auto* renderer = self.m_Scene && Valid(host, entity)
+                             ? self.m_Scene->GetRegistry().try_get<MeshRendererComponent>(handleEntity)
+                             : nullptr;
+        if (!renderer || std::find(self.m_SessionMeshes.begin(), self.m_SessionMeshes.end(), renderer->meshHandle) ==
+                             self.m_SessionMeshes.end()) {
+            return 0;
+        }
+        renderer->backfaceCulling = cull != 0;
         return 1;
     }
 
