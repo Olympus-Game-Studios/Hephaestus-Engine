@@ -987,6 +987,8 @@ struct PluginScriptHost::HostApi {
         api.meshSetBackfaceCulling = &MeshSetBackfaceCulling;
         api.audioSetPosition = &AudioSetPosition;
         api.audioSetListener = &AudioSetListener;
+        api.colliderAddMesh = &ColliderAddMesh;
+        api.bodyCreateSphere = &BodyCreateSphere;
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;
@@ -1361,6 +1363,84 @@ struct PluginScriptHost::HostApi {
             p += 3 * static_cast<size_t>(hullSizes[h]);
         }
         return 1;
+    }
+
+    static int32_t ColliderAddMesh(void* host, HPEntityId owner, const float* positions, uint32_t vertexCount,
+                                   const uint32_t* indices, uint32_t indexCount, char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        if (!Valid(host, owner)) {
+            WriteError("colliderAddMesh needs an existing entity", error, errorSize);
+            return 0;
+        }
+        if (!positions || !indices || vertexCount < 3 || indexCount < 3 || indexCount % 3 != 0) {
+            WriteError("colliderAddMesh needs points and three indices per triangle", error, errorSize);
+            return 0;
+        }
+        auto mesh = std::make_shared<MeshData>();
+        mesh->vertices.resize(vertexCount);
+        for (uint32_t i = 0; i < vertexCount; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                if (!std::isfinite(positions[3 * i + c])) {
+                    WriteError("a mesh point is not finite", error, errorSize);
+                    return 0;
+                }
+                mesh->vertices[i].pos[c] = positions[3 * i + c];
+            }
+        }
+        for (uint32_t i = 0; i < indexCount; ++i) {
+            if (indices[i] >= vertexCount) {
+                WriteError("index " + std::to_string(i) + " is past the last point", error, errorSize);
+                return 0;
+            }
+        }
+        mesh->indices.assign(indices, indices + indexCount);
+        Scene& scene = *self.m_Scene;
+        Entity ownerEntity(static_cast<entt::entity>(ToEntityId(owner)), &scene);
+        Entity collider = scene.CreateEntity("Collision");
+        PhysicsShapeComponent shape;
+        shape.type = PhysicsShapeType::Mesh;
+        shape.triangles = std::move(mesh);
+        collider.AddComponent<PhysicsShapeComponent>(shape);
+        auto& body = collider.AddComponent<RigidBodyComponent>();
+        body.isStatic = true;
+        body.motion = RigidBodyMotion::Static;
+        body.mass = 0.0f;
+        body.useGravity = false;
+        body.layer = 1;
+        scene.SetParent(collider, ownerEntity, false);
+        self.m_SessionColliders[ToEntityId(owner)].push_back(static_cast<uint32_t>(static_cast<entt::entity>(collider)));
+        return 1;
+    }
+
+    static HPEntityId BodyCreateSphere(void* host, const char* name, HPVec3 position, HPVec3 velocity, float radius,
+                                       float mass, float restitution, float friction, char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        if (!self.m_Scene) {
+            WriteError("bodyCreateSphere needs a scene", error, errorSize);
+            return 0;
+        }
+        const float values[] = {position.x, position.y, position.z, velocity.x, velocity.y, velocity.z, radius, mass,
+                                restitution, friction};
+        for (const float v : values) {
+            if (!std::isfinite(v)) {
+                WriteError("bodyCreateSphere's values must be finite", error, errorSize);
+                return 0;
+            }
+        }
+        if (radius <= 0.0f || mass <= 0.0f) {
+            WriteError("bodyCreateSphere needs a radius and a mass above 0", error, errorSize);
+            return 0;
+        }
+        Entity entity = self.m_Scene->CreateEntity(name && *name ? name : "Physics Sphere");
+        entity.GetComponent<TransformComponent>().position = Vec3(position.x, position.y, position.z);
+        entity.AddComponent<PhysicsShapeComponent>(PhysicsShapeComponent::CreateSphere(radius));
+        auto& body = entity.AddComponent<RigidBodyComponent>();
+        body.SetMotion(RigidBodyMotion::Dynamic);
+        body.mass = mass;
+        body.restitution = std::clamp(restitution, 0.0f, 1.0f);
+        body.friction = std::max(friction, 0.0f);
+        body.linearVelocity = Vec3(velocity.x, velocity.y, velocity.z);
+        return ToHandle(static_cast<uint32_t>(static_cast<entt::entity>(entity)));
     }
 };
 

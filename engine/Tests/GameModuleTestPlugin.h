@@ -19,6 +19,10 @@ typedef struct GameModuleTestStats {
     int badMeshRejected;
     int hullsAdded;
     int badHullRejected;
+    int meshColliderAdded;
+    int badMeshColliderRejected;
+    unsigned long long sphereBody;
+    int badSphereRejected;
     int meshUpdated;
     int meshRematerialed;
     int meshUpdateCountRejected;

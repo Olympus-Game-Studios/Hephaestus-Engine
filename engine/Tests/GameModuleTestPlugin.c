@@ -83,6 +83,17 @@ static void* BeginPlay(const HPScriptHostAPI* host) {
         g_Stats.hullsAdded = host->colliderAddConvexHulls(host->host, g_Stats.meshEntity, cube, good, 1, error, sizeof error);
         g_Stats.badHullRejected = host->colliderAddConvexHulls(host->host, g_Stats.meshEntity, cube, bad, 2, error,
                                                                sizeof error) == 0 && strstr(error, "fewer than 4") != NULL;
+        const uint32_t triangles[] = {0, 1, 2, 1, 3, 2};
+        const uint32_t past[] = {0, 1, 9};
+        g_Stats.meshColliderAdded = host->colliderAddMesh(host->host, g_Stats.meshEntity, cube, 4, triangles, 6, error, sizeof error);
+        g_Stats.badMeshColliderRejected = host->colliderAddMesh(host->host, g_Stats.meshEntity, cube, 4, past, 3, error,
+                                                                sizeof error) == 0 && strstr(error, "past the last") != NULL;
+        {
+            const HPVec3 at = {0, 5, 0}, moving = {2, 0, 0};
+            g_Stats.sphereBody = host->bodyCreateSphere(host->host, "Grenade", at, moving, 0.1f, 0.5f, 0.6f, 0.4f, error, sizeof error);
+            g_Stats.badSphereRejected = host->bodyCreateSphere(host->host, "Bad", at, moving, 0.0f, 1.0f, 0.5f, 0.5f, error,
+                                                               sizeof error) == 0 && strstr(error, "radius") != NULL;
+        }
     }
     return &g_Session;
 }

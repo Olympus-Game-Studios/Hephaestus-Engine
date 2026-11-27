@@ -494,6 +494,18 @@ typedef struct HPScriptHostAPI {
        back each frame. Both return 1, or 0 with nothing changed. */
     int32_t (*audioSetPosition)(void* host, uint32_t sound, HPVec3 position, float minDistance, float maxDistance);
     int32_t (*audioSetListener)(void* host, HPVec3 position, HPVec3 forward, HPVec3 up);
+    /* Appended; check structSize. Engine physics for a module that keeps its own collision. colliderAddMesh gives
+       `owner` one static triangle-mesh collider (vertexCount points, x, y, z in the owner's local space, metres;
+       three indices per triangle), a child on the World layer that goes with it, as colliderAddConvexHulls does:
+       one body for a whole level rather than one per hull. bodyCreateSphere makes an entity with a dynamic sphere
+       body at `position` moving at `velocity` (metres, m/s), with its mass (kg), bounce (restitution, 0 to 1) and
+       friction; it simulates from the next physics step and destroyEntity removes it. Read it back with getPosition,
+       getRotation and getLinearVelocity. colliderAddMesh returns 1 and bodyCreateSphere the entity, or 0 with a
+       message in `error` and nothing made. */
+    int32_t (*colliderAddMesh)(void* host, HPEntityId owner, const float* positions, uint32_t vertexCount,
+                               const uint32_t* indices, uint32_t indexCount, char* error, size_t errorSize);
+    HPEntityId (*bodyCreateSphere)(void* host, const char* name, HPVec3 position, HPVec3 velocity, float radius,
+                                   float mass, float restitution, float friction, char* error, size_t errorSize);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

@@ -280,10 +280,31 @@ int main(int argc, char** argv)
         pass &= Check(stats.hullsAdded == 1 && hulls == 1 && parented,
                       "a game module adds a static convex hull collider under its mesh, centred on its points");
         pass &= Check(stats.badHullRejected == 1, "a hull with fewer than four points is rejected and adds nothing");
+        int meshColliders = 0;
+        for (auto [handle, shape, transform] :
+             scene.GetRegistry().view<PhysicsShapeComponent, TransformComponent>().each()) {
+            if (shape.type == PhysicsShapeType::Mesh && shape.triangles && shape.triangles->indices.size() == 6 &&
+                transform.parent == meshEntity && scene.GetRegistry().get<RigidBodyComponent>(handle).IsStatic()) {
+                ++meshColliders;
+            }
+        }
+        pass &= Check(stats.meshColliderAdded == 1 && meshColliders == 1,
+                      "colliderAddMesh adds one static triangle-mesh collider under the entity");
+        pass &= Check(stats.badMeshColliderRejected == 1, "a mesh collider with an index past its points is rejected");
+        {
+            const auto sphere = static_cast<entt::entity>(static_cast<uint32_t>(stats.sphereBody - 1));
+            const auto* body = stats.sphereBody ? scene.GetRegistry().try_get<RigidBodyComponent>(sphere) : nullptr;
+            const auto* shape = stats.sphereBody ? scene.GetRegistry().try_get<PhysicsShapeComponent>(sphere) : nullptr;
+            pass &= Check(body && shape && body->IsDynamic() && shape->type == PhysicsShapeType::Sphere && shape->radius == 0.1f &&
+                              body->restitution == 0.6f && body->linearVelocity.x == 2.0f &&
+                              scene.GetRegistry().get<TransformComponent>(sphere).position.y == 5.0f,
+                          "bodyCreateSphere makes a dynamic sphere body moving where it was told");
+            pass &= Check(stats.badSphereRejected == 1, "a sphere body with no radius is rejected");
+        }
         Hephaestus::RunSimulationStep(step, 0.25f);
         int hullsLeft = 0;
         for (auto [handle, shape] : scene.GetRegistry().view<PhysicsShapeComponent>().each()) {
-            hullsLeft += shape.type == PhysicsShapeType::ConvexHull ? 1 : 0;
+            hullsLeft += shape.type == PhysicsShapeType::ConvexHull || shape.type == PhysicsShapeType::Mesh ? 1 : 0;
         }
         pass &= Check(stats.meshDestroyed == 1 && hullsLeft == 0 && !scene.GetRegistry().valid(meshEntity),
                       "destroying a mesh destroys the hull colliders it was given");
