@@ -109,6 +109,7 @@ bool ParseLayer(const Json& json, MaterialLayer& layer, std::string& error) {
     if (json.contains("scale") && !Floats(json["scale"], layer.scale, 2)) return bad("scale");
     layer.rotation = json.value("rotation", 0.0f);
     if (json.contains("scroll") && !Floats(json["scroll"], layer.scroll, 2)) return bad("scroll");
+    layer.environment = json.value("environment", false);
     return true;
 }
 
@@ -149,7 +150,8 @@ Json MaterialLayersToJson(const std::vector<MaterialLayer>& layers) {
                      {"scale", {layer.scale[0], layer.scale[1]}},
                      {"rotation", layer.rotation},
                      {"scroll", {layer.scroll[0], layer.scroll[1]}},
-                     {"clamp", layer.clamp}};
+                     {"clamp", layer.clamp},
+                     {"environment", layer.environment}};
         if (!layer.frames.empty()) {
             json["frames"] = layer.frames;
             json["frameRate"] = layer.frameRate;

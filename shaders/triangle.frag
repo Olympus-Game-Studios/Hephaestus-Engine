@@ -25,7 +25,7 @@ layout(std140, set = 0, binding = 0) uniform UBO {
 
 // One texture layer of a layered material (engine/Scene/MaterialLayers.h, EngineFrameRenderer.cpp MaterialUBO::Layer).
 struct MaterialLayerData {
-    uvec4 config;    // x source (0 texture, 1 lightmap, 2 white) | 0x100 clamp; y src | dst << 8 | alpha test << 16 | colour << 24;
+    uvec4 config;    // x source (0 texture, 1 lightmap, 2 white) | 0x100 clamp | 0x200 environment UVs; y src | dst << 8 | alpha test << 16 | colour << 24;
                      // z frame count; w colour wave | alpha wave << 8
     uvec4 frames[2]; // texture slots of up to 8 frames
     vec4 colorWave;  // base, amplitude, phase, frequency
@@ -120,6 +120,12 @@ vec4 sampleLayer(MaterialLayerData layer) {
         return texture(materialTextures[material.lightmapTextureIndex % MAX_TEXTURE_SLOTS], fragLightmapUV);
     }
     vec2 uv = fragTexCoord;
+    if ((layer.config.x & 0x200u) != 0u) { // environment: RB_CalcEnvironmentTexCoords, +Y up and id's left along -Z
+        vec3 viewer = normalize(ubo.viewPos - fragWorldPos);
+        vec3 n = normalize(fragNormal);
+        vec3 r = n * 2.0 * dot(n, viewer) - viewer;
+        uv = vec2(0.5 - r.z * 0.5, 0.5 - r.y * 0.5);
+    }
     if (layer.uv1.y != 0.0) {
         float phase = layer.uv1.w + layer.uv1.z * ubo.time;
         uv += layer.uv1.y * sin(6.28318530718 * (phase + vec2(uv.y, uv.x) * 0.125));

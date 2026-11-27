@@ -5219,7 +5219,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     const MaterialLayer::Source source =
                         layer.source == MaterialLayer::Source::Lightmap && !matUBO.useLightmap ? MaterialLayer::Source::White
                                                                                                : layer.source;
-                    out.config[0] = static_cast<uint32_t>(source) | (layer.clamp ? 0x100u : 0u);
+                    out.config[0] = static_cast<uint32_t>(source) | (layer.clamp ? 0x100u : 0u) |
+                                    (layer.environment ? 0x200u : 0u);
                     out.config[1] = static_cast<uint32_t>(layer.src) | (static_cast<uint32_t>(layer.dst) << 8) |
                                     (static_cast<uint32_t>(layer.alphaTest) << 16) |
                                     (static_cast<uint32_t>(layer.color) << 24);

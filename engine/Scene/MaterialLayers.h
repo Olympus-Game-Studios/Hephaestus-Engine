@@ -48,6 +48,9 @@ struct MaterialLayer {
     float scale[2] = {1.0f, 1.0f};
     float rotation = 0.0f;
     float scroll[2] = {0.0f, 0.0f};
+    /// UVs from the view reflected off the surface instead of the mesh's (id Tech 3's tcGen environment: u from the
+    /// reflection along -Z, v from it along -Y), before the UV changes above. A cheap shine for glass and screens.
+    bool environment = false;
 
     static constexpr std::size_t kMaxFrames = 8;
 };

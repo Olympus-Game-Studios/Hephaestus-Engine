@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- 2026-11-27: Material layers can take environment UVs (`"environment": true`): the view reflected off the surface picks the texel, as id Tech 3's `tcGen environment`, for glass and screen shines that move as you look.
 - 2026-11-27: `meshSetBackfaceCulling` on `HPScriptHostAPI` (appended; check `structSize`): a game module's mesh drawn with back faces culled, as id Tech 3 draws every surface not marked two-sided (a translucent force field box no longer shows its far side through its near one).
 - 2026-11-26: Render targets. Game modules can ask for an off-screen image drawn from its own camera over a transparent background (`renderTargetSet`) and send meshes into it (`meshSetRenderTarget`); the UI shows it by image id, so a 3D model can be drawn on top of the UI (a talking head in a subtitle box, a monitor, a model preview). Meshes in a target draw unlit with their material's layers or albedo texture and stay out of the view, shadows and picking. Engine side: `RenderTargetRequests` (engine/Gfx/RenderTargets.h), `MeshRendererComponent::renderTarget`, and `VulkanHUIRenderer::SetExternalImage` for UI images the caller owns.
 - 2026-11-26: View camera field of view for game modules. `viewCameraSetFieldOfView` and `viewCameraGetFieldOfView` on `HPScriptHostAPI` (appended; check `structSize`) set and read the view camera's vertical field of view, so a module driving the view with no Camera entity can zoom it or honour a field of view setting.
