@@ -386,6 +386,7 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/VulkanSwapchain.cpp
     engine/Gfx/VulkanPipeline.cpp
     engine/Gfx/VulkanTexture.cpp
+    engine/Gfx/HdrImage.cpp
     engine/Gfx/RenderTargets.cpp
     engine/Gfx/Screenshots.cpp
     engine/Gfx/VulkanGizmo.cpp
@@ -1886,6 +1887,16 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     add_test(
         NAME Screenshots
         COMMAND ScreenshotTests
+    )
+
+    add_executable(HdrImageTests
+        engine/Tests/HdrImageTests.cpp
+        engine/Gfx/HdrImage.cpp
+    )
+    target_include_directories(HdrImageTests PRIVATE engine extern)
+    add_test(
+        NAME HdrImage
+        COMMAND HdrImageTests
     )
 
     add_executable(InputSystemTests

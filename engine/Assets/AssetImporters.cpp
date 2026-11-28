@@ -1,4 +1,5 @@
 #include "AssetImporters.h"
+#include "../Gfx/HdrImage.h"
 
 #include <algorithm>
 #include <cctype>
@@ -125,12 +126,12 @@ ImportResult TextureImporter::Import(const ImportContext& context) {
     }
 
     if (isHDR) {
-        float* pixels = stbi_loadf(context.sourcePath.string().c_str(), &width, &height, &channels, 0);
-        if (!pixels) {
+        std::vector<float> pixels; // .hdr or OpenEXR, as the sky loads it
+        if (!Hephaestus::LoadHdrImageRgba(context.sourcePath.string(), pixels, width, height)) {
             result.error = "Failed to load HDR texture";
             return result;
         }
-        stbi_image_free(pixels);
+        channels = 4;
     } else {
         unsigned char* pixels = stbi_load(context.sourcePath.string().c_str(), &width, &height, &channels, 0);
         if (!pixels) {

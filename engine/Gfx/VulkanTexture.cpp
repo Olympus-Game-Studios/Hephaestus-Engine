@@ -1,5 +1,6 @@
 #include "VulkanTexture.h"
 #include "../Gfx/VulkanBuffer.h"
+#include "HdrImage.h"
 
 // STB Image for texture loading
 #define STB_IMAGE_IMPLEMENTATION
@@ -213,15 +214,13 @@ bool VulkanTexture::LoadHDRFromFile(
     std::vector<float>* outPixels,
     bool generateMipmaps)
 {
-    // Load HDR image using stbi_loadf (returns float data)
-    int texWidth, texHeight, texChannels;
-    stbi_set_flip_vertically_on_load(true);
-    float* pixels = stbi_loadf(filepath.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
-    
-    if (!pixels) {
-        stbi_set_flip_vertically_on_load(false);
+    // Radiance .hdr through stbi_loadf, OpenEXR through tinyexr (LoadExrRgba); both as RGBA floats, bottom row first.
+    int texWidth = 0, texHeight = 0;
+    std::vector<float> source;
+    if (!Hephaestus::LoadHdrImageRgba(filepath, source, texWidth, texHeight)) {
         return false;
     }
+    const float* pixels = source.data();
 
     width = static_cast<uint32_t>(texWidth);
     height = static_cast<uint32_t>(texHeight);
@@ -290,8 +289,6 @@ bool VulkanTexture::LoadHDRFromFile(
     if (outPixels) {
         outPixels->assign(pixels, pixels + static_cast<size_t>(width) * height * 4);
     }
-    stbi_image_free(pixels);
-    stbi_set_flip_vertically_on_load(false);
 
     // Create image with float format
     VkImageCreateInfo imageInfo{};
