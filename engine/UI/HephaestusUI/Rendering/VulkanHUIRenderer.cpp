@@ -480,6 +480,7 @@ UITextureInfo VulkanHUIRenderer::ResolveTexture(const std::string& imageId) {
     }
 
     VulkanTexture texture;
+    texture.addressMode = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE; // an image's edge must not pick up its far side
     if (!texture.LoadFromFile(m_Allocator, m_Device->device, m_Device->physicalDevice,
                               m_Device->commandPool, m_Device->graphicsQueue, absPath, false, m_SrgbOutput)) {
         if (!m_MissingAssetsLogged[absPath]) {

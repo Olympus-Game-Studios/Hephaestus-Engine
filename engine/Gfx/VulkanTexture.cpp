@@ -503,9 +503,9 @@ bool VulkanTexture::CreateSampler(VkDevice device, VkPhysicalDevice physicalDevi
     samplerInfo.minFilter = VK_FILTER_LINEAR;
     // Use REPEAT mode to enable UV tiling - textures will repeat instead of stretching
     // when UV coordinates go beyond the 0-1 range
-    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeU = addressMode;
+    samplerInfo.addressModeV = addressMode;
+    samplerInfo.addressModeW = addressMode;
     samplerInfo.anisotropyEnable = VK_TRUE;
     samplerInfo.maxAnisotropy = properties.limits.maxSamplerAnisotropy;
     samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
