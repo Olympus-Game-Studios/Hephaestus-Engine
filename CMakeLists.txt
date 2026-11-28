@@ -387,6 +387,7 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/VulkanPipeline.cpp
     engine/Gfx/VulkanTexture.cpp
     engine/Gfx/RenderTargets.cpp
+    engine/Gfx/Screenshots.cpp
     engine/Gfx/VulkanGizmo.cpp
     engine/Gfx/VulkanLightGizmo.cpp
     engine/Gfx/BuiltinMeshes.cpp
@@ -1875,6 +1876,16 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     add_test(
         NAME RenderTargets
         COMMAND RenderTargetTests
+    )
+
+    add_executable(ScreenshotTests
+        engine/Tests/ScreenshotTests.cpp
+        engine/Gfx/Screenshots.cpp
+    )
+    target_include_directories(ScreenshotTests PRIVATE engine extern)
+    add_test(
+        NAME Screenshots
+        COMMAND ScreenshotTests
     )
 
     add_executable(InputSystemTests

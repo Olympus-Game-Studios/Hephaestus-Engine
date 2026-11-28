@@ -8,6 +8,7 @@
 #include "../Audio/AudioEngine.h"
 #include "../Core/EngineLog.h"
 #include "../Gfx/RenderTargets.h"
+#include "../Gfx/Screenshots.h"
 #include "../Input/InputMap.h"
 #include "../Input/InputSystem.h"
 #include "../Physics/PhysicsContactEvents.h"
@@ -1010,6 +1011,11 @@ struct PluginScriptHost::HostApi {
         api.audioSetListener = &AudioSetListener;
         api.colliderAddMesh = &ColliderAddMesh;
         api.bodyCreateSphere = &BodyCreateSphere;
+        api.screenshotSave = [](void*, const char* path, uint32_t maxWidth) -> int32_t {
+            if (!path || !*path) return 0;
+            Hephaestus::ScreenshotRequests::Instance().Request({path, maxWidth});
+            return 1;
+        };
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;

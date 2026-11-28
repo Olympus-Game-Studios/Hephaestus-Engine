@@ -756,6 +756,11 @@ private:
     bool createRenderTarget(const std::string& imageId, uint32_t width, uint32_t height);
     void destroyRenderTarget(const std::string& imageId);
     void syncRenderTargets();
+    // ScreenshotRequests: one at a time through the frame capture, written when its pixels are back.
+    void serviceScreenshots();
+    bool m_screenshotCapturing = false;
+    std::string m_screenshotPath;
+    uint32_t m_screenshotMaxWidth = 0;
     void recordRenderTargets(VkCommandBuffer cmd, uint32_t imageIndex);
 
     std::chrono::steady_clock::time_point m_startTime = std::chrono::steady_clock::now();  // material graph Time

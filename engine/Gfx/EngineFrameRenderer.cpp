@@ -16,6 +16,7 @@
 #include "../Scene/EditorIcons.h"
 #include "../UI/HephaestusUI/Rendering/VulkanHUIRenderer.h"
 #include "RenderTargets.h"
+#include "Screenshots.h"
 
 #include <nlohmann/json.hpp>
 #include "../Scene/MaterialLayersJson.h"
@@ -2294,6 +2295,33 @@ void EngineFrameRenderer::destroyRenderTarget(const std::string& imageId)
 }
 
 // The GPU targets follow what game code asked for: made, remade at a new size, or dropped.
+void EngineFrameRenderer::serviceScreenshots()
+{
+    if (m_screenshotCapturing) {
+        FrameCapture frame;
+        std::string error;
+        if (!PollFrameCapture(frame, error)) return; // not back yet
+        m_screenshotCapturing = false;
+        if (!error.empty() || !WriteScaledPng(frame.rgba.data(), frame.width, frame.height, m_screenshotMaxWidth,
+                                              m_screenshotPath, error)) {
+            std::cerr << "[EngineFrameRenderer] Screenshot " << m_screenshotPath << ": " << error << std::endl;
+        }
+        return;
+    }
+    ScreenshotRequest next;
+    if (!ScreenshotRequests::Instance().Take(next)) return;
+    std::string error;
+    if (RequestFrameCapture(error)) {
+        m_screenshotCapturing = true;
+        m_screenshotPath = next.path;
+        m_screenshotMaxWidth = next.maxWidth;
+    } else if (error == "CaptureInProgress" || error == "NoRenderedFrame") {
+        ScreenshotRequests::Instance().Return(next); // another capture first, or no frame yet: next frame
+    } else {
+        std::cerr << "[EngineFrameRenderer] Screenshot " << next.path << ": " << error << std::endl;
+    }
+}
+
 void EngineFrameRenderer::syncRenderTargets()
 {
     if (!m_renderTargetPipeline) return;
@@ -4953,6 +4981,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                                           Scene* scene, const FrameRenderConfig& config)
 {
     syncRenderTargets();
+    serviceScreenshots();
     VkClearValue clearValues[3];
     clearValues[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
     clearValues[1].depthStencil = {1.0f, 0};

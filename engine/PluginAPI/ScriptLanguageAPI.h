@@ -506,6 +506,11 @@ typedef struct HPScriptHostAPI {
                                const uint32_t* indices, uint32_t indexCount, char* error, size_t errorSize);
     HPEntityId (*bodyCreateSphere)(void* host, const char* name, HPVec3 position, HPVec3 velocity, float radius,
                                    float mass, float restitution, float friction, char* error, size_t errorSize);
+    /* Appended; check structSize. Asks for a picture of the next finished frame (the view with its UI) as a PNG at
+       `path` (UTF-8; its folder is made), scaled down to at most maxWidth pixels across (0 keeps its size): a save
+       game's thumbnail. It is written a frame or two later; nothing is written without a window. Returns 1 when
+       asked, 0 for no path. */
+    int32_t (*screenshotSave)(void* host, const char* path, uint32_t maxWidth);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script
