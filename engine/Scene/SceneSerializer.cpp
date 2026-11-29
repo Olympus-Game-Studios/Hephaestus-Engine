@@ -634,7 +634,9 @@ std::string WriteTimelineJson(const Hephaestus::TimelineComponent& timeline)
         const TimelineTrack& track = timeline.tracks[t];
         oss << (t == 0 ? "\n" : ",\n") << "            {\"type\": \"" << TimelineTrackTypeName(track.type)
             << "\", \"target\": \"" << EscapeString(track.target) << "\", \"muted\": "
-            << (track.muted ? "true" : "false") << ", \"keys\": [";
+            << (track.muted ? "true" : "false");
+        if (track.type == TimelineTrackType::Transform) oss << ", \"smoothing\": " << FormatFloat(track.smoothing);
+        oss << ", \"keys\": [";
         for (size_t k = 0; k < track.keys.size(); ++k) {
             const TimelineKey& key = track.keys[k];
             oss << (k == 0 ? "\n" : ",\n") << "              {\"time\": " << FormatFloat(key.time);

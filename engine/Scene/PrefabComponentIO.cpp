@@ -835,6 +835,7 @@ void CaptureTimeline(const Hephaestus::TimelineComponent& timeline, JsonValue& d
         trackJson.objectValue["type"] = MakeString(TimelineTrackTypeName(track.type));
         trackJson.objectValue["target"] = MakeString(track.target);
         trackJson.objectValue["muted"] = MakeBool(track.muted);
+        if (track.type == TimelineTrackType::Transform) trackJson.objectValue["smoothing"] = MakeNumber(track.smoothing);
         JsonValue keys = MakeArray();
         for (const TimelineKey& key : track.keys) {
             JsonValue keyJson = MakeObject();
@@ -883,6 +884,8 @@ void ApplyTimeline(Hephaestus::TimelineComponent& timeline, const JsonValue& dat
         if (!type || !type->IsString() || !ParseTimelineTrackType(type->AsString(), track.type)) continue;
         if (const JsonValue* value = trackJson.Find("target"); value && value->IsString()) track.target = value->AsString();
         if (const JsonValue* value = trackJson.Find("muted")) track.muted = ParseBoolLike(*value, false);
+        readFloat(trackJson, "smoothing", track.smoothing);
+        track.smoothing = std::clamp(track.smoothing, 0.0f, 100.0f);
         if (const JsonValue* keys = trackJson.Find("keys"); keys && keys->IsArray()) {
             for (const JsonValue& keyJson : keys->AsArray()) {
                 if (!keyJson.IsObject()) continue;

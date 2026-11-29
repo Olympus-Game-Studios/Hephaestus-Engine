@@ -72,6 +72,32 @@ int main() {
     pass &= Check(Timeline::SampleTransform(move, 1.5f, p, r, s) && Near(p.x, 10.0f), "step key holds");
     pass &= Check(Timeline::SampleTransform(move, 9.0f, p, r, s) && Near(p.x, 20.0f), "last key holds after the end");
 
+    TimelineTrack bump; // 0 -> 10 -> 0 -> 4 along x
+    bump.keys.resize(4);
+    const float bumpX[] = { 0.0f, 10.0f, 0.0f, 4.0f };
+    for (int i = 0; i < 4; ++i) {
+        bump.keys[i].time = static_cast<float>(i);
+        bump.keys[i].position.x = bumpX[i];
+    }
+    bump.smoothing = 100.0f;
+    pass &= Check(Timeline::SampleTransform(bump, 1.0f, p, r, s) && Near(p.x, 4.0f / 3.0f) && Near(s.x, 1.0f),
+                  "smoothing 100 is the straight first-to-last line");
+    bump.smoothing = 75.0f;
+    pass &= Check(Timeline::SampleTransform(bump, 1.0f, p, r, s) && Near(p.x, (10.0f + 4.0f / 3.0f) * 0.5f),
+                  "smoothing 75 is halfway between the curve and the line");
+    bump.smoothing = 50.0f;
+    pass &= Check(Timeline::SampleTransform(bump, 1.0f, p, r, s) && Near(p.x, 10.0f) &&
+                  Timeline::SampleTransform(bump, 2.0f, p, r, s) && Near(p.x, 0.0f),
+                  "smoothing 50 still passes through every key");
+    pass &= Check(Timeline::SampleTransform(bump, 1.5f, p, r, s) && !Near(p.x, 5.0f), "smoothing 50 curves between keys");
+    pass &= Check(Timeline::SampleTransform(bump, 0.0f, p, r, s) && Near(p.x, 0.0f) &&
+                  Timeline::SampleTransform(bump, 3.0f, p, r, s) && Near(p.x, 4.0f),
+                  "smoothing keeps the first and last keys");
+    Vec3 before, after;
+    Timeline::SampleTransform(bump, 0.999f, before, r, s);
+    Timeline::SampleTransform(bump, 1.001f, after, r, s);
+    pass &= Check(std::abs(after.x - before.x) < 0.05f, "smoothing rounds the corner at a key");
+
     std::vector<std::string> fired;
     auto onEvent = [&](Entity target, const std::string& function) {
         pass &= Check(target == director, "an empty target is the timeline's own entity");
@@ -98,6 +124,7 @@ int main() {
     Timeline::Evaluate(scene, director, timeline, 1.9f);
     pass &= Check(Near(door.GetComponent<TransformComponent>().position.x, 10.0f), "evaluate poses without firing");
 
+    timeline.tracks[0].smoothing = 40.0f;
     const std::string saved = SceneSerializer(scene).SerializeToString();
     Scene loaded("Loaded");
     pass &= Check(SceneSerializer::DeserializeFromString(loaded, saved), "a scene with a timeline loads");
@@ -109,6 +136,7 @@ int main() {
         pass &= Check(t.tracks[0].target == "Door" && t.tracks[0].keys.size() == 3 &&
                       t.tracks[0].keys[1].ease == TimelineEase::Step && Near(t.tracks[0].keys[2].position.x, 20.0f),
                       "transform keys survive");
+        pass &= Check(Near(t.tracks[0].smoothing, 40.0f), "track smoothing survives");
         pass &= Check(t.tracks[1].type == TimelineTrackType::Event && t.tracks[1].keys[1].text == "Open", "event keys");
         pass &= Check(t.tracks[2].keys[0].action == TimelineEffectAction::Burst && Near(t.tracks[2].keys[0].value, 7.0f),
                       "effect keys");
