@@ -184,8 +184,10 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     swapInfo.imageExtent = extent;
     swapInfo.imageArrayLayers = 1;
     supportsCapture = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    supportsCopyInto = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
     swapInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                          (supportsCapture ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+                          (supportsCapture ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0) |
+                          (supportsCopyInto ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
     swapInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     swapInfo.preTransform = caps.currentTransform;
     VkCompositeAlphaFlagBitsKHR compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -210,6 +212,32 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     images.resize(actualImageCount);
     vkGetSwapchainImagesKHR(device, swapchain, &actualImageCount, images.data());
 
+    createFrameResources(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    std::cout << "Swapchain created with " << framebuffers.size() << " framebuffers.\n";
+}
+
+void VulkanSwapchain::InitOffscreen(VkPhysicalDevice phys, VkDevice dev, VmaAllocator alloc, VkFormat colorFormat,
+                                    uint32_t width, uint32_t height, uint32_t imageCount)
+{
+    physicalDevice = phys;
+    device = dev;
+    allocator = alloc;
+    format = colorFormat;
+    extent = {width, height};
+    supportsCapture = true;
+    images.resize(imageCount);
+    imageAllocations.resize(imageCount);
+    for (uint32_t i = 0; i < imageCount; ++i) {
+        createImage2D(device, allocator, width, height, format,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                      images[i], imageAllocations[i]);
+    }
+    // Left as a colour attachment: the caller moves it to TRANSFER_SRC with its own barrier before copying it.
+    createFrameResources(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
+void VulkanSwapchain::createFrameResources(VkImageLayout colorFinalLayout)
+{
     // ── Create image views ─────────────────────────────────────────────
     imageViews.resize(images.size());
     for (size_t i = 0; i < images.size(); ++i) {
@@ -250,7 +278,7 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    colorAttachment.finalLayout = colorFinalLayout;
 
     VkAttachmentDescription depthAttachment{};
     depthAttachment.format = depthFormat;
@@ -389,8 +417,6 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
         if (vkCreateFramebuffer(device, &fbInfo, nullptr, &framebuffers[i]) != VK_SUCCESS)
             throw std::runtime_error("Failed to create framebuffer");
     }
-
-    std::cout << "Swapchain created with " << framebuffers.size() << " framebuffers.\n";
 }
 
 void VulkanSwapchain::Cleanup()
@@ -403,6 +429,9 @@ void VulkanSwapchain::Cleanup()
     for (auto view : imageViews) vkDestroyImageView(device, view, nullptr);
     imageViews.clear();
     if (swapchain) { vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
+    for (size_t i = 0; i < imageAllocations.size(); ++i) vmaDestroyImage(allocator, images[i], imageAllocations[i]);
+    if (!imageAllocations.empty()) images.clear();
+    imageAllocations.clear();
     if (depthImageView) { vkDestroyImageView(device, depthImageView, nullptr); depthImageView = VK_NULL_HANDLE; }
     if (depthImage) {
         vmaDestroyImage(allocator, depthImage, depthAllocation);

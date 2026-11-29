@@ -373,6 +373,28 @@ public:
     bool PollFrameCapture(FrameCapture& out, std::string& outError);
     void CancelFrameCapture();
 
+    // --- Camera views (editor camera previews) ---
+
+    /// Another camera drawn each frame into its own image, lit and post-processed like the main view but without
+    /// editor overlays and with hidden-in-game meshes left out. Shadow cascades follow the main camera.
+    struct CameraViewRequest {
+        uint64_t id = 0;              ///< caller's key for TakeCameraViewPixels
+        RenderCamera camera;
+        uint32_t width = 0, height = 0;
+        bool readback = false;        ///< copy the picture to the CPU (TakeCameraViewPixels)
+        bool overlay = false;         ///< copy it over the main view, framed, at overlayX/overlayY (pixels)
+        int32_t overlayX = 0, overlayY = 0;
+    };
+    static constexpr uint32_t kMaxCameraViews = 4;
+    /// The views drawn from the next frame on, until changed; the first kMaxCameraViews are kept.
+    void SetCameraViews(std::vector<CameraViewRequest> views);
+    struct CameraViewPixels {
+        uint32_t width = 0, height = 0;
+        std::vector<uint8_t> rgba;    ///< 8-bit sRGB, opaque
+    };
+    /// The newest finished readback of the view with this id since the last call; false when there is none.
+    bool TakeCameraViewPixels(uint64_t id, CameraViewPixels& out);
+
     // --- Transform Gizmo (Editor only) ---
 
     /**
@@ -446,7 +468,8 @@ private:
     void updateLightingUBO(uint32_t imageIndex, Scene* scene, const RenderCamera& camera);
     void recordShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const RenderCamera& camera,
                           const FrameRenderConfig& config);
-    void recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, 
+    // frameSlot picks the per-view camera/material buffers and descriptor sets (imageIndex for the main view).
+    void recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, uint32_t frameSlot, Scene* scene,
                         const FrameRenderConfig& config);
     void recordGizmo(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene);
     void recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene);
@@ -1013,6 +1036,34 @@ private:
     Mat4 m_frameViewFrame = Mat4::Identity();         // forward/up/right world frame of the frame's view
 
     bool m_editorOverlays = false;
+
+    // Camera views: each has frame targets like the swapchain's, its own bloom and tone map, and a readback buffer
+    // per frame in flight. Its buffers and descriptor sets are frame slots imageIndex + imageCount * (view + 1).
+    struct CameraViewTarget {
+        std::unique_ptr<VulkanSwapchain> frame;
+        Bloom bloom;
+        ToneMap toneMap;
+        struct Readback {
+            VulkanBuffer buffer;
+            uint64_t id = 0;
+            bool pending = false;
+            uint32_t width = 0, height = 0;
+        } readback[MAX_FRAMES_IN_FLIGHT];
+    };
+    std::array<CameraViewTarget, kMaxCameraViews> m_cameraViewTargets;
+    std::vector<CameraViewRequest> m_cameraViewRequests;
+    std::unordered_map<uint64_t, CameraViewPixels> m_cameraViewPixels;
+    bool m_recordingCameraView = false;
+    uint32_t frameSlotCount() const;
+    bool ensureCameraViewTarget(CameraViewTarget& view, uint32_t width, uint32_t height);
+    void destroyCameraViewTarget(CameraViewTarget& view);
+    void destroyCameraViews();
+    void prepareCameraViews(); // collects finished readbacks and (re)creates the requested targets
+    void recordCameraViews(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const FrameRenderConfig& config);
+    void recordCameraViewOverlays(VkCommandBuffer cmd, uint32_t imageIndex);
+    // Points the swapchain-shaped state (target, bloom, tone map) at a view while it is created, drawn or destroyed.
+    void swapCameraViewState(CameraViewTarget& view);
+    VulkanSwapchain* m_outerSwapchain = nullptr; // the real swapchain while a view's state is swapped in
 };
 
 // Releases and erases the entries (with a lastUsedFrame) that no frame still in flight can be reading.

@@ -844,6 +844,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     // Wait for previous frame
     vkWaitForFences(m_device->device, 1, &m_inFlightFences[m_currentFrame], VK_TRUE, UINT64_MAX);
     finishCapture(); // Before a completed frame's fence can be reset for reuse.
+    prepareCameraViews();
     ++m_frameSerial;
     RetireIdleEntries(m_characterBonePalettes, m_frameSerial, MAX_FRAMES_IN_FLIGHT,
                       [this](CharacterBoneGpu& gpu) { releaseCharacterBonePalette(gpu); });
@@ -1018,7 +1019,9 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     }
     
 // Record main render pass
-    recordMainPass(cmd, imageIndex, scene, config);
+    recordMainPass(cmd, imageIndex, imageIndex, scene, config);
+    recordCameraViews(cmd, imageIndex, scene, config);
+    recordCameraViewOverlays(cmd, imageIndex);
     m_lastFrameStats.probeGIGpuMs = m_probeGI.Active() ? m_probeGI.LastGpuMilliseconds() : -1.0f;
     if (m_lastFrameStats.probeGIGpuMs >= 0.0f && m_renderedFrameCount % 600 == 0) {
         std::cout << "[ProbeGI] " << m_probeGI.ProbeCount() << " probes updated in "
@@ -2738,12 +2741,18 @@ bool EngineFrameRenderer::createCommandBuffers()
     return vkAllocateCommandBuffers(m_device->device, &allocInfo, m_commandBuffers.data()) == VK_SUCCESS;
 }
 
+uint32_t EngineFrameRenderer::frameSlotCount() const
+{
+    return static_cast<uint32_t>(m_swapchain->images.size()) * (1 + kMaxCameraViews);
+}
+
 bool EngineFrameRenderer::createUniformBuffers()
 {
-    size_t imageCount = m_swapchain->images.size();
-    
+    const size_t imageCount = m_swapchain->images.size();
+    const size_t slotCount = frameSlotCount();
+
     // Camera UBO
-    m_uniformBuffers.resize(imageCount);
+    m_uniformBuffers.resize(slotCount);
     for (auto& buffer : m_uniformBuffers) {
         buffer.Create(m_device->allocator, sizeof(UniformBufferObject),
                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -2770,7 +2779,7 @@ bool EngineFrameRenderer::createUniformBuffers()
     
     VkDeviceSize totalMaterialSize = materialStride * kMaxMaterialsPerFrame;
     
-    m_materialBuffers.resize(imageCount);
+    m_materialBuffers.resize(slotCount);
     for (auto& buffer : m_materialBuffers) {
         buffer.Create(m_device->allocator, totalMaterialSize,
                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
@@ -2821,7 +2830,8 @@ bool EngineFrameRenderer::createUniformBuffers()
 
 bool EngineFrameRenderer::createDescriptorSets()
 {
-    size_t imageCount = m_swapchain->images.size();
+    const size_t lightingCount = m_lightingBuffers.size();
+    const size_t imageCount = frameSlotCount();
     
     // Create descriptor pool
     constexpr uint32_t kTextureArraySize = kMaxMaterialTextureSlots;
@@ -2874,7 +2884,7 @@ bool EngineFrameRenderer::createDescriptorSets()
         materialBufferInfo.range = sizeof(MaterialUBO);
         
         VkDescriptorBufferInfo lightingBufferInfo{};
-        lightingBufferInfo.buffer = m_lightingBuffers[i].buffer;
+        lightingBufferInfo.buffer = m_lightingBuffers[i % lightingCount].buffer; // views share the frame's lights
         lightingBufferInfo.offset = 0;
         lightingBufferInfo.range = sizeof(LightingUBO);
         
@@ -4977,11 +4987,13 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
     return geometry;
 }
 
-void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, 
+void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, uint32_t frameSlot,
                                           Scene* scene, const FrameRenderConfig& config)
 {
-    syncRenderTargets();
-    serviceScreenshots();
+    if (!m_recordingCameraView) {
+        syncRenderTargets();
+        serviceScreenshots();
+    }
     VkClearValue clearValues[3];
     clearValues[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
     clearValues[1].depthStencil = {1.0f, 0};
@@ -5087,8 +5099,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 pc.intensity = 1.0f;
             }
             
-            m_skybox.UpdateDescriptorSet(imageIndex, m_uniformBuffers[imageIndex].buffer, m_device->device);
-            m_skybox.Draw(cmd, imageIndex, pc);
+            m_skybox.UpdateDescriptorSet(frameSlot, m_uniformBuffers[frameSlot].buffer, m_device->device);
+            m_skybox.Draw(cmd, frameSlot, pc);
         }
     }
     // ── End Skybox ───────────────────────────────────────────────────
@@ -5117,7 +5129,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
 
         // ── Map the dynamic material UBO for this frame ──────────
         void* matMappedBaseVoid = nullptr;
-        vmaMapMemory(m_device->allocator, m_materialBuffers[imageIndex].allocation, &matMappedBaseVoid);
+        vmaMapMemory(m_device->allocator, m_materialBuffers[frameSlot].allocation, &matMappedBaseVoid);
         uint8_t* matMappedBase = reinterpret_cast<uint8_t*>(matMappedBaseVoid);
         uint32_t matSlotNext = 0; // Slot 0 is the default material (already written at init time, but we re-write it each frame for consistency)
 
@@ -5383,12 +5395,12 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
             const uint32_t slot = materialSlotFor(material, entityName, submeshIdx, submeshMatSlot);
             const uint32_t dynOffset = static_cast<uint32_t>(static_cast<VkDeviceSize>(slot) * m_materialStride);
             if (currentBoneSet != VK_NULL_HANDLE) {
-                VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], currentBoneSet};
+                VkDescriptorSet sets[] = {m_descriptorSets[frameSlot], currentBoneSet};
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout,
                                         0, 2, sets, 1, &dynOffset);
             } else {
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout,
-                                        0, 1, &m_descriptorSets[imageIndex], 1, &dynOffset);
+                                        0, 1, &m_descriptorSets[frameSlot], 1, &dynOffset);
             }
             vkCmdDrawIndexed(cmd, indexCount, 1, indexOffset, 0, 0);
             drawnCount++;
@@ -5458,7 +5470,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 skippedCount++;
                 continue;
             }
-            if (config.isPlaying && renderer.hideInGame) {
+            if ((config.isPlaying || m_recordingCameraView) && renderer.hideInGame) {
                 skippedCount++;
                 continue;
             }
@@ -5723,9 +5735,9 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         if (matMappedBaseVoid) {
             VkDeviceSize writtenSize = static_cast<VkDeviceSize>(matSlotNext) * m_materialStride;
             if (writtenSize > 0) {
-                vmaFlushAllocation(m_device->allocator, m_materialBuffers[imageIndex].allocation, 0, writtenSize);
+                vmaFlushAllocation(m_device->allocator, m_materialBuffers[frameSlot].allocation, 0, writtenSize);
             }
-            vmaUnmapMemory(m_device->allocator, m_materialBuffers[imageIndex].allocation);
+            vmaUnmapMemory(m_device->allocator, m_materialBuffers[frameSlot].allocation);
         }
 
         // Mark debug logging done after first full frame for this scene
@@ -5790,9 +5802,37 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         m_gizmo.Render(cmd, m_descriptorSets[imageIndex]);
     }
 
+    if (m_recordingCameraView) {
+        vkCmdEndRenderPass(cmd);
+        return;
+    }
+
     // Runtime HUI overlay (drawn after the 3D scene and editor overlays, so the
     // UI appears on top; depth test/write are disabled by the UI pipeline).
     recordHUIOverlay(cmd, imageIndex);
+
+    // Frames for the camera views copied over this frame once the pass ends (recordCameraViewOverlays).
+    if (m_swapchain->supportsCopyInto) {
+        for (const CameraViewRequest& view : m_cameraViewRequests) {
+            if (!view.overlay) continue;
+            constexpr int32_t kFrame = 1;
+            VkClearAttachment clear{};
+            clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            clear.colorAttachment = 0;
+            clear.clearValue.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+            const int32_t x0 = std::max(view.overlayX - kFrame, 0);
+            const int32_t y0 = std::max(view.overlayY - kFrame, 0);
+            const int32_t x1 = std::min(view.overlayX + static_cast<int32_t>(view.width) + kFrame,
+                                        static_cast<int32_t>(m_swapchain->extent.width));
+            const int32_t y1 = std::min(view.overlayY + static_cast<int32_t>(view.height) + kFrame,
+                                        static_cast<int32_t>(m_swapchain->extent.height));
+            if (x1 <= x0 || y1 <= y0) continue;
+            VkClearRect rect{};
+            rect.rect = {{x0, y0}, {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
+            rect.layerCount = 1;
+            vkCmdClearAttachments(cmd, 1, &clear, 1, &rect);
+        }
+    }
 
     vkCmdEndRenderPass(cmd);
     recordRenderTargets(cmd, imageIndex);
@@ -6100,6 +6140,7 @@ void EngineFrameRenderer::cleanupSwapchainResources()
 {
     if (!m_device || !m_device->device) return;
 
+    destroyCameraViews();
     cleanupSkinnedGraphicsPipelines();
     destroyMaskedShadowPipeline();
     destroyRenderTargetPipeline();
@@ -6222,7 +6263,8 @@ void EngineFrameRenderer::cleanupBillboardResources()
 void EngineFrameRenderer::destroyAllResources()
 {
     if (!m_device || !m_device->device) return;
-    
+
+    destroyCameraViews();    
     // Cleanup command buffers
     if (!m_commandBuffers.empty()) {
         vkFreeCommandBuffers(m_device->device, m_device->commandPool,
@@ -6838,7 +6880,7 @@ bool EngineFrameRenderer::createSkyboxResources()
 {
     if (!m_device || !m_swapchain) return false;
 
-    uint32_t frameCount = static_cast<uint32_t>(m_swapchain->images.size());
+    const uint32_t frameCount = frameSlotCount();
     return m_skybox.Init(m_device->device, m_swapchain->renderPass, m_swapchain->extent,
                          m_device->allocator, m_device->physicalDevice,
                          m_device->commandPool, m_device->graphicsQueue, frameCount);
@@ -8793,6 +8835,249 @@ void EngineFrameRenderer::cleanupIdPickerResources()
     m_idPicker.pickCopyRequested = false;
     m_idPicker.pickReadPending = false;
     m_idPicker.pickJustCompleted = false;
+}
+
+// ============================================================================
+// Camera views
+// ============================================================================
+
+namespace {
+bool IsEightBitColour(VkFormat format, bool& bgra)
+{
+    bgra = format == VK_FORMAT_B8G8R8A8_SRGB || format == VK_FORMAT_B8G8R8A8_UNORM;
+    return bgra || format == VK_FORMAT_R8G8B8A8_SRGB || format == VK_FORMAT_R8G8B8A8_UNORM;
+}
+} // namespace
+
+void EngineFrameRenderer::SetCameraViews(std::vector<CameraViewRequest> views)
+{
+    if (views.size() > kMaxCameraViews) views.resize(kMaxCameraViews);
+    for (CameraViewRequest& view : views) {
+        view.width = std::min(view.width, 4096u);
+        view.height = std::min(view.height, 4096u);
+    }
+    m_cameraViewRequests = std::move(views);
+}
+
+bool EngineFrameRenderer::TakeCameraViewPixels(uint64_t id, CameraViewPixels& out)
+{
+    const auto it = m_cameraViewPixels.find(id);
+    if (it == m_cameraViewPixels.end()) return false;
+    out = std::move(it->second);
+    m_cameraViewPixels.erase(it);
+    return true;
+}
+
+void EngineFrameRenderer::swapCameraViewState(CameraViewTarget& view)
+{
+    if (m_outerSwapchain) {
+        m_swapchain = m_outerSwapchain;
+        m_outerSwapchain = nullptr;
+    } else {
+        m_outerSwapchain = m_swapchain;
+        m_swapchain = view.frame.get();
+    }
+    std::swap(m_bloom, view.bloom);
+    std::swap(m_toneMap, view.toneMap);
+}
+
+bool EngineFrameRenderer::ensureCameraViewTarget(CameraViewTarget& view, uint32_t width, uint32_t height)
+{
+    const uint32_t imageCount = static_cast<uint32_t>(m_swapchain->images.size());
+    if (view.frame && view.frame->extent.width == width && view.frame->extent.height == height &&
+        view.frame->images.size() == imageCount && view.frame->format == m_swapchain->format) {
+        return true;
+    }
+    if (view.frame) {
+        vkDeviceWaitIdle(m_device->device); // resizing a preview is rare; frames in flight may still read it
+        destroyCameraViewTarget(view);
+    }
+    auto frame = std::make_unique<VulkanSwapchain>();
+    try {
+        frame->InitOffscreen(m_device->physicalDevice, m_device->device, m_device->allocator, m_swapchain->format,
+                             width, height, imageCount);
+        for (auto& readback : view.readback) {
+            readback.buffer.Create(m_device->allocator, static_cast<VkDeviceSize>(width) * height * 4,
+                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_GPU_TO_CPU);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[EngineFrameRenderer] Failed to create a camera view: " << e.what() << "\n";
+        frame->Cleanup();
+        for (auto& readback : view.readback) readback.buffer.Destroy(m_device->allocator);
+        return false;
+    }
+    view.frame = std::move(frame);
+    swapCameraViewState(view);
+    const bool toneMapped = createToneMapResources();
+    swapCameraViewState(view);
+    if (!toneMapped) {
+        std::cerr << "[EngineFrameRenderer] Failed to create a camera view's post-processing\n";
+        destroyCameraViewTarget(view);
+        return false;
+    }
+    return true;
+}
+
+void EngineFrameRenderer::destroyCameraViewTarget(CameraViewTarget& view)
+{
+    if (view.frame) {
+        swapCameraViewState(view);
+        cleanupToneMapResources();
+        swapCameraViewState(view);
+        view.frame->Cleanup();
+        view.frame.reset();
+    }
+    for (auto& readback : view.readback) {
+        readback.buffer.Destroy(m_device->allocator);
+        readback.pending = false;
+    }
+}
+
+void EngineFrameRenderer::destroyCameraViews()
+{
+    for (CameraViewTarget& view : m_cameraViewTargets) destroyCameraViewTarget(view);
+    m_cameraViewPixels.clear();
+}
+
+void EngineFrameRenderer::prepareCameraViews()
+{
+    // This frame's fence has signalled, so readbacks recorded with it are complete.
+    for (CameraViewTarget& view : m_cameraViewTargets) {
+        auto& readback = view.readback[m_currentFrame];
+        if (!readback.pending) continue;
+        readback.pending = false;
+        bool bgra = false;
+        void* mapped = nullptr;
+        if (!view.frame || !IsEightBitColour(view.frame->format, bgra) ||
+            vmaMapMemory(m_device->allocator, readback.buffer.allocation, &mapped) != VK_SUCCESS) {
+            continue;
+        }
+        vmaInvalidateAllocation(m_device->allocator, readback.buffer.allocation, 0, VK_WHOLE_SIZE);
+        CameraViewPixels& pixels = m_cameraViewPixels[readback.id];
+        pixels.width = readback.width;
+        pixels.height = readback.height;
+        const auto* source = static_cast<const uint8_t*>(mapped);
+        pixels.rgba.assign(source, source + static_cast<size_t>(readback.width) * readback.height * 4);
+        vmaUnmapMemory(m_device->allocator, readback.buffer.allocation);
+        for (size_t i = 0; i < pixels.rgba.size(); i += 4) {
+            if (bgra) std::swap(pixels.rgba[i], pixels.rgba[i + 2]);
+            pixels.rgba[i + 3] = 255;
+        }
+    }
+    for (size_t i = 0; i < m_cameraViewRequests.size(); ++i) {
+        const CameraViewRequest& request = m_cameraViewRequests[i];
+        if (request.width && request.height) ensureCameraViewTarget(m_cameraViewTargets[i], request.width, request.height);
+    }
+}
+
+void EngineFrameRenderer::recordCameraViews(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+                                            const FrameRenderConfig& config)
+{
+    if (!scene) return;
+    const uint32_t imageCount = static_cast<uint32_t>(m_swapchain->images.size());
+    // The main view's results stay as they were: stats, and the camera other code reads after the frame.
+    const FrameStats stats = m_lastFrameStats;
+    const Mat4 viewMatrix = m_frameViewMatrix, projection = m_frameProjectionMatrix, viewFrame = m_frameViewFrame;
+    const Vec3 cameraPos = m_frameCameraPos;
+
+    FrameRenderConfig viewConfig;
+    viewConfig.renderSkybox = config.renderSkybox;
+    viewConfig.renderShadows = config.renderShadows;
+    viewConfig.clearColorR = config.clearColorR;
+    viewConfig.clearColorG = config.clearColorG;
+    viewConfig.clearColorB = config.clearColorB;
+    for (size_t i = 0; i < m_cameraViewRequests.size(); ++i) {
+        const CameraViewRequest& request = m_cameraViewRequests[i];
+        CameraViewTarget& view = m_cameraViewTargets[i];
+        if (!request.width || !request.height || !view.frame) continue;
+        const uint32_t slot = imageIndex + imageCount * static_cast<uint32_t>(i + 1);
+        flushPendingTextureDescriptorUpdates(slot);
+        updateEnvironmentReflectionDescriptor(slot);
+        swapCameraViewState(view);
+        m_recordingCameraView = true;
+        updateCameraUBO(slot, request.camera, viewConfig);
+        recordMainPass(cmd, imageIndex, slot, scene, viewConfig);
+        m_recordingCameraView = false;
+        swapCameraViewState(view);
+
+        VkImageMemoryBarrier toCopy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toCopy.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        toCopy.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        toCopy.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        toCopy.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        toCopy.srcQueueFamilyIndex = toCopy.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toCopy.image = view.frame->images[imageIndex];
+        toCopy.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &toCopy);
+
+        bool bgra = false;
+        if (request.readback && IsEightBitColour(view.frame->format, bgra)) {
+            auto& readback = view.readback[m_currentFrame];
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {request.width, request.height, 1};
+            vkCmdCopyImageToBuffer(cmd, toCopy.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer.buffer, 1,
+                                   &region);
+            readback.pending = true;
+            readback.id = request.id;
+            readback.width = request.width;
+            readback.height = request.height;
+        }
+    }
+    m_lastFrameStats = stats;
+    m_frameViewMatrix = viewMatrix;
+    m_frameProjectionMatrix = projection;
+    m_frameViewFrame = viewFrame;
+    m_frameCameraPos = cameraPos;
+}
+
+void EngineFrameRenderer::recordCameraViewOverlays(VkCommandBuffer cmd, uint32_t imageIndex)
+{
+    if (!m_swapchain->supportsCopyInto) return;
+    const VkImage target = m_swapchain->images[imageIndex];
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = target;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    bool copied = false;
+    for (size_t i = 0; i < m_cameraViewRequests.size(); ++i) {
+        const CameraViewRequest& request = m_cameraViewRequests[i];
+        const CameraViewTarget& view = m_cameraViewTargets[i];
+        if (!request.overlay || !request.width || !request.height || !view.frame) continue;
+        const int32_t x0 = std::max(request.overlayX, 0), y0 = std::max(request.overlayY, 0);
+        const int32_t x1 = std::min(request.overlayX + static_cast<int32_t>(request.width),
+                                    static_cast<int32_t>(m_swapchain->extent.width));
+        const int32_t y1 = std::min(request.overlayY + static_cast<int32_t>(request.height),
+                                    static_cast<int32_t>(m_swapchain->extent.height));
+        if (x1 <= x0 || y1 <= y0) continue;
+        if (!copied) {
+            barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &barrier);
+            copied = true;
+        }
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.dstSubresource = region.srcSubresource;
+        region.srcOffset = {x0 - request.overlayX, y0 - request.overlayY, 0};
+        region.dstOffset = {x0, y0, 0};
+        region.extent = {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0), 1};
+        vkCmdCopyImage(cmd, view.frame->images[imageIndex], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    }
+    if (!copied) return;
+    // Back to presentable; a frame capture recorded next copies from it.
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &barrier);
 }
 
 } // namespace Hephaestus
