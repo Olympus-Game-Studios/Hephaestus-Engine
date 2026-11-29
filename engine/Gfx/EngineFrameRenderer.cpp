@@ -5881,9 +5881,16 @@ bool EngineFrameRenderer::recordOutlineMask(VkCommandBuffer cmd, uint32_t imageI
     OutlineRenderer& outline = m_outlineRenderer;
     if (!outline.initialized || !scene) return false;
 
+    auto& registry = scene->GetRegistry();
+    // Selecting a parent (e.g. a prefab instance root) outlines the meshes under it too.
     auto isSelected = [&](entt::entity ent) {
-        const uint32_t rawId = static_cast<uint32_t>(ent);
-        return rawId == config.selectedEntity || ContainsEntityId(config.selectedEntities, rawId);
+        for (int depth = 0; ent != entt::null && depth < 256; ++depth) {
+            const uint32_t rawId = static_cast<uint32_t>(ent);
+            if (rawId == config.selectedEntity || ContainsEntityId(config.selectedEntities, rawId)) return true;
+            const auto* transform = registry.try_get<TransformComponent>(ent);
+            ent = transform ? transform->parent : entt::null;
+        }
+        return false;
     };
 
     struct OutlineDraw {
@@ -5896,7 +5903,6 @@ bool EngineFrameRenderer::recordOutlineMask(VkCommandBuffer cmd, uint32_t imageI
     };
     std::vector<OutlineDraw> draws;
 
-    auto& registry = scene->GetRegistry();
     auto meshView = registry.view<TransformComponent, MeshRendererComponent>();
     for (auto ent : meshView) {
         if (!IsEditorEntityVisible(static_cast<uint32_t>(ent), config)) continue;
