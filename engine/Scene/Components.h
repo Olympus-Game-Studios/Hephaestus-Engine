@@ -702,6 +702,11 @@ struct MaterialComponent {
     // Texture layers drawn over each other in order (see MaterialLayers.h); when present they make the whole colour
     std::vector<MaterialLayer> layers;
 
+    // id Tech 3's deformVertexes wave: vertices pushed along their normals by the wave (metres), its phase offset by
+    // (x + y + z) * deformSpread so the surface ripples. Function None: still.
+    MaterialWave deformWave;
+    float deformSpread = 0.0f;
+
     // Channel (0 R, 1 G, 2 B, 3 A) each scalar map is read from, so one packed ORM-style texture can feed all three
     uint32_t roughnessChannel = 0;
     uint32_t metallicChannel = 0;

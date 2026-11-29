@@ -118,6 +118,8 @@ bool ParseLayer(const Json& json, MaterialLayer& layer, std::string& error) {
 
 } // namespace
 
+bool ParseMaterialWave(const Json& json, MaterialWave& wave) { return ParseWave(json, wave); }
+
 bool ParseMaterialLayers(const Json& layersJson, std::vector<MaterialLayer>& layers, std::string& error) {
     layers.clear();
     if (!layersJson.is_array()) {

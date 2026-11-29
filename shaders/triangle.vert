@@ -9,8 +9,26 @@ layout(std140, set = 0, binding = 0) uniform UBO {
     mat4 view;
     mat4 proj;
     vec3 viewPos;      // Camera position in world space
-    float padding1;
+    float shadingMode;
+    float time;        // seconds, as triangle.frag has it
 } ubo;
+
+// The material's deformVertexes wave (EngineFrameRenderer.cpp MaterialUBO, after the layers).
+layout(std140, set = 0, binding = 1) uniform MaterialUBO {
+    layout(offset = 864) vec4 deformWave;   // base, amplitude, phase, frequency
+    layout(offset = 880) vec4 deformParams; // x function (0 none, 1 sin, 2 triangle, 3 square, 4 sawtooth, 5 inverse), y spread
+} material;
+
+float deformAt(vec3 p) {
+    uint function = uint(material.deformParams.x + 0.5);
+    float t = fract(material.deformWave.z + (p.x + p.y + p.z) * material.deformParams.y + material.deformWave.w * ubo.time);
+    float f = t;
+    if (function == 1u) f = sin(t * 6.28318530718);
+    else if (function == 2u) f = 1.0 - 4.0 * abs(fract(t + 0.25) - 0.5);
+    else if (function == 3u) f = t < 0.5 ? 1.0 : -1.0;
+    else if (function == 5u) f = 1.0 - t;
+    return material.deformWave.x + material.deformWave.y * f;
+}
 
 layout(push_constant) uniform PushConstants {
     mat4 model;
@@ -48,6 +66,9 @@ layout(location = 6) out vec2 fragLightmapUV;
 
 void main() {
     vec4 worldPos = pc.model * vec4(inPosition, 1.0);
+    if (material.deformParams.x > 0.5) { // RB_CalcDeformVertexes
+        worldPos.xyz += normalize(mat3(pc.model) * inNormal) * deformAt(worldPos.xyz);
+    }
     gl_Position = ubo.proj * ubo.view * worldPos;
     
     fragWorldPos = worldPos.xyz;

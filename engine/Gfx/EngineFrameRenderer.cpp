@@ -95,9 +95,12 @@ struct alignas(16) MaterialUBO {
         float stretchWave[4];     // base, amplitude, phase, frequency (function in config[3] bits 16..23)
         float specularOrigin[4];  // xyz: alphaGen lightingSpecular's light, world space
     } layers[kMaxMaterialLayers];
+    float deformWave[4];   // shaders/triangle.vert: base, amplitude, phase, frequency (metres)
+    float deformParams[4]; // x wave function, y spread (per metre)
 };
 static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144);
 static_assert(offsetof(MaterialUBO, layers) == 224 && sizeof(MaterialUBO::Layer) == 160);
+static_assert(offsetof(MaterialUBO, deformWave) == 864); // shaders/triangle.vert reads it at this offset
 
 constexpr VkDeviceSize kBoneUboSize = 128 * sizeof(Mat4);
 constexpr float kLightIconHalfExtent = 0.045f; // fraction of the viewport half-height
@@ -4283,6 +4286,10 @@ const MaterialComponent* EngineFrameRenderer::loadMaterialFromPath(const std::st
         if (j.contains("aoTexturePath")) loadedMaterial.aoTexturePath = j["aoTexturePath"].get<std::string>();
         loadedMaterial.useLightmap = j.value("useLightmap", false);
         loadedMaterial.lightmapTexturePath = j.value("lightmapTexturePath", std::string());
+        if (j.contains("deform") && j["deform"].is_object()) {
+            ParseMaterialWave(j["deform"], loadedMaterial.deformWave);
+            loadedMaterial.deformSpread = j["deform"].value("spread", 0.0f);
+        }
         if (j.contains("layers")) {
             std::string layerError;
             if (!ParseMaterialLayers(j["layers"], loadedMaterial.layers, layerError)) {
@@ -5223,6 +5230,13 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 }
                 matUBO.useLightmap = matUBO.lightmapTextureIndex != m_defaultMaterialTextureSlot ? 1u : 0u;
                 matUBO.layerCount = static_cast<uint32_t>(std::min(mat.layers.size(), kMaxMaterialLayers));
+                matUBO.deformWave[0] = mat.deformWave.base;
+                matUBO.deformWave[1] = mat.deformWave.amplitude;
+                matUBO.deformWave[2] = mat.deformWave.phase;
+                matUBO.deformWave[3] = mat.deformWave.frequency;
+                matUBO.deformParams[0] = static_cast<float>(mat.deformWave.function);
+                matUBO.deformParams[1] = mat.deformSpread;
+                matUBO.deformParams[2] = matUBO.deformParams[3] = 0.0f;
                 for (uint32_t i = 0; i < matUBO.layerCount; ++i) {
                     const MaterialLayer& layer = mat.layers[i];
                     MaterialUBO::Layer& out = matUBO.layers[i];
