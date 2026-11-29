@@ -12,6 +12,7 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPixmap>
@@ -35,6 +36,7 @@ CameraPanel::CameraPanel(std::function<QtEditorEngine*()> engine, QWidget* paren
     : QWidget(parent)
     , m_engine(std::move(engine))
 {
+    setFocusPolicy(Qt::ClickFocus);
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
 
@@ -72,6 +74,12 @@ CameraPanel::CameraPanel(std::function<QtEditorEngine*()> engine, QWidget* paren
 QSize CameraPanel::ImageSize() const
 {
     const int available = m_scroll->viewport()->width() - 2 * kSpacing;
+    if (m_focus != entt::null) {
+        constexpr int kNameRow = 34; // the card's name row and border
+        const int height = m_scroll->viewport()->height() - 2 * kSpacing - kNameRow;
+        const int width = std::max(64, std::min(available - 2, height * 16 / 9));
+        return QSize(width, width * 9 / 16);
+    }
     const int columns = std::max(1, (available + kSpacing) / (kCardMinWidth + kSpacing));
     const int width = std::max(64, (available - (columns - 1) * kSpacing) / columns - 2); // card border
     return QSize(width, width * 9 / 16);
@@ -82,12 +90,14 @@ void CameraPanel::Rebuild(const std::vector<entt::entity>& cameras)
     for (Card& card : m_cards) delete card.frame;
     m_cards.clear();
     m_nextCard = 0;
+    if (std::find(cameras.begin(), cameras.end(), m_focus) == cameras.end()) m_focus = entt::null;
     for (entt::entity camera : cameras) {
         Card card;
         card.camera = camera;
         card.frame = new QFrame(m_grid);
         card.frame->setObjectName(QStringLiteral("CameraCard"));
         card.frame->setCursor(Qt::PointingHandCursor);
+        card.frame->setToolTip(tr("Click to select; double-click to fill the panel with this camera"));
         card.frame->installEventFilter(this);
         auto* cardLayout = new QVBoxLayout(card.frame);
         cardLayout->setContentsMargins(1, 1, 1, 6);
@@ -118,13 +128,44 @@ void CameraPanel::Rebuild(const std::vector<entt::entity>& cameras)
 
 void CameraPanel::Layout()
 {
+    while (QLayoutItem* item = m_gridLayout->takeAt(0)) delete item; // the cards stay; only their places go
+    for (int row = 0; row < m_gridLayout->rowCount(); ++row) m_gridLayout->setRowStretch(row, 0);
+    for (int column = 0; column < m_gridLayout->columnCount(); ++column) m_gridLayout->setColumnStretch(column, 0);
     const QSize image = ImageSize();
-    const int columns = std::max(1, (m_scroll->viewport()->width() - kSpacing) / (kCardMinWidth + kSpacing));
-    for (size_t i = 0; i < m_cards.size(); ++i) {
-        m_cards[i].image->setFixedSize(image);
-        m_gridLayout->addWidget(m_cards[i].frame, static_cast<int>(i) / columns, static_cast<int>(i) % columns);
+    const int columns = m_focus != entt::null
+        ? 1 : std::max(1, (m_scroll->viewport()->width() - kSpacing) / (kCardMinWidth + kSpacing));
+    const bool focused = m_focus != entt::null;
+    const int firstRow = focused ? 1 : 0; // a focused camera sits between two stretching rows, centred
+    int placed = 0;
+    for (Card& card : m_cards) {
+        const bool shown = !focused || card.camera == m_focus;
+        card.frame->setVisible(shown);
+        if (!shown) continue;
+        card.image->setFixedSize(image);
+        m_gridLayout->addWidget(card.frame, firstRow + placed / columns, placed % columns,
+                                focused ? Qt::AlignHCenter : Qt::Alignment());
+        ++placed;
     }
-    m_gridLayout->setRowStretch(m_gridLayout->rowCount(), 1);
+    if (focused) m_gridLayout->setRowStretch(0, 1);
+    m_gridLayout->setRowStretch(firstRow + (placed + columns - 1) / columns, 1);
+    m_gridLayout->setColumnStretch(columns, 1);
+}
+
+void CameraPanel::FocusCamera(entt::entity camera)
+{
+    m_focus = camera;
+    m_nextCard = 0;
+    if (camera != entt::null) setFocus(); // so Escape reaches keyPressEvent
+    Layout();
+}
+
+void CameraPanel::keyPressEvent(QKeyEvent* event)
+{
+    if (event->key() == Qt::Key_Escape && m_focus != entt::null) {
+        FocusCamera(entt::null);
+        return;
+    }
+    QWidget::keyPressEvent(event);
 }
 
 void CameraPanel::resizeEvent(QResizeEvent* event)
@@ -135,6 +176,14 @@ void CameraPanel::resizeEvent(QResizeEvent* event)
 
 bool CameraPanel::eventFilter(QObject* watched, QEvent* event)
 {
+    if (event->type() == QEvent::MouseButtonDblClick &&
+        static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+        for (const Card& card : m_cards) {
+            if (card.frame != watched) continue;
+            FocusCamera(m_focus == card.camera ? entt::null : card.camera);
+            return true;
+        }
+    }
     if (event->type() == QEvent::MouseButtonRelease &&
         static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
         for (const Card& card : m_cards) {
@@ -173,6 +222,7 @@ void CameraPanel::OnFrameRendered()
     std::vector<EngineFrameRenderer::CameraViewRequest> requests;
     for (size_t n = 0; n < m_cards.size() && requests.size() < kViewsPerFrame; ++n) {
         const Card& card = m_cards[(m_nextCard + n) % m_cards.size()];
+        if (m_focus != entt::null && card.camera != m_focus) continue;
         EngineFrameRenderer::CameraViewRequest request;
         if (!engine->MakeCameraEntityView(card.camera, request.camera)) continue;
         request.id = static_cast<uint64_t>(card.camera);

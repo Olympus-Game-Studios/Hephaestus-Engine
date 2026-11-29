@@ -19,7 +19,8 @@ namespace QtEditor {
 class QtEditorEngine;
 
 // Every camera in the level with a live view through it, lit and post-processed as in Play, for framing shots
-// while animating. Clicking a camera selects it. Views are only drawn while the panel is visible.
+// while animating. Clicking a camera selects it; double-clicking fills the panel with it (Escape or another
+// double-click goes back). Views are only drawn while the panel is visible.
 class CameraPanel : public QWidget
 {
 public:
@@ -30,6 +31,7 @@ public:
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
@@ -44,6 +46,7 @@ private:
     void Rebuild(const std::vector<entt::entity>& cameras);
     void Layout();
     QSize ImageSize() const; // device-independent pixels, 16:9
+    void FocusCamera(entt::entity camera);
 
     std::function<QtEditorEngine*()> m_engine;
     QScrollArea* m_scroll = nullptr;
@@ -51,6 +54,7 @@ private:
     QGridLayout* m_gridLayout = nullptr;
     QWidget* m_empty = nullptr;
     std::vector<Card> m_cards;
+    entt::entity m_focus = entt::null; // the one camera filling the panel, if any
     size_t m_nextCard = 0; // round-robin start when there are more cameras than views per frame
     bool m_requested = false;
 };
