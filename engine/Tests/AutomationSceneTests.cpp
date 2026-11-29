@@ -172,6 +172,17 @@ int main()
                 "Generic component IO captures live component data");
     auto removeLight = Call(service, "component.remove", {{"entity", firstRef}, {"type", "Light"}});
     ok &= Check(removeLight.Ok(), "Generic component IO removes a Light component");
+    ok &= Check(Call(service, "component.add", {{"entity", firstRef}, {"type", "Timeline"}}).Ok(),
+                "Automation adds a Timeline component");
+    Automation::Json timelineData = {{"duration", 3.0}, {"tracks", Automation::Json::array({
+        {{"type", "Event"}, {"target", ""}, {"keys", Automation::Json::array({{{"time", 1.5}, {"text", "Open"}}})}}})}};
+    ok &= Check(Call(service, "component.set", {{"entity", firstRef}, {"type", "Timeline"}, {"data", timelineData}}).Ok(),
+                "Automation writes timeline tracks and keys");
+    auto timeline = Call(service, "component.get", {{"entity", firstRef}, {"type", "Timeline"}});
+    ok &= Check(timeline.Ok() && timeline.value["data"]["tracks"][0]["keys"][0]["text"] == "Open",
+                "Automation reads timeline keys back");
+    ok &= Check(Call(service, "component.remove", {{"entity", firstRef}, {"type", "Timeline"}}).Ok(),
+                "Automation removes a Timeline component");
 
     auto listed = Call(service, "scene.list_entities");
     ok &= Check(listed.Ok() && listed.value["entities"].size() == 2,
@@ -313,7 +324,7 @@ int main()
     ok &= Check(backend.prepared == backend.completed,
                 "Every successful mutation completes the host mutation hook");
     ok &= Check(backend.aborted == 0, "No successful test mutation is aborted");
-    ok &= Check(backend.structural == 9,
+    ok &= Check(backend.structural == 11,
                 "Create, add/remove component refresh policy, destroy and prefab.create are tracked");
 
     service.Shutdown();
