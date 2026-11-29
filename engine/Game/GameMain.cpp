@@ -629,6 +629,11 @@ int main(int argc, char* argv[]) {
 
     // Vulkan device
     VulkanDevice vkdev;
+    if (const fs::path userData = Hephaestus::UserDataFor(
+            g_Config.projectName.empty() ? std::string("HephaestusGame") : g_Config.projectName);
+        !userData.empty()) {
+        vkdev.pipelineCacheFile = userData / "Saved" / "PipelineCache.bin";
+    }
     try {
         vkdev.Init(window, instance);
     } catch (const std::exception& e) {

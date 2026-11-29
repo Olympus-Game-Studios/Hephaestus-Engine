@@ -404,6 +404,7 @@ static bool FindShadowCastingSun(Scene* scene, Vec3& outDirection);
 
 bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain, bool editorOverlays)
 {
+    const auto initStart = std::chrono::steady_clock::now();
     if (m_initialized) {
         std::cerr << "[EngineFrameRenderer] Already initialized\n";
         return false;
@@ -597,7 +598,10 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
     }
     
     m_initialized = true;
-    std::cout << "[EngineFrameRenderer] Initialized successfully\n";
+    // Mostly pipeline compilation, so this is the number the pipeline cache should shrink.
+    std::cout << "[EngineFrameRenderer] Initialized in "
+              << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - initStart).count()
+              << " ms\n";
     return true;
 }
 
@@ -1582,6 +1586,7 @@ bool EngineFrameRenderer::createPipeline()
 {
     try {
         m_pipeline = std::make_unique<VulkanPipeline>();
+        m_pipeline->pipelineCache = m_device->pipelineCache;
         const bool enableWireframe = m_device && m_device->SupportsFillModeNonSolid();
         m_pipeline->Init(m_device->device, m_swapchain->renderPass, m_swapchain->extent, enableWireframe,
                          {m_probeGI.EmptySetLayout(), m_probeGI.SetLayout()}, surfaceFragmentShader());
@@ -1872,7 +1877,7 @@ bool EngineFrameRenderer::createSkinnedMainPipelines()
         raster.polygonMode = fill;
         pci.pRasterizationState = &raster;
         VkPipeline handle = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr, &handle) !=
+        if (vkCreateGraphicsPipelines(m_device->device, m_device->pipelineCache, 1, &pci, nullptr, &handle) !=
             VK_SUCCESS) {
             return VK_NULL_HANDLE;
         }
@@ -2011,7 +2016,7 @@ bool EngineFrameRenderer::createSkinnedShadowPipeline()
     pipelineInfo.layout = m_skinned.shadowLayout;
     pipelineInfo.renderPass = m_directionalShadow.renderPass;
 
-    const VkResult result = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1,
+    const VkResult result = vkCreateGraphicsPipelines(m_device->device, m_device->pipelineCache, 1,
                                                       &pipelineInfo, nullptr, &m_skinned.shadowPipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2115,7 +2120,7 @@ bool EngineFrameRenderer::createMaskedShadowPipeline()
     pipelineInfo.layout = m_maskedShadowLayout;
     pipelineInfo.renderPass = m_directionalShadow.renderPass;
 
-    const VkResult result = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr,
+    const VkResult result = vkCreateGraphicsPipelines(m_device->device, m_device->pipelineCache, 1, &pipelineInfo, nullptr,
                                                       &m_maskedShadowPipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2289,7 +2294,7 @@ bool EngineFrameRenderer::createRenderTargetPipeline()
     pipelineInfo.pDynamicState = &dynamicState;
     pipelineInfo.layout = m_renderTargetLayout;
     pipelineInfo.renderPass = m_renderTargetPass;
-    const VkResult result = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr,
+    const VkResult result = vkCreateGraphicsPipelines(m_device->device, m_device->pipelineCache, 1, &pipelineInfo, nullptr,
                                                       &m_renderTargetPipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2604,7 +2609,7 @@ bool EngineFrameRenderer::createSkinnedOutlinePipelines()
     pci.pDynamicState = &dyn;
     pci.layout = m_skinned.outlineLayout;
     pci.renderPass = m_outlineRenderer.maskPass;
-    const VkResult result = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
+    const VkResult result = vkCreateGraphicsPipelines(m_device->device, m_device->pipelineCache, 1, &pci, nullptr,
                                                       &m_skinned.outlineMaskPipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     return result == VK_SUCCESS;
@@ -2729,7 +2734,7 @@ bool EngineFrameRenderer::createSkinnedIdPipelines()
     pci.layout = m_skinned.idLayout;
     pci.renderPass = m_idPicker.renderPass;
 
-    if (vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
+    if (vkCreateGraphicsPipelines(m_device->device, m_device->pipelineCache, 1, &pci, nullptr,
                                   &m_skinned.idPipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(m_device->device, vert, nullptr);
         vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2737,7 +2742,7 @@ bool EngineFrameRenderer::createSkinnedIdPipelines()
     }
     raster.cullMode = VK_CULL_MODE_FRONT_BIT;
     pci.pRasterizationState = &raster;
-    const VkResult backface = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci,
+    const VkResult backface = vkCreateGraphicsPipelines(m_device->device, m_device->pipelineCache, 1, &pci,
                                                         nullptr, &m_skinned.idPipelineBackface);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -3380,7 +3385,7 @@ bool EngineFrameRenderer::createShadowResources()
     pipelineInfo.renderPass = m_directionalShadow.renderPass;
     pipelineInfo.subpass = 0;
     
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &m_directionalShadow.pipeline) != VK_SUCCESS) {
+    if (vkCreateGraphicsPipelines(device, m_device->pipelineCache, 1, &pipelineInfo, nullptr, &m_directionalShadow.pipeline) != VK_SUCCESS) {
         std::cerr << "[ShadowMap] Failed to create graphics pipeline\n";
         vkDestroyShaderModule(device, vertShader, nullptr);
         vkDestroyShaderModule(device, fragShader, nullptr);
@@ -3525,6 +3530,7 @@ bool EngineFrameRenderer::createBillboardResources()
 
     // ── 5. Create the billboard graphics pipeline (reuse VulkanPipeline helper)
     auto bbPipeline = std::make_unique<VulkanPipeline>();
+    bbPipeline->pipelineCache = m_device->pipelineCache;
     bbPipeline->CreateBillboardPipeline(device, m_swapchain->renderPass,
                                         m_swapchain->extent, m_billboardPipeline.descriptorLayout);
     m_billboardPipeline.pipeline = bbPipeline->pipeline;
@@ -3650,7 +3656,7 @@ bool EngineFrameRenderer::createBillboardResources()
                 pci.renderPass = m_idPicker.renderPass;
                 pci.subpass = 0;
 
-                if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr,
+                if (vkCreateGraphicsPipelines(device, m_device->pipelineCache, 1, &pci, nullptr,
                                               &m_billboardIdPipeline.pipeline) == VK_SUCCESS) {
                     m_billboardIdPipeline.initialized = true;
                     std::cout << "[Billboard] ID picking pipeline created\n";
@@ -7499,7 +7505,7 @@ bool EngineFrameRenderer::createToneMapResources()
     pci.subpass = VulkanSwapchain::kOverlaySubpass;
 
     const VkResult result =
-        vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_toneMap.pipeline);
+        vkCreateGraphicsPipelines(device, m_device->pipelineCache, 1, &pci, nullptr, &m_toneMap.pipeline);
     vkDestroyShaderModule(device, vert, nullptr);
     vkDestroyShaderModule(device, frag, nullptr);
     if (result != VK_SUCCESS) {
@@ -7653,7 +7659,7 @@ bool EngineFrameRenderer::createBloomResources()
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                   module, "main", nullptr};
     info.layout = m_bloom.pipelineLayout;
-    const VkResult result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &m_bloom.pipeline);
+    const VkResult result = vkCreateComputePipelines(device, m_device->pipelineCache, 1, &info, nullptr, &m_bloom.pipeline);
     vkDestroyShaderModule(device, module, nullptr);
     if (result != VK_SUCCESS) {
         cleanupBloomResources();
@@ -7927,7 +7933,7 @@ bool EngineFrameRenderer::createDebugOverlayResources()
     pci.subpass = VulkanSwapchain::kOverlaySubpass;
 
     const VkResult pipeResult =
-        vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
+        vkCreateGraphicsPipelines(m_device->device, m_device->pipelineCache, 1, &pci, nullptr,
                                   &m_debugOverlay.pipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -8182,7 +8188,7 @@ bool EngineFrameRenderer::createOutlineResources()
             info.layout = layout;
             info.renderPass = renderPass;
             info.subpass = subpassIndex;
-            result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out);
+            result = vkCreateGraphicsPipelines(device, m_device->pipelineCache, 1, &info, nullptr, &out);
         }
         if (vert) vkDestroyShaderModule(device, vert, nullptr);
         if (frag) vkDestroyShaderModule(device, frag, nullptr);
@@ -8635,7 +8641,7 @@ bool EngineFrameRenderer::createIdPickerResources()
         VkPipelineRasterizationStateCreateInfo rasterizer = rasterizerBase;
         rasterizer.cullMode = cullMode;
         pipelineInfo.pRasterizationState = &rasterizer;
-        if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &outPipeline) != VK_SUCCESS) {
+        if (vkCreateGraphicsPipelines(device, m_device->pipelineCache, 1, &pipelineInfo, nullptr, &outPipeline) != VK_SUCCESS) {
             return false;
         }
         return true;

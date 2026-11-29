@@ -4,6 +4,8 @@
 #include <vector>
 #include <cstdint>
 #include "vk_mem_alloc.h"
+
+#include <filesystem>
 #include "NativeSurface.h"
 
 class VulkanDevice {
@@ -16,6 +18,10 @@ public:
     VkSurfaceKHR surface{};
     VkCommandPool commandPool{};
     VmaAllocator allocator{}; // ✅ VMA allocator
+    // Pipelines compiled in earlier runs, loaded from pipelineCacheFile at device creation and saved back by Cleanup.
+    // Set pipelineCacheFile before Init; empty keeps the cache in memory only.
+    VkPipelineCache pipelineCache{};
+    std::filesystem::path pipelineCacheFile;
     
     uint32_t graphicsFamily = UINT32_MAX;
     uint32_t presentFamily  = UINT32_MAX;
@@ -61,6 +67,8 @@ private:
     void createLogicalDevice();
     void createCommandPool();
     void createAllocator();
+    void createPipelineCache();
+    void savePipelineCache();
 
     bool m_fillModeNonSolid = false;
     bool m_rayQuery = false;

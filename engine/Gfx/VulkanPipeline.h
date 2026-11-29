@@ -30,6 +30,7 @@ struct SurfacePipelines {
 
 struct VulkanPipeline {
     VkDevice device{};
+    VkPipelineCache pipelineCache{};  // the device's cache (VulkanDevice::pipelineCache), set before Init
     VkRenderPass renderPass{};
     VkExtent2D extent{};
     VkDescriptorSetLayout descriptorSetLayout{};

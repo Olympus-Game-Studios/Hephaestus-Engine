@@ -289,7 +289,7 @@ bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wiref
         pipelineCI.pRasterizationState = &raster;
 
         VkPipeline handle = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &handle) != VK_SUCCESS) {
+        if (vkCreateGraphicsPipelines(device, pipelineCache, 1, &pipelineCI, nullptr, &handle) != VK_SUCCESS) {
             ok = false;
         }
         return handle;
@@ -578,7 +578,7 @@ void VulkanPipeline::CreateBillboardPipeline(VkDevice dev, VkRenderPass rp, VkEx
     pci.renderPass = renderPass;
     pci.subpass = VulkanSwapchain::kOverlaySubpass;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline) != VK_SUCCESS)
+    if (vkCreateGraphicsPipelines(device, pipelineCache, 1, &pci, nullptr, &pipeline) != VK_SUCCESS)
         throw std::runtime_error("Failed to create billboard graphics pipeline");
 
     vkDestroyShaderModule(device, vertShader, nullptr);

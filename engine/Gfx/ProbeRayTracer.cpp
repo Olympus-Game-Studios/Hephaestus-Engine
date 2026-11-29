@@ -97,7 +97,7 @@ bool ProbeRayTracer::Init(VulkanDevice* device) {
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                   module, "main", nullptr};
     info.layout = m_pipelineLayout;
-    const VkResult result = vkCreateComputePipelines(device->device, VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline);
+    const VkResult result = vkCreateComputePipelines(device->device, device->pipelineCache, 1, &info, nullptr, &m_pipeline);
     vkDestroyShaderModule(device->device, module, nullptr);
     if (result != VK_SUCCESS) {
         m_pipeline = VK_NULL_HANDLE;
@@ -137,7 +137,7 @@ bool ProbeRayTracer::initSkinning() {
                   module, "main", nullptr};
     info.layout = m_skinPipelineLayout;
     const VkResult result =
-        vkCreateComputePipelines(m_device->device, VK_NULL_HANDLE, 1, &info, nullptr, &m_skinPipeline);
+        vkCreateComputePipelines(m_device->device, m_device->pipelineCache, 1, &info, nullptr, &m_skinPipeline);
     vkDestroyShaderModule(m_device->device, module, nullptr);
     if (result != VK_SUCCESS) {
         m_skinPipeline = VK_NULL_HANDLE;

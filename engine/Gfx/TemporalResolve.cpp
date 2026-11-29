@@ -88,7 +88,7 @@ bool TemporalResolve::Init(VulkanDevice* device) {
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module,
                   "main", nullptr};
     info.layout = m_pipelineLayout;
-    const VkResult result = vkCreateComputePipelines(device->device, VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline);
+    const VkResult result = vkCreateComputePipelines(device->device, device->pipelineCache, 1, &info, nullptr, &m_pipeline);
     vkDestroyShaderModule(device->device, module, nullptr);
     return result == VK_SUCCESS;
 }

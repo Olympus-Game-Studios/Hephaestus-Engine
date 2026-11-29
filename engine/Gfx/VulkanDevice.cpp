@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -35,6 +37,7 @@ void VulkanDevice::Init(GLFWwindow *window, VkInstance inInstance) {
   createLogicalDevice();
   createCommandPool();
   createAllocator();
+  createPipelineCache();
 
   std::cout << "Vulkan device initialized.\n";
 }
@@ -73,6 +76,7 @@ void VulkanDevice::InitWithoutSurface(VkInstance inInstance) {
   createLogicalDevice();
   createCommandPool();
   createAllocator();
+  createPipelineCache();
 
   std::cout << "Vulkan device initialized (without surface).\n";
 }
@@ -175,6 +179,7 @@ void VulkanDevice::Cleanup() {
 
   // Finally destroy device
   if (device != VK_NULL_HANDLE) {
+    savePipelineCache();
     if (commandPool) {
       vkDestroyCommandPool(device, commandPool, nullptr);
       commandPool = VK_NULL_HANDLE;
@@ -352,6 +357,55 @@ void VulkanDevice::createLogicalDevice() {
 
   vkGetDeviceQueue(device, graphicsFamily, 0, &graphicsQueue);
   vkGetDeviceQueue(device, presentFamily, 0, &presentQueue);
+}
+
+void VulkanDevice::createPipelineCache() {
+  std::vector<char> data;
+  if (!pipelineCacheFile.empty()) {
+    std::ifstream file(pipelineCacheFile, std::ios::binary);
+    data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+  }
+  // Only reuse data written for this GPU and driver; anything else starts an empty cache.
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(physicalDevice, &props);
+  VkPipelineCacheHeaderVersionOne header{};
+  if (data.size() >= sizeof(header)) std::memcpy(&header, data.data(), sizeof(header));
+  if (data.size() < sizeof(header) || header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+      header.vendorID != props.vendorID || header.deviceID != props.deviceID ||
+      std::memcmp(header.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
+    data.clear();
+  }
+  VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  info.initialDataSize = data.size();
+  info.pInitialData = data.empty() ? nullptr : data.data();
+  if (vkCreatePipelineCache(device, &info, nullptr, &pipelineCache) != VK_SUCCESS) {
+    pipelineCache = VK_NULL_HANDLE;  // pipelines still build, just uncached
+  }
+  std::cout << "[VulkanDevice] Pipeline cache: " << data.size() << " bytes loaded\n";
+}
+
+void VulkanDevice::savePipelineCache() {
+  if (!pipelineCache) return;
+  size_t size = 0;
+  std::vector<char> data;
+  if (!pipelineCacheFile.empty() && vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) == VK_SUCCESS &&
+      size > 0) {
+    data.resize(size);
+    if (vkGetPipelineCacheData(device, pipelineCache, &size, data.data()) == VK_SUCCESS) {
+      // Written beside and renamed over, so a crash mid-write never leaves a truncated cache.
+      std::error_code ec;
+      std::filesystem::create_directories(pipelineCacheFile.parent_path(), ec);
+      const std::filesystem::path temp = pipelineCacheFile.string() + ".tmp";
+      {
+        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+        file.write(data.data(), static_cast<std::streamsize>(size));
+      }
+      std::filesystem::rename(temp, pipelineCacheFile, ec);
+      if (ec) std::cerr << "[VulkanDevice] Could not save the pipeline cache: " << ec.message() << "\n";
+    }
+  }
+  vkDestroyPipelineCache(device, pipelineCache, nullptr);
+  pipelineCache = VK_NULL_HANDLE;
 }
 
 void VulkanDevice::createAllocator() {

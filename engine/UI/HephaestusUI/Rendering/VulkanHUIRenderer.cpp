@@ -875,7 +875,7 @@ bool VulkanHUIRenderer::createPipeline(VkRenderPass renderPass) {
     pipelineInfo.renderPass = renderPass;
     pipelineInfo.subpass = m_Subpass;
 
-    const VkResult result = vkCreateGraphicsPipelines(m_Device->device, VK_NULL_HANDLE, 1,
+    const VkResult result = vkCreateGraphicsPipelines(m_Device->device, m_Device->pipelineCache, 1,
                                                       &pipelineInfo, nullptr, &m_Pipeline);
     vkDestroyShaderModule(m_Device->device, vertModule, nullptr);
     vkDestroyShaderModule(m_Device->device, fragModule, nullptr);

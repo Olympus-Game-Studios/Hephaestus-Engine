@@ -219,7 +219,7 @@ bool ProbeGI::createComputePipeline() {
                   module, "main", nullptr};
     info.layout = m_computeLayout;
     const VkResult result =
-        vkCreateComputePipelines(m_device->device, VK_NULL_HANDLE, 1, &info, nullptr, &m_computePipeline);
+        vkCreateComputePipelines(m_device->device, m_device->pipelineCache, 1, &info, nullptr, &m_computePipeline);
     vkDestroyShaderModule(m_device->device, module, nullptr);
     return result == VK_SUCCESS;
 }
@@ -380,7 +380,7 @@ bool ProbeGI::CreateSwapchainResources(VkRenderPass sceneRenderPass, uint32_t sc
                  "main", nullptr},
             };
             info.pStages = stages;
-            result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out);
+            result = vkCreateGraphicsPipelines(device, m_device->pipelineCache, 1, &info, nullptr, &out);
         }
         if (vert) vkDestroyShaderModule(device, vert, nullptr);
         if (frag) vkDestroyShaderModule(device, frag, nullptr);

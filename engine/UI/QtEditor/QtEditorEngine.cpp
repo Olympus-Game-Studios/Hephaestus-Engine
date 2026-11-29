@@ -10,6 +10,7 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "QtEditorEngine.h"
+#include "../../Core/AppPaths.h"
 #include "../../Scripting/LuaDebugger.h"
 #include "ToolsCommon/PathUtils.h"
 #include "../../Automation/PhysicsHostAdapter.h"
@@ -439,6 +440,9 @@ bool QtEditorEngine::initializeVulkanDevice()
     try {
         EngineLog::Info("initializeVulkanDevice: selecting GPU and creating logical device");
         m_device = std::make_unique<VulkanDevice>();
+        if (const auto userData = Hephaestus::LocalAppDataFor(HEPHAESTUS_ORGANIZATION); !userData.empty()) {
+            m_device->pipelineCacheFile = userData / "PipelineCache.bin";
+        }
         m_device->InitWithoutSurface(m_instance);
         EngineLog::Info("initializeVulkanDevice: device ready");
         return true;
