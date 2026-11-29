@@ -34,8 +34,8 @@ constexpr std::array<const char*, 10> kFactors = {"zero", "one", "srcColor", "on
                                                   "oneMinusDstAlpha"};
 constexpr std::array<const char*, 4> kAlphaTests = {"none", "greater0", "less128", "greaterEqual128"};
 constexpr std::array<const char*, 4> kColors = {"white", "vertex", "wave", "constant"};
-constexpr std::array<const char*, 9> kWaves = {"none", "sin", "triangle", "square", "sawtooth", "inverseSawtooth",
-                                                "lightingSpecular", "noise", "random"};
+constexpr std::array<const char*, 10> kWaves = {"none", "sin", "triangle", "square", "sawtooth", "inverseSawtooth",
+                                                 "lightingSpecular", "noise", "random", "bulge"};
 
 bool Floats(const Json& value, float* out, std::size_t count) {
     if (!value.is_array() || value.size() != count) {

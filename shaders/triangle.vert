@@ -66,7 +66,10 @@ layout(location = 6) out vec2 fragLightmapUV;
 
 void main() {
     vec4 worldPos = pc.model * vec4(inPosition, 1.0);
-    if (material.deformParams.x > 0.5) { // RB_CalcDeformVertexes
+    if (material.deformParams.x > 8.5) { // RB_CalcBulgeVertexes: a sine along u
+        worldPos.xyz += normalize(mat3(pc.model) * inNormal) *
+                        (sin(inTexCoord.x * material.deformWave.x + ubo.time * material.deformWave.w) * material.deformWave.y);
+    } else if (material.deformParams.x > 0.5) { // RB_CalcDeformVertexes
         worldPos.xyz += normalize(mat3(pc.model) * inNormal) * deformAt(worldPos.xyz);
     }
     gl_Position = ubo.proj * ubo.view * worldPos;

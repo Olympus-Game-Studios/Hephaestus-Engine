@@ -10,7 +10,9 @@ struct MaterialWave {
     /// LightingSpecular is for alphaWave only: id Tech 3's alphaGen lightingSpecular, a highlight from a fixed point
     /// (MaterialLayer::specularOrigin) off the surface toward the viewer; its other values are unused.
     /// Noise is a smooth random wander and Random a new random value each period (id Tech 3 noise, EF's random).
-    enum class Function : uint32_t { None = 0, Sin, Triangle, Square, Sawtooth, InverseSawtooth, LightingSpecular, Noise, Random };
+    /// Bulge is for a material's deform only: id Tech 3's deformVertexes bulge, a sine running along the texture's u
+    /// (base: its width, amplitude: its height in metres, frequency: its speed).
+    enum class Function : uint32_t { None = 0, Sin, Triangle, Square, Sawtooth, InverseSawtooth, LightingSpecular, Noise, Random, Bulge };
     Function function = Function::None;
     float base = 1.0f;
     float amplitude = 0.0f;
