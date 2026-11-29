@@ -91,6 +91,15 @@ float layerWave(uint function, vec4 wave) {
     if (function == 0u) {
         return 1.0;
     }
+    if (function >= 7u) { // 7 noise: smooth, 8 random: a new value each period; both -1..1 (GF_NOISE, EF's random)
+        float x = wave.z + wave.w * ubo.time;
+        float i = floor(x);
+        float a = fract(sin(i * 12.9898 + 78.233) * 43758.5453) * 2.0 - 1.0;
+        if (function == 8u) return wave.x + wave.y * (a * 0.5 + 0.5);
+        float b = fract(sin((i + 1.0) * 12.9898 + 78.233) * 43758.5453) * 2.0 - 1.0;
+        float u = fract(x);
+        return wave.x + wave.y * mix(a, b, u * u * (3.0 - 2.0 * u));
+    }
     float t = fract(wave.z + wave.w * ubo.time);
     float f = t;                                          // 4 sawtooth
     if (function == 1u) f = sin(t * 6.28318530718);       // sin
