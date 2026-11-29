@@ -135,6 +135,30 @@ struct MaskedShadowPushConstants {
 };
 static_assert(sizeof(MaskedShadowPushConstants) == 128);
 
+// material null draws solid (nothing cut out).
+static MaskedShadowPushConstants MakeMaskedShadowPush(const Mat4& viewProj, const Mat4& model,
+                                                      uint32_t albedoTextureIndex, const MaterialComponent* material)
+{
+    MaskedShadowPushConstants pc{};
+    pc.lightModelViewProj = Mat4::Multiply(viewProj, model);
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 4; ++column) {
+            pc.modelRows[row * 4 + column] = model.m[column * 4 + row];
+        }
+    }
+    pc.albedoTextureIndex = albedoTextureIndex;
+    pc.opacity = material ? material->opacity : 1.0f;
+    pc.clipThreshold = material ? material->opacityMask : 0.0f;
+    pc.worldTextureScale = material && material->useWorldAlignedTexture ? material->worldTextureScale : 0.0f;
+    return pc;
+}
+
+// Layout must match shaders/outline.frag:OutlineEdgePush.
+struct OutlineEdgePushConstants {
+    float color[4];
+    float depthFromView[4];
+};
+
 static VkShaderModule LoadSpvModule(VkDevice device, const std::string& name) {
     const std::string candidates[] = {
         "shaders/" + name,
@@ -1018,6 +1042,9 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         m_probeGI.RecordUpdate(cmd, imageIndex);
     }
     
+    m_outlineRenderer.maskReady = config.isEditorMode && config.renderOutlines &&
+                                  recordOutlineMask(cmd, imageIndex, scene, config);
+
 // Record main render pass
     recordMainPass(cmd, imageIndex, imageIndex, scene, config);
     recordCameraViews(cmd, imageIndex, scene, config);
@@ -2399,100 +2426,66 @@ void EngineFrameRenderer::recordRenderTargets(VkCommandBuffer cmd, uint32_t imag
 
 bool EngineFrameRenderer::createSkinnedOutlinePipelines()
 {
-    if (!m_device || !m_swapchain || !m_pipeline || !m_skinned.layoutReady ||
-        !m_outlineRenderer.initialized) {
+    if (!m_device || !m_pipeline || !m_skinned.layoutReady || !m_outlineRenderer.initialized) {
         return false;
     }
-    DestroyPipeline(m_device->device, m_skinned.outlinePipeline);
     DestroyPipeline(m_device->device, m_skinned.outlineMaskPipeline);
     DestroyPipelineLayout(m_device->device, m_skinned.outlineLayout);
 
     VkDescriptorSetLayout setLayouts[] = {m_pipeline->descriptorSetLayout, m_skinned.boneSetLayout};
     VkPushConstantRange push{};
     push.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    push.size = sizeof(OutlineRenderer::OutlinePushConstants);
-    VkPipelineLayoutCreateInfo layoutInfo{};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    push.size = sizeof(Mat4);
+    VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.setLayoutCount = 2;
     layoutInfo.pSetLayouts = setLayouts;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &push;
-    if (vkCreatePipelineLayout(m_device->device, &layoutInfo, nullptr, &m_skinned.outlineLayout) !=
-        VK_SUCCESS) {
+    if (vkCreatePipelineLayout(m_device->device, &layoutInfo, nullptr, &m_skinned.outlineLayout) != VK_SUCCESS) {
         return false;
     }
 
     VkShaderModule vert = LoadSpvModule(m_device->device, "outline_skinned.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "outline.frag.spv");
-    if (!vert || !frag) {
-        if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
-        if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
+    if (!vert) {
         return false;
     }
-
-    VkPipelineShaderStageCreateInfo stages[2]{};
-    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = vert;
-    stages[0].pName = "main";
-    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    stages[1].module = frag;
-    stages[1].pName = "main";
+    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stage.module = vert;
+    stage.pName = "main";
 
     auto binding = SkinnedVertex::getBindingDescription();
     auto attribs = SkinnedVertex::getAttributeDescriptions();
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertexInput.vertexBindingDescriptionCount = 1;
     vertexInput.pVertexBindingDescriptions = &binding;
     vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(attribs.size());
     vertexInput.pVertexAttributeDescriptions = attribs.data();
 
-    VkPipelineInputAssemblyStateCreateInfo inputAsm{};
-    inputAsm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    VkPipelineInputAssemblyStateCreateInfo inputAsm{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     inputAsm.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-    VkPipelineViewportStateCreateInfo viewportState{};
-    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    VkPipelineViewportStateCreateInfo viewportState{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewportState.viewportCount = 1;
     viewportState.scissorCount = 1;
-
-    VkPipelineRasterizationStateCreateInfo raster{};
-    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_FRONT_BIT;
-    raster.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    raster.cullMode = VK_CULL_MODE_NONE;
     raster.lineWidth = 1.0f;
-
-    VkPipelineMultisampleStateCreateInfo ms{};
-    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    VkPipelineDepthStencilStateCreateInfo depth{};
-    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depth.depthTestEnable = VK_FALSE;
-    depth.depthWriteEnable = VK_FALSE;
-    depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-
-    VkPipelineColorBlendAttachmentState colorAttach{};
-    colorAttach.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    VkPipelineColorBlendStateCreateInfo blend{};
-    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = 1;
-    blend.pAttachments = &colorAttach;
-
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth.depthTestEnable = VK_TRUE;
+    depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     VkDynamicState dynamics[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dyn{};
-    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dyn.dynamicStateCount = 2;
     dyn.pDynamicStates = dynamics;
 
-    VkGraphicsPipelineCreateInfo pci{};
-    pci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pci.stageCount = 2;
-    pci.pStages = stages;
+    VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pci.stageCount = 1;
+    pci.pStages = &stage;
     pci.pVertexInputState = &vertexInput;
     pci.pInputAssemblyState = &inputAsm;
     pci.pViewportState = &viewportState;
@@ -2502,29 +2495,11 @@ bool EngineFrameRenderer::createSkinnedOutlinePipelines()
     pci.pColorBlendState = &blend;
     pci.pDynamicState = &dyn;
     pci.layout = m_skinned.outlineLayout;
-    pci.renderPass = m_swapchain->renderPass;
-    pci.subpass = VulkanSwapchain::kOverlaySubpass;
-
-    if (vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
-                                  &m_skinned.outlinePipeline) != VK_SUCCESS) {
-        vkDestroyShaderModule(m_device->device, vert, nullptr);
-        vkDestroyShaderModule(m_device->device, frag, nullptr);
-        return false;
-    }
-
-    VkPipelineRasterizationStateCreateInfo maskRaster = raster;
-    maskRaster.cullMode = VK_CULL_MODE_NONE;
-    VkPipelineDepthStencilStateCreateInfo maskDepth = depth;
-    maskDepth.depthTestEnable = VK_TRUE;
-    maskDepth.depthWriteEnable = VK_TRUE;
-    maskDepth.depthCompareOp = VK_COMPARE_OP_LESS;
-    pci.pRasterizationState = &maskRaster;
-    pci.pDepthStencilState = &maskDepth;
-    const VkResult maskResult = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci,
-                                                          nullptr, &m_skinned.outlineMaskPipeline);
+    pci.renderPass = m_outlineRenderer.maskPass;
+    const VkResult result = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
+                                                      &m_skinned.outlineMaskPipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
-    vkDestroyShaderModule(m_device->device, frag, nullptr);
-    return maskResult == VK_SUCCESS;
+    return result == VK_SUCCESS;
 }
 
 bool EngineFrameRenderer::createSkinnedIdPipelines()
@@ -2669,7 +2644,6 @@ void EngineFrameRenderer::cleanupSkinnedGraphicsPipelines()
     DestroyPipeline(m_device->device, m_skinned.pipelineWireframe);
     DestroyPipeline(m_device->device, m_skinned.pipelineWireframeBackface);
     DestroyPipelineLayout(m_device->device, m_skinned.pipelineLayout);
-    DestroyPipeline(m_device->device, m_skinned.outlinePipeline);
     DestroyPipeline(m_device->device, m_skinned.outlineMaskPipeline);
     DestroyPipelineLayout(m_device->device, m_skinned.outlineLayout);
     DestroyPipeline(m_device->device, m_skinned.idPipeline);
@@ -4062,19 +4036,12 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
 
                     if (masked) {
                         const MaterialComponent& material = *range.material;
-                        MaskedShadowPushConstants pc{};
-                        pc.lightModelViewProj = Mat4::Multiply(viewProj, model);
-                        for (int row = 0; row < 3; ++row) {
-                            for (int column = 0; column < 4; ++column) {
-                                pc.modelRows[row * 4 + column] = model.m[column * 4 + row];
-                            }
-                        }
-                        pc.albedoTextureIndex = material.useAlbedoTexture && !material.albedoTexturePath.empty()
-                            ? ensureMaterialTextureSlot(material.albedoTexturePath)
-                            : m_defaultMaterialTextureSlot;
-                        pc.opacity = material.opacity;
-                        pc.clipThreshold = material.opacityMask;
-                        pc.worldTextureScale = material.useWorldAlignedTexture ? material.worldTextureScale : 0.0f;
+                        const MaskedShadowPushConstants pc = MakeMaskedShadowPush(
+                            viewProj, model,
+                            material.useAlbedoTexture && !material.albedoTexturePath.empty()
+                                ? ensureMaterialTextureSlot(material.albedoTexturePath)
+                                : m_defaultMaterialTextureSlot,
+                            &material);
                         vkCmdPushConstants(cmd, m_maskedShadowLayout,
                                            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                            sizeof(pc), &pc);
@@ -5793,7 +5760,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
 
     // Render selection outlines and hidden-object outlines (editor mode)
     if (config.isEditorMode && config.renderOutlines) {
-        recordOutlines(cmd, imageIndex, scene, config);
+        recordOutlines(cmd);
     }
     
     // Render gizmo on selected entity
@@ -5908,88 +5875,132 @@ void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIn
     }
 }
 
-void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
-                                          const FrameRenderConfig& config)
+bool EngineFrameRenderer::recordOutlineMask(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+                                            const FrameRenderConfig& config)
 {
-    if (!m_outlineRenderer.initialized || !scene) return;
-
-    auto& registry = scene->GetRegistry();
+    OutlineRenderer& outline = m_outlineRenderer;
+    if (!outline.initialized || !scene) return false;
 
     auto isSelected = [&](entt::entity ent) {
         const uint32_t rawId = static_cast<uint32_t>(ent);
-        if (rawId == config.selectedEntity) return true;
-        for (uint32_t selectedId : config.selectedEntities) {
-            if (selectedId == rawId) return true;
-        }
-        return false;
+        return rawId == config.selectedEntity || ContainsEntityId(config.selectedEntities, rawId);
     };
 
-    auto drawOutline = [&](entt::entity ent, const MeshRendererComponent& meshComp, bool depthMaskFirst) {
-        if (!meshComp.HasValidMesh()) return;
-        Entity entity(ent, scene);
-        Mat4 modelMatrix = CharacterAwareModelMatrix(scene, entity, meshComp);
-        const CharacterComponent* character = entity.HasComponent<CharacterComponent>()
-            ? &entity.GetComponent<CharacterComponent>()
-            : nullptr;
-        const std::vector<size_t> handles = MeshHandlesForDraw(meshComp);
-        for (size_t handle : handles) {
-            if (handle >= m_meshLibrary.size()) continue;
-            const MeshGPU& mesh = m_meshLibrary[handle];
-            if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
-                mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
-
-            VkDescriptorSet boneSet = resolveSkinnedBoneSet(ent, character, mesh);
-            const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
-                                 m_skinned.outlinePipeline != VK_NULL_HANDLE;
-            if (skinned) {
-                auto bindSkinned = [&](VkPipeline pipe, float expand) {
-                    if (pipe == VK_NULL_HANDLE) return;
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-                    uint32_t dynamicOffset = 0;
-                    VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], boneSet};
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skinned.outlineLayout,
-                                            0, 2, sets, 1, &dynamicOffset);
-                    OutlineRenderer::OutlinePushConstants pc{};
-                    pc.model = modelMatrix;
-                    pc.expand = expand;
-                    vkCmdPushConstants(cmd, m_skinned.outlineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                                       sizeof(pc), &pc);
-                    VkDeviceSize offsets[] = {0};
-                    vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer.buffer, offsets);
-                    vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                    vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
-                };
-                if (depthMaskFirst) {
-                    bindSkinned(m_skinned.outlineMaskPipeline, 0.0f);
-                }
-                bindSkinned(m_skinned.outlinePipeline, 1.0f);
-                continue;
-            }
-            m_outlineRenderer.Draw(cmd, m_descriptorSets[imageIndex],
-                                   mesh.vertexBuffer.buffer, mesh.indexBuffer.buffer,
-                                   mesh.indexCount, modelMatrix, depthMaskFirst);
-        }
+    struct OutlineDraw {
+        const MeshGPU* mesh = nullptr;
+        Mat4 model;
+        VkDescriptorSet boneSet = VK_NULL_HANDLE;
+        uint32_t indexOffset = 0;
+        uint32_t indexCount = 0;
+        const MaterialComponent* cutout = nullptr;
     };
+    std::vector<OutlineDraw> draws;
 
+    auto& registry = scene->GetRegistry();
     auto meshView = registry.view<TransformComponent, MeshRendererComponent>();
     for (auto ent : meshView) {
         if (!IsEditorEntityVisible(static_cast<uint32_t>(ent), config)) continue;
         const auto& meshComp = meshView.get<MeshRendererComponent>(ent);
-        const bool hiddenOutline = MeshAllowsHiddenEditorOutline(meshComp, config);
-        const bool selectedVisible = isSelected(ent) && meshComp.visible;
-        if (!hiddenOutline && !selectedVisible) continue;
-        drawOutline(ent, meshComp, hiddenOutline);
+        if (!meshComp.HasValidMesh()) continue;
+        if (!MeshAllowsHiddenEditorOutline(meshComp, config) && !(meshComp.visible && isSelected(ent))) continue;
+        Entity entity(ent, scene);
+        const Mat4 model = CharacterAwareModelMatrix(scene, entity, meshComp);
+        const CharacterComponent* character = registry.try_get<CharacterComponent>(ent);
+        for (size_t handle : MeshHandlesForDraw(meshComp)) {
+            if (handle >= m_meshLibrary.size()) continue;
+            const MeshGPU& mesh = m_meshLibrary[handle];
+            if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
+                mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
+            if (mesh.skinned) {
+                const VkDescriptorSet boneSet = resolveSkinnedBoneSet(ent, character, mesh);
+                if (boneSet != VK_NULL_HANDLE && m_skinned.outlineMaskPipeline != VK_NULL_HANDLE) {
+                    draws.push_back({&mesh, model, boneSet, 0, mesh.indexCount, nullptr});
+                }
+                continue;
+            }
+            auto addRange = [&](uint32_t indexOffset, uint32_t indexCount, uint32_t slot) {
+                const MaterialComponent* material = resolveMaterialForSlot(entity, meshComp, slot);
+                const bool cutout = material && material->blendMode == MaterialBlendMode::Masked;
+                draws.push_back({&mesh, model, VK_NULL_HANDLE, indexOffset, indexCount, cutout ? material : nullptr});
+            };
+            if (mesh.submeshes.empty()) {
+                addRange(0, mesh.indexCount, 0);
+            }
+            for (const auto& submesh : mesh.submeshes) {
+                if (submesh.indexCount > 0) addRange(submesh.indexOffset, submesh.indexCount, submesh.materialSlot);
+            }
+        }
     }
 
     const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
     if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0) {
         const MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
         for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
-            if (isSelected(handle)) {
-                m_outlineRenderer.Draw(cmd, m_descriptorSets[imageIndex], mesh.vertexBuffer.buffer,
-                                       mesh.indexBuffer.buffer, mesh.indexCount, model, false);
-            }
+            if (isSelected(handle)) draws.push_back({&mesh, model, VK_NULL_HANDLE, 0, mesh.indexCount, nullptr});
         }
+    }
+    if (draws.empty()) return false;
+
+    const VkExtent2D extent = m_swapchain->extent;
+    VkClearValue clear{};
+    clear.depthStencil = {1.0f, 0};
+    VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    begin.renderPass = outline.maskPass;
+    begin.framebuffer = outline.maskFramebuffer;
+    begin.renderArea.extent = extent;
+    begin.clearValueCount = 1;
+    begin.pClearValues = &clear;
+    vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height),
+                              0.0f, 1.0f};
+    const VkRect2D scissor{{0, 0}, extent};
+    vkCmdSetViewport(cmd, 0, 1, &viewport);
+    vkCmdSetScissor(cmd, 0, 1, &scissor);
+
+    const Mat4 viewProj = Mat4::Multiply(m_frameProjectionMatrix, m_frameViewMatrix);
+    const uint32_t dynamicOffset = 0;
+    for (const OutlineDraw& draw : draws) {
+        if (draw.boneSet != VK_NULL_HANDLE) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skinned.outlineMaskPipeline);
+            const VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], draw.boneSet};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skinned.outlineLayout, 0, 2, sets, 1,
+                                    &dynamicOffset);
+            vkCmdPushConstants(cmd, m_skinned.outlineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4),
+                               draw.model.m);
+        } else {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outline.maskPipeline);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outline.maskLayout, 0, 1,
+                                    &m_descriptorSets[imageIndex], 1, &dynamicOffset);
+            const MaterialComponent* cutout = draw.cutout;
+            const uint32_t albedo = cutout && cutout->useAlbedoTexture && !cutout->albedoTexturePath.empty()
+                ? ensureMaterialTextureSlot(cutout->albedoTexturePath)
+                : m_defaultMaterialTextureSlot;
+            const MaskedShadowPushConstants pc = MakeMaskedShadowPush(viewProj, draw.model, albedo, cutout);
+            vkCmdPushConstants(cmd, outline.maskLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(pc), &pc);
+        }
+        const VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &draw.mesh->vertexBuffer.buffer, &offset);
+        vkCmdBindIndexBuffer(cmd, draw.mesh->indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.indexOffset, 0, 0);
+    }
+    vkCmdEndRenderPass(cmd);
+    return true;
+}
+
+void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd)
+{
+    const OutlineRenderer& outline = m_outlineRenderer;
+    if (!outline.maskReady) return;
+    const float* proj = m_frameProjectionMatrix.m;
+    OutlineEdgePushConstants pc{{1.0f, 0.6f, 0.0f, 1.0f}, {proj[10], proj[14], proj[11], proj[15]}};
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outline.edgeLayout, 0, 1, &outline.edgeSet, 0,
+                            nullptr);
+    for (VkPipeline pipeline : {outline.edgeVisiblePipeline, outline.edgeHiddenPipeline}) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        vkCmdPushConstants(cmd, outline.edgeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        pc.color[3] = 0.35f; // the hidden pipeline draws the part behind other geometry
     }
 }
 
@@ -7825,319 +7836,286 @@ void EngineFrameRenderer::recordDebugOverlay(VkCommandBuffer cmd, uint32_t image
 // Selection Outline Renderer Implementation
 // ============================================================================
 
-void EngineFrameRenderer::OutlineRenderer::Init(VkDevice device, VkRenderPass renderPass,
-                                                 VkExtent2D extent, VkDescriptorSetLayout cameraDescLayout,
-                                                 VmaAllocator allocator)
-{
-    if (initialized) return;
-    
-    // Create pipeline layout with push constants (same layout as main shader)
-    VkPushConstantRange pushConstantRange{};
-    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    pushConstantRange.offset = 0;
-    pushConstantRange.size = sizeof(OutlinePushConstants);
-    
-    VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
-    pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    pipelineLayoutInfo.setLayoutCount = 1;
-    pipelineLayoutInfo.pSetLayouts = &cameraDescLayout;
-    pipelineLayoutInfo.pushConstantRangeCount = 1;
-    pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
-    
-    if (vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &pipelineLayout) != VK_SUCCESS) {
-        std::cerr << "[OutlineRenderer] Failed to create pipeline layout\n";
-        return;
-    }
-    
-    // Load shaders
-    auto loadShader = [device](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) continue;
-            size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), fileSize);
-            file.close();
-            
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            
-            VkShaderModule shaderModule;
-            if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-                return VK_NULL_HANDLE;
-            }
-            return shaderModule;
-        }
-        return VK_NULL_HANDLE;
-    };
-    
-    VkShaderModule vertShader = loadShader("outline.vert.spv");
-    VkShaderModule fragShader = loadShader("outline.frag.spv");
-    
-    if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
-        std::cerr << "[OutlineRenderer] Failed to load outline shaders\n";
-        if (vertShader) vkDestroyShaderModule(device, vertShader, nullptr);
-        if (fragShader) vkDestroyShaderModule(device, fragShader, nullptr);
-        return;
-    }
-    
-    VkPipelineShaderStageCreateInfo shaderStages[2]{};
-    shaderStages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    shaderStages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    shaderStages[0].module = vertShader;
-    shaderStages[0].pName = "main";
-    shaderStages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    shaderStages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    shaderStages[1].module = fragShader;
-    shaderStages[1].pName = "main";
-    
-    // Vertex input - same as main pipeline (position, normal, color, texcoord)
-    VkVertexInputBindingDescription bindingDescription{};
-    bindingDescription.binding = 0;
-    bindingDescription.stride = sizeof(float) * 11; // pos(3) + normal(3) + color(3) + texcoord(2)
-    bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    
-    std::array<VkVertexInputAttributeDescription, 4> attributeDescriptions{};
-    attributeDescriptions[0].binding = 0;
-    attributeDescriptions[0].location = 0;
-    attributeDescriptions[0].format = VK_FORMAT_R32G32B32_SFLOAT;
-    attributeDescriptions[0].offset = 0;
-    
-    attributeDescriptions[1].binding = 0;
-    attributeDescriptions[1].location = 1;
-    attributeDescriptions[1].format = VK_FORMAT_R32G32B32_SFLOAT;
-    attributeDescriptions[1].offset = sizeof(float) * 3;
-    
-    attributeDescriptions[2].binding = 0;
-    attributeDescriptions[2].location = 2;
-    attributeDescriptions[2].format = VK_FORMAT_R32G32B32_SFLOAT;
-    attributeDescriptions[2].offset = sizeof(float) * 6;
-    
-    attributeDescriptions[3].binding = 0;
-    attributeDescriptions[3].location = 3;
-    attributeDescriptions[3].format = VK_FORMAT_R32G32_SFLOAT;
-    attributeDescriptions[3].offset = sizeof(float) * 9;
-    
-    VkPipelineVertexInputStateCreateInfo vertexInputInfo{};
-    vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vertexInputInfo.vertexBindingDescriptionCount = 1;
-    vertexInputInfo.pVertexBindingDescriptions = &bindingDescription;
-    vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32_t>(attributeDescriptions.size());
-    vertexInputInfo.pVertexAttributeDescriptions = attributeDescriptions.data();
-    
-    VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
-    inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    inputAssembly.primitiveRestartEnable = VK_FALSE;
-    
-    VkViewport viewport{};
-    viewport.x = 0.0f;
-    viewport.y = 0.0f;
-    viewport.width = static_cast<float>(extent.width);
-    viewport.height = static_cast<float>(extent.height);
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    
-    VkRect2D scissor{};
-    scissor.offset = {0, 0};
-    scissor.extent = extent;
-    
-    VkPipelineViewportStateCreateInfo viewportState{};
-    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewportState.viewportCount = 1;
-    viewportState.pViewports = nullptr; // dynamic
-    viewportState.scissorCount = 1;
-    viewportState.pScissors = nullptr; // dynamic
-    
-    VkPipelineRasterizationStateCreateInfo rasterizer{};
-    rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rasterizer.depthClampEnable = VK_FALSE;
-    rasterizer.rasterizerDiscardEnable = VK_FALSE;
-    rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
-    rasterizer.lineWidth = 1.0f;
-    // Cull front faces - we draw expanding back faces behind the object
-    rasterizer.cullMode = VK_CULL_MODE_FRONT_BIT;
-    rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    rasterizer.depthBiasEnable = VK_FALSE;
-    
-    VkPipelineMultisampleStateCreateInfo multisampling{};
-    multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisampling.sampleShadingEnable = VK_FALSE;
-    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    
-    VkPipelineDepthStencilStateCreateInfo depthStencil{};
-    depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depthStencil.depthTestEnable = VK_TRUE;   // Enable depth test so interior is occluded by the original mesh
-    depthStencil.depthWriteEnable = VK_FALSE; // Don't write to depth buffer
-    depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
-    depthStencil.depthBoundsTestEnable = VK_FALSE;
-    depthStencil.stencilTestEnable = VK_FALSE;
-    
-    // Opaque blending for outline
-    VkPipelineColorBlendAttachmentState colorBlendAttachment{};
-    colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    colorBlendAttachment.blendEnable = VK_FALSE;
-    
-    VkPipelineColorBlendStateCreateInfo colorBlending{};
-    colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    colorBlending.logicOpEnable = VK_FALSE;
-    colorBlending.attachmentCount = 1;
-    colorBlending.pAttachments = &colorBlendAttachment;
-    
-    VkGraphicsPipelineCreateInfo pipelineInfo{};
-    pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.stageCount = 2;
-    pipelineInfo.pStages = shaderStages;
-    pipelineInfo.pVertexInputState = &vertexInputInfo;
-    pipelineInfo.pInputAssemblyState = &inputAssembly;
-    pipelineInfo.pViewportState = &viewportState;
-    pipelineInfo.pRasterizationState = &rasterizer;
-    pipelineInfo.pMultisampleState = &multisampling;
-    pipelineInfo.pDepthStencilState = &depthStencil;
-    pipelineInfo.pColorBlendState = &colorBlending;
-    
-    // Dynamic viewport/scissor so outline adapts to window resizes
-    VkDynamicState dynamicStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-    VkPipelineDynamicStateCreateInfo dynamicStateInfo{};
-    dynamicStateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamicStateInfo.dynamicStateCount = 2;
-    dynamicStateInfo.pDynamicStates = dynamicStates;
-    pipelineInfo.pDynamicState = &dynamicStateInfo;
-    pipelineInfo.layout = pipelineLayout;
-    pipelineInfo.renderPass = renderPass;
-    pipelineInfo.subpass = VulkanSwapchain::kOverlaySubpass;
-    
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
-        std::cerr << "[OutlineRenderer] Failed to create graphics pipeline\n";
-        vkDestroyShaderModule(device, vertShader, nullptr);
-        vkDestroyShaderModule(device, fragShader, nullptr);
-        return;
-    }
-
-    // Depth-only mask: write the unexpanded mesh into depth so inverted-hull
-    // outlines still clip their interior when the object itself is not drawn.
-    VkPipelineRasterizationStateCreateInfo maskRaster = rasterizer;
-    maskRaster.cullMode = VK_CULL_MODE_NONE;
-    maskRaster.frontFace = VK_FRONT_FACE_CLOCKWISE;
-
-    VkPipelineDepthStencilStateCreateInfo maskDepth = depthStencil;
-    maskDepth.depthTestEnable = VK_TRUE;
-    maskDepth.depthWriteEnable = VK_TRUE;
-    maskDepth.depthCompareOp = VK_COMPARE_OP_LESS;
-
-    VkPipelineColorBlendAttachmentState maskBlendAttachment = colorBlendAttachment;
-    maskBlendAttachment.colorWriteMask = 0;
-
-    VkPipelineColorBlendStateCreateInfo maskBlending = colorBlending;
-    maskBlending.pAttachments = &maskBlendAttachment;
-
-    VkGraphicsPipelineCreateInfo maskInfo = pipelineInfo;
-    maskInfo.pRasterizationState = &maskRaster;
-    maskInfo.pDepthStencilState = &maskDepth;
-    maskInfo.pColorBlendState = &maskBlending;
-
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &maskInfo, nullptr, &maskPipeline) != VK_SUCCESS) {
-        std::cerr << "[OutlineRenderer] Failed to create depth-mask pipeline\n";
-        vkDestroyPipeline(device, pipeline, nullptr);
-        pipeline = VK_NULL_HANDLE;
-        vkDestroyShaderModule(device, vertShader, nullptr);
-        vkDestroyShaderModule(device, fragShader, nullptr);
-        return;
-    }
-    
-    vkDestroyShaderModule(device, vertShader, nullptr);
-    vkDestroyShaderModule(device, fragShader, nullptr);
-    
-    initialized = true;
-    std::cout << "[OutlineRenderer] Initialized\n";
-}
-
-void EngineFrameRenderer::OutlineRenderer::Recreate(VkDevice device, VkRenderPass renderPass,
-                                                     VkExtent2D extent, VkDescriptorSetLayout cameraDescLayout)
-{
-    Cleanup(device);
-    VmaAllocator dummyAllocator = VK_NULL_HANDLE;
-    Init(device, renderPass, extent, cameraDescLayout, dummyAllocator);
-}
-
-void EngineFrameRenderer::OutlineRenderer::Draw(VkCommandBuffer cmd, VkDescriptorSet cameraDescSet,
-                                                 VkBuffer vertexBuffer, VkBuffer indexBuffer,
-                                                 uint32_t indexCount, const Mat4& modelMatrix,
-                                                 bool depthMaskFirst)
-{
-    if (!initialized || pipeline == VK_NULL_HANDLE) return;
-
-    auto bindAndDraw = [&](VkPipeline pipe, float expand) {
-        if (pipe == VK_NULL_HANDLE) return;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        uint32_t dynamicOffset = 0;
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &cameraDescSet, 1, &dynamicOffset);
-
-        OutlinePushConstants pc{};
-        pc.model = modelMatrix;
-        pc.expand = expand;
-        vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-
-        VkDeviceSize offsets[] = {0};
-        vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, offsets);
-        vkCmdBindIndexBuffer(cmd, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, indexCount, 1, 0, 0, 0);
-    };
-
-    if (depthMaskFirst) {
-        bindAndDraw(maskPipeline, 0.0f);
-    }
-    bindAndDraw(pipeline, 1.0f);
-}
-
-void EngineFrameRenderer::OutlineRenderer::Cleanup(VkDevice device)
-{
-    if (maskPipeline != VK_NULL_HANDLE) {
-        vkDestroyPipeline(device, maskPipeline, nullptr);
-        maskPipeline = VK_NULL_HANDLE;
-    }
-    if (pipeline != VK_NULL_HANDLE) {
-        vkDestroyPipeline(device, pipeline, nullptr);
-        pipeline = VK_NULL_HANDLE;
-    }
-    if (pipelineLayout != VK_NULL_HANDLE) {
-        vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
-        pipelineLayout = VK_NULL_HANDLE;
-    }
-    initialized = false;
-}
-
 bool EngineFrameRenderer::createOutlineResources()
 {
-    if (!m_device || !m_swapchain) return false;
-    
-    VkDescriptorSetLayout cameraDescLayout = m_pipeline ? m_pipeline->descriptorSetLayout : VK_NULL_HANDLE;
-    if (cameraDescLayout == VK_NULL_HANDLE) {
-        std::cerr << "[EngineFrameRenderer] Cannot create outline - no camera descriptor layout\n";
+    if (!m_device || !m_swapchain || !m_pipeline || m_pipeline->descriptorSetLayout == VK_NULL_HANDLE) return false;
+    cleanupOutlineResources();
+    const VkExtent2D extent = m_swapchain->extent;
+    if (extent.width == 0 || extent.height == 0) return false;
+    VkDevice device = m_device->device;
+    OutlineRenderer& outline = m_outlineRenderer;
+    auto fail = [&](const char* what) {
+        std::cerr << "[Outline] Failed to create " << what << "\n";
+        cleanupOutlineResources();
         return false;
+    };
+
+    // Mask: depth of the outlined meshes, 1 where there are none.
+    constexpr VkFormat kMaskFormat = VK_FORMAT_D32_SFLOAT;
+    VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    imageInfo.imageType = VK_IMAGE_TYPE_2D;
+    imageInfo.format = kMaskFormat;
+    imageInfo.extent = {extent.width, extent.height, 1};
+    imageInfo.mipLevels = 1;
+    imageInfo.arrayLayers = 1;
+    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    VmaAllocationCreateInfo allocInfo{};
+    allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    if (vmaCreateImage(m_device->allocator, &imageInfo, &allocInfo, &outline.maskImage, &outline.maskAllocation,
+                       nullptr) != VK_SUCCESS) {
+        return fail("mask image");
     }
-    
-    m_outlineRenderer.Init(m_device->device, m_swapchain->renderPass, m_swapchain->extent,
-                           cameraDescLayout, m_device->allocator);
-    
-    return m_outlineRenderer.initialized;
+    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    viewInfo.image = outline.maskImage;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = kMaskFormat;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(device, &viewInfo, nullptr, &outline.maskView) != VK_SUCCESS) {
+        return fail("mask view");
+    }
+
+    VkAttachmentDescription attachment{};
+    attachment.format = kMaskFormat;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    const VkAttachmentReference depthRef{0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.pDepthStencilAttachment = &depthRef;
+    // The mask is shared by all frames in flight: the previous frame's edge pass reads it first.
+    VkSubpassDependency deps[2]{};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    deps[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    VkRenderPassCreateInfo passInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    passInfo.attachmentCount = 1;
+    passInfo.pAttachments = &attachment;
+    passInfo.subpassCount = 1;
+    passInfo.pSubpasses = &subpass;
+    passInfo.dependencyCount = 2;
+    passInfo.pDependencies = deps;
+    if (vkCreateRenderPass(device, &passInfo, nullptr, &outline.maskPass) != VK_SUCCESS) {
+        return fail("mask render pass");
+    }
+    VkFramebufferCreateInfo fbInfo{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fbInfo.renderPass = outline.maskPass;
+    fbInfo.attachmentCount = 1;
+    fbInfo.pAttachments = &outline.maskView;
+    fbInfo.width = extent.width;
+    fbInfo.height = extent.height;
+    fbInfo.layers = 1;
+    if (vkCreateFramebuffer(device, &fbInfo, nullptr, &outline.maskFramebuffer) != VK_SUCCESS) {
+        return fail("mask framebuffer");
+    }
+
+    // Static meshes use the masked shadow shaders with the camera's view-projection: cutouts clip, solid
+    // surfaces pass a zero threshold.
+    VkPushConstantRange maskPush{};
+    maskPush.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    maskPush.size = sizeof(MaskedShadowPushConstants);
+    VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &m_pipeline->descriptorSetLayout;
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &maskPush;
+    if (vkCreatePipelineLayout(device, &layoutInfo, nullptr, &outline.maskLayout) != VK_SUCCESS) {
+        return fail("mask pipeline layout");
+    }
+
+    VkPipelineInputAssemblyStateCreateInfo inputAssembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewportState{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewportState.viewportCount = 1;
+    viewportState.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rasterizer{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
+    rasterizer.cullMode = VK_CULL_MODE_NONE;
+    rasterizer.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo multisampling{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depthStencil.depthTestEnable = VK_TRUE;
+    depthStencil.depthWriteEnable = VK_TRUE;
+    depthStencil.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipelineColorBlendStateCreateInfo noColor{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkDynamicState dynamicStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamicState{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamicState.dynamicStateCount = 2;
+    dynamicState.pDynamicStates = dynamicStates;
+
+    const VkVertexInputBindingDescription binding = Vertex::getBindingDescription();
+    std::vector<VkVertexInputAttributeDescription> attribs;
+    for (const VkVertexInputAttributeDescription& attribute : Vertex::getAttributeDescriptions()) {
+        if (attribute.location == 0 || attribute.location == 1 || attribute.location == 3) {
+            attribs.push_back(attribute);
+        }
+    }
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vertexInput.vertexBindingDescriptionCount = 1;
+    vertexInput.pVertexBindingDescriptions = &binding;
+    vertexInput.vertexAttributeDescriptionCount = static_cast<uint32_t>(attribs.size());
+    vertexInput.pVertexAttributeDescriptions = attribs.data();
+
+    auto createPipeline = [&](const char* vertName, const char* fragName, VkPipelineLayout layout,
+                              VkRenderPass renderPass, uint32_t subpassIndex,
+                              const VkPipelineVertexInputStateCreateInfo& input,
+                              const VkPipelineDepthStencilStateCreateInfo& depth,
+                              const VkPipelineColorBlendStateCreateInfo& blend, VkPipeline& out) {
+        VkShaderModule vert = LoadSpvModule(device, vertName);
+        VkShaderModule frag = LoadSpvModule(device, fragName);
+        VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+        if (vert && frag) {
+            VkPipelineShaderStageCreateInfo stages[2]{};
+            stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+            stages[0].module = vert;
+            stages[0].pName = "main";
+            stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+            stages[1].module = frag;
+            stages[1].pName = "main";
+            VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+            info.stageCount = 2;
+            info.pStages = stages;
+            info.pVertexInputState = &input;
+            info.pInputAssemblyState = &inputAssembly;
+            info.pViewportState = &viewportState;
+            info.pRasterizationState = &rasterizer;
+            info.pMultisampleState = &multisampling;
+            info.pDepthStencilState = &depth;
+            info.pColorBlendState = &blend;
+            info.pDynamicState = &dynamicState;
+            info.layout = layout;
+            info.renderPass = renderPass;
+            info.subpass = subpassIndex;
+            result = vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &out);
+        }
+        if (vert) vkDestroyShaderModule(device, vert, nullptr);
+        if (frag) vkDestroyShaderModule(device, frag, nullptr);
+        return result == VK_SUCCESS;
+    };
+    if (!createPipeline("shadowmap_masked.vert.spv", "shadowmap_masked.frag.spv", outline.maskLayout,
+                        outline.maskPass, 0, vertexInput, depthStencil, noColor, outline.maskPipeline)) {
+        return fail("mask pipeline");
+    }
+
+    // Edge pass, sampling the mask in the overlay subpass.
+    VkSamplerCreateInfo samplerInfo{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    samplerInfo.magFilter = samplerInfo.minFilter = VK_FILTER_NEAREST;
+    samplerInfo.addressModeU = samplerInfo.addressModeV = samplerInfo.addressModeW =
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (vkCreateSampler(device, &samplerInfo, nullptr, &outline.sampler) != VK_SUCCESS) {
+        return fail("sampler");
+    }
+    VkDescriptorSetLayoutBinding maskBinding{};
+    maskBinding.binding = 0;
+    maskBinding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    maskBinding.descriptorCount = 1;
+    maskBinding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo setLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    setLayoutInfo.bindingCount = 1;
+    setLayoutInfo.pBindings = &maskBinding;
+    if (vkCreateDescriptorSetLayout(device, &setLayoutInfo, nullptr, &outline.edgeSetLayout) != VK_SUCCESS) {
+        return fail("edge set layout");
+    }
+    const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    poolInfo.maxSets = 1;
+    poolInfo.poolSizeCount = 1;
+    poolInfo.pPoolSizes = &poolSize;
+    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &outline.edgePool) != VK_SUCCESS) {
+        return fail("edge descriptor pool");
+    }
+    VkDescriptorSetAllocateInfo setAlloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    setAlloc.descriptorPool = outline.edgePool;
+    setAlloc.descriptorSetCount = 1;
+    setAlloc.pSetLayouts = &outline.edgeSetLayout;
+    if (vkAllocateDescriptorSets(device, &setAlloc, &outline.edgeSet) != VK_SUCCESS) {
+        return fail("edge descriptor set");
+    }
+    const VkDescriptorImageInfo maskInfo{outline.sampler, outline.maskView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = outline.edgeSet;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &maskInfo;
+    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+
+    VkPushConstantRange edgePush{};
+    edgePush.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    edgePush.size = sizeof(OutlineEdgePushConstants);
+    layoutInfo.pSetLayouts = &outline.edgeSetLayout;
+    layoutInfo.pPushConstantRanges = &edgePush;
+    if (vkCreatePipelineLayout(device, &layoutInfo, nullptr, &outline.edgeLayout) != VK_SUCCESS) {
+        return fail("edge pipeline layout");
+    }
+
+    // The ring takes the outlined mesh's depth: full colour where it is in front of the scene, dimmed behind it.
+    const VkPipelineVertexInputStateCreateInfo noVertices{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineDepthStencilStateCreateInfo edgeDepth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    edgeDepth.depthTestEnable = VK_TRUE;
+    edgeDepth.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    VkPipelineColorBlendAttachmentState alphaBlend{};
+    alphaBlend.blendEnable = VK_TRUE;
+    alphaBlend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    alphaBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    alphaBlend.colorBlendOp = VK_BLEND_OP_ADD;
+    alphaBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    alphaBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    alphaBlend.alphaBlendOp = VK_BLEND_OP_ADD;
+    alphaBlend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+                                VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo edgeBlend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    edgeBlend.attachmentCount = 1;
+    edgeBlend.pAttachments = &alphaBlend;
+    if (!createPipeline("tonemap.vert.spv", "outline.frag.spv", outline.edgeLayout, m_swapchain->renderPass,
+                        VulkanSwapchain::kOverlaySubpass, noVertices, edgeDepth, edgeBlend,
+                        outline.edgeVisiblePipeline)) {
+        return fail("edge pipeline");
+    }
+    edgeDepth.depthCompareOp = VK_COMPARE_OP_GREATER;
+    if (!createPipeline("tonemap.vert.spv", "outline.frag.spv", outline.edgeLayout, m_swapchain->renderPass,
+                        VulkanSwapchain::kOverlaySubpass, noVertices, edgeDepth, edgeBlend,
+                        outline.edgeHiddenPipeline)) {
+        return fail("hidden edge pipeline");
+    }
+
+    outline.initialized = true;
+    return true;
 }
 
 void EngineFrameRenderer::cleanupOutlineResources()
 {
-    if (m_device) {
-        m_outlineRenderer.Cleanup(m_device->device);
-    }
+    if (!m_device || !m_device->device) return;
+    VkDevice device = m_device->device;
+    OutlineRenderer& outline = m_outlineRenderer;
+    DestroyPipeline(device, outline.edgeVisiblePipeline);
+    DestroyPipeline(device, outline.edgeHiddenPipeline);
+    DestroyPipelineLayout(device, outline.edgeLayout);
+    if (outline.edgePool) vkDestroyDescriptorPool(device, outline.edgePool, nullptr);
+    if (outline.edgeSetLayout) vkDestroyDescriptorSetLayout(device, outline.edgeSetLayout, nullptr);
+    if (outline.sampler) vkDestroySampler(device, outline.sampler, nullptr);
+    DestroyPipeline(device, outline.maskPipeline);
+    DestroyPipelineLayout(device, outline.maskLayout);
+    if (outline.maskFramebuffer) vkDestroyFramebuffer(device, outline.maskFramebuffer, nullptr);
+    if (outline.maskPass) vkDestroyRenderPass(device, outline.maskPass, nullptr);
+    if (outline.maskView) vkDestroyImageView(device, outline.maskView, nullptr);
+    if (outline.maskImage) vmaDestroyImage(m_device->allocator, outline.maskImage, outline.maskAllocation);
+    outline = OutlineRenderer{};
 }
 
 // ============================================================================

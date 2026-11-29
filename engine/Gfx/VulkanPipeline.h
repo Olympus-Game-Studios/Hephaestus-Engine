@@ -42,7 +42,6 @@ struct VulkanPipeline {
     VkPipeline pipelineAdditive{};
     VkPipeline pipelineMultiply{};
     VkPipeline pipelineMultiply2x{};
-    VkPipeline outlinePipeline{};
     bool ownsDescriptorSetLayout = true;
 
     // extraSetLayouts follow the pipeline's own set 0 layout.
@@ -50,7 +49,6 @@ struct VulkanPipeline {
               const std::vector<VkDescriptorSetLayout>& extraSetLayouts = {},
               const std::string& fragmentShader = "triangle.frag.spv");
     void CreateBillboardPipeline(VkDevice dev, VkRenderPass rp, VkExtent2D ext, VkDescriptorSetLayout descLayout);
-    void CreateOutlinePipeline();
     void Cleanup();
 
     /// Pipelines sharing this layout and vertex shader, with a material's own fragment shader (no wireframe).

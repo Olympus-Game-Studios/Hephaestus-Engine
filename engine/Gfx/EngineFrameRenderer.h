@@ -475,8 +475,9 @@ private:
     void recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene);
     void recordLightGizmos(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
                            const FrameRenderConfig& config);
-    void recordOutlines(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, 
-                        const FrameRenderConfig& config);
+    bool recordOutlineMask(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+                           const FrameRenderConfig& config);
+    void recordOutlines(VkCommandBuffer cmd);
     void recordGrid(VkCommandBuffer cmd, uint32_t imageIndex, const FrameRenderConfig& config);
     void recordDebugOverlay(VkCommandBuffer cmd, uint32_t imageIndex, const FrameRenderConfig& config);
     void recordHUIOverlay(VkCommandBuffer cmd, uint32_t imageIndex);
@@ -583,7 +584,6 @@ private:
         VkPipelineLayout shadowLayout = VK_NULL_HANDLE;
         VkPipeline shadowPipeline = VK_NULL_HANDLE;
         VkPipelineLayout outlineLayout = VK_NULL_HANDLE;
-        VkPipeline outlinePipeline = VK_NULL_HANDLE;
         VkPipeline outlineMaskPipeline = VK_NULL_HANDLE;
         VkPipelineLayout idLayout = VK_NULL_HANDLE;
         VkPipeline idPipeline = VK_NULL_HANDLE;
@@ -993,28 +993,25 @@ private:
     };
     IdPicker m_idPicker;
 
-    // Selection outline
+    // Selection outline: outlined meshes are drawn into a depth-only mask before the main pass, then an edge pass in
+    // the overlay subpass draws a fixed-width ring around the mask (shaders/outline.frag).
     struct OutlineRenderer {
         bool initialized = false;
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        VkPipeline maskPipeline = VK_NULL_HANDLE; // Depth-only pass so hidden meshes still clip the hull
-        VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-        
-        // Uses the same descriptor set layout as the main pipeline (camera UBO)
-        struct OutlinePushConstants {
-            Mat4 model;
-            float expand;
-            float padding[3];
-        };
-        
-        void Init(VkDevice device, VkRenderPass renderPass, VkExtent2D extent,
-                  VkDescriptorSetLayout cameraDescLayout, VmaAllocator allocator);
-        void Recreate(VkDevice device, VkRenderPass renderPass, VkExtent2D extent,
-                      VkDescriptorSetLayout cameraDescLayout);
-        void Draw(VkCommandBuffer cmd, VkDescriptorSet cameraDescSet, 
-                  VkBuffer vertexBuffer, VkBuffer indexBuffer, uint32_t indexCount,
-                  const Mat4& modelMatrix, bool depthMaskFirst);
-        void Cleanup(VkDevice device);
+        bool maskReady = false; // the mask holds this frame's outlined meshes
+        VkImage maskImage = VK_NULL_HANDLE;
+        VmaAllocation maskAllocation = VK_NULL_HANDLE;
+        VkImageView maskView = VK_NULL_HANDLE;
+        VkRenderPass maskPass = VK_NULL_HANDLE;
+        VkFramebuffer maskFramebuffer = VK_NULL_HANDLE;
+        VkPipelineLayout maskLayout = VK_NULL_HANDLE;
+        VkPipeline maskPipeline = VK_NULL_HANDLE; // shadowmap_masked shaders, so cutouts stay cut out
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkDescriptorSetLayout edgeSetLayout = VK_NULL_HANDLE;
+        VkDescriptorPool edgePool = VK_NULL_HANDLE;
+        VkDescriptorSet edgeSet = VK_NULL_HANDLE;
+        VkPipelineLayout edgeLayout = VK_NULL_HANDLE;
+        VkPipeline edgeVisiblePipeline = VK_NULL_HANDLE;
+        VkPipeline edgeHiddenPipeline = VK_NULL_HANDLE; // the part of the ring behind other geometry, dimmed
     };
     OutlineRenderer m_outlineRenderer;
 

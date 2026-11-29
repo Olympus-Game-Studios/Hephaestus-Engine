@@ -1324,7 +1324,6 @@ if (GLSLC_EXECUTABLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/entityid_skinned.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gizmo.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gizmo.frag
-        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/outline.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/outline.frag
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/outline_skinned.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/skybox.vert
