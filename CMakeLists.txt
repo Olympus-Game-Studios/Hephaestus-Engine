@@ -2791,6 +2791,7 @@ if(HEPHAESTUS_BUILD_QT_TESTS AND HEPHAESTUS_USE_QT AND Qt6_FOUND)
             engine/UI/QtEditor/CodeEditorPanel.cpp
             engine/UI/QtEditor/ProjectSearchPanel.cpp
             engine/UI/QtEditor/EditorTheme.cpp
+            engine/UI/QtEditor/EditorDockTitleBar.cpp
             engine/UI/QtEditor/QtViewportWindow.cpp
             engine/UI/QtEditor/Resources/EditorResources.qrc
         )

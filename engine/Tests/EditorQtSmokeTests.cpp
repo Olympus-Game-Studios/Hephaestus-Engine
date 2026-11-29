@@ -14,6 +14,7 @@
 #include "UI/QtEditor/EditorConsolePanel.h"
 #include "Core/EngineLog.h"
 #include "UI/QtEditor/EditorTheme.h"
+#include "UI/QtEditor/EditorDockTitleBar.h"
 #include "UI/QtEditor/QtViewportWindow.h"
 #include "UI/QtEditor/KitEditorDialog.h"
 #include "Construction/ConstructionKit.h"
@@ -24,6 +25,7 @@
 #include <QCheckBox>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDockWidget>
 #include <QDoubleSpinBox>
 #include <QLabel>
 #include <QTableWidget>
@@ -44,6 +46,27 @@
 class EditorQtSmokeTests : public QObject {
     Q_OBJECT
 private slots:
+    // A floated panel becomes a normal top-level window (native title bar), and docks again from its menu.
+    void floatingDockIsNativeWindow() {
+        QMainWindow window;
+        auto* dock = new QDockWidget(QStringLiteral("Panel"), &window);
+        dock->setWidget(new QLabel(QStringLiteral("content")));
+        Hephaestus::QtEditor::InstallDockTitleBar(dock);
+        window.addDockWidget(Qt::LeftDockWidgetArea, dock);
+        window.show();
+
+        dock->setFloating(true);
+        QTRY_COMPARE(dock->windowType(), Qt::Window);
+        QVERIFY(dock->isFloating());
+        QVERIFY(dock->isVisible());
+        QVERIFY(!(dock->windowFlags() & Qt::FramelessWindowHint));
+
+        dock->setFloating(false);
+        QCoreApplication::processEvents();
+        QVERIFY(!dock->isFloating());
+        QCOMPARE(window.dockWidgetArea(dock), Qt::LeftDockWidgetArea);
+    }
+
     // The kit editor lists a kit's pieces, tries a wall length with them and saves edits back to the file.
     void kitEditorEditsAndSaves() {
         QTemporaryDir dir;

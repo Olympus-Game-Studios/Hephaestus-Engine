@@ -225,6 +225,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 2026-08-28: `PrefabSystemTests` covering save/load, scene instance round-trip, refresh, apply, revert, create-from-selection, unpack, missing assets, and legacy Blueprint loading.
 
 ### Changed
+- 2026-11-29: Floating editor panels are normal windows. A panel floated from its menu or dragged out (in the main editor, the character editor and plugin panels) gets the native title bar with minimise, maximise and close and its own taskbar button on Windows, instead of a frameless tool window; Panel options > Dock puts it back.
 - 2026-11-16: The AI navmesh includes imported level art with mesh collision (static Mesh Colliders with Complex Collision, and Mesh physics shapes), using the model's own triangles as physics does. Physics and the navmesh now share one thread-safe model cache (`Hephaestus::MeshGeometryCache`) instead of physics keeping two private copies.
 - 2026-11-15: The AI navmesh is built from every static collider shape (box, sphere, capsule, cylinder and convex hull, including angled blockout walls and floors) and static meshes without a shape, placed where the physics system puts them, and is sized for the scene's characters (`Navigation::SettingsForScene`: widest radius, tallest height, lowest step, shallowest slope; Character Controller defaults otherwise, 0.3 m instead of the old fixed 0.35 m radius and 0.3 m instead of 0.4 m step). The cell size is half the agent radius, so a doorway the player fits through fits bots too.
 
