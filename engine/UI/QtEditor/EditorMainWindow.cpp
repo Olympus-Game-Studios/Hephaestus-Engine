@@ -8012,6 +8012,21 @@ void EditorMainWindow::rebuildComponentInspectors()
                 [this](const QString& typeName) { copyInspectorComponent(typeName.toStdString()); });
         connect(insp, &ComponentInspector::pasteValuesRequested, this,
                 [this](const QString& typeName) { pasteInspectorComponentValues(typeName.toStdString()); });
+        connect(insp, &ComponentInspector::entitiesRenamed, this, [this, targets]() {
+            auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr;
+            if (!ctx || !ctx->HasActiveScene()) return;
+            auto& reg = ctx->GetActiveScene()->GetRegistry();
+            for (entt::entity entity : targets) {
+                if (!reg.valid(entity) || !reg.all_of<TagComponent>(entity)) continue;
+                if (QTreeWidgetItem* row = findOutlinerItemForEntity(entity)) {
+                    row->setText(0, QString::fromStdString(reg.get<TagComponent>(entity).tag));
+                }
+            }
+            if (targets.size() == 1 && reg.valid(targets.front()) && reg.all_of<TagComponent>(targets.front())) {
+                QSignalBlocker block(m_nameEdit);
+                m_nameEdit->setText(QString::fromStdString(reg.get<TagComponent>(targets.front()).tag));
+            }
+        });
         connect(insp, &ComponentInspector::resetComponentRequested, this,
                 [this](const QString& typeName) { resetInspectorComponent(typeName.toStdString()); });
         if (auto* probeVolume = qobject_cast<ProbeVolumeInspector*>(insp)) {
@@ -8107,7 +8122,8 @@ void EditorMainWindow::showAddComponentMenu()
     auto* popup = new AddComponentPopup(this);
     popup->setAttribute(Qt::WA_DeleteOnClose);
     connect(popup, &AddComponentPopup::componentChosen, this, &EditorMainWindow::applyBatchAddComponent);
-    popup->Present(m_addComponentBtn->mapToGlobal(QPoint(0, m_addComponentBtn->height())), items);
+    popup->Present(m_addComponentBtn->mapToGlobal(QPoint(0, m_addComponentBtn->height())), items,
+                   m_addComponentBtn->mapToGlobal(QPoint(0, 0)).y());
 }
 
 InspectorSelectionModel EditorMainWindow::resolveInspectorSelection()
@@ -8395,6 +8411,9 @@ void EditorMainWindow::handleDragDrop(const QString& assetPath, const QString& t
             reg.emplace<LuaScriptComponent>(entity, assetPath.toStdString());
         } else {
             reg.get<LuaScriptComponent>(entity).scriptPath = assetPath.toStdString();
+        }
+        if (RenameDefaultNamedEntity(reg, entity, ComponentEntityName(reg, entity, "LuaScript"))) {
+            rebuildOutliner();
         }
         ctx->MarkDirty();
         refreshDetailsPanel();

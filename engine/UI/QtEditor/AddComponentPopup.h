@@ -6,6 +6,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QString>
+#include <climits>
 #include <functional>
 #include <string>
 #include <vector>
@@ -28,7 +29,7 @@ class AddComponentPopup : public QWidget
 public:
     explicit AddComponentPopup(QWidget* parent = nullptr);
 
-    void Present(const QPoint& globalPos, const std::vector<AddComponentItem>& items);
+    void Present(const QPoint& globalPos, const std::vector<AddComponentItem>& items, int flipBottomY = INT_MIN);
 
 signals:
     void componentChosen(const QString& typeId);
