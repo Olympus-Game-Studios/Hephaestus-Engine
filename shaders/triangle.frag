@@ -175,7 +175,9 @@ vec4 evaluateLayers() {
         else if (colorMode == 2u) src.rgb *= clamp(layerWave(layer.config.w & 0xFFu, layer.colorWave), 0.0, 1.0);
         else if (colorMode == 3u) src.rgb *= layer.constant.rgb;
         uint alphaFunction = (layer.config.w >> 8) & 0xFFu;
-        if (alphaFunction == 6u) { // RB_CalcSpecularAlpha: the light off the surface toward the eye, to the 4th power
+        if (alphaFunction == 10u) { // RB_CalcPortalAlpha: see-through near, solid from `base` metres away
+            src.a = clamp(length(ubo.viewPos - fragWorldPos) / max(layer.alphaWave.x, 0.01), 0.0, 1.0);
+        } else if (alphaFunction == 6u) { // RB_CalcSpecularAlpha: the light off the surface toward the eye, to the 4th power
             vec3 n = normalize(fragNormal);
             vec3 l = normalize(layer.specularOrigin.xyz - fragWorldPos);
             vec3 r = n * 2.0 * dot(n, l) - l;
