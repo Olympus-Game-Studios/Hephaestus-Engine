@@ -46,7 +46,7 @@ bool FrameBenchmark::Begin(const Options& options, std::string& outError)
         outError = "Cannot write " + options.csvPath.string();
         return false;
     }
-    m_csv << "frame,gameTime,frameIntervalMs,cpuWaitMs,cpuRenderMs,gpuTotalMs,gpuSunShadowsMs,gpuRayTracingMs,"
+    m_csv << "frame,gameTime,frameIntervalMs,cpuWaitMs,cpuRenderMs,cpuPresentMs,gpuTotalMs,gpuSunShadowsMs,gpuRayTracingMs,"
              "gpuLocalShadowsMs,gpuProbeVolumeMs,gpuSceneMs,gpuTemporalMs,gpuOverlaysMs,drawCalls,triangles,"
              "meshesCulled,pointLights,spotLights,lightsDropped,localShadowTiles\n";
     m_active = true;
@@ -63,13 +63,14 @@ bool FrameBenchmark::Record(const FrameStats& s, float gameDelta)
     if (m_frame > 3) {
         m_cpuRender += s.cpuRenderMs;
         m_cpuWait += s.cpuWaitMs;
+        m_cpuPresent += s.cpuPresentMs;
         if (s.gpu.valid) {
             m_gpuTotal += s.gpu.totalMs;
             ++m_gpuSamples;
         }
     }
     const GpuFrameTimes& g = s.gpu;
-    m_csv << m_frame << ',' << m_gameTime << ',' << s.frameIntervalMs << ',' << s.cpuWaitMs << ',' << s.cpuRenderMs;
+    m_csv << m_frame << ',' << m_gameTime << ',' << s.frameIntervalMs << ',' << s.cpuWaitMs << ',' << s.cpuRenderMs << ',' << s.cpuPresentMs;
     if (g.valid) {
         m_csv << ',' << g.totalMs << ',' << g.shadowMs << ',' << g.rayTracingMs << ',' << g.localShadowMs << ','
               << g.probeVolumeMs << ',' << g.sceneMs << ',' << g.temporalMs << ',' << g.overlayMs;
@@ -97,7 +98,7 @@ std::string FrameBenchmark::Finish(const std::string& description)
         << f.p99Ms << ", max " << f.maxMs << "\n"
         << "  1% low " << f.onePercentLowFps << " fps, 0.1% low " << f.pointOnePercentLowFps << " fps, "
         << f.hitches << " hitches (over twice the median)\n"
-        << "  CPU ms: record " << m_cpuRender / n << ", wait " << m_cpuWait / n << "\n"
+        << "  CPU ms: record " << m_cpuRender / n << ", wait " << m_cpuWait / n << ", present " << m_cpuPresent / n << "\n"
         << "  GPU ms: " << (m_gpuSamples ? m_gpuTotal / static_cast<double>(m_gpuSamples) : 0.0)
         << (m_gpuSamples ? "" : " (no timestamps)") << "\n"
         << "  rows: " << m_options.csvPath.string() << "\n";

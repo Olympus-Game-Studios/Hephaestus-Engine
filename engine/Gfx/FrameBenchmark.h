@@ -51,7 +51,7 @@ private:
     double m_gameTime = 0.0;
     size_t m_frame = 0;
     std::vector<double> m_intervals;
-    double m_gpuTotal = 0.0, m_cpuRender = 0.0, m_cpuWait = 0.0;
+    double m_gpuTotal = 0.0, m_cpuRender = 0.0, m_cpuWait = 0.0, m_cpuPresent = 0.0;
     size_t m_gpuSamples = 0;
 };
 

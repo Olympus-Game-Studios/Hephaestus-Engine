@@ -1233,7 +1233,11 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     presentInfo.pSwapchains = &m_swapchain->swapchain;
     presentInfo.pImageIndices = &imageIndex;
     
+    const auto presentStart = std::chrono::steady_clock::now();
+    m_lastFrameStats.cpuRenderMs = std::chrono::duration<float, std::milli>(presentStart - pacedNow).count();
     result = vkQueuePresentKHR(m_device->presentQueue, &presentInfo);
+    m_lastFrameStats.cpuPresentMs =
+        std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - presentStart).count();
     
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR) {
         m_swapchainDirty = true;
@@ -1254,7 +1258,6 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     }
 
     m_currentFrame = (m_currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
-    m_lastFrameStats.cpuRenderMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - pacedNow).count();
     return true;
 }
 

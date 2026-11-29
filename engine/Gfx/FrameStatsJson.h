@@ -17,6 +17,7 @@ inline nlohmann::json FrameStatsJson(const EngineFrameRenderer& renderer)
         {"frameIntervalMs", s.frameIntervalMs},
         {"cpuWaitMs", s.cpuWaitMs},
         {"cpuRenderMs", s.cpuRenderMs},
+        {"cpuPresentMs", s.cpuPresentMs},
         {"drawCalls", s.drawCalls},
         {"triangles", s.triangles},
         {"meshesCulled", s.meshesCulled},

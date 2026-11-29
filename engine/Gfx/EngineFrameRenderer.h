@@ -156,7 +156,8 @@ struct FrameStats {
     int lightsDropped = 0;       // enabled point and spot lights past the UBO's 16 + 16 slots
     int localShadowTiles = 0;    // point/spot shadow atlas tiles rendered
     float cpuWaitMs = 0.0f;      // blocked on frame fences and image acquire before recording
-    float cpuRenderMs = 0.0f;    // recording, submitting and presenting after the wait
+    float cpuRenderMs = 0.0f;    // recording and submitting after the wait
+    float cpuPresentMs = 0.0f;   // inside vkQueuePresentKHR, which can block under FIFO (vsync)
     float frameIntervalMs = 0.0f;  // time since the previous frame started recording
     float probeGIGpuMs = -1.0f;  // last measured probe GI update, negative when unknown or inactive
     GpuFrameTimes gpu;           // per-stage GPU time, averaged over recent frames
