@@ -24,10 +24,8 @@ struct VulkanSwapchain {
     std::vector<VkImage> images;
     std::vector<VmaAllocation> imageAllocations; // Offscreen only: the colour images are ours.
     std::vector<VkImageView> imageViews;
-    VkRenderPass renderPass{};
-    // Compatible with renderPass; used to split a frame around work on the HDR image (bloom).
-    VkRenderPass sceneOnlyRenderPass{};
-    VkRenderPass resumeRenderPass{};
+    VkRenderPass renderPass{};  // loads HDR + depth, tone maps and draws overlays; pipelines are built against it
+    VkRenderPass scenePass{};   // same layout (compatible): clears and draws the scene, keeps HDR + depth
     std::vector<VkFramebuffer> framebuffers;
 
     // Depth resources

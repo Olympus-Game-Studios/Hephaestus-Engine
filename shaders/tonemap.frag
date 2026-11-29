@@ -1,8 +1,7 @@
 #version 450
 
-layout(input_attachment_index = 0, set = 0, binding = 0) uniform subpassInput sceneColor;
+layout(set = 0, binding = 0) uniform sampler2D sceneColor;  // the temporal result (engine/Gfx/TemporalResolve.h)
 layout(set = 0, binding = 1) uniform sampler2D bloom;
-layout(set = 0, binding = 2) uniform sampler2D sceneTexture; // the same HDR image, for the scope lens's offset reads
 
 layout(push_constant) uniform ToneMapPush {
     uint outputIsSrgb; // 1 when the swapchain format applies the sRGB encode in hardware
@@ -70,8 +69,8 @@ vec3 scope(vec3 plain, vec2 uv, vec2 p) {
         vec2 sampleR = (centre + p * scale + shift) * toUv;
         vec2 sampleG = (centre + p * scale) * toUv;
         vec2 sampleB = (centre + p * scale - shift) * toUv;
-        vec3 hdr = vec3(texture(sceneTexture, sampleR).r, texture(sceneTexture, sampleG).g,
-                        texture(sceneTexture, sampleB).b);
+        vec3 hdr = vec3(texture(sceneColor, sampleR).r, texture(sceneColor, sampleG).g,
+                        texture(sceneColor, sampleB).b);
         color = grade(hdr, sampleG);
         color *= 1.0 - pc.lensEdge * smoothstep(0.55, 1.0, r);
         if (pc.lensReticle > 0.5) {
@@ -112,7 +111,7 @@ vec3 scope(vec3 plain, vec2 uv, vec2 p) {
 
 void main() {
     vec2 uv = gl_FragCoord.xy / max(pc.viewportSize, vec2(1.0));
-    vec3 color = grade(subpassLoad(sceneColor).rgb, uv);
+    vec3 color = grade(texelFetch(sceneColor, ivec2(gl_FragCoord.xy), 0).rgb, uv);
 
     if (pc.lensRadius > 0.0 && pc.lensOpacity > 0.0) {
         color = scope(color, uv, gl_FragCoord.xy - pc.viewportSize * 0.5);

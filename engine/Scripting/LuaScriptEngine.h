@@ -296,6 +296,11 @@ public:
 
     using QuitRequestCallback = std::function<void()>;
     void SetQuitRequestCallback(QuitRequestCallback cb) { m_QuitRequestCallback = std::move(cb); }
+    // Called after Graphics.setQuality changes the renderer's tier, so a packaged game can save it per user.
+    using GraphicsQualityChangedCallback = std::function<void(const std::string& quality)>;
+    void SetGraphicsQualityChangedCallback(GraphicsQualityChangedCallback cb) {
+        m_GraphicsQualityChangedCallback = std::move(cb);
+    }
 
     // Requests a scene change at the next safe point: the given scene (a project path), or the current one when
     // the path is empty. Returns false when the host refuses.
@@ -434,6 +439,7 @@ private:
     Hephaestus::InputSystem* m_InputSystem = nullptr;
     std::unordered_set<std::string> m_MissingInputNames;
     QuitRequestCallback m_QuitRequestCallback;
+    GraphicsQualityChangedCallback m_GraphicsQualityChangedCallback;
     SceneReloadCallback m_SceneReloadCallback;
     AudioEngine* m_AudioEngine = nullptr;
     bool m_Development = false;
@@ -656,6 +662,9 @@ private:
 
     static int Lua_Application_quit(lua_State* L);
     static int Lua_Application_isDevelopment(lua_State* L);
+    static int Lua_Graphics_getQuality(lua_State* L);
+    static int Lua_Graphics_setQuality(lua_State* L);
+    static int Lua_Graphics_isRayTracingAvailable(lua_State* L);
 
     static int Lua_Camera_setActive(lua_State* L);
     static int Lua_Camera_isActive(lua_State* L);

@@ -113,6 +113,8 @@ void SettingsSchemaRegistry::RegisterBuiltins()
 
         MakeDef("project.rendering.defaultSkybox", "rendering", "Rendering", "defaultSkybox", "Default Skybox", SettingControlType::Path,
             QString()),
+        MakeDef("project.rendering.quality", "rendering", "Rendering", "quality", "Default Visual Quality", SettingControlType::Enum,
+            QStringLiteral("High"), {}, {}, {QStringLiteral("Low"), QStringLiteral("Medium"), QStringLiteral("High"), QStringLiteral("Ultra")}),
         MakeDef("project.rendering.physicsEnabled", "rendering", "Rendering", "physicsEnabled", "Physics Enabled", SettingControlType::Bool,
             true),
 

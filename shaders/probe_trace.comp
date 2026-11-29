@@ -18,7 +18,7 @@ layout(set = 0, binding = 11) uniform accelerationStructureEXT sceneTlas;
 struct TraceInstance {
     vec4 albedo;
     vec4 emissive;
-    uvec2 vertices;  // address of Vertex[] (engine/Gfx/Vertex.h, 11 floats each)
+    uvec2 vertices;  // address of Vertex[] (engine/Gfx/Vertex.h, 13 floats each)
     uvec2 indices;   // address of uint[]
 };
 layout(std430, set = 0, binding = 12) readonly buffer Instances { TraceInstance instances[]; };
@@ -34,7 +34,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Flo
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Indices { uint i[]; };
 
 const uint RAYS = 128u;
-const uint VERTEX_FLOATS = 11u;
+const uint VERTEX_FLOATS = 13u;
 const float MAX_TRACE = 10000.0;
 
 vec3 vertexPosition(Floats vertices, uint index) {
