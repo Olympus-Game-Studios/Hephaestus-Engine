@@ -1,0 +1,110 @@
+#include "FrameBenchmark.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <numeric>
+#include <sstream>
+
+namespace Hephaestus {
+
+FrameTimeSummary SummarizeFrameTimes(std::vector<double> intervalsMs)
+{
+    FrameTimeSummary s;
+    s.frames = intervalsMs.size();
+    if (intervalsMs.empty()) return s;
+    std::sort(intervalsMs.begin(), intervalsMs.end());
+    const auto at = [&](double fraction) {
+        const size_t index = static_cast<size_t>(std::ceil(fraction * static_cast<double>(intervalsMs.size()))) - 1;
+        return intervalsMs[std::min(index, intervalsMs.size() - 1)];
+    };
+    s.meanMs = std::accumulate(intervalsMs.begin(), intervalsMs.end(), 0.0) / static_cast<double>(s.frames);
+    s.p50Ms = at(0.50);
+    s.p95Ms = at(0.95);
+    s.p99Ms = at(0.99);
+    s.maxMs = intervalsMs.back();
+    const auto lowFps = [&](double fraction) {
+        const size_t count = std::max<size_t>(1, static_cast<size_t>(static_cast<double>(s.frames) * fraction));
+        const double slowest = std::accumulate(intervalsMs.end() - static_cast<std::ptrdiff_t>(count), intervalsMs.end(), 0.0);
+        return slowest > 0.0 ? 1000.0 * static_cast<double>(count) / slowest : 0.0;
+    };
+    s.onePercentLowFps = lowFps(0.01);
+    s.pointOnePercentLowFps = lowFps(0.001);
+    s.hitches = static_cast<size_t>(std::count_if(intervalsMs.begin(), intervalsMs.end(),
+                                                  [&](double ms) { return ms > 2.0 * s.p50Ms; }));
+    return s;
+}
+
+bool FrameBenchmark::Begin(const Options& options, std::string& outError)
+{
+    m_options = options;
+    std::error_code ec;
+    if (options.csvPath.has_parent_path()) std::filesystem::create_directories(options.csvPath.parent_path(), ec);
+    m_csv.open(options.csvPath, std::ios::trunc);
+    if (!m_csv) {
+        outError = "Cannot write " + options.csvPath.string();
+        return false;
+    }
+    m_csv << "frame,gameTime,frameIntervalMs,cpuWaitMs,cpuRenderMs,gpuTotalMs,gpuSunShadowsMs,gpuRayTracingMs,"
+             "gpuLocalShadowsMs,gpuProbeVolumeMs,gpuSceneMs,gpuTemporalMs,gpuOverlaysMs,drawCalls,triangles,"
+             "meshesCulled,pointLights,spotLights,lightsDropped,localShadowTiles\n";
+    m_active = true;
+    return true;
+}
+
+bool FrameBenchmark::Record(const FrameStats& s, float gameDelta)
+{
+    if (!m_active) return false;
+    ++m_frame;
+    m_gameTime += gameDelta;
+    // The first frames carry loading and first-use pipeline work; they are written but kept out of the summary.
+    if (m_frame > 3 && s.frameIntervalMs > 0.0f) m_intervals.push_back(s.frameIntervalMs);
+    if (m_frame > 3) {
+        m_cpuRender += s.cpuRenderMs;
+        m_cpuWait += s.cpuWaitMs;
+        if (s.gpu.valid) {
+            m_gpuTotal += s.gpu.totalMs;
+            ++m_gpuSamples;
+        }
+    }
+    const GpuFrameTimes& g = s.gpu;
+    m_csv << m_frame << ',' << m_gameTime << ',' << s.frameIntervalMs << ',' << s.cpuWaitMs << ',' << s.cpuRenderMs;
+    if (g.valid) {
+        m_csv << ',' << g.totalMs << ',' << g.shadowMs << ',' << g.rayTracingMs << ',' << g.localShadowMs << ','
+              << g.probeVolumeMs << ',' << g.sceneMs << ',' << g.temporalMs << ',' << g.overlayMs;
+    } else {
+        m_csv << ",,,,,,,,";
+    }
+    m_csv << ',' << s.drawCalls << ',' << s.triangles << ',' << s.meshesCulled << ',' << s.pointLights << ','
+          << s.spotLights << ',' << s.lightsDropped << ',' << s.localShadowTiles << '\n';
+    return m_gameTime < m_options.seconds;
+}
+
+std::string FrameBenchmark::Finish(const std::string& description)
+{
+    if (!m_active) return {};
+    m_active = false;
+    m_csv.close();
+    const FrameTimeSummary f = SummarizeFrameTimes(m_intervals);
+    const double n = f.frames > 0 ? static_cast<double>(f.frames) : 1.0;
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2);
+    out << "Benchmark: " << description << "\n"
+        << "  mode: " << (m_options.fixedStep > 0.0f ? "fixed step" : "real time") << ", " << m_frame << " frames, "
+        << m_gameTime << " s of game time\n"
+        << "  frame interval ms: mean " << f.meanMs << ", p50 " << f.p50Ms << ", p95 " << f.p95Ms << ", p99 "
+        << f.p99Ms << ", max " << f.maxMs << "\n"
+        << "  1% low " << f.onePercentLowFps << " fps, 0.1% low " << f.pointOnePercentLowFps << " fps, "
+        << f.hitches << " hitches (over twice the median)\n"
+        << "  CPU ms: record " << m_cpuRender / n << ", wait " << m_cpuWait / n << "\n"
+        << "  GPU ms: " << (m_gpuSamples ? m_gpuTotal / static_cast<double>(m_gpuSamples) : 0.0)
+        << (m_gpuSamples ? "" : " (no timestamps)") << "\n"
+        << "  rows: " << m_options.csvPath.string() << "\n";
+    std::ofstream summary(m_options.csvPath.string() + ".summary.txt", std::ios::trunc);
+    summary << out.str();
+    std::cout << out.str();
+    return out.str();
+}
+
+} // namespace Hephaestus

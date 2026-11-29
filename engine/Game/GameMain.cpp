@@ -59,6 +59,7 @@
 #include "../Gfx/VulkanBuffer.h"
 #include "../Gfx/VulkanDevice.h"
 #include "../Gfx/EngineFrameRenderer.h"
+#include "../Gfx/FrameBenchmark.h"
 #include "../Gfx/VulkanSwapchain.h"
 
 // Physics
@@ -165,6 +166,7 @@ struct GameConfig {
     std::string inputProfile = "assets/input/Default.hpinput";
     bool physicsEnabled = true;
     std::string renderQuality;  // project default from game.ini; a player's saved choice wins
+    Hephaestus::FrameBenchmark::Options benchmark;  // csvPath set by --benchmark
 #if HEPHAESTUS_RUNTIME_AUTOMATION
     bool automationEnabled = false;
     int automationPort = 0;
@@ -332,6 +334,14 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             config.fullscreen = true;
         } else if (arg == "--windowed") {
             config.fullscreen = false;
+        } else if (arg == "--no-vsync") {
+            config.vsync = false;
+        } else if (arg == "--benchmark" && i + 1 < argc) {
+            config.benchmark.csvPath = argv[++i];
+        } else if (arg == "--benchmark-seconds" && i + 1 < argc) {
+            config.benchmark.seconds = std::stod(argv[++i]);
+        } else if (arg == "--benchmark-fixed-step" && i + 1 < argc) {
+            config.benchmark.fixedStep = std::stof(argv[++i]);
         } else if (arg == "--title" || arg == "-t") {
             if (i + 1 < argc) {
                 config.windowTitle = argv[++i];
@@ -346,6 +356,10 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             std::cout << "  --fullscreen, -f       Start in fullscreen mode\n";
             std::cout << "  --windowed             Start in windowed mode\n";
             std::cout << "  --title, -t <title>    Window title\n";
+            std::cout << "  --no-vsync             Present as fast as possible\n";
+            std::cout << "  --benchmark <csv>      Record every frame to <csv>, then quit and write <csv>.summary.txt\n";
+            std::cout << "  --benchmark-seconds <s>      Game time to record (default 30)\n";
+            std::cout << "  --benchmark-fixed-step <s>   Advance the game <s> per frame instead of in real time\n";
             std::cout << "  --help                 Show this help message\n";
             return false;
         }
@@ -1500,6 +1514,16 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
+    Hephaestus::FrameBenchmark benchmark;
+    if (!g_Config.benchmark.csvPath.empty()) {
+        std::string error;
+        if (benchmark.Begin(g_Config.benchmark, error)) {
+            HP_LOG(Info, "Benchmark recording to " + g_Config.benchmark.csvPath.string());
+        } else {
+            HP_LOG(Error, "Benchmark not started: " + error);
+        }
+    }
+
     // ── Main Loop ─────────────────────────────────
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
@@ -1526,6 +1550,9 @@ int main(int argc, char* argv[]) {
         // The renderer's paced interval is when frames are shown; this clock also counts the last frame's CPU work.
         if (frameRenderer.PacedFrameSeconds() > 0.0) {
             deltaTime = static_cast<float>(frameRenderer.PacedFrameSeconds());
+        }
+        if (benchmark.Active()) {
+            deltaTime = benchmark.GameDelta(deltaTime);
         }
         uiContext.SetViewportSize({static_cast<float>(swap.extent.width), static_cast<float>(swap.extent.height)});
 
@@ -1581,6 +1608,9 @@ int main(int argc, char* argv[]) {
 
         const bool rendered = frameRenderer.RenderFrame(&scene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
         physicsSystem.RestoreSimulationPoses(scene);
+        if (rendered && benchmark.Active() && !benchmark.Record(frameRenderer.GetLastFrameStats(), deltaTime)) {
+            glfwSetWindowShouldClose(window, GLFW_TRUE);
+        }
         if (!rendered) {
             if (frameRenderer.HasDeviceLost()) {
                 HP_LOG(Error, "Vulkan device lost; stopping the game loop");
@@ -1590,6 +1620,13 @@ int main(int argc, char* argv[]) {
             }
             recreateSwapchain = true;
         }
+    }
+
+    if (benchmark.Active()) {
+        HP_LOG(Info, benchmark.Finish(g_Config.scenePath + " at " + std::to_string(swap.extent.width) + "x" +
+                                      std::to_string(swap.extent.height) + ", " +
+                                      Hephaestus::RenderQualityName(frameRenderer.GetRenderQuality()) + ", vsync " +
+                                      (g_Config.vsync ? "on" : "off") + ", " + vkdev.DescribeCapabilities()));
     }
 
     // ── Cleanup ───────────────────────────────────

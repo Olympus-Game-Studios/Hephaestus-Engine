@@ -3,12 +3,14 @@
 #include "vk_mem_alloc.h"
 #include <algorithm>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #ifdef _WIN32
@@ -38,6 +40,7 @@ void VulkanDevice::Init(GLFWwindow *window, VkInstance inInstance) {
   createCommandPool();
   createAllocator();
   createPipelineCache();
+  logCapabilities();
 
   std::cout << "Vulkan device initialized.\n";
 }
@@ -77,6 +80,7 @@ void VulkanDevice::InitWithoutSurface(VkInstance inInstance) {
   createCommandPool();
   createAllocator();
   createPipelineCache();
+  logCapabilities();
 
   std::cout << "Vulkan device initialized (without surface).\n";
 }
@@ -357,6 +361,33 @@ void VulkanDevice::createLogicalDevice() {
 
   vkGetDeviceQueue(device, graphicsFamily, 0, &graphicsQueue);
   vkGetDeviceQueue(device, presentFamily, 0, &presentQueue);
+}
+
+std::string VulkanDevice::DescribeCapabilities() const {
+  if (!physicalDevice) return "no GPU";
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(physicalDevice, &props);
+  VkPhysicalDeviceMemoryProperties memory{};
+  vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
+  uint64_t deviceLocal = 0;
+  for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
+    if (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) deviceLocal += memory.memoryHeaps[heap].size;
+  }
+  std::string text = props.deviceName;
+  text += ", driver 0x";
+  char driver[16];
+  std::snprintf(driver, sizeof(driver), "%08X", props.driverVersion);
+  text += driver;
+  text += ", Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
+          std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) + "." +
+          std::to_string(VK_API_VERSION_PATCH(props.apiVersion));
+  text += m_rayQuery ? ", ray queries" : ", no ray queries";
+  text += ", " + std::to_string(deviceLocal / (1024ull * 1024ull)) + " MB device-local";
+  return text;
+}
+
+void VulkanDevice::logCapabilities() const {
+  std::cout << "[VulkanDevice] Capabilities: " << DescribeCapabilities() << "\n";
 }
 
 void VulkanDevice::createPipelineCache() {

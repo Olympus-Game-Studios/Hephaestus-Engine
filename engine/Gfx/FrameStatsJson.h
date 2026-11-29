@@ -1,6 +1,7 @@
 #pragma once
 
 #include "EngineFrameRenderer.h"
+#include "VulkanDevice.h"
 
 #include <nlohmann/json.hpp>
 
@@ -27,6 +28,7 @@ inline nlohmann::json FrameStatsJson(const EngineFrameRenderer& renderer)
         {"gpuMemoryUsedMB", static_cast<double>(usedBytes) / (1024.0 * 1024.0)},
         {"gpuMemoryBudgetMB", static_cast<double>(budgetBytes) / (1024.0 * 1024.0)},
         {"quality", RenderQualityName(renderer.GetRenderQuality())},
+        {"device", renderer.GetDevice() ? renderer.GetDevice()->DescribeCapabilities() : std::string()},
     };
     if (s.gpu.valid) {
         json["gpuMs"] = {{"total", s.gpu.totalMs}, {"sunShadows", s.gpu.shadowMs}, {"rayTracing", s.gpu.rayTracingMs},

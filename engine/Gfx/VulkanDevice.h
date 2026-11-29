@@ -6,6 +6,7 @@
 #include "vk_mem_alloc.h"
 
 #include <filesystem>
+#include <string>
 #include "NativeSurface.h"
 
 class VulkanDevice {
@@ -22,6 +23,9 @@ public:
     // Set pipelineCacheFile before Init; empty keeps the cache in memory only.
     VkPipelineCache pipelineCache{};
     std::filesystem::path pipelineCacheFile;
+
+    // One line for logs and benchmark reports: GPU, driver, Vulkan version, ray queries and device-local memory.
+    std::string DescribeCapabilities() const;
     
     uint32_t graphicsFamily = UINT32_MAX;
     uint32_t presentFamily  = UINT32_MAX;
@@ -68,6 +72,7 @@ private:
     void createCommandPool();
     void createAllocator();
     void createPipelineCache();
+    void logCapabilities() const;
     void savePipelineCache();
 
     bool m_fillModeNonSolid = false;

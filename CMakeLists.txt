@@ -399,6 +399,7 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/ProbeCascades.cpp
     engine/Gfx/TemporalResolve.cpp
     engine/Gfx/GpuFrameTimer.cpp
+    engine/Gfx/FrameBenchmark.cpp
     engine/Gfx/ProbeBake.cpp
     engine/Gfx/ProbeGI.cpp
     engine/Gfx/ProbeRayTracer.cpp
@@ -2174,6 +2175,13 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(FrustumCullingTests PRIVATE HephaestusRuntime)
     target_include_directories(FrustumCullingTests PRIVATE engine extern)
     add_test(NAME FrustumCulling COMMAND FrustumCullingTests)
+
+    add_executable(FrameBenchmarkTests
+        engine/Tests/FrameBenchmarkTests.cpp
+    )
+    target_link_libraries(FrameBenchmarkTests PRIVATE HephaestusRuntime)
+    target_include_directories(FrameBenchmarkTests PRIVATE engine extern)
+    add_test(NAME FrameBenchmark COMMAND FrameBenchmarkTests)
 
     add_executable(ProbeCascadeTests
         engine/Tests/ProbeCascadeTests.cpp
