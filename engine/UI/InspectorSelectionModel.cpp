@@ -1,5 +1,6 @@
 #include "InspectorSelectionModel.h"
 
+#include "../Animation/Timeline.h"
 #include "../Scene/Components.h"
 #include "../Scene/Entity.h"
 #include "../Scene/PrefabComponentIO.h"
@@ -90,6 +91,7 @@ const std::vector<InspectorComponentDesc>& InspectorAddableComponents()
         { "AudioSource", "Audio Source", "Audio", false },
         { "ParticleEmitter", "Particle Emitter", "Rendering", false },
         { "Character", "Character", "Animation", false },
+        { "Timeline", "Timeline", "Animation", false },
         { "CharacterController", "Character Controller", "Physics", false },
         { "LuaScript", "Lua Script", "Scripting", false },
         { "ScriptComponent", "Script Component", "Scripting", false },
@@ -159,6 +161,9 @@ bool InspectorEntityHasComponent(const entt::registry& reg, entt::entity entity,
     if (type == "ParticleEmitter") {
         return reg.all_of<ParticleEmitterComponent>(entity);
     }
+    if (type == "Timeline") {
+        return reg.all_of<Hephaestus::TimelineComponent>(entity);
+    }
     if (type == "Character") {
         return reg.all_of<CharacterComponent>(entity);
     }
@@ -185,7 +190,7 @@ std::vector<std::string> InspectorComponentsOn(const entt::registry& reg, entt::
     static const char* kInspectable[] = {
         "MeshRenderer", "MeshCollider", "PhysicsShape", "RigidBody",
         "Light", "Camera", "LuaScript", "ScriptComponent", "AudioSource", "Character",
-        "CharacterController", "Environment", "ProbeVolume", "ParticleEmitter", "KeyValues"
+        "CharacterController", "Environment", "ProbeVolume", "ParticleEmitter", "KeyValues", "Timeline"
     };
     std::vector<std::string> out;
     for (const char* type : kInspectable) {

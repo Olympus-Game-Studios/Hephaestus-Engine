@@ -212,6 +212,10 @@ public:
     void SetPreRenderCallback(std::function<void(float dt)> callback) {
         m_preRenderCallback = std::move(callback);
     }
+    /// Runs as Play starts, before the scene is snapshotted, such as to undo an editor preview.
+    void SetBeforePlayCallback(std::function<void()> callback) {
+        m_beforePlayCallback = std::move(callback);
+    }
 
     void SetDebugOverlay(std::vector<EditorDebugLine> lines, std::vector<EditorDebugPoint> points) {
         m_debugLines = std::move(lines);
@@ -464,6 +468,7 @@ private:
     // Shared frame renderer
     std::unique_ptr<Hephaestus::EngineFrameRenderer> m_frameRenderer;
     std::function<void(float dt)> m_preRenderCallback;
+    std::function<void()> m_beforePlayCallback;
     std::vector<EditorDebugLine> m_debugLines;
     std::vector<EditorDebugPoint> m_debugPoints;
     

@@ -3332,6 +3332,9 @@ void QtEditorEngine::StartPlayMode()
     if (m_playModeManager.IsPlaying() || m_playModeManager.IsPaused()) {
         return;  // already playing
     }
+    if (m_beforePlayCallback) {
+        m_beforePlayCallback();
+    }
 
     Scene* scene = m_editorContext.GetActiveScene();
 

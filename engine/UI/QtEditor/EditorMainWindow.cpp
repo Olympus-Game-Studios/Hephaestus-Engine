@@ -34,6 +34,8 @@
 #include "CameraInspector.h"
 #include "AudioSourceInspector.h"
 #include "KeyValuesInspector.h"
+#include "TimelineInspector.h"
+#include "TimelinePanel.h"
 #include "ParticleEmitterInspector.h"
 #include "CharacterInspector.h"
 #include "CharacterControllerInspector.h"
@@ -80,6 +82,7 @@
 #include "../../Assets/MeshAsset.h"
 #include "../../Scene/Scene.h"
 #include "../../Scene/Components.h"
+#include "../../Animation/Timeline.h"
 #include "../../Scene/Entity.h"
 #include "../../Scene/SceneAuthoring.h"
 #include "../../Gfx/VulkanSwapchain.h"
@@ -3134,6 +3137,24 @@ void EditorMainWindow::setupDockWidgets()
         m_searchPanel->FocusSearch();
     });
 
+    m_timelineDock = new QDockWidget(tr("Timeline"), this);
+    m_timelineDock->setObjectName("TimelineDock");
+    m_timelinePanel = new TimelinePanel(
+        [this]() { return m_engine ? m_engine->GetEditorContext() : nullptr; },
+        [this]() { return m_engine && (m_engine->IsPlaying() || m_engine->IsPaused()); },
+        m_timelineDock);
+    m_timelinePanel->onComponentsChanged = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            refreshDetailsPanel();
+            rebuildOutliner();
+        }, Qt::QueuedConnection);
+    };
+    m_timelineDock->setWidget(m_timelinePanel);
+    InstallDockTitleBar(m_timelineDock);
+    addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
+    tabifyDockWidget(m_assetBrowserDock, m_timelineDock);
+    m_assetBrowserDock->raise();
+
     m_debuggerDock = new QDockWidget(tr("Debugger"), this);
     m_debuggerDock->setObjectName("DebuggerDock");
     m_debuggerPanel = new DebuggerPanel(m_debuggerDock);
@@ -3193,6 +3214,7 @@ void EditorMainWindow::setupDockWidgets()
         viewMenu->addAction(m_codeEditorDock->toggleViewAction());
         viewMenu->addAction(m_searchDock->toggleViewAction());
         viewMenu->addAction(m_debuggerDock->toggleViewAction());
+        viewMenu->addAction(m_timelineDock->toggleViewAction());
         
         // Viewport rendering toggles are added after engine initialization
         // (see setupViewportRenderingToggles called from initializeEngine)
@@ -3651,6 +3673,9 @@ bool EditorMainWindow::initializeEngine()
 {
     EngineLog::Info("initializeEngine: creating QtEditorEngine");
     m_engine = std::make_unique<QtEditorEngine>(this);
+    m_engine->SetBeforePlayCallback([this]() {
+        if (m_timelinePanel) m_timelinePanel->EndPreview();
+    });
     if (auto* context = m_engine->GetEditorContext()) {
         const bool snapDefault = m_engineSettingsManager.Value(
             QStringLiteral("engine.editor.gridSnappingDefault")).toBool();
@@ -5121,6 +5146,9 @@ void EditorMainWindow::refreshDetailsPanel()
     Scene* scene = ctx->GetActiveScene();
     auto& registry = scene->GetRegistry();
     InspectorSelectionModel model = resolveInspectorSelection();
+    if (m_timelinePanel) {
+        m_timelinePanel->SetSelection(model.Empty() ? entt::null : model.primary);
+    }
 
     if (model.pinnedMissing) {
         m_updatingDetails = true;
@@ -7941,6 +7969,14 @@ void EditorMainWindow::registerComponentInspectors()
         });
 
     // ── Camera (order 50) ───────────────────────────────────────────────
+    reg.Register("Timeline", 45,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<Hephaestus::TimelineComponent>(e);
+        },
+        [](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            return new TimelineInspector(ctx, e, parent);
+        });
+
     reg.Register("Camera", 50,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<CameraComponent>(e);
@@ -8029,6 +8065,13 @@ void EditorMainWindow::rebuildComponentInspectors()
         });
         connect(insp, &ComponentInspector::resetComponentRequested, this,
                 [this](const QString& typeName) { resetInspectorComponent(typeName.toStdString()); });
+        if (auto* timeline = qobject_cast<TimelineInspector*>(insp)) {
+            connect(timeline, &TimelineInspector::openTimelineRequested, this, [this, entity = model.primary]() {
+                m_timelineDock->show();
+                m_timelineDock->raise();
+                m_timelinePanel->SetSelection(entity);
+            });
+        }
         if (auto* probeVolume = qobject_cast<ProbeVolumeInspector*>(insp)) {
             connect(probeVolume, &ProbeVolumeInspector::bakeRequested, this, &EditorMainWindow::bakeSelectedProbeVolumes);
             if (m_engine && m_engine->GetFrameRenderer()) {

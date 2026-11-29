@@ -5,6 +5,7 @@
 #include "LuaDebugger.h"
 #include "../Audio/AudioEngine.h"
 #include "../Scene/ParticleSimulation.h"
+#include "../Animation/Timeline.h"
 #include "../Analysis/LevelChecks.h"
 #include "../Analysis/Playtest.h"
 #include "../Navigation/NavMesh.h"
@@ -1168,6 +1169,7 @@ void LuaScriptEngine::RegisterBindings() {
     RegisterTransformBindings();
     RegisterMeshBindings();
     RegisterParticleBindings();
+    RegisterTimelineBindings();
     RegisterNavBindings();
     RegisterInputBindings();
     RegisterUtilityBindings();
@@ -1261,6 +1263,96 @@ void LuaScriptEngine::RegisterParticleBindings() {
     lua_pushcfunction(m_State, Lua_Particles_count);
     lua_setfield(m_State, -2, "count");
     lua_setglobal(m_State, "Particles");
+#endif
+}
+
+void LuaScriptEngine::RegisterTimelineBindings() {
+#if LUA_AVAILABLE
+    lua_newtable(m_State);
+    lua_pushcfunction(m_State, Lua_Timeline_play);
+    lua_setfield(m_State, -2, "play");
+    lua_pushcfunction(m_State, Lua_Timeline_stop);
+    lua_setfield(m_State, -2, "stop");
+    lua_pushcfunction(m_State, Lua_Timeline_isPlaying);
+    lua_setfield(m_State, -2, "isPlaying");
+    lua_pushcfunction(m_State, Lua_Timeline_time);
+    lua_setfield(m_State, -2, "time");
+    lua_setglobal(m_State, "Timeline");
+#endif
+}
+
+Hephaestus::TimelineComponent* LuaScriptEngine::LuaTimelineArg(lua_State* L, int& arg) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine || !engine->m_Scene) return nullptr;
+    entt::entity handle = entt::null;
+    if (lua_type(L, arg) == LUA_TSTRING) {
+        handle = engine->m_Scene->FindEntityByName(lua_tostring(L, arg));
+        ++arg;
+    } else if (engine->CurrentEntityValid()) {
+        handle = static_cast<entt::entity>(engine->m_CurrentEntityId);
+    }
+    auto& registry = engine->m_Scene->GetRegistry();
+    if (handle == entt::null || !registry.valid(handle)) return nullptr;
+    return registry.try_get<Hephaestus::TimelineComponent>(handle);
+#else
+    (void)L;
+    (void)arg;
+    return nullptr;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_play(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Play(*timeline, static_cast<float>(luaL_optnumber(L, arg, 0.0)));
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_stop(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Stop(*timeline);
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_isPlaying(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    lua_pushboolean(L, timeline && timeline->playing);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_time(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (!timeline) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushnumber(L, timeline->time);
+    return 1;
+#else
+    (void)L;
+    return 0;
 #endif
 }
 
