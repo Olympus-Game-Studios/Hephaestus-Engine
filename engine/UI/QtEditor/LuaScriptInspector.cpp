@@ -223,6 +223,7 @@ void LuaScriptInspector::connectSignals()
         });
         m_scannedPath = newPath;
         m_scanResult = scan;
+        RenameDefaultTargets("LuaScript");
         EndEdit();
         Refresh();
     });

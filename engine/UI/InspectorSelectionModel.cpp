@@ -8,6 +8,7 @@
 #include "../Scripting/ScriptComponent.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
@@ -367,9 +368,47 @@ BatchComponentResult BatchAddComponent(Scene& scene, const std::vector<entt::ent
             entity.AddComponent<PhysicsShapeComponent>();
             AutoFitPhysicsShape(scene, entity);
         }
+        RenameDefaultNamedEntity(scene.GetRegistry(), handle, ComponentEntityName(scene.GetRegistry(), handle, type));
         ++result.added;
     }
     return result;
+}
+
+std::string ComponentEntityName(const entt::registry& reg, entt::entity entity, const std::string& type)
+{
+    if (type == "Light" && reg.all_of<LightComponent>(entity)) {
+        switch (reg.get<LightComponent>(entity).type) {
+        case LightType::Directional: return "Directional Light";
+        case LightType::Spot: return "Spot Light";
+        default: return "Point Light";
+        }
+    }
+    if (type == "LuaScript" && reg.all_of<LuaScriptComponent>(entity)) {
+        std::string path = reg.get<LuaScriptComponent>(entity).scriptPath;
+        path = path.substr(path.find_last_of("/\\") + 1);
+        return path.substr(0, path.find_last_of('.'));
+    }
+    if (type == "ScriptComponent" && reg.all_of<ScriptComponent>(entity)) {
+        const auto& names = reg.get<ScriptComponent>(entity).scriptNames;
+        return names.empty() ? std::string() : names.front();
+    }
+    return {};
+}
+
+bool RenameDefaultNamedEntity(entt::registry& reg, entt::entity entity, const std::string& name)
+{
+    if (name.empty() || !reg.valid(entity)) return false;
+    std::string base = reg.all_of<TagComponent>(entity) ? reg.get<TagComponent>(entity).tag : std::string();
+    const size_t suffix = base.rfind(" (");
+    if (suffix != std::string::npos && base.back() == ')' && suffix + 3 < base.size() &&
+        std::all_of(base.begin() + suffix + 2, base.end() - 1, [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        base.resize(suffix);
+    }
+    static const std::unordered_set<std::string> kDefaults = {
+        "", "Entity", "Point Light", "Spot Light", "Directional Light" };
+    if (!kDefaults.count(base) || base == name) return false;
+    reg.emplace_or_replace<TagComponent>(entity, name);
+    return true;
 }
 
 BatchComponentResult BatchRemoveComponent(Scene& scene, const std::vector<entt::entity>& entities,

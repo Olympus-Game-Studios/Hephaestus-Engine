@@ -265,6 +265,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 2026-08-28: Prefab Editor Inspector is no longer read-only labels; it hosts the same component inspectors as the Scene Editor against the preview entity and syncs edits back into the `PrefabAsset`.
 
 ### Fixed
+- 2026-11-29: The Add Component list opened below its button and ran off the bottom of the screen when the details panel was scrolled down. It now opens upward when there is no room below, and stays on screen.
+- 2026-11-29: An entity still named "Entity" takes the name of what you add to it: a light becomes "Point Light", "Spot Light" or "Directional Light" (and follows the light type while it keeps that name), and a Lua script names it after the script file once one is chosen. Entities you named yourself keep their names.
 - 2026-11-28: HephaestusUI images loaded from files sampled with REPEAT, so an image placed on a fractional pixel showed a line of its opposite edge along its top or bottom (an LCARS elbow drew a stray stripe over the panel beside it). They now clamp to the edge; `VulkanTexture::addressMode` picks the mode, REPEAT by default for materials.
 - 2026-11-26: `uiDestroy` on a screen made with `uiCreateScreen` did nothing (it only knew screens loaded from files), so the screen and everything on it stayed drawn and `uiCreateScreen` of its name handed the old one back. A module that rebuilt its menus for a new window size left the old menu on screen for good. Code-made screens are now removed with their widget handles.
 - 2026-11-26: Escape in the Play window goes to the game (its pause menu) instead of stopping Play; the window's close button or Shift+Escape stops it. In the docked viewport Escape still stops Play.

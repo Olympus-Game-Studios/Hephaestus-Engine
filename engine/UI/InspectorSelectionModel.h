@@ -97,4 +97,10 @@ BatchComponentResult BatchRemoveComponent(Scene& scene, const std::vector<entt::
 
 int CountComponentsInScene(Scene& scene, const std::string& type);
 
+// Name an entity takes from a component: "Point Light", or a script's file name. Empty when none.
+std::string ComponentEntityName(const entt::registry& reg, entt::entity entity, const std::string& type);
+// Renames the entity to `name` while it still has the default name ("Entity", "Entity (2)")
+// or a light-type name this gave it. Returns true when renamed.
+bool RenameDefaultNamedEntity(entt::registry& reg, entt::entity entity, const std::string& name);
+
 } // namespace Hephaestus

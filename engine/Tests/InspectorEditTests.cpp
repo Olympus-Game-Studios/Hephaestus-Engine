@@ -4,6 +4,7 @@
 #include "Scene/Entity.h"
 #include "Scene/PrefabComponentIO.h"
 #include "Scene/Scene.h"
+#include "Scripting/LuaScriptComponent.h"
 
 #include <algorithm>
 #include <cmath>
@@ -204,6 +205,29 @@ bool TestPinnedMissing()
     return ok;
 }
 
+bool TestDefaultNameFromComponent()
+{
+    bool ok = true;
+    Scene scene;
+    Entity empty = scene.CreateEntity("Entity (3)");
+    Entity named = scene.CreateEntity("Reactor");
+    auto& reg = scene.GetRegistry();
+    Hephaestus::BatchAddComponent(scene, { static_cast<entt::entity>(empty), static_cast<entt::entity>(named) }, "Light");
+    ok &= Check(empty.GetComponent<TagComponent>().tag == "Point Light", "empty entity named after light type");
+    ok &= Check(named.GetComponent<TagComponent>().tag == "Reactor", "custom name kept");
+    empty.GetComponent<LightComponent>().type = LightType::Spot;
+    ok &= Check(Hephaestus::RenameDefaultNamedEntity(reg, static_cast<entt::entity>(empty), Hephaestus::ComponentEntityName(reg, static_cast<entt::entity>(empty), "Light")) &&
+                empty.GetComponent<TagComponent>().tag == "Spot Light", "light name follows type");
+
+    Entity scripted = scene.CreateEntity("Entity");
+    Hephaestus::BatchAddComponent(scene, { static_cast<entt::entity>(scripted) }, "LuaScript");
+    ok &= Check(scripted.GetComponent<TagComponent>().tag == "Entity", "no script path keeps default name");
+    scripted.GetComponent<LuaScriptComponent>().scriptPath = "assets/scripts/door_opener.lua";
+    Hephaestus::RenameDefaultNamedEntity(reg, static_cast<entt::entity>(scripted), Hephaestus::ComponentEntityName(reg, static_cast<entt::entity>(scripted), "LuaScript"));
+    ok &= Check(scripted.GetComponent<TagComponent>().tag == "door_opener", "named after script file");
+    return ok;
+}
+
 } // namespace
 
 int main()
@@ -214,6 +238,7 @@ int main()
     ok &= TestAudioSourceIo();
     ok &= TestBatchRemove();
     ok &= TestPinnedMissing();
+    ok &= TestDefaultNameFromComponent();
     if (!ok) {
         std::cerr << "InspectorEditTests failed.\n";
         return 1;
