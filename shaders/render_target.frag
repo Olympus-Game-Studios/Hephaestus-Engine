@@ -33,6 +33,8 @@ struct MaterialLayerData {
     vec4 constant;   // rgb constant colour, w frames a second
     vec4 uv0;        // scale xy, scroll xy (per second)
     vec4 uv1;        // rotation (degrees a second), turbulence amplitude, frequency, phase
+    vec4 stretchWave; // tcMod stretch: base, amplitude, phase, frequency (function: config.w >> 16)
+    vec4 specularOrigin; // alphaGen lightingSpecular's light (xyz, world space)
 };
 
 // Material properties (set via push constants or additional descriptor sets)
@@ -120,6 +122,11 @@ vec4 sampleLayer(MaterialLayerData layer) {
         float angle = radians(-layer.uv1.x * ubo.time);
         vec2 centred = uv - 0.5;
         uv = vec2(cos(angle) * centred.x - sin(angle) * centred.y, sin(angle) * centred.x + cos(angle) * centred.y) + 0.5;
+    }
+    uint stretchFunction = (layer.config.w >> 16) & 0xFFu;
+    if (stretchFunction != 0u) { // RB_CalcStretchTexCoords
+        float p = 1.0 / max(abs(layerWave(stretchFunction, layer.stretchWave)), 0.001);
+        uv = (uv - 0.5) * p + 0.5;
     }
     uv += fract(layer.uv0.zw * ubo.time);
     if ((layer.config.x & 0x100u) != 0u) {

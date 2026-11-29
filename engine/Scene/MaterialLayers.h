@@ -7,7 +7,9 @@
 
 /// A periodic value: base + amplitude * f(frequency * time + phase).
 struct MaterialWave {
-    enum class Function : uint32_t { None = 0, Sin, Triangle, Square, Sawtooth, InverseSawtooth };
+    /// LightingSpecular is for alphaWave only: id Tech 3's alphaGen lightingSpecular, a highlight from a fixed point
+    /// (MaterialLayer::specularOrigin) off the surface toward the viewer; its other values are unused.
+    enum class Function : uint32_t { None = 0, Sin, Triangle, Square, Sawtooth, InverseSawtooth, LightingSpecular };
     Function function = Function::None;
     float base = 1.0f;
     float amplitude = 0.0f;
@@ -51,6 +53,10 @@ struct MaterialLayer {
     /// UVs from the view reflected off the surface instead of the mesh's (id Tech 3's tcGen environment: u from the
     /// reflection along -Z, v from it along -Y), before the UV changes above. A cheap shine for glass and screens.
     bool environment = false;
+    /// id Tech 3's tcMod stretch: UVs scaled about 0.5, 0.5 by 1 / the wave (a pulse), after rotation. None: off.
+    MaterialWave stretch;
+    /// Where alphaWave LightingSpecular's light is, in world space (metres).
+    float specularOrigin[3] = {0.0f, 0.0f, 0.0f};
 
     static constexpr std::size_t kMaxFrames = 8;
 };

@@ -92,10 +92,12 @@ struct alignas(16) MaterialUBO {
         float constant[4];
         float uv0[4];
         float uv1[4];
+        float stretchWave[4];     // base, amplitude, phase, frequency (function in config[3] bits 16..23)
+        float specularOrigin[4];  // xyz: alphaGen lightingSpecular's light, world space
     } layers[kMaxMaterialLayers];
 };
 static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144);
-static_assert(offsetof(MaterialUBO, layers) == 224 && sizeof(MaterialUBO::Layer) == 128);
+static_assert(offsetof(MaterialUBO, layers) == 224 && sizeof(MaterialUBO::Layer) == 160);
 
 constexpr VkDeviceSize kBoneUboSize = 128 * sizeof(Mat4);
 constexpr float kLightIconHalfExtent = 0.045f; // fraction of the viewport half-height
@@ -5235,7 +5237,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     const size_t frameCount = std::min(layer.frames.size(), MaterialLayer::kMaxFrames);
                     out.config[2] = static_cast<uint32_t>(frameCount);
                     out.config[3] = static_cast<uint32_t>(layer.colorWave.function) |
-                                    (static_cast<uint32_t>(layer.alphaWave.function) << 8);
+                                    (static_cast<uint32_t>(layer.alphaWave.function) << 8) |
+                                    (static_cast<uint32_t>(layer.stretch.function) << 16);
                     for (size_t f = 0; f < MaterialLayer::kMaxFrames; ++f) {
                         out.frames[f] = f < frameCount ? ensureMaterialTextureSlot(layer.frames[f]) : m_defaultMaterialTextureSlot;
                     }
@@ -5247,6 +5250,9 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     };
                     wave(layer.colorWave, out.colorWave);
                     wave(layer.alphaWave, out.alphaWave);
+                    wave(layer.stretch, out.stretchWave);
+                    for (int k = 0; k < 3; ++k) out.specularOrigin[k] = layer.specularOrigin[k];
+                    out.specularOrigin[3] = 0.0f;
                     out.constant[0] = layer.constantColor[0];
                     out.constant[1] = layer.constantColor[1];
                     out.constant[2] = layer.constantColor[2];

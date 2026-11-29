@@ -10,7 +10,7 @@ namespace Hephaestus {
 /// Bumped whenever the surface contract a compiled graph is built against changes (shaders/triangle.frag,
 /// material_common.glsl, MaterialUBO); a file with another version is ignored and the material draws with the
 /// standard surface until the editor compiles it again.
-inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 1;
+inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 2;
 
 /// A material graph compiled into its own copy of the surface fragment shader, saved beside the material as
 /// `<name>.hemshader` so packaged games need no shader compiler.

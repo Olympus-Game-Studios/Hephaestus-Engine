@@ -33,6 +33,8 @@ struct MaterialLayerData {
     vec4 constant;   // rgb constant colour, w frames a second
     vec4 uv0;        // scale xy, scroll xy (per second)
     vec4 uv1;        // rotation (degrees a second), turbulence amplitude, frequency, phase
+    vec4 stretchWave; // tcMod stretch: base, amplitude, phase, frequency (function: config.w >> 16)
+    vec4 specularOrigin; // alphaGen lightingSpecular's light (xyz, world space)
 };
 
 // Material properties (set via push constants or additional descriptor sets)
@@ -136,6 +138,11 @@ vec4 sampleLayer(MaterialLayerData layer) {
         vec2 centred = uv - 0.5;
         uv = vec2(cos(angle) * centred.x - sin(angle) * centred.y, sin(angle) * centred.x + cos(angle) * centred.y) + 0.5;
     }
+    uint stretchFunction = (layer.config.w >> 16) & 0xFFu;
+    if (stretchFunction != 0u) { // RB_CalcStretchTexCoords
+        float p = 1.0 / max(abs(layerWave(stretchFunction, layer.stretchWave)), 0.001);
+        uv = (uv - 0.5) * p + 0.5;
+    }
     uv += fract(layer.uv0.zw * ubo.time);
     if ((layer.config.x & 0x100u) != 0u) {
         uv = clamp(uv, 0.0, 1.0);
@@ -159,7 +166,13 @@ vec4 evaluateLayers() {
         else if (colorMode == 2u) src.rgb *= clamp(layerWave(layer.config.w & 0xFFu, layer.colorWave), 0.0, 1.0);
         else if (colorMode == 3u) src.rgb *= layer.constant.rgb;
         uint alphaFunction = (layer.config.w >> 8) & 0xFFu;
-        if (alphaFunction != 0u) {
+        if (alphaFunction == 6u) { // RB_CalcSpecularAlpha: the light off the surface toward the eye, to the 4th power
+            vec3 n = normalize(fragNormal);
+            vec3 l = normalize(layer.specularOrigin.xyz - fragWorldPos);
+            vec3 r = n * 2.0 * dot(n, l) - l;
+            float s = max(dot(r, normalize(ubo.viewPos - fragWorldPos)), 0.0);
+            src.a = s * s * s * s;
+        } else if (alphaFunction != 0u) {
             src.a = clamp(layerWave(alphaFunction, layer.alphaWave), 0.0, 1.0);
         }
         uint alphaTest = (layer.config.y >> 16) & 0xFFu;

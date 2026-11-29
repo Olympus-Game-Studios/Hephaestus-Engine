@@ -34,7 +34,8 @@ constexpr std::array<const char*, 10> kFactors = {"zero", "one", "srcColor", "on
                                                   "oneMinusDstAlpha"};
 constexpr std::array<const char*, 4> kAlphaTests = {"none", "greater0", "less128", "greaterEqual128"};
 constexpr std::array<const char*, 4> kColors = {"white", "vertex", "wave", "constant"};
-constexpr std::array<const char*, 6> kWaves = {"none", "sin", "triangle", "square", "sawtooth", "inverseSawtooth"};
+constexpr std::array<const char*, 7> kWaves = {"none", "sin", "triangle", "square", "sawtooth", "inverseSawtooth",
+                                                "lightingSpecular"};
 
 bool Floats(const Json& value, float* out, std::size_t count) {
     if (!value.is_array() || value.size() != count) {
@@ -110,6 +111,8 @@ bool ParseLayer(const Json& json, MaterialLayer& layer, std::string& error) {
     layer.rotation = json.value("rotation", 0.0f);
     if (json.contains("scroll") && !Floats(json["scroll"], layer.scroll, 2)) return bad("scroll");
     layer.environment = json.value("environment", false);
+    if (json.contains("stretch") && !ParseWave(json["stretch"], layer.stretch)) return bad("stretch");
+    if (json.contains("specularOrigin") && !Floats(json["specularOrigin"], layer.specularOrigin, 3)) return bad("specularOrigin");
     return true;
 }
 
@@ -151,7 +154,9 @@ Json MaterialLayersToJson(const std::vector<MaterialLayer>& layers) {
                      {"rotation", layer.rotation},
                      {"scroll", {layer.scroll[0], layer.scroll[1]}},
                      {"clamp", layer.clamp},
-                     {"environment", layer.environment}};
+                     {"environment", layer.environment},
+                     {"stretch", WaveToJson(layer.stretch)},
+                     {"specularOrigin", {layer.specularOrigin[0], layer.specularOrigin[1], layer.specularOrigin[2]}}};
         if (!layer.frames.empty()) {
             json["frames"] = layer.frames;
             json["frameRate"] = layer.frameRate;
