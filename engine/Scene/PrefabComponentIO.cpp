@@ -2,6 +2,7 @@
 
 #include "Scene.h"
 #include "../Assets/AssetPathPolicy.h"
+#include "../Animation/Timeline.h"
 #include "../Construction/ConstructionShape.h"
 #include "../Scripting/LuaScriptComponent.h"
 #include "../Scripting/ScriptComponent.h"
@@ -821,6 +822,87 @@ void ApplyParticleEmitter(ParticleEmitterComponent& emitter, const JsonValue& da
     }
 }
 
+void CaptureTimeline(const Hephaestus::TimelineComponent& timeline, JsonValue& data) {
+    using namespace Hephaestus;
+    data = MakeObject();
+    data.objectValue["duration"] = MakeNumber(timeline.duration);
+    data.objectValue["speed"] = MakeNumber(timeline.speed);
+    data.objectValue["playOnStart"] = MakeBool(timeline.playOnStart);
+    data.objectValue["loop"] = MakeBool(timeline.loop);
+    JsonValue tracks = MakeArray();
+    for (const TimelineTrack& track : timeline.tracks) {
+        JsonValue trackJson = MakeObject();
+        trackJson.objectValue["type"] = MakeString(TimelineTrackTypeName(track.type));
+        trackJson.objectValue["target"] = MakeString(track.target);
+        trackJson.objectValue["muted"] = MakeBool(track.muted);
+        JsonValue keys = MakeArray();
+        for (const TimelineKey& key : track.keys) {
+            JsonValue keyJson = MakeObject();
+            keyJson.objectValue["time"] = MakeNumber(key.time);
+            if (track.type == TimelineTrackType::Transform) {
+                keyJson.objectValue["position"] = MakeVec3(key.position);
+                keyJson.objectValue["rotation"] = MakeVec3(key.rotation);
+                keyJson.objectValue["scale"] = MakeVec3(key.scale);
+                keyJson.objectValue["ease"] = MakeString(TimelineEaseName(key.ease));
+            } else if (track.type == TimelineTrackType::Effect) {
+                keyJson.objectValue["action"] = MakeString(TimelineEffectActionName(key.action));
+                keyJson.objectValue["value"] = MakeNumber(key.value);
+            } else {
+                keyJson.objectValue["text"] = MakeString(key.text);
+                if (track.type == TimelineTrackType::Animation) keyJson.objectValue["value"] = MakeNumber(key.value);
+            }
+            keys.arrayValue.push_back(std::move(keyJson));
+        }
+        trackJson.objectValue["keys"] = std::move(keys);
+        tracks.arrayValue.push_back(std::move(trackJson));
+    }
+    data.objectValue["tracks"] = std::move(tracks);
+}
+
+void ApplyTimeline(Hephaestus::TimelineComponent& timeline, const JsonValue& data) {
+    using namespace Hephaestus;
+    if (!data.IsObject()) {
+        return;
+    }
+    auto readFloat = [](const JsonValue& obj, const char* name, float& out) {
+        if (const JsonValue* value = obj.Find(name); value && value->IsNumber()) out = static_cast<float>(value->AsNumber());
+    };
+    readFloat(data, "duration", timeline.duration);
+    readFloat(data, "speed", timeline.speed);
+    if (const JsonValue* value = data.Find("playOnStart")) timeline.playOnStart = ParseBoolLike(*value, timeline.playOnStart);
+    if (const JsonValue* value = data.Find("loop")) timeline.loop = ParseBoolLike(*value, timeline.loop);
+    const JsonValue* tracks = data.Find("tracks");
+    if (!tracks || !tracks->IsArray()) {
+        return;
+    }
+    timeline.tracks.clear();
+    for (const JsonValue& trackJson : tracks->AsArray()) {
+        if (!trackJson.IsObject()) continue;
+        TimelineTrack track;
+        const JsonValue* type = trackJson.Find("type");
+        if (!type || !type->IsString() || !ParseTimelineTrackType(type->AsString(), track.type)) continue;
+        if (const JsonValue* value = trackJson.Find("target"); value && value->IsString()) track.target = value->AsString();
+        if (const JsonValue* value = trackJson.Find("muted")) track.muted = ParseBoolLike(*value, false);
+        if (const JsonValue* keys = trackJson.Find("keys"); keys && keys->IsArray()) {
+            for (const JsonValue& keyJson : keys->AsArray()) {
+                if (!keyJson.IsObject()) continue;
+                TimelineKey key;
+                readFloat(keyJson, "time", key.time);
+                readFloat(keyJson, "value", key.value);
+                if (const JsonValue* value = keyJson.Find("position")) ParseVec3(*value, key.position);
+                if (const JsonValue* value = keyJson.Find("rotation")) ParseVec3(*value, key.rotation);
+                if (const JsonValue* value = keyJson.Find("scale")) ParseVec3(*value, key.scale);
+                if (const JsonValue* value = keyJson.Find("ease"); value && value->IsString()) ParseTimelineEase(value->AsString(), key.ease);
+                if (const JsonValue* value = keyJson.Find("action"); value && value->IsString()) ParseTimelineEffectAction(value->AsString(), key.action);
+                if (const JsonValue* value = keyJson.Find("text"); value && value->IsString()) key.text = value->AsString();
+                track.keys.push_back(std::move(key));
+            }
+        }
+        Timeline::SortKeys(track);
+        timeline.tracks.push_back(std::move(track));
+    }
+}
+
 void CaptureScriptComponent(const ScriptComponent& script, JsonValue& data) {
     data = MakeObject();
     JsonValue names = MakeArray();
@@ -1327,6 +1409,10 @@ bool CaptureComponent(Entity entity, const std::string& type, PrefabComponentEnt
         CaptureParticleEmitter(entity.GetComponent<ParticleEmitterComponent>(), out.data);
         return true;
     }
+    if (type == "Timeline" && entity.HasComponent<Hephaestus::TimelineComponent>()) {
+        CaptureTimeline(entity.GetComponent<Hephaestus::TimelineComponent>(), out.data);
+        return true;
+    }
     if (type == "ConstructionShape" && entity.HasComponent<ConstructionShapeComponent>()) {
         out.data = Hephaestus::Construction::ShapeToJson(entity.GetComponent<ConstructionShapeComponent>());
         return true;
@@ -1477,6 +1563,13 @@ bool ApplyComponentJson(Entity entity, const std::string& type, const JsonValue&
         ApplyParticleEmitter(emitter, data);
         return true;
     }
+    if (type == "Timeline") {
+        auto& timeline = entity.HasComponent<Hephaestus::TimelineComponent>()
+            ? entity.GetComponent<Hephaestus::TimelineComponent>()
+            : entity.AddComponent<Hephaestus::TimelineComponent>();
+        ApplyTimeline(timeline, data);
+        return true;
+    }
     if (type == "ConstructionShape") {
         auto& shape = entity.HasComponent<ConstructionShapeComponent>()
             ? entity.GetComponent<ConstructionShapeComponent>()
@@ -1535,6 +1628,7 @@ bool HasComponent(Entity entity, const std::string& type) {
     if (type == "AudioSource") return entity.HasComponent<AudioSourceComponent>();
     if (type == "ParticleEmitter") return entity.HasComponent<ParticleEmitterComponent>();
     if (type == "ConstructionShape") return entity.HasComponent<ConstructionShapeComponent>();
+    if (type == "Timeline") return entity.HasComponent<Hephaestus::TimelineComponent>();
     if (type == "Character") return entity.HasComponent<CharacterComponent>();
     if (type == "CharacterController") return entity.HasComponent<CharacterControllerComponent>();
     return false;
@@ -1567,6 +1661,7 @@ bool RemoveComponent(Entity entity, const std::string& type) {
     else if (type == "AudioSource") entity.RemoveComponent<AudioSourceComponent>();
     else if (type == "ParticleEmitter") entity.RemoveComponent<ParticleEmitterComponent>();
     else if (type == "ConstructionShape") entity.RemoveComponent<ConstructionShapeComponent>();
+    else if (type == "Timeline") entity.RemoveComponent<Hephaestus::TimelineComponent>();
     else if (type == "Character") entity.RemoveComponent<CharacterComponent>();
     else if (type == "CharacterController") entity.RemoveComponent<CharacterControllerComponent>();
     else return false;
@@ -1577,7 +1672,7 @@ const std::vector<std::string>& SupportedTypes() {
     static const std::vector<std::string> kTypes = {
         "MeshRenderer", "MeshCollider", "PhysicsShape", "RigidBody",
         "Material", "Light", "Camera", "LuaScript", "ScriptComponent", "AudioSource", "Character",
-        "CharacterController", "ParticleEmitter", "ConstructionShape"
+        "CharacterController", "ParticleEmitter", "ConstructionShape", "Timeline"
     };
     return kTypes;
 }

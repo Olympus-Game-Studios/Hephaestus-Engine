@@ -8,6 +8,7 @@
 #include "PrefabOverrideSystem.h"
 #include "PrefabComponentIO.h"
 #include "../Assets/AssetPathPolicy.h"
+#include "../Animation/Timeline.h"
 #include "../Construction/ConstructionShape.h"
 #include "../Scripting/ScriptComponent.h"
 #include "../Scripting/ScriptRegistry.h"
@@ -615,6 +616,46 @@ std::string WritePostProcessJson(const EnvironmentComponent::PostProcess& post)
     return oss.str();
 }
 
+std::string WriteTimelineJson(const Hephaestus::TimelineComponent& timeline)
+{
+    using namespace Hephaestus;
+    auto vec3 = [](const Vec3& v) {
+        return "[" + FormatFloat(v.x) + ", " + FormatFloat(v.y) + ", " + FormatFloat(v.z) + "]";
+    };
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << "        \"Timeline\": {\n";
+    oss << "          \"duration\": " << FormatFloat(timeline.duration) << ",\n";
+    oss << "          \"speed\": " << FormatFloat(timeline.speed) << ",\n";
+    oss << "          \"playOnStart\": " << (timeline.playOnStart ? "true" : "false") << ",\n";
+    oss << "          \"loop\": " << (timeline.loop ? "true" : "false") << ",\n";
+    oss << "          \"tracks\": [";
+    for (size_t t = 0; t < timeline.tracks.size(); ++t) {
+        const TimelineTrack& track = timeline.tracks[t];
+        oss << (t == 0 ? "\n" : ",\n") << "            {\"type\": \"" << TimelineTrackTypeName(track.type)
+            << "\", \"target\": \"" << EscapeString(track.target) << "\", \"muted\": "
+            << (track.muted ? "true" : "false") << ", \"keys\": [";
+        for (size_t k = 0; k < track.keys.size(); ++k) {
+            const TimelineKey& key = track.keys[k];
+            oss << (k == 0 ? "\n" : ",\n") << "              {\"time\": " << FormatFloat(key.time);
+            if (track.type == TimelineTrackType::Transform) {
+                oss << ", \"position\": " << vec3(key.position) << ", \"rotation\": " << vec3(key.rotation)
+                    << ", \"scale\": " << vec3(key.scale) << ", \"ease\": \"" << TimelineEaseName(key.ease) << "\"";
+            } else if (track.type == TimelineTrackType::Effect) {
+                oss << ", \"action\": \"" << TimelineEffectActionName(key.action) << "\", \"value\": "
+                    << FormatFloat(key.value);
+            } else {
+                oss << ", \"text\": \"" << EscapeString(key.text) << "\"";
+                if (track.type == TimelineTrackType::Animation) oss << ", \"value\": " << FormatFloat(key.value);
+            }
+            oss << "}";
+        }
+        oss << (track.keys.empty() ? "]}" : "\n            ]}");
+    }
+    oss << (timeline.tracks.empty() ? "]\n" : "\n          ]\n") << "        }";
+    return oss.str();
+}
+
 std::string WriteParticleEmitterJson(const ParticleEmitterComponent& emitter)
 {
     std::ostringstream oss;
@@ -894,6 +935,7 @@ bool SceneSerializer::Serialize(const std::filesystem::path& filepath, std::stri
         const FolderComponent* folder = registry.try_get<FolderComponent>(handle);
         const EnvironmentComponent* environment = registry.try_get<EnvironmentComponent>(handle);
         const KeyValuesComponent* keyValues = registry.try_get<KeyValuesComponent>(handle);
+        const Hephaestus::TimelineComponent* timeline = registry.try_get<Hephaestus::TimelineComponent>(handle);
 
         stream << "    {\n";
         stream << "      \"id\": " << static_cast<uint32_t>(handle) << ",\n";
@@ -1180,6 +1222,10 @@ bool SceneSerializer::Serialize(const std::filesystem::path& filepath, std::stri
 
         if (keyValues) {
             componentBlocks.push_back(WriteKeyValuesJson(*keyValues));
+        }
+
+        if (timeline) {
+            componentBlocks.push_back(WriteTimelineJson(*timeline));
         }
 
         if (character) {
@@ -2095,6 +2141,14 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
             audio.runtimeLastClip.clear();
         }
 
+        if (const JsonValue* timelineObj = components->Find("Timeline")) {
+            if (!timelineObj->IsObject()) {
+                outError = "Timeline component is not an object.";
+                return false;
+            }
+            PrefabComponentIO::ApplyComponentJson(entity, "Timeline", *timelineObj, true);
+        }
+
         if (const JsonValue* particlesObj = components->Find("ParticleEmitter")) {
             if (!particlesObj->IsObject()) {
                 outError = "ParticleEmitter component is not an object.";
@@ -2618,6 +2672,7 @@ std::string SceneSerializer::SerializeToString() const
         const FolderComponent* folder = registry.try_get<FolderComponent>(handle);
         const EnvironmentComponent* environment = registry.try_get<EnvironmentComponent>(handle);
         const KeyValuesComponent* keyValues = registry.try_get<KeyValuesComponent>(handle);
+        const Hephaestus::TimelineComponent* timeline = registry.try_get<Hephaestus::TimelineComponent>(handle);
 
         stream << "    {\n";
         stream << "      \"id\": " << static_cast<uint32_t>(handle) << ",\n";
@@ -2888,6 +2943,10 @@ std::string SceneSerializer::SerializeToString() const
 
         if (keyValues) {
             componentBlocks.push_back(WriteKeyValuesJson(*keyValues));
+        }
+
+        if (timeline) {
+            componentBlocks.push_back(WriteTimelineJson(*timeline));
         }
 
         if (character) {

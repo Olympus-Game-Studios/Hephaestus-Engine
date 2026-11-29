@@ -30,6 +30,7 @@ class Entity;
 class PluginScriptHost;
 class Scene;
 namespace Hephaestus {
+struct TimelineComponent;
 class InputSystem;
 class EngineFrameRenderer;
 }
@@ -514,6 +515,7 @@ private:
     void RegisterTransformBindings();
     void RegisterMeshBindings();
     void RegisterParticleBindings();
+    void RegisterTimelineBindings();
     void RegisterNavBindings();
     // Builds the navmesh from the current scene on first use after Play starts or Nav.rebuild().
     Hephaestus::Navigation::NavMesh* EnsureNavMesh();
@@ -616,6 +618,12 @@ private:
     static int Lua_Particles_setRate(lua_State* L);
     static int Lua_Particles_isPlaying(lua_State* L);
     static int Lua_Particles_count(lua_State* L);
+    /// The timeline named by a leading string argument (advancing `arg` past it), else the calling entity's.
+    static Hephaestus::TimelineComponent* LuaTimelineArg(lua_State* L, int& arg);
+    static int Lua_Timeline_play(lua_State* L);
+    static int Lua_Timeline_stop(lua_State* L);
+    static int Lua_Timeline_isPlaying(lua_State* L);
+    static int Lua_Timeline_time(lua_State* L);
 
     static int Lua_Entity_isValid(lua_State* L);
     static int Lua_Entity_getName(lua_State* L);

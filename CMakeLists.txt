@@ -377,6 +377,7 @@ add_library(HephaestusRuntime STATIC
     engine/Animation/Skeleton.cpp
     engine/Animation/AnimationClip.cpp
     engine/Animation/CharacterPlayback.cpp
+    engine/Animation/Timeline.cpp
     engine/Core/ProjectContext.cpp
     engine/Core/EngineLog.cpp
     engine/Core/AppPaths.cpp
@@ -750,6 +751,10 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/QtEditor/AudioSourceInspector.h
             engine/UI/QtEditor/KeyValuesInspector.cpp
             engine/UI/QtEditor/KeyValuesInspector.h
+            engine/UI/QtEditor/TimelineInspector.cpp
+            engine/UI/QtEditor/TimelineInspector.h
+            engine/UI/QtEditor/TimelinePanel.cpp
+            engine/UI/QtEditor/TimelinePanel.h
             engine/UI/QtEditor/ParticleEmitterInspector.cpp
             engine/UI/QtEditor/ParticleEmitterInspector.h
             engine/UI/QtEditor/EditorUndoCommand.cpp
@@ -2128,6 +2133,13 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(KeyValuesComponentTests PRIVATE HephaestusRuntime)
     target_include_directories(KeyValuesComponentTests PRIVATE engine extern extern/entt/single_include)
     add_test(NAME KeyValuesComponent COMMAND KeyValuesComponentTests)
+
+    add_executable(TimelineTests
+        engine/Tests/TimelineTests.cpp
+    )
+    target_link_libraries(TimelineTests PRIVATE HephaestusRuntime)
+    target_include_directories(TimelineTests PRIVATE engine extern extern/entt/single_include)
+    add_test(NAME Timeline COMMAND TimelineTests)
 
     add_executable(EditorIconsTests
         engine/Tests/EditorIconsTests.cpp

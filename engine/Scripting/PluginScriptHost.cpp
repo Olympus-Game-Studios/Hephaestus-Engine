@@ -4,6 +4,7 @@
 #include "LuaScriptEngine.h"
 #include "ScriptLanguageRegistry.h"
 #include "../Animation/CharacterPlayback.h"
+#include "../Animation/Timeline.h"
 #include "../Assets/MeshAsset.h"
 #include "../Audio/AudioEngine.h"
 #include "../Core/EngineLog.h"
@@ -1016,6 +1017,26 @@ struct PluginScriptHost::HostApi {
             Hephaestus::ScreenshotRequests::Instance().Request({path, maxWidth});
             return 1;
         };
+        api.timelinePlay = [](void* host, HPEntityId entity, float fromSeconds) -> int32_t {
+            Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            if (!timeline) return 0;
+            Hephaestus::Timeline::Play(*timeline, fromSeconds);
+            return 1;
+        };
+        api.timelineStop = [](void* host, HPEntityId entity) -> int32_t {
+            Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            if (!timeline) return 0;
+            Hephaestus::Timeline::Stop(*timeline);
+            return 1;
+        };
+        api.timelineGetTime = [](void* host, HPEntityId entity) -> float {
+            const Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            return timeline ? timeline->time : -1.0f;
+        };
+        api.timelineIsPlaying = [](void* host, HPEntityId entity) -> int32_t {
+            const Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            return timeline && timeline->playing ? 1 : 0;
+        };
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;
@@ -1024,6 +1045,12 @@ struct PluginScriptHost::HostApi {
             *y = mouse.y / scale;
             return 1;
         };
+    }
+
+    static Hephaestus::TimelineComponent* FindTimeline(void* host, HPEntityId entity) {
+        if (!Valid(host, entity)) return nullptr;
+        return Host(host).m_Scene->GetRegistry().try_get<Hephaestus::TimelineComponent>(
+            static_cast<entt::entity>(ToEntityId(entity)));
     }
 
     static size_t GetKeyValues(void* host, HPEntityId entity, char* buffer, size_t bufferSize) {

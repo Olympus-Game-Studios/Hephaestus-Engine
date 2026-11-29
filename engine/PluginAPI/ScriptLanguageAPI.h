@@ -511,6 +511,15 @@ typedef struct HPScriptHostAPI {
        game's thumbnail. It is written a frame or two later; nothing is written without a window. Returns 1 when
        asked, 0 for no path. */
     int32_t (*screenshotSave)(void* host, const char* path, uint32_t maxWidth);
+    /* Appended; check structSize. An entity's Timeline component (keyed transforms, character clips, script events
+       and particle triggers, made in the editor's Timeline panel). timelinePlay plays it from `fromSeconds`, firing
+       the keys at that time too; timelineStop stops it where it is. Both return 1, or 0 without a timeline.
+       timelineGetTime returns its time in seconds, or -1 without a timeline; timelineIsPlaying 1 while it plays.
+       Event keys call the named function, with no arguments, on the target entity's script. */
+    int32_t (*timelinePlay)(void* host, HPEntityId entity, float fromSeconds);
+    int32_t (*timelineStop)(void* host, HPEntityId entity);
+    float (*timelineGetTime)(void* host, HPEntityId entity);
+    int32_t (*timelineIsPlaying)(void* host, HPEntityId entity);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script
