@@ -204,6 +204,15 @@ public:
     void SetGizmoSize(float size);
     void SetPlayPhysicsEnabled(bool enabled) { m_playPhysicsEnabled = enabled; }
 
+    /// The view a camera entity shows in Play (position, angles, FOV and clip planes); false if it has no camera.
+    bool MakeCameraEntityView(entt::entity camera, Hephaestus::RenderCamera& out);
+    /// Show the selected camera's view in the viewport's lower right while editing.
+    void SetSelectedCameraPreviewEnabled(bool enabled) { m_selectedCameraPreview = enabled; }
+    /// The Camera window's views, drawn each frame after the selected camera's preview until changed.
+    void SetCameraPanelViews(std::vector<Hephaestus::EngineFrameRenderer::CameraViewRequest> views) {
+        m_cameraPanelViews = std::move(views);
+    }
+
     /**
      * @brief Get the frame renderer (for direct mesh library access if needed).
      */
@@ -511,6 +520,8 @@ private:
     bool m_physicsFailedThisSession = false;
     float m_gizmoSize = 1.0f;
     bool m_playPhysicsEnabled = true;
+    bool m_selectedCameraPreview = true;
+    std::vector<Hephaestus::EngineFrameRenderer::CameraViewRequest> m_cameraPanelViews;
     bool m_gamepadBackendTried = false;
     bool m_gamepadBackendReady = false;
     std::uint64_t m_runtimeUIUpdateSerial = 0;

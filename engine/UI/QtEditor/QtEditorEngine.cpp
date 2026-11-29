@@ -2362,6 +2362,28 @@ static void AppendMeshColliderBoundsDebugDraw(Scene& scene, std::vector<EditorDe
     }
 }
 
+bool QtEditorEngine::MakeCameraEntityView(entt::entity camera, Hephaestus::RenderCamera& out)
+{
+    Scene* scene = m_editorContext.GetActiveScene();
+    Hephaestus::ActiveCameraView view;
+    if (!scene || !scene->GetRegistry().valid(camera) ||
+        !Hephaestus::TryMakeCameraView(*scene, Entity(camera, scene), view)) {
+        return false;
+    }
+    constexpr float kRadToDeg = 180.0f / 3.14159265f;
+    out = {};
+    out.positionX = view.position.x;
+    out.positionY = view.position.y;
+    out.positionZ = view.position.z;
+    out.yawDeg = view.yawRadians * kRadToDeg;
+    out.pitchDeg = view.pitchRadians * kRadToDeg;
+    out.rollDeg = view.rollRadians * kRadToDeg;
+    out.fovDeg = view.fovDegrees;
+    out.nearPlane = view.nearPlane;
+    out.farPlane = view.farPlane;
+    return true;
+}
+
 void QtEditorEngine::renderFrame()
 {
     static std::string lastSceneName;
@@ -2545,6 +2567,34 @@ void QtEditorEngine::renderFrame()
     // A Play window has no Qt overlay, so the game UI is drawn by the renderer, as in a packaged game.
     if (IsPresentingToPlayWindow() && !m_playModeManager.IsEditor()) {
         m_frameRenderer->SubmitHUICommands(GetRuntimeUIDrawCommands());
+    }
+
+    // The selected camera's view framed in the lower right (always view 0, so its target keeps its size), then the
+    // Camera window's views.
+    {
+        std::vector<Hephaestus::EngineFrameRenderer::CameraViewRequest> views(1);
+        const std::vector<entt::entity> selected = m_editorContext.GetSelectedEntities();
+        Hephaestus::RenderCamera camera;
+        if (m_selectedCameraPreview && m_swapchain && m_playModeManager.IsEditor() && !IsPresentingToPlayWindow() &&
+            selected.size() == 1 && MakeCameraEntityView(selected.front(), camera)) {
+            const float dpr = m_viewport ? static_cast<float>(m_viewport->devicePixelRatio()) : 1.0f;
+            const VkExtent2D extent = m_swapchain->extent;
+            const uint32_t width = std::min(static_cast<uint32_t>(extent.width * 0.3f), static_cast<uint32_t>(480 * dpr));
+            const uint32_t height = width * 9 / 16; // the frustum drawn in the viewport is 16:9 too
+            const uint32_t margin = static_cast<uint32_t>(12 * dpr);
+            if (width >= static_cast<uint32_t>(120 * dpr) && height + 2 * margin < extent.height) {
+                auto& preview = views.front();
+                preview.id = static_cast<uint64_t>(selected.front());
+                preview.camera = camera;
+                preview.width = width;
+                preview.height = height;
+                preview.overlay = true;
+                preview.overlayX = static_cast<int32_t>(extent.width - width - margin);
+                preview.overlayY = static_cast<int32_t>(extent.height - height - margin);
+            }
+        }
+        views.insert(views.end(), m_cameraPanelViews.begin(), m_cameraPanelViews.end());
+        m_frameRenderer->SetCameraViews(std::move(views));
     }
 
     // Render frame using shared renderer

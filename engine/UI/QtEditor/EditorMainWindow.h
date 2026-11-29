@@ -364,6 +364,8 @@ private:
     QDockWidget* m_debuggerDock = nullptr;
     QDockWidget* m_timelineDock = nullptr;
     class TimelinePanel* m_timelinePanel = nullptr;
+    QDockWidget* m_cameraDock = nullptr;
+    class CameraPanel* m_cameraPanel = nullptr;
     ProjectSearchPanel* m_searchPanel = nullptr;
     DebuggerPanel* m_debuggerPanel = nullptr;
     QList<QShortcut*> m_debuggerShortcuts;

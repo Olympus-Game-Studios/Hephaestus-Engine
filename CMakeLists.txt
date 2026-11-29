@@ -755,6 +755,8 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/QtEditor/TimelineInspector.h
             engine/UI/QtEditor/TimelinePanel.cpp
             engine/UI/QtEditor/TimelinePanel.h
+            engine/UI/QtEditor/CameraPanel.cpp
+            engine/UI/QtEditor/CameraPanel.h
             engine/UI/QtEditor/ParticleEmitterInspector.cpp
             engine/UI/QtEditor/ParticleEmitterInspector.h
             engine/UI/QtEditor/EditorUndoCommand.cpp
