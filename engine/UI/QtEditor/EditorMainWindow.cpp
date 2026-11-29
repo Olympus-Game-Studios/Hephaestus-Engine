@@ -362,9 +362,9 @@ public:
 
 // Bump when the default dock layout changes so older saved layouts are not restored over it.
 constexpr int kDockLayoutVersion = 6;
-constexpr int kEditorModeCount = 3;
+constexpr int kEditorModeCount = 4;
 // Also the project file's "editorMode" values, which the launcher writes for new projects.
-constexpr const char* kEditorModeNames[kEditorModeCount] = { "default", "artist", "programmer" };
+constexpr const char* kEditorModeNames[kEditorModeCount] = { "default", "artist", "programmer", "animation" };
 
 QString ModeStateKey(EditorMainWindow::EditorMode mode)
 {
@@ -1838,6 +1838,7 @@ void EditorMainWindow::setupTopToolbar()
             { EditorMode::Default, "layout", QT_TR_NOOP("Default"), QT_TR_NOOP("Hierarchy, viewport, Inspector, Content Browser and Console") },
             { EditorMode::Artist, "paint", QT_TR_NOOP("Artist"), QT_TR_NOOP("Viewport first, tools on a rail, large thumbnails") },
             { EditorMode::Programmer, "code", QT_TR_NOOP("Programmer"), QT_TR_NOOP("Project files, viewport, Inspector, Console and build output") },
+            { EditorMode::Animation, "keyframe", QT_TR_NOOP("Animation"), QT_TR_NOOP("Viewport, Hierarchy and Inspector over a full-width Timeline") },
         };
         for (const auto& entry : modes) {
             auto* button = new QToolButton(modeSwitch);
@@ -4746,7 +4747,7 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
 {
     const QList<QDockWidget*> editorDocks = { m_outlinerDock, m_detailsDock, m_assetBrowserDock,
                                               m_consoleDock, m_buildOutputDock, m_addActorsDock,
-                                              m_codeEditorDock, m_searchDock, m_debuggerDock };
+                                              m_codeEditorDock, m_searchDock, m_debuggerDock, m_timelineDock };
     for (QDockWidget* dock : editorDocks) {
         dock->setFloating(false);
         removeDockWidget(dock);
@@ -4755,12 +4756,13 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         addDockWidget(area, dock);
         dock->show();
     };
-    // Default and Artist: Content Browser, Console, Output, Search, Debugger as one tab group.
+    // Default, Artist and Animation: Content Browser, Timeline, Console, Output, Search, Debugger as one tab group.
     auto placeBottomTabs = [this, &place]() {
-        for (QDockWidget* dock : { m_assetBrowserDock, m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
+        for (QDockWidget* dock : { m_assetBrowserDock, m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock,
+                                   m_debuggerDock }) {
             place(dock, Qt::BottomDockWidgetArea);
         }
-        for (QDockWidget* dock : { m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
+        for (QDockWidget* dock : { m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
             tabifyDockWidget(m_assetBrowserDock, dock);
         }
         m_assetBrowserDock->raise();
@@ -4786,6 +4788,10 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         case EditorMode::Programmer:
             resizeDocks({ m_assetBrowserDock, m_codeEditorDock, m_detailsDock }, { 280, 760, 340 }, Qt::Horizontal);
             resizeDocks({ m_consoleDock }, { 300 }, Qt::Vertical);
+            break;
+        case EditorMode::Animation:
+            resizeDocks({ m_outlinerDock, m_detailsDock }, { 260, 340 }, Qt::Horizontal);
+            resizeDocks({ m_timelineDock }, { 340 }, Qt::Vertical);
             break;
         }
     });
@@ -4821,6 +4827,17 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         tabifyDockWidget(m_consoleDock, m_searchDock);
         tabifyDockWidget(m_consoleDock, m_debuggerDock);
         m_consoleDock->raise();
+        addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
+        tabifyDockWidget(m_consoleDock, m_timelineDock);
+        m_timelineDock->hide();
+        break;
+    case EditorMode::Animation:
+        // The Timeline spans the bottom under the viewport, with the other bottom panels a tab away.
+        place(m_outlinerDock, Qt::LeftDockWidgetArea);
+        place(m_detailsDock, Qt::RightDockWidgetArea);
+        placeBottomTabs();
+        m_timelineDock->raise();
+        placeHiddenCodeDock(Qt::LeftDockWidgetArea);
         break;
     }
 }

@@ -57,6 +57,8 @@ constexpr ModeCard kModeCards[] = {
       QT_TRANSLATE_NOOP("LauncherWindow", "Viewport first, tools on a rail, large thumbnails.") },
     { "programmer", "code", QT_TRANSLATE_NOOP("LauncherWindow", "Programmer"),
       QT_TRANSLATE_NOOP("LauncherWindow", "An IDE inside the engine with a live game view.") },
+    { "animation", "keyframe", QT_TRANSLATE_NOOP("LauncherWindow", "Animation"),
+      QT_TRANSLATE_NOOP("LauncherWindow", "A full-width timeline under the viewport for cutscenes.") },
 };
 
 QPixmap LogoWithGlow(int size, int logoSize, qreal devicePixelRatio)

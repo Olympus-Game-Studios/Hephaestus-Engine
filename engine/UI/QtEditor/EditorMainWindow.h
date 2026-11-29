@@ -142,7 +142,7 @@ class EditorMainWindow : public QMainWindow
 
 public:
     /** Editor 2.0 workspace modes; each keeps its own saved dock layout. */
-    enum class EditorMode { Default, Artist, Programmer };
+    enum class EditorMode { Default, Artist, Programmer, Animation };
 
     explicit EditorMainWindow(
         QWidget* parent = nullptr,

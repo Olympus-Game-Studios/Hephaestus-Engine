@@ -28,7 +28,7 @@ public:
      * @param createDefaultScene When true, writes assets/scenes/default.hpscene.
      * @param outResult Optional result paths on success.
      * @param outError Optional human-readable error on failure.
-     * @param editorMode Optional workspace mode the editor opens the project in ("default", "artist", "programmer").
+     * @param editorMode Optional workspace mode the editor opens the project in ("default", "artist", "programmer", "animation").
      */
     static bool CreateBlankProject(const QString& parentDir,
                                    const QString& name,
