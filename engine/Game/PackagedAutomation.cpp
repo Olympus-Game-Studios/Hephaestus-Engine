@@ -15,6 +15,7 @@
 #include "../Automation/ViewportAutomation.h"
 #include "../Core/SimulationExecutionMode.h"
 #include "../Gfx/EngineFrameRenderer.h"
+#include "../Gfx/FrameStatsJson.h"
 #include "../Physics/CharacterControllerSystem.h"
 #include "../Physics/JoltPhysicsEngine.h"
 #include "../Physics/JoltPhysicsSystem.h"
@@ -50,6 +51,7 @@ public:
         return Hephaestus::PlayState::Playing;
     }
     bool IsRealtime() const noexcept override { return m_executionMode.IsRealtime(); }
+    Automation::Json GetRenderStats() const override { return FrameStatsJson(m_frameRenderer); }
     bool SetRealtime(bool realtime, std::string&) override
     {
         m_executionMode.SetRealtime(realtime);
@@ -205,6 +207,7 @@ bool PackagedAutomation::Start(int port)
     Automation::RegisterUIAutomation(*m_service);
     Automation::RegisterPhysicsAutomation(*m_service);
     Automation::RegisterRuntimeCapture(*m_service);
+    Automation::RegisterRenderStats(*m_service);
     m_server = std::make_unique<Automation::Mcp::McpServer>(*m_service);
     if (!m_server->Start(port)) {
         m_server.reset();

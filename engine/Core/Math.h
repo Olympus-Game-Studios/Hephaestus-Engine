@@ -413,6 +413,28 @@ struct AABB {
     }
 };
 
+// True when the box, transformed by clip (projection * view * model), lies wholly outside one clip plane. The
+// near plane is tested as -w so the check holds for both [0, w] and [-w, w] depth conventions.
+inline bool AabbOutsideClip(const Mat4& clip, const AABB& box)
+{
+    int outside[6] = {};
+    for (int corner = 0; corner < 8; ++corner) {
+        const Vec4 p = Mat4::TransformVec4(clip, Vec4(corner & 1 ? box.max.x : box.min.x,
+                                                       corner & 2 ? box.max.y : box.min.y,
+                                                       corner & 4 ? box.max.z : box.min.z, 1.0f));
+        outside[0] += p.x < -p.w;
+        outside[1] += p.x > p.w;
+        outside[2] += p.y < -p.w;
+        outside[3] += p.y > p.w;
+        outside[4] += p.z < -p.w;
+        outside[5] += p.z > p.w;
+    }
+    for (int plane = 0; plane < 6; ++plane) {
+        if (outside[plane] == 8) return true;
+    }
+    return false;
+}
+
 // Number of shadow cascades for CSM
 static constexpr int CSM_CASCADE_COUNT = 4;
 

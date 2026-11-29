@@ -162,4 +162,22 @@ void RegisterRuntimeCapture(AutomationService& service)
     std::string error;
     if (!service.Registry().Register(std::move(tool), error)) throw std::runtime_error(error);
 }
+
+void RegisterRenderStats(AutomationService& service)
+{
+    ToolDefinition tool;
+    tool.name = "render.stats";
+    tool.description = "Last rendered frame's statistics: frame interval, CPU wait and render time, GPU time per stage, "
+                       "draw calls, triangles, culled meshes, lights, shadow tiles, GPU memory and quality tier.";
+    tool.inputSchema = {{"type", "object"}, {"properties", Json::object()}, {"additionalProperties", false}};
+    tool.hostMask = HostMask::Editor | HostMask::Runtime;
+    tool.mutatesProject = false;
+    tool.handler = [](ToolContext& context, const Json&) -> ToolOutcome {
+        Json stats = context.Backend().GetRenderStats();
+        if (stats.empty()) return ToolResult::Failure(ErrorCode::ToolUnavailable, "No renderer is running");
+        return ToolResult::Success(std::move(stats));
+    };
+    std::string error;
+    if (!service.Registry().Register(std::move(tool), error)) throw std::runtime_error(error);
+}
 } // namespace Hephaestus::Automation

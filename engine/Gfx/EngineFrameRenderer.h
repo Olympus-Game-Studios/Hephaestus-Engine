@@ -149,6 +149,15 @@ struct FrameStats {
     int drawCalls   = 0;
     int meshesDrawn = 0;
     int entitiesSkipped = 0;
+    int meshesCulled = 0;        // outside the camera frustum this frame
+    uint64_t triangles = 0;      // drawn in the main view's scene pass
+    int pointLights = 0;         // in the lighting UBO this frame
+    int spotLights = 0;
+    int lightsDropped = 0;       // enabled point and spot lights past the UBO's 16 + 16 slots
+    int localShadowTiles = 0;    // point/spot shadow atlas tiles rendered
+    float cpuWaitMs = 0.0f;      // blocked on frame fences and image acquire before recording
+    float cpuRenderMs = 0.0f;    // recording, submitting and presenting after the wait
+    float frameIntervalMs = 0.0f;  // time since the previous frame started recording
     float probeGIGpuMs = -1.0f;  // last measured probe GI update, negative when unknown or inactive
     GpuFrameTimes gpu;           // per-stage GPU time, averaged over recent frames
 };
@@ -217,6 +226,8 @@ public:
     bool HasDeviceLost() const { return m_deviceLost; }
 
     const FrameStats& GetLastFrameStats() const { return m_lastFrameStats; }
+    // Device-local memory this process uses and the budget the driver gives it, in bytes (VMA heap budgets).
+    void GetGpuMemory(uint64_t& usedBytes, uint64_t& budgetBytes) const;
 
     // Visual quality tier; Init sets DefaultRenderQuality for the GPU. Takes effect on the next frame.
     void SetRenderQuality(RenderQuality quality) { m_renderQuality = quality; }
@@ -710,6 +721,7 @@ private:
 
     // Per-frame stats (written during RenderFrame, read via GetLastFrameStats)
     FrameStats m_lastFrameStats;
+    struct { int point = 0, spot = 0, dropped = 0; } m_frameLights;  // updateLightingUBO's counts for the stats
 
     // Debug: material system logging
     bool m_materialDebugLogged = false;

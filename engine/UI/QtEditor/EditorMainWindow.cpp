@@ -87,6 +87,7 @@
 #include "../../Scene/Entity.h"
 #include "../../Scene/SceneAuthoring.h"
 #include "../../Gfx/VulkanSwapchain.h"
+#include "../../Gfx/FrameStatsJson.h"
 #include "../../Scripting/ScriptComponent.h"
 #include "../../Scripting/LuaScriptComponent.h"
 #include "../../Scripting/ScriptLanguageRegistry.h"
@@ -721,6 +722,12 @@ public:
                 {"height", available ? swapchain->extent.height : 0u}};
     }
 
+    Automation::Json GetRenderStats() const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? Automation::Json(FrameStatsJson(*renderer)) : Automation::Json::object();
+    }
+
     Automation::Json GetViewportCamera() const override
     {
         auto* cam = m_owner->m_engine ? m_owner->m_engine->GetCameraController() : nullptr;
@@ -1310,6 +1317,7 @@ void EditorMainWindow::SetupAutomation()
     Automation::RegisterPhysicsAutomation(*m_automationService);
     Automation::RegisterConstructionAutomation(*m_automationService);
     Automation::RegisterRuntimeCapture(*m_automationService);
+    Automation::RegisterRenderStats(*m_automationService);
     Automation::RegisterBuildAutomation(*m_automationService);
     Automation::RegisterTestAutomation(*m_automationService);
     m_firstPartyContext = std::make_unique<FirstPartyContext>(this);
@@ -4078,9 +4086,16 @@ void EditorMainWindow::onFrameRendered(float dt)
         }
 
         int drawCalls = 0;
+        int culled = 0;
+        float cpuRenderMs = 0.0f, cpuWaitMs = 0.0f;
         if (m_engine) {
-            if (auto* renderer = m_engine->GetFrameRenderer())
-                drawCalls = renderer->GetLastFrameStats().drawCalls;
+            if (auto* renderer = m_engine->GetFrameRenderer()) {
+                const FrameStats& stats = renderer->GetLastFrameStats();
+                drawCalls = stats.drawCalls;
+                culled = stats.meshesCulled;
+                cpuRenderMs = stats.cpuRenderMs;
+                cpuWaitMs = stats.cpuWaitMs;
+            }
         }
 
         const double ramMB = getProcessMemoryMB();
@@ -4117,7 +4132,13 @@ void EditorMainWindow::onFrameRendered(float dt)
             }
         }
         if (m_overlayBottomLeft && m_overlayBottomLeft->isVisible()) {
-            if (m_overlayDrawCallsLabel) m_overlayDrawCallsLabel->setText(QString("Draw %1").arg(drawCalls));
+            if (m_overlayDrawCallsLabel) {
+                m_overlayDrawCallsLabel->setText(QString("Draw %1").arg(drawCalls));
+                m_overlayDrawCallsLabel->setToolTip(
+                    tr("%n mesh(es) outside the view were skipped", nullptr, culled) +
+                    tr("\nCPU: %1 ms recording and submitting, %2 ms waiting for the GPU")
+                        .arg(cpuRenderMs, 0, 'f', 2).arg(cpuWaitMs, 0, 'f', 2));
+            }
             if (m_overlayGpuLabel && m_engine) {
                 auto* renderer = m_engine->GetFrameRenderer();
                 const GpuFrameTimes gpu = renderer ? renderer->GetLastFrameStats().gpu : GpuFrameTimes{};

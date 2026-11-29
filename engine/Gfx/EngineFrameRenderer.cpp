@@ -756,6 +756,21 @@ bool EngineFrameRenderer::createUIResources()
     return true;
 }
 
+void EngineFrameRenderer::GetGpuMemory(uint64_t& usedBytes, uint64_t& budgetBytes) const
+{
+    usedBytes = budgetBytes = 0;
+    if (!m_device || !m_device->allocator) return;
+    const VkPhysicalDeviceMemoryProperties* props = nullptr;
+    vmaGetMemoryProperties(m_device->allocator, &props);
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(m_device->allocator, budgets);
+    for (uint32_t heap = 0; heap < props->memoryHeapCount; ++heap) {
+        if (!(props->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        usedBytes += budgets[heap].usage;
+        budgetBytes += budgets[heap].budget;
+    }
+}
+
 void EngineFrameRenderer::recordHUIOverlay(VkCommandBuffer cmd, uint32_t imageIndex)
 {
     if (!m_uiOverlay || !m_uiCommandsSubmitted) {
@@ -767,6 +782,7 @@ void EngineFrameRenderer::recordHUIOverlay(VkCommandBuffer cmd, uint32_t imageIn
 bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera, 
                                        const FrameRenderConfig& config, float deltaTime)
 {
+    const auto frameStart = std::chrono::steady_clock::now();
     m_pacedFrameSeconds = 0.0;
     if (!m_initialized) return false;
     if (m_deviceLost) {
@@ -1111,6 +1127,12 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     recordCameraViewOverlays(cmd, imageIndex);
     m_lastFrameStats.probeGIGpuMs = m_probeGI.Active() ? m_probeGI.LastGpuMilliseconds() : -1.0f;
     m_lastFrameStats.gpu = m_gpuTimer.Smoothed();
+    m_lastFrameStats.cpuWaitMs = std::chrono::duration<float, std::milli>(pacedNow - frameStart).count();
+    m_lastFrameStats.frameIntervalMs = static_cast<float>(m_pacedFrameSeconds * 1000.0);
+    m_lastFrameStats.pointLights = m_frameLights.point;
+    m_lastFrameStats.spotLights = m_frameLights.spot;
+    m_lastFrameStats.lightsDropped = m_frameLights.dropped;
+    m_lastFrameStats.localShadowTiles = static_cast<int>(m_localShadowJobs.size());
     if (m_lastFrameStats.gpu.valid && m_renderedFrameCount % 300 == 0) {
         const GpuFrameTimes& t = m_lastFrameStats.gpu;
         std::cout << "[GpuTime] total " << t.totalMs << " ms: sun shadows " << t.shadowMs << ", ray tracing + GI grids "
@@ -1228,6 +1250,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     }
 
     m_currentFrame = (m_currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+    m_lastFrameStats.cpuRenderMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - pacedNow).count();
     return true;
 }
 
@@ -1264,6 +1287,17 @@ size_t EngineFrameRenderer::AddMesh(MeshGPU mesh)
     return handle;
 }
 
+static AABB VertexBounds(const std::vector<Vertex>& vertices)
+{
+    AABB box(Vec3(vertices[0].pos[0], vertices[0].pos[1], vertices[0].pos[2]),
+             Vec3(vertices[0].pos[0], vertices[0].pos[1], vertices[0].pos[2]));
+    for (const Vertex& v : vertices) {
+        box.min = Vec3(std::min(box.min.x, v.pos[0]), std::min(box.min.y, v.pos[1]), std::min(box.min.z, v.pos[2]));
+        box.max = Vec3(std::max(box.max.x, v.pos[0]), std::max(box.max.y, v.pos[1]), std::max(box.max.z, v.pos[2]));
+    }
+    return box;
+}
+
 size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshData& data,
                                           const std::filesystem::path& sourcePath, bool imported)
 {
@@ -1281,7 +1315,7 @@ size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshDat
     mesh.vertexCount = static_cast<uint32_t>(data.vertices.size());
     mesh.indexCount = static_cast<uint32_t>(data.indices.size());
     mesh.submeshes = data.submeshes;
-    mesh.bounds = data.bounds;
+    mesh.bounds = VertexBounds(data.vertices);  // culling relies on it, whoever built the MeshData
     mesh.imported = imported;
     if (m_editorOverlays) {
         mesh.cpuPositions.reserve(data.vertices.size());
@@ -1372,7 +1406,7 @@ size_t EngineFrameRenderer::UploadDynamicMesh(size_t handle, const std::string& 
     mesh.vertexCount = static_cast<uint32_t>(data.vertices.size());
     mesh.indexCount = static_cast<uint32_t>(data.indices.size());
     mesh.submeshes = data.submeshes;
-    mesh.bounds = data.bounds;
+    mesh.bounds = VertexBounds(data.vertices);  // culling relies on it, whoever built the MeshData
     if (m_editorOverlays) {
         mesh.cpuPositions.reserve(data.vertices.size());
         for (const Vertex& v : data.vertices) {
@@ -3706,6 +3740,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
     
     lightUBO.pointLightCount = 0;
     lightUBO.spotLightCount = 0;
+    m_frameLights = {};
     for (int i = 0; i < 16; ++i) {
         lightUBO.pointShadowParams[i] = Vec4(-1.0f, 0.0f, 0.0f, 0.0f);
         lightUBO.spotShadowParams[i] = Vec4(-1.0f, 0.0f, 0.0f, 0.0f);
@@ -3896,11 +3931,15 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     ++shadowedSpots;
                 }
                 ++spotLightIndex;
+            } else if (light.type != LightType::Directional) {
+                ++m_frameLights.dropped;  // past the 16 point / 16 spot slots of the lighting UBO
             }
         }
         
         lightUBO.pointLightCount = pointLightIndex;
         lightUBO.spotLightCount = spotLightIndex;
+        m_frameLights.point = pointLightIndex;
+        m_frameLights.spot = spotLightIndex;
     }
     
     void* mapped = nullptr;
@@ -5198,6 +5237,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         
         int drawnCount = 0;
         int skippedCount = 0;
+        int culledCount = 0;
+        uint64_t trianglesDrawn = 0;
 
         // ── Map the dynamic material UBO for this frame ──────────
         void* matMappedBaseVoid = nullptr;
@@ -5487,6 +5528,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
             }
             vkCmdDrawIndexed(cmd, indexCount, 1, indexOffset, 0, 0);
             drawnCount++;
+            trianglesDrawn += indexCount / 3;
         };
 
         m_renderTargetDraws.clear();
@@ -5566,6 +5608,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 ? &entity.GetComponent<CharacterComponent>()
                 : nullptr;
             const std::vector<size_t> handles = MeshHandlesForDraw(renderer);
+            const Mat4 entityModel = CharacterAwareModelMatrix(scene, entity, renderer);
             bool drewAny = false;
             for (size_t handle : handles) {
                 if (handle >= m_meshLibrary.size()) {
@@ -5574,6 +5617,12 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 MeshGPU& mesh = m_meshLibrary[handle];
                 if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
                     mesh.indexBuffer.buffer == VK_NULL_HANDLE) {
+                    continue;
+                }
+                // Skinned bounds are the bind pose and view models are re-based after this, so neither is culled.
+                if (!mesh.skinned && !renderer.viewModel &&
+                    AabbOutsideClip(Mat4::Multiply(m_viewProj, entityModel), mesh.bounds)) {
+                    ++culledCount;
                     continue;
                 }
 
@@ -5613,7 +5662,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     currentIndexBuffer = mesh.indexBuffer.buffer;
                 }
 
-                Mat4 modelMatrix = CharacterAwareModelMatrix(scene, entity, renderer);
+                Mat4 modelMatrix = entityModel;
                 const int depthLayer = !viewModelRebase       ? kWorldLayer
                                        : renderer.viewModel     ? kViewModelLayer
                                        : renderer.drawOverWorld ? kOverWorldLayer
@@ -5840,6 +5889,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         m_lastFrameStats.drawCalls       = drawnCount;
         m_lastFrameStats.meshesDrawn     = drawnCount;
         m_lastFrameStats.entitiesSkipped = skippedCount;
+        m_lastFrameStats.meshesCulled    = culledCount;
+        m_lastFrameStats.triangles       = trianglesDrawn;
     } else {
         m_lastFrameStats = {};
         if (debugPrint) {

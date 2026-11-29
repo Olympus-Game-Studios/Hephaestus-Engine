@@ -2168,6 +2168,13 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_include_directories(RenderQualityTests PRIVATE engine extern)
     add_test(NAME RenderQuality COMMAND RenderQualityTests)
 
+    add_executable(FrustumCullingTests
+        engine/Tests/FrustumCullingTests.cpp
+    )
+    target_link_libraries(FrustumCullingTests PRIVATE HephaestusRuntime)
+    target_include_directories(FrustumCullingTests PRIVATE engine extern)
+    add_test(NAME FrustumCulling COMMAND FrustumCullingTests)
+
     add_executable(ProbeCascadeTests
         engine/Tests/ProbeCascadeTests.cpp
     )
