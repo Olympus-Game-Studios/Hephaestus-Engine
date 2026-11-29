@@ -480,6 +480,29 @@ vec3 perturbNormal(vec3 n, vec3 worldPos, vec2 uv, vec3 tangentNormal) {
 #include "material_surface.glsl"
 #endif
 
+// A runtime light's smooth falloff to nothing at its range (LightComponent::addsToBakedLight).
+float dynamicFalloff(float distance, float range) {
+    float x = clamp(distance / range, 0.0, 1.0);
+    float f = 1.0 - x * x; // broad like id Tech 3's dlight image, still nothing at the range
+    return f * f;
+}
+
+// The dynamic lights (blasts, muzzle flashes) that add onto baked light, as id Tech 3's dlights do: a soft wrap
+// round the surface so a blast against a wall lights it, and nothing behind it.
+vec3 bakedDynamicLight(vec3 N) {
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < lighting.pointLightCount && i < 16; ++i) {
+        if (lighting.pointLightAttenuation[i].w < 0.5) continue;
+        vec3 L = lighting.pointLightPositions[i].xyz - fragWorldPos;
+        float range = lighting.pointLightPositions[i].w;
+        float distance = length(L);
+        if (distance >= range) continue;
+        float facing = clamp((dot(N, L / max(distance, 1e-4)) + 0.25) / 1.25, 0.0, 1.0);
+        sum += lighting.pointLightColors[i].rgb * lighting.pointLightColors[i].w * dynamicFalloff(distance, range) * facing;
+    }
+    return sum;
+}
+
 // What a multiply blend multiplies the image behind by: the colour, faded by opacity toward the mode's neutral
 // (white for multiply; mid grey for multiply 2x, whose blend doubles it).
 vec3 multiplyColor(vec3 color, float opacity) {
@@ -519,7 +542,8 @@ void main() {
         } else if (material.blendMode == 1u) {
             outColor = vec4(layered.rgb, clamp(layered.a, 0.0, 1.0) * opacity);
         } else {
-            outColor = vec4(layered.rgb, opacity);
+            // id Tech 3 draws dlights over opaque surfaces as the image behind plus the image times the light.
+            outColor = vec4(layered.rgb * (vec3(1.0) + bakedDynamicLight(N)), opacity);
         }
         return;
     }
@@ -541,7 +565,7 @@ void main() {
     // Baked lighting replaces every light, ambient and probe term.
     if (material.useLightmap != 0u) {
         vec3 baked = texture(materialTextures[material.lightmapTextureIndex % MAX_TEXTURE_SLOTS], fragLightmapUV).rgb;
-        outColor = vec4(albedo * baked + surface.emissive, opacity);
+        outColor = vec4(albedo * (baked + bakedDynamicLight(N)) + surface.emissive, opacity);
         return;
     }
 
@@ -601,7 +625,8 @@ void main() {
         L = L / distance; // Normalize
         vec3 H = normalize(V + L);
         
-        float atten = calculateAttenuation(distance, attenuation);
+        float atten = lighting.pointLightAttenuation[i].w > 0.5 ? dynamicFalloff(distance, range)
+                                                                 : calculateAttenuation(distance, attenuation);
         vec3 radiance = lightColor * intensity * atten * pointShadow(i, lightPos);
         
         // Cook-Torrance BRDF

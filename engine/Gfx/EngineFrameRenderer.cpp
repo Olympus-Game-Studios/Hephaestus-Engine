@@ -3757,7 +3757,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                 lightUBO.pointLightPositions[pointLightIndex] = {lightPos.x, lightPos.y, lightPos.z, light.range};
                 lightUBO.pointLightColors[pointLightIndex] = {light.color.x, light.color.y, light.color.z, light.intensity};
                 lightUBO.pointLightAttenuation[pointLightIndex] = {
-                    light.constant, light.linear, light.quadratic, 0.0f};
+                    light.constant, light.linear, light.quadratic, light.addsToBakedLight ? 1.0f : 0.0f};
                 if (light.castShadows && canTrace && light.rayTracedShadows) {
                     lightUBO.pointShadowParams[pointLightIndex] = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
                     m_traceShadows = true;

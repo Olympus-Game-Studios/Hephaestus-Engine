@@ -58,6 +58,7 @@ vec3 directIrradiance(vec3 pos, vec3 n, float tracedSunVisibility) {
         vec3 toLight = lighting.pointLightPositions[i].xyz - pos;
         float dist = length(toLight);
         if (dist > lighting.pointLightPositions[i].w) continue;
+        if (lighting.pointLightAttenuation[i].w > 0.5) continue; // flashes are gone before the probes catch up
         float atten = calculateAttenuation(dist, lighting.pointLightAttenuation[i].xyz);
         e += lighting.pointLightColors[i].rgb * lighting.pointLightColors[i].w * atten *
              max(dot(n, toLight / max(dist, 1e-4)), 0.0);

@@ -1037,6 +1037,7 @@ struct PluginScriptHost::HostApi {
             const Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
             return timeline && timeline->playing ? 1 : 0;
         };
+        api.lightSetPoint = &LightSetPoint;
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;
@@ -1494,6 +1495,37 @@ struct PluginScriptHost::HostApi {
         body.restitution = std::clamp(restitution, 0.0f, 1.0f);
         body.friction = std::max(friction, 0.0f);
         body.linearVelocity = Vec3(velocity.x, velocity.y, velocity.z);
+        return ToHandle(static_cast<uint32_t>(static_cast<entt::entity>(entity)));
+    }
+
+    static HPEntityId LightSetPoint(void* host, HPEntityId id, const char* name, HPVec3 position, HPVec3 color,
+                                    float intensity, float range) {
+        PluginScriptHost& self = Host(host);
+        if (!self.m_Scene) return 0;
+        const float values[] = {position.x, position.y, position.z, color.x, color.y, color.z, intensity, range};
+        for (const float v : values) {
+            if (!std::isfinite(v)) return 0;
+        }
+        Entity entity;
+        if (id != 0) {
+            if (!Valid(host, id)) return 0;
+            entity = Entity(static_cast<entt::entity>(ToEntityId(id)), self.m_Scene);
+        } else {
+            entity = self.m_Scene->CreateEntity(name && *name ? name : "Dynamic Light");
+        }
+        entity.GetComponent<TransformComponent>().position = Vec3(position.x, position.y, position.z);
+        LightComponent& light = entity.HasComponent<LightComponent>() ? entity.GetComponent<LightComponent>()
+                                                                      : entity.AddComponent<LightComponent>();
+        light.type = LightType::Point;
+        light.enabled = intensity > 0.0f && range > 0.0f;
+        light.color = Vec3(std::max(color.x, 0.0f), std::max(color.y, 0.0f), std::max(color.z, 0.0f));
+        light.intensity = std::max(intensity, 0.0f);
+        light.range = std::max(range, 0.01f);
+        light.constant = 1.0f; // addsToBakedLight lights fall off by the renderer's smooth window to `range`
+        light.linear = 0.0f;
+        light.quadratic = 0.0f;
+        light.castShadows = false;
+        light.addsToBakedLight = true;
         return ToHandle(static_cast<uint32_t>(static_cast<entt::entity>(entity)));
     }
 };

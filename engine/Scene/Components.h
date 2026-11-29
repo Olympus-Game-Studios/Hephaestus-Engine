@@ -783,6 +783,7 @@ struct LightComponent {
     float shadowMaxDistance; // Max shadow range when auto-fit is on (caps camera farPlane)
     float sunAngularDiameter; // Directional only: apparent sun size in degrees; sets how fast shadows soften with distance
     bool rayTracedShadows;   // Trace this light's shadow with ray queries on GPUs that support them
+    bool addsToBakedLight = false; // Point only, runtime only: also brightens lightmapped and layered surfaces (id Tech 3 dynamic lights)
 
     LightComponent()
         : type(LightType::Point)
