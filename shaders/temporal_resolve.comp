@@ -2,18 +2,27 @@
 
 // Blends this frame's HDR scene into the reprojected history, clamped to the current 3x3 neighbourhood so moved
 // or newly visible surfaces do not drag old colour along. Stochastic terms (glossy reflections, ray-traced and
-// filtered soft shadows) change pattern every frame and average out here. engine/Gfx/TemporalResolve.cpp
+// filtered soft shadows) change pattern every frame and average out here. It is also the temporal upscaler: the
+// scene may be drawn at a lower internal resolution, offset by a sub-pixel jitter each frame, and the history is
+// kept at the output resolution, so the jittered samples of many frames fill in the full-resolution picture.
+// Moving and skinned objects reproject by their own motion vectors; everything else by the camera.
+// engine/Gfx/TemporalResolve.cpp
 layout(local_size_x = 8, local_size_y = 8) in;
 
-layout(set = 0, binding = 0) uniform sampler2D currentColor;
+layout(set = 0, binding = 0) uniform sampler2D currentColor; // full-size image; the internal size at its top left
 layout(set = 0, binding = 1) uniform sampler2D currentDepth;
 layout(set = 0, binding = 2) uniform sampler2D historyColor;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D resolved;
+layout(set = 0, binding = 4) uniform sampler2D motionVectors; // rg = uv now - uv last frame, b = reactive, a = 1 where drawn
+layout(set = 0, binding = 5) uniform sampler2D upscaledColor; // output size: FSR's picture, taken as it is (params.w = 1)
 
 layout(push_constant) uniform Push {
-    mat4 currentToPrevious;  // previous view-projection * inverse(current view-projection)
-    vec4 params;             // x = weight of the current frame, y = 1 to discard history
+    mat4 currentToPrevious;  // previous view-projection * inverse(current view-projection), unjittered
+    vec4 params;             // x = weight of the current frame, y = 1 to discard history, z = 1 when motion vectors exist,
+                             // w = 1 when FSR made the picture (upscaledColor): only the depth is added
     vec4 cameraDepth;        // x = near, y = far, z = 1 for perspective, 0 for orthographic
+    vec4 internalFrame;      // xy = internal (drawn) size in pixels, zw = this frame's jitter in internal pixels
+    vec4 imageSize;          // xy = size of the current colour and depth images
 } pc;
 
 // Distance along the view axis in metres, from a [0, 1] depth-buffer value.
@@ -23,43 +32,81 @@ float linearDepth(float d) {
 }
 
 void main() {
-    ivec2 size = textureSize(currentColor, 0);
+    ivec2 outSize = imageSize(resolved);
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (pixel.x >= size.x || pixel.y >= size.y) return;
+    if (pixel.x >= outSize.x || pixel.y >= outSize.y) return;
 
-    vec3 current = texelFetch(currentColor, pixel, 0).rgb;
+    vec2 internalSize = pc.internalFrame.xy;
+    ivec2 internalMax = ivec2(internalSize) - 1;
+    // This output pixel's centre in internal pixels, and where that point is in the jittered drawing.
+    vec2 centre = (vec2(pixel) + 0.5) * internalSize / vec2(outSize);
+    vec2 drawn = clamp(centre + pc.internalFrame.zw, vec2(0.5), internalSize - 0.5);
+    ivec2 nearest = clamp(ivec2(floor(drawn)), ivec2(0), internalMax);
+    vec3 current = textureLod(currentColor, drawn / pc.imageSize.xy, 0.0).rgb;
+
+    // Neighbourhood bounds, and the nearest surface in it (silhouettes take the foreground's motion).
+    vec3 lo = current, hi = current;
+    float closest = 1.0;
+    ivec2 closestPixel = nearest;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            ivec2 p = clamp(nearest + ivec2(x, y), ivec2(0), internalMax);
+            vec3 c = texelFetch(currentColor, p, 0).rgb;
+            lo = min(lo, c);
+            hi = max(hi, c);
+            float d = texelFetch(currentDepth, p, 0).r;
+            if (d < closest) {
+                closest = d;
+                closestPixel = p;
+            }
+        }
+    }
+    float depth = texelFetch(currentDepth, nearest, 0).r;
     // Alpha keeps this pixel's linear depth (half floats lose too much precision on raw depth): next frame's
     // surfaces march screen-space reflections through it, and the next resolve rejects mismatched history.
-    float depth = texelFetch(currentDepth, pixel, 0).r;
     float viewDepth = linearDepth(depth);
+    if (pc.params.w > 0.5) {
+        imageStore(resolved, pixel, vec4(texelFetch(upscaledColor, pixel, 0).rgb, viewDepth));
+        return;
+    }
     if (pc.params.y > 0.5) {
         imageStore(resolved, pixel, vec4(current, viewDepth));
         return;
     }
-    vec3 lo = current, hi = current;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            vec3 c = texelFetch(currentColor, clamp(pixel + ivec2(x, y), ivec2(0), size - 1), 0).rgb;
-            lo = min(lo, c);
-            hi = max(hi, c);
-        }
-    }
 
-    vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
-    vec4 previous = pc.currentToPrevious * vec4(uv * 2.0 - 1.0, depth, 1.0);
-    vec2 previousUV = previous.xy / previous.w * 0.5 + 0.5;
-    if (previous.w <= 0.0 || any(lessThan(previousUV, vec2(0.0))) || any(greaterThan(previousUV, vec2(1.0)))) {
+    vec2 uv = (vec2(pixel) + 0.5) / vec2(outSize);
+    vec4 motion = pc.params.z > 0.5 ? texelFetch(motionVectors, closestPixel, 0) : vec4(0.0);
+    bool moving = motion.a > 0.5;
+    vec2 previousUV;
+    float expectedDepth = 0.0;
+    if (moving) {
+        previousUV = uv - motion.rg;
+    } else {
+        vec4 previous = pc.currentToPrevious * vec4(uv * 2.0 - 1.0, depth, 1.0);
+        if (previous.w <= 0.0) {
+            imageStore(resolved, pixel, vec4(current, viewDepth));
+            return;
+        }
+        previousUV = previous.xy / previous.w * 0.5 + 0.5;
+        expectedDepth = linearDepth(previous.z / previous.w);
+    }
+    if (any(lessThan(previousUV, vec2(0.0))) || any(greaterThan(previousUV, vec2(1.0)))) {
         imageStore(resolved, pixel, vec4(current, viewDepth));
         return;
     }
     // History from a different surface (newly revealed background, or a foreground that moved away) is dropped
-    // before clamping, since both colours can sit in the 3x3 neighbourhood at a silhouette.
+    // before clamping, since both colours can sit in the 3x3 neighbourhood at a silhouette. Moving surfaces follow
+    // their own motion, so only the clamp guards them.
     vec4 historySample = texture(historyColor, previousUV);
-    float expectedDepth = linearDepth(previous.z / previous.w);
-    if (abs(historySample.a - expectedDepth) > 0.05 * expectedDepth + 0.01) {
+    if (!moving && abs(historySample.a - expectedDepth) > 0.05 * expectedDepth + 0.01) {
         imageStore(resolved, pixel, vec4(current, viewDepth));
         return;
     }
     vec3 history = clamp(historySample.rgb, lo, hi);
-    imageStore(resolved, pixel, vec4(mix(history, current, pc.params.x), viewDepth));
+    // A drawn sample near this output pixel counts for more; one further away (upscaling) for less. Reactive
+    // surfaces (transparency) lean on the current frame, so they do not smear.
+    float offset = length(drawn - (vec2(nearest) + 0.5));
+    float weight = pc.params.x * (0.4 + 0.6 * exp(-2.5 * offset * offset));
+    weight = mix(weight, 0.8, clamp(motion.b, 0.0, 1.0));
+    imageStore(resolved, pixel, vec4(mix(history, current, weight), viewDepth));
 }

@@ -41,6 +41,10 @@
 #include "../Assets/CompiledMaterialShader.h"
 #include "RenderQuality.h"
 #include "TemporalResolve.h"
+#include "FsrUpscaler.h"
+#include "Screenshots.h"
+#include "MotionVectors.h"
+#include "PostEffects.h"
 #include "GpuFrameTimer.h"
 #include "../Assets/MeshAsset.h"
 #include "../Scene/Components.h"
@@ -108,6 +112,11 @@ struct RenderCamera {
  * @brief Configuration for frame rendering.
  */
 struct FrameRenderConfig {
+    /// Temporal upscaling in Play and packaged games: the scene is drawn at this fraction of the output size (0.33 to
+    /// 1) with a sub-pixel jitter, and the temporal resolve builds the full-size picture over frames.
+    float renderScale = 1.0f;
+    /// Jitter at full resolution too (temporal anti-aliasing at native size).
+    bool temporalAntiAliasing = false;
     bool renderSkybox = true;
     bool renderShadows = true;
     bool renderGizmo = true;
@@ -151,9 +160,11 @@ struct FrameStats {
     int entitiesSkipped = 0;
     int meshesCulled = 0;        // outside the camera frustum this frame
     uint64_t triangles = 0;      // drawn in the main view's scene pass
+    int meshesReduced = 0;       // drawn at a coarser automatic level (MeshLod)
+    uint64_t trianglesSaved = 0; // triangles those coarser levels left out
     int pointLights = 0;         // in the lighting UBO this frame
     int spotLights = 0;
-    int lightsDropped = 0;       // enabled point and spot lights past the UBO's 16 + 16 slots
+    int lightsDropped = 0;       // enabled point and spot lights past the light grid's 1,024
     int localShadowTiles = 0;    // point/spot shadow atlas tiles rendered
     float cpuWaitMs = 0.0f;      // blocked on frame fences and image acquire before recording
     float cpuRenderMs = 0.0f;    // recording and submitting after the wait
@@ -173,6 +184,8 @@ struct FrameStats {
  * 4. On resize: call OnResize()
  * 5. On shutdown: call Shutdown()
  */
+struct LightGridLight;  // one light of the frame's light grid (EngineFrameRenderer.cpp)
+
 class EngineFrameRenderer {
 public:
     EngineFrameRenderer();
@@ -297,6 +310,14 @@ public:
      * @brief Upload static mesh data to device-local buffers and add it to the library.
      * @return Mesh handle, or MeshRendererComponent::InvalidMesh when there is no geometry
      */
+    /// Automatic decimation: the largest error, in drawn pixels, a coarser level of a static mesh may show.
+    /// 0 draws every mesh's original geometry. Levels are built when a mesh is added (AddStaticMesh).
+    void SetMeshLodPixelError(float pixels) { m_lodPixelError = std::max(0.0f, pixels); }
+    float GetMeshLodPixelError() const { return m_lodPixelError; }
+    /// Instance batching: runs of identical draws (same mesh range, material and state) as one instanced draw.
+    void SetInstanceBatching(bool enabled) { m_instanceBatching = enabled; }
+    /// A screenshot is queued or being read back (offline export waits for each frame's).
+    bool HasPendingScreenshots() const { return m_screenshotCapturing || !ScreenshotRequests::Instance().Empty(); }
     size_t AddStaticMesh(const std::string& name, const MeshData& data,
                          const std::filesystem::path& sourcePath, bool imported);
 
@@ -585,6 +606,20 @@ private:
     std::vector<VulkanBuffer> m_uniformBuffers;      // Camera UBO
     std::vector<VulkanBuffer> m_lightingBuffers;     // Lighting UBO
     std::vector<VulkanBuffer> m_materialBuffers;     // Dynamic material UBO
+    // Instance batching: model matrices of batched draws, one buffer per frame slot (index 0 unused: instance 0
+    // reads the push constant), filled from 1 each frame; and the set the shadow pipeline reads them through.
+    static constexpr uint32_t kMaxBatchedInstances = 32768;
+    std::vector<VulkanBuffer> m_instanceBuffers;
+    std::vector<Mat4*> m_instanceMapped;
+    std::vector<std::vector<Mat4>> m_instanceStaging;  // written here, copied to the mapped buffer a batch at a time
+    void uploadInstances(uint32_t slot, uint32_t first, uint32_t count);
+    std::vector<uint32_t> m_instanceCursor;
+    VkDescriptorSetLayout m_shadowInstanceSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool m_shadowInstancePool = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> m_shadowInstanceSets;
+    // The next instance slot holding `model` in this frame slot's buffer; 0 when it is full (draw unbatched).
+    uint32_t batchInstance(uint32_t slot, const Mat4& model);
+    bool m_instanceBatching = true;
 
     // Descriptor pool and sets
     VkDescriptorPool m_descriptorPool = VK_NULL_HANDLE;
@@ -622,7 +657,13 @@ private:
         VkDescriptorSet sets[MAX_FRAMES_IN_FLIGHT] = {};
         uint64_t writtenFrame[MAX_FRAMES_IN_FLIGHT] = {};
         uint64_t lastUsedFrame = 0;
+        // Last frame's pose, for motion vectors: its own buffer per frame in flight, so it is never rewritten while
+        // a frame still reads it.
+        VulkanBuffer previousBuffers[MAX_FRAMES_IN_FLIGHT];
+        VkDescriptorSet previousSets[MAX_FRAMES_IN_FLIGHT] = {};
+        std::vector<Mat4> lastPalette;
     };
+    VkDescriptorSet previousSkinnedBoneSet(entt::entity entity);
     std::unordered_map<uint32_t, CharacterBoneGpu> m_characterBonePalettes;
     struct RetiredMesh {
         MeshGPU mesh;
@@ -723,6 +764,15 @@ private:
     // Per-frame stats (written during RenderFrame, read via GetLastFrameStats)
     FrameStats m_lastFrameStats;
     struct { int point = 0, spot = 0, dropped = 0; } m_frameLights;  // updateLightingUBO's counts for the stats
+    // Adaptive Lighting: every point and spot light of the frame, and a world-space grid over their reach whose
+    // cells list the lights touching them (built on the CPU each frame; triangle.frag reads it).
+    static constexpr uint32_t kMaxGridLights = 1024;
+    static constexpr uint32_t kMaxGridCells = 32 * 32 * 32;
+    static constexpr uint32_t kMaxGridRefs = 1u << 18;
+    std::vector<VulkanBuffer> m_lightGridLights;
+    std::vector<VulkanBuffer> m_lightGridCells;
+    // Bins `lights` (LightGridLight records) into the slot's grid buffers; outMin.w = 0 when there is no grid.
+    void buildLightGrid(uint32_t slot, const std::vector<LightGridLight>& lights, Vec4& outMin, Vec4& outCells);
 
     // Debug: material system logging
     bool m_materialDebugLogged = false;
@@ -816,6 +866,52 @@ private:
     std::chrono::steady_clock::time_point m_startTime = std::chrono::steady_clock::now();  // material graph Time
     ProbeGI m_probeGI;  // set 2 of the main and skinned surface pipelines
     TemporalResolve m_temporal;  // between the scene pass and tone mapping
+    FsrUpscaler m_fsr;           // AMD FSR 1 and 3.1, before the resolve (Upscaler setting)
+    bool m_fsrReady = false;
+    Upscaler m_frameUpscaler = Upscaler::Engine;  // what makes this frame's picture
+    std::chrono::steady_clock::time_point m_lastUpscaleTime{};
+    MotionVectorPass m_motionVectors; // moving and skinned meshes' motion, for the temporal resolve
+    PostEffects m_post;               // depth of field and motion blur, after the resolve
+    bool m_postReady = false;
+    bool m_postThisFrame = false;
+    bool m_motionVectorsReady = false;
+    std::vector<MotionDraw> m_motionDraws;            // gathered by recordMainPass
+    // Automatic decimation (MeshLod): each drawn entity mesh's level, kept for hysteresis; the largest error in
+    // drawn pixels a level may show (0 draws the original everywhere).
+    std::unordered_map<uint32_t, uint32_t> m_lodLevels;
+    float m_lodPixelError = 1.0f;
+    const MeshLodLevel* drawnLod(uint32_t key, const MeshGPU& mesh, const Mat4& model, bool remember);
+    std::unordered_map<uint32_t, Mat4> m_lastModels;  // each drawn entity's model matrix last frame
+    std::unordered_map<uint32_t, Mat4> m_thisModels;
+    VkExtent2D m_internalExtent{};  // what the scene is drawn at this frame (at most the swapchain's extent)
+    Vec2 m_jitter{0.0f, 0.0f};      // this frame's sub-pixel offset, internal pixels
+    uint32_t m_jitterIndex = 0;
+    Mat4 m_jitteredViewProj = Mat4::Identity();
+    Mat4 m_lastViewProj = Mat4::Identity(); // unjittered, last frame
+    bool m_resetHistoryNextFrame = false;
+    entt::entity m_lastViewCamera = entt::null;
+    Vec3 m_lastViewPosition{0.0f, 0.0f, 0.0f};
+    UpscaleSettings m_upscale;
+    float m_dynamicScale = 1.0f;
+    uint32_t m_dynamicCooldown = 0;
+
+public:
+    /// What the last frame was drawn at, for settings screens and benchmarks.
+    VkExtent2D InternalExtent() const { return m_internalExtent; }
+    /// Upscaling for Play and games (independent of the quality tier). Dynamic resolution holds the target frame rate
+    /// from the GPU's own frame time.
+    void SetUpscaling(const UpscaleSettings& settings);
+    const UpscaleSettings& GetUpscaling() const { return m_upscale; }
+    /// Whether an upscaler can run here (FSR 3.1 needs AMD's runtime DLL); an unavailable one falls back to Engine.
+    bool UpscalerAvailable(Upscaler upscaler) const;
+    /// The upscaler setting as it runs, with the fallback named ("Engine (FSR 3.1 unavailable)").
+    std::string UpscalerInUse() const;
+    /// The fraction of each side the scene is drawn at now (Dynamic's current choice).
+    float CurrentRenderScale() const;
+    /// Discards temporal history on the next frame (a camera cut the renderer cannot see).
+    void ResetTemporalHistory() { m_resetHistoryNextFrame = true; }
+
+private:
     GpuFrameTimer m_gpuTimer;
     static constexpr uint32_t kMaxTimedImages = 8;  // swapchain images beyond this are not timed
     Mat4 m_viewProj = Mat4::Identity();  // this frame's camera, set by updateCameraUBO
@@ -948,7 +1044,7 @@ private:
     struct ToneMap {
         VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
-        VkDescriptorSet descriptorSets[2] = {};  // one per temporal history image
+        VkDescriptorSet descriptorSets[3] = {};  // one per temporal history image, then the post effects' output
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
         uint32_t frame = 0;

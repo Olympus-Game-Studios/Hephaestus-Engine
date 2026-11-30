@@ -1,0 +1,91 @@
+#version 450
+
+// Lens effects on the temporal result, before tone mapping (engine/Gfx/PostEffects.cpp):
+// mode 0, depth of field: each pixel gathers the pixels around it whose blur circle (from the camera's aperture,
+// focal length and focus distance) reaches it, so out-of-focus areas blur and sharp edges in front stay sharp.
+// mode 1, motion blur: each pixel averages along how far it moved during the shutter (its own motion vector, or the
+// camera's from depth for everything that is not moving itself).
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;        // rgb colour, a = linear depth (metres)
+layout(set = 0, binding = 1) uniform sampler2D motionVectors; // internal size: rg = uv now - uv then, a = 1 where drawn
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D target;
+
+layout(push_constant) uniform Push {
+    mat4 currentToPrevious; // unjittered previous view-projection * inverse(current)
+    vec4 lens;              // x = blur circle scale (pixels at infinity), y = focus distance, z = largest radius (px), w = mode
+    vec4 motion;            // x = shutter fraction of a frame, y = longest blur (px), zw = internal size / output size
+    vec4 cameraDepth;       // x = near, y = far, z = 1 perspective
+} pc;
+
+float cocAt(float depth) {
+    // c = scale * |z - S| / z: zero at the focus distance, growing towards the scale far away.
+    return min(pc.lens.x * abs(depth - pc.lens.y) / max(depth, 1e-3), pc.lens.z);
+}
+
+float deviceDepth(float linearDepth) {
+    float n = pc.cameraDepth.x, f = pc.cameraDepth.y;
+    if (pc.cameraDepth.z > 0.5) return f / (f - n) - n * f / ((f - n) * max(linearDepth, n));
+    return (linearDepth - n) / (f - n);
+}
+
+void main() {
+    ivec2 size = imageSize(target);
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= size.x || pixel.y >= size.y) return;
+    vec2 texel = 1.0 / vec2(size);
+    vec2 uv = (vec2(pixel) + 0.5) * texel;
+    vec4 centre = texelFetch(source, pixel, 0);
+
+    if (pc.lens.w < 0.5) {
+        // Depth of field: 32 points on a golden-angle spiral over the largest radius.
+        float centreCoc = cocAt(centre.a);
+        if (pc.lens.x <= 0.0 || pc.lens.z < 0.5) {
+            imageStore(target, pixel, centre);
+            return;
+        }
+        vec3 sum = centre.rgb;
+        float weight = 1.0;
+        const int kTaps = 32;
+        for (int i = 0; i < kTaps; ++i) {
+            float r = sqrt((float(i) + 0.5) / float(kTaps)) * pc.lens.z;
+            float a = float(i) * 2.39996323;
+            vec2 offset = vec2(cos(a), sin(a)) * r;
+            vec4 s = textureLod(source, uv + offset * texel, 0.0);
+            float sampleCoc = cocAt(s.a);
+            // A sample counts when its own blur reaches this pixel; one behind this pixel only as far as this
+            // pixel's own blur, so a sharp foreground edge does not take the background's blur over it.
+            float reach = s.a > centre.a ? min(sampleCoc, centreCoc) : sampleCoc;
+            float w = clamp(reach - r + 1.0, 0.0, 1.0);
+            sum += s.rgb * w;
+            weight += w;
+        }
+        imageStore(target, pixel, vec4(sum / weight, centre.a));
+        return;
+    }
+
+    // Motion blur.
+    ivec2 internalPixel = ivec2(vec2(pixel) * pc.motion.zw);
+    vec4 m = texelFetch(motionVectors, internalPixel, 0);
+    vec2 moved;
+    if (m.a > 0.5) {
+        moved = m.rg;
+    } else {
+        vec4 previous = pc.currentToPrevious * vec4(uv * 2.0 - 1.0, deviceDepth(centre.a), 1.0);
+        moved = previous.w > 0.0 ? uv - (previous.xy / previous.w * 0.5 + 0.5) : vec2(0.0);
+    }
+    vec2 blur = moved * vec2(size) * pc.motion.x;
+    float length_ = length(blur);
+    if (length_ < 0.5) {
+        imageStore(target, pixel, centre);
+        return;
+    }
+    blur *= min(1.0, pc.motion.y / length_);
+    vec3 sum = vec3(0.0);
+    const int kSteps = 9;
+    for (int i = 0; i < kSteps; ++i) {
+        float t = float(i) / float(kSteps - 1) - 0.5;
+        sum += textureLod(source, uv + blur * t * texel, 0.0).rgb;
+    }
+    imageStore(target, pixel, vec4(sum / float(kSteps), centre.a));
+}

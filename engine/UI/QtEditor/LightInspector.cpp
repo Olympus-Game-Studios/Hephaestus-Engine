@@ -2,6 +2,7 @@
 
 #include "LightInspector.h"
 #include "EditorUndoCommand.h"
+#include "KeyDiamond.h"
 
 #include "../../Scene/Components.h"
 #include "../../UI/InspectorSelectionModel.h"
@@ -54,6 +55,15 @@ void LightInspector::buildUI()
     m_outerCone->setDecimals(1);
     m_outerCone->setSingleStep(1.0);
     m_outerCone->setSuffix(QString::fromUtf8("\xC2\xB0"));
+    {
+        auto subject = [this]() { return GetEntity(); };
+        AttachKeyDiamond(m_enabled, subject, "Light.enabled");
+        AttachKeyDiamond(m_color, subject, "Light.color");
+        AttachKeyDiamond(m_intensity, subject, "Light.intensity");
+        AttachKeyDiamond(m_range, subject, "Light.range");
+        AttachKeyDiamond(m_innerCone, subject, "Light.innerConeAngle");
+        AttachKeyDiamond(m_outerCone, subject, "Light.outerConeAngle");
+    }
     generalLayout->addWidget(m_enabled);
     generalLayout->addWidget(m_type);
     generalLayout->addWidget(m_color);
@@ -79,6 +89,7 @@ void LightInspector::buildUI()
     m_shadowNormalBias->setDecimals(4);
     m_shadowNormalBias->setSingleStep(0.005);
     m_shadowStrength = new NumericPropertyEditor(tr("Strength"), m_shadowGroup);
+    AttachKeyDiamond(m_shadowStrength, [this]() { return GetEntity(); }, "Light.shadowStrength");
     m_shadowStrength->setToolTip(tr("How much of this light its shadows block. Below 1, part of the light passes "
                                      "through everything, including into closed rooms; sky light and GI already "
                                      "brighten shadows."));

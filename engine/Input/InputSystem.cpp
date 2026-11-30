@@ -205,27 +205,38 @@ void InputSystem::ClearOverrides()
     ClearAxisOverrides();
 }
 
-bool InputSystem::IsKeyDown(int key) const
+bool InputSystem::IsKeyDownRaw(int key) const
 {
     return InRange(m_Current.keys, key) && m_Current.keys[static_cast<std::size_t>(key)];
 }
 
+bool InputSystem::IsGamepadButtonDownRaw(int button) const
+{
+    return InRange(m_Current.gamepadButtons, button) && m_Current.gamepadButtons[static_cast<std::size_t>(button)];
+}
+
+bool InputSystem::IsKeyDown(int key) const
+{
+    return !m_Suppressed && IsKeyDownRaw(key);
+}
+
 bool InputSystem::IsMouseButtonDown(int button) const
 {
-    return InRange(m_Current.mouseButtons, button) &&
+    return !m_Suppressed && InRange(m_Current.mouseButtons, button) &&
            m_Current.mouseButtons[static_cast<std::size_t>(button)];
 }
 
 double InputSystem::GetMouseX() const { return m_Current.mouseX; }
 double InputSystem::GetMouseY() const { return m_Current.mouseY; }
-double InputSystem::GetMouseDeltaX() const { return m_Current.mouseDeltaX; }
-double InputSystem::GetMouseDeltaY() const { return m_Current.mouseDeltaY; }
-double InputSystem::GetScrollDeltaX() const { return m_Current.scrollDeltaX; }
-double InputSystem::GetScrollDeltaY() const { return m_Current.scrollDeltaY; }
+double InputSystem::GetMouseDeltaX() const { return m_Suppressed ? 0.0 : m_Current.mouseDeltaX; }
+double InputSystem::GetMouseDeltaY() const { return m_Suppressed ? 0.0 : m_Current.mouseDeltaY; }
+double InputSystem::GetScrollDeltaX() const { return m_Suppressed ? 0.0 : m_Current.scrollDeltaX; }
+double InputSystem::GetScrollDeltaY() const { return m_Suppressed ? 0.0 : m_Current.scrollDeltaY; }
 bool InputSystem::IsGamepadConnected() const { return m_Current.gamepadConnected; }
 
 bool InputSystem::IsActionDown(const std::string& name) const
 {
+    if (Blocked(name)) return false;
     if (const auto overrideIt = m_ActionOverrides.find(name);
         overrideIt != m_ActionOverrides.end()) {
         return overrideIt->second >= 0.5f;
@@ -236,6 +247,7 @@ bool InputSystem::IsActionDown(const std::string& name) const
 
 bool InputSystem::IsActionPressed(const std::string& name) const
 {
+    if (Blocked(name)) return false;
     const auto it = m_ActionLookup.find(name);
     if (it == m_ActionLookup.end()) return false;
     const auto& action = m_Map.actions[it->second];
@@ -252,6 +264,7 @@ bool InputSystem::IsActionPressed(const std::string& name) const
 
 bool InputSystem::IsActionReleased(const std::string& name) const
 {
+    if (Blocked(name)) return false;
     const auto it = m_ActionLookup.find(name);
     if (it == m_ActionLookup.end()) return false;
     const auto& action = m_Map.actions[it->second];
@@ -268,6 +281,7 @@ bool InputSystem::IsActionReleased(const std::string& name) const
 
 float InputSystem::GetAxis(const std::string& name) const
 {
+    if (m_Suppressed) return 0.0f;
     if (const auto overrideIt = m_AxisOverrides.find(name);
         overrideIt != m_AxisOverrides.end()) {
         return overrideIt->second;

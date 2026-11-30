@@ -39,6 +39,7 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 
+#include "Gfx/Screenshots.h"
 #include "AppConfig.h"
 #include "Core/RuntimeBootstrap.h"
 #include "../Input/GlfwGamepad.h"
@@ -86,6 +87,7 @@
 #include "../Scene/Scene.h"
 #include "../Scene/SceneSerializer.h"
 #include "../Scene/PrefabOverrideSystem.h"
+#include "../Animation/AnimationLibrary.h"
 #include "../Scene/Transform.h"
 
 // Scripting
@@ -101,6 +103,8 @@
 #include "../Scripting/ScriptEngine.h"
 
 // Runtime UI
+#include "../Animation/Timeline.h"
+#include "../UI/HephaestusUI/CinematicOverlay.h"
 #include "../UI/HephaestusUI/UIContext.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
 #include "../UI/HephaestusUI/UISystem.h"
@@ -166,6 +170,15 @@ struct GameConfig {
     std::string inputProfile = "assets/input/Default.hpinput";
     bool physicsEnabled = true;
     std::string renderQuality;  // project default from game.ini; a player's saved choice wins
+    std::string upscaling;      // --upscaling: this run only (benchmarks), over the player's saved choice
+    std::string upscaler;       // --upscaler: Engine, FSR1 or FSR3, this run only
+    float lodError = -1.0f;     // --lod-error: automatic decimation's pixel error this run (0 = original geometry)
+    bool noBatching = false;    // --no-batching: draw every mesh on its own (comparisons)
+    float captureAt = -1.0f;    // --capture <seconds> <png>: a picture of the frame at that game time (comparisons)
+    std::string exportDir;      // --export <dir>: every frame as a numbered PNG at a fixed frame rate (offline export)
+    float exportFps = 30.0f;    // --export-fps
+    int exportSupersample = 1;  // --export-supersample: draw this many times larger and filter down
+    std::string capturePath;
     Hephaestus::FrameBenchmark::Options benchmark;  // csvPath set by --benchmark
 #if HEPHAESTUS_RUNTIME_AUTOMATION
     bool automationEnabled = false;
@@ -342,6 +355,23 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             config.benchmark.seconds = std::stod(argv[++i]);
         } else if (arg == "--benchmark-fixed-step" && i + 1 < argc) {
             config.benchmark.fixedStep = std::stof(argv[++i]);
+        } else if (arg == "--upscaling" && i + 1 < argc) {
+            config.upscaling = argv[++i];
+        } else if (arg == "--upscaler" && i + 1 < argc) {
+            config.upscaler = argv[++i];
+        } else if (arg == "--lod-error" && i + 1 < argc) {
+            config.lodError = std::stof(argv[++i]);
+        } else if (arg == "--no-batching") {
+            config.noBatching = true;
+        } else if (arg == "--export" && i + 1 < argc) {
+            config.exportDir = argv[++i];
+        } else if (arg == "--export-fps" && i + 1 < argc) {
+            config.exportFps = std::clamp(std::stof(argv[++i]), 1.0f, 240.0f);
+        } else if (arg == "--export-supersample" && i + 1 < argc) {
+            config.exportSupersample = std::clamp(std::stoi(argv[++i]), 1, 4);
+        } else if (arg == "--capture" && i + 2 < argc) {
+            config.captureAt = std::stof(argv[++i]);
+            config.capturePath = argv[++i];
         } else if (arg == "--title" || arg == "-t") {
             if (i + 1 < argc) {
                 config.windowTitle = argv[++i];
@@ -360,6 +390,13 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             std::cout << "  --benchmark <csv>      Record every frame to <csv>, then quit and write <csv>.summary.txt\n";
             std::cout << "  --benchmark-seconds <s>      Game time to record (default 30)\n";
             std::cout << "  --benchmark-fixed-step <s>   Advance the game <s> per frame instead of in real time\n";
+            std::cout << "  --upscaling <mode>     Native, NativeAA, Quality, Balanced, Performance or Dynamic (this run only)\n";
+            std::cout << "  --upscaler <name>      Engine, FSR1 or FSR3 (this run only; FSR3 falls back to Engine without its DLL)\n";
+            std::cout << "  --lod-error <pixels>   Automatic decimation: largest error a coarser level may show (0 = original geometry)\n";
+            std::cout << "  --capture <s> <png>    Save the frame shown at <s> seconds of game time as a PNG\n";
+            std::cout << "  --export <dir>         Offline export: every frame as <dir>/frame_00000.png at --export-fps (default 30)\n";
+            std::cout << "                         for --benchmark-seconds of game time; --export-supersample <n> draws n times\n";
+            std::cout << "                         larger and filters each frame down to --width\n";
             std::cout << "  --help                 Show this help message\n";
             return false;
         }
@@ -388,14 +425,6 @@ static fs::path UserGraphicsSettingsPath() {
     const fs::path dir = home ? fs::path(home) / ".config" : g_RuntimeRoot;
 #endif
     return dir / name / "graphics.ini";
-}
-
-static void SaveUserRenderQuality(const std::string& quality) {
-    const fs::path path = UserGraphicsSettingsPath();
-    const auto tier = Hephaestus::ParseRenderQuality(quality);
-    if (!tier || !Hephaestus::WriteRenderQualityFile(path, *tier)) {
-        HP_LOG(Warning, "Could not save graphics settings to " + path.string());
-    }
 }
 
 static void LoadConfigFile(GameConfig& config) {
@@ -564,6 +593,23 @@ int main(int argc, char* argv[]) {
     
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     
+    // Offline export runs as a fixed-step benchmark (its frame rate, no vsync) that saves every frame; supersampling
+    // draws a larger window and filters each saved frame down to the asked width.
+    uint32_t exportWidth = 0;
+    if (!g_Config.exportDir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(g_Config.exportDir, ec);
+        exportWidth = static_cast<uint32_t>(g_Config.windowWidth);
+        g_Config.windowWidth *= g_Config.exportSupersample;
+        g_Config.windowHeight *= g_Config.exportSupersample;
+        g_Config.fullscreen = false;
+        g_Config.vsync = false;
+        g_Config.benchmark.fixedStep = 1.0f / g_Config.exportFps;
+        if (g_Config.benchmark.csvPath.empty()) {
+            g_Config.benchmark.csvPath = std::filesystem::path(g_Config.exportDir) / "export.csv";
+        }
+    }
+
     GLFWmonitor* monitor = nullptr;
     if (g_Config.fullscreen) {
         monitor = glfwGetPrimaryMonitor();
@@ -698,6 +744,15 @@ int main(int argc, char* argv[]) {
         if (quality) {
             frameRenderer.SetRenderQuality(*quality);
         }
+        Hephaestus::UpscaleSettings upscale = Hephaestus::ReadUpscaleSettings(UserGraphicsSettingsPath());
+        if (const auto mode = Hephaestus::ParseUpscaleMode(g_Config.upscaling); mode && !g_Config.upscaling.empty()) upscale.mode = *mode;
+        if (const auto upscaler = Hephaestus::ParseUpscaler(g_Config.upscaler)) upscale.upscaler = *upscaler;
+        frameRenderer.SetUpscaling(upscale);
+        if (g_Config.lodError >= 0.0f) frameRenderer.SetMeshLodPixelError(g_Config.lodError);
+        if (g_Config.noBatching) frameRenderer.SetInstanceBatching(false);
+        HP_LOG(Info, std::string("Upscaling: ") + Hephaestus::UpscaleModeName(frameRenderer.GetUpscaling().mode) + " with " +
+                         frameRenderer.UpscalerInUse() + ", target " +
+                         std::to_string(static_cast<int>(frameRenderer.GetUpscaling().targetFps)) + " fps");
         const Hephaestus::RenderQualityProfile profile = frameRenderer.GetRenderQualityProfile();
         HP_LOG(Info, std::string("Visual quality: ") + Hephaestus::RenderQualityName(profile.requested) +
                          " (lighting runs as " + Hephaestus::RenderQualityName(profile.lighting) + ")");
@@ -723,6 +778,7 @@ int main(int argc, char* argv[]) {
     SetProjectRootFromScene(scenePath);
     Hephaestus::Plugins::MountStagedPluginContent(g_RuntimeRoot);
     PrefabOverrideSystem::SetProjectRoot(!g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot);
+    Hephaestus::AnimationLibrary::SetProjectRoot(!g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot);
     frameRenderer.SetProjectRoot((!g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot).string());
 
     std::string loadError;
@@ -853,7 +909,14 @@ int main(int argc, char* argv[]) {
             luaEngine.SetConfigRoot(userData.empty() ? fs::path{} : userData / "Saved" / "Config");
         }
         luaEngine.SetFrameRenderer(&frameRenderer);
-        luaEngine.SetGraphicsQualityChangedCallback(SaveUserRenderQuality);
+        // Saves every graphics setting (quality, upscaling, target frame rate) whenever a menu changes one.
+        luaEngine.SetGraphicsQualityChangedCallback([&frameRenderer](const std::string& quality) {
+            const fs::path path = UserGraphicsSettingsPath();
+            const auto tier = Hephaestus::ParseRenderQuality(quality);
+            if (!tier || !Hephaestus::WriteGraphicsSettings(path, *tier, frameRenderer.GetUpscaling())) {
+                HP_LOG(Warning, "Could not save graphics settings to " + path.string());
+            }
+        });
         luaEngine.SetInputSystem(&inputSystem);
         luaEngine.SetAudioEngine(&audioEngine);
         luaEngine.SetUIBindings(&uiSystem, &uiContext, &uiRenderer);
@@ -1485,6 +1548,7 @@ int main(int argc, char* argv[]) {
         Hephaestus::SimulationStepContext step;
         step.scene = &scene;
         step.audio = &audioEngine;
+        step.input = &inputSystem;
         step.physics = physicsFailed || !g_Config.physicsEnabled ? nullptr : &physicsSystem;
         step.cppScripts = &cppScripts;
         step.onPhysicsError = reportPhysicsError;
@@ -1554,6 +1618,23 @@ int main(int argc, char* argv[]) {
         if (benchmark.Active()) {
             deltaTime = benchmark.GameDelta(deltaTime);
         }
+        // Offline export: until the last frame's picture is written, frames are drawn again with no time passing.
+        static bool benchmarkDone = false;  // the benchmark or export recorded its last frame
+        const bool exportWaiting = !g_Config.exportDir.empty() && frameRenderer.HasPendingScreenshots();
+        if (exportWaiting) deltaTime = 0.0f;
+        if (!g_Config.exportDir.empty() && benchmark.Active() && !exportWaiting && !benchmarkDone) {
+            static uint32_t exportFrame = 0;
+            char name[32];
+            std::snprintf(name, sizeof name, "frame_%05u.png", exportFrame++);
+            Hephaestus::ScreenshotRequests::Instance().Request(
+                {(std::filesystem::path(g_Config.exportDir) / name).string(), exportWidth});
+        }
+        static double captureClock = 0.0;
+        captureClock += deltaTime;
+        if (g_Config.captureAt >= 0.0f && captureClock >= g_Config.captureAt) {
+            Hephaestus::ScreenshotRequests::Instance().Request({g_Config.capturePath, 0});
+            g_Config.captureAt = -1.0f;
+        }
         uiContext.SetViewportSize({static_cast<float>(swap.extent.width), static_cast<float>(swap.extent.height)});
 
 #if HEPHAESTUS_RUNTIME_AUTOMATION
@@ -1593,6 +1674,9 @@ int main(int argc, char* argv[]) {
 
         uiRenderer.Reset();
         uiSystem.Render(uiRenderer);
+        if (const auto* cinematic = Hephaestus::GetCinematicState(scene)) {
+            HUI::DrawCinematicOverlay(*cinematic, uiRenderer, uiContext.GetLayoutSize());
+        }
 
         if (realtimeSimulation) {
             physicsSystem.ApplyRenderInterpolation(scene);
@@ -1608,7 +1692,11 @@ int main(int argc, char* argv[]) {
 
         const bool rendered = frameRenderer.RenderFrame(&scene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
         physicsSystem.RestoreSimulationPoses(scene);
-        if (rendered && benchmark.Active() && !benchmark.Record(frameRenderer.GetLastFrameStats(), deltaTime)) {
+        if (rendered && benchmark.Active() && !exportWaiting && !benchmarkDone && !benchmark.Record(frameRenderer.GetLastFrameStats(), deltaTime)) {
+            benchmarkDone = true;
+        }
+        // An export also waits for its last frame's picture.
+        if (benchmarkDone && (g_Config.exportDir.empty() || !frameRenderer.HasPendingScreenshots())) {
             glfwSetWindowShouldClose(window, GLFW_TRUE);
         }
         if (!rendered) {

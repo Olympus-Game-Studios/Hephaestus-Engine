@@ -239,6 +239,12 @@ public:
     std::string MeasureSummary() const { return m_constructionTool.MeasureSummary(); }
     // Lines drawn over the level in the editor (not in Play), such as a playtest heatmap; empty clears them.
     void SetHeatmapLines(std::vector<EditorDebugLine> lines) { m_heatmapLines = std::move(lines); }
+    /// The Sequencer's motion trail of the selected object: its path over the sequence, with a tick per frame.
+    void SetMotionTrail(std::vector<EditorDebugLine> lines, std::vector<EditorDebugPoint> points)
+    {
+        m_motionTrailLines = std::move(lines);
+        m_motionTrailPoints = std::move(points);
+    }
     /// Evaluate construction shapes now, so automation sees up-to-date geometry and collision.
     void UpdateConstruction();
 
@@ -569,6 +575,8 @@ private:
     bool viewportRay(float x, float y, Ray& outRay) const;
     Hephaestus::Construction::ConstructionSystem m_construction;
     std::vector<EditorDebugLine> m_heatmapLines;
+    std::vector<EditorDebugLine> m_motionTrailLines;
+    std::vector<EditorDebugPoint> m_motionTrailPoints;
     entt::entity m_viewportPickOpening = entt::null;  // the opening the last pick click passed through
     Hephaestus::Construction::ConstructionTool m_constructionTool;
     std::uint64_t m_constructionSceneIdentity = 0;

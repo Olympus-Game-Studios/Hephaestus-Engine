@@ -16,6 +16,7 @@
 #include <entt/entt.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -629,6 +630,9 @@ std::string WriteTimelineJson(const Hephaestus::TimelineComponent& timeline)
     oss << "          \"speed\": " << FormatFloat(timeline.speed) << ",\n";
     oss << "          \"playOnStart\": " << (timeline.playOnStart ? "true" : "false") << ",\n";
     oss << "          \"loop\": " << (timeline.loop ? "true" : "false") << ",\n";
+    if (timeline.blockInput) oss << "          \"blockInput\": true,\n";
+    if (timeline.skippable) oss << "          \"skippable\": true,\n";
+    if (!timeline.startTrigger.empty()) oss << "          \"startTrigger\": \"" << EscapeString(timeline.startTrigger) << "\",\n";
     oss << "          \"tracks\": [";
     for (size_t t = 0; t < timeline.tracks.size(); ++t) {
         const TimelineTrack& track = timeline.tracks[t];
@@ -654,7 +658,24 @@ std::string WriteTimelineJson(const Hephaestus::TimelineComponent& timeline)
         }
         oss << (track.keys.empty() ? "]}" : "\n            ]}");
     }
-    oss << (timeline.tracks.empty() ? "]\n" : "\n          ]\n") << "        }";
+    oss << (timeline.tracks.empty() ? "]" : "\n          ]");
+    if (!timeline.sequence.tracks.empty() || !timeline.sequence.layers.empty() || !timeline.sequence.bindings.empty() ||
+        timeline.sequence.letterbox > 0.0f || !timeline.sequence.nextScene.empty() || !timeline.sequence.skipScene.empty()) {
+        oss << ",\n          \"sequence\": " << WriteAnimationAsset(timeline.sequence);
+    }
+    if (!timeline.animationPath.empty()) {
+        oss << ",\n          \"animationPath\": \"" << EscapeString(NormalizeAssetPathForSave(timeline.animationPath)) << "\"";
+    }
+    if (!timeline.bindingOverrides.empty()) {
+        oss << ",\n          \"bindingOverrides\": [";
+        for (size_t i = 0; i < timeline.bindingOverrides.size(); ++i) {
+            const BindingSlot& b = timeline.bindingOverrides[i];
+            oss << (i ? ", " : "") << "{\"name\": \"" << EscapeString(b.name) << "\", \"stableId\": \"" << b.stableId
+                << "\", \"path\": \"" << EscapeString(b.path) << "\", \"self\": " << (b.self ? "true" : "false") << "}";
+        }
+        oss << "]";
+    }
+    oss << "\n        }";
     return oss.str();
 }
 
@@ -836,6 +857,7 @@ bool SceneSerializer::Serialize(const std::filesystem::path& filepath) const
 bool SceneSerializer::Serialize(const std::filesystem::path& filepath, std::string& outError) const
 {
     namespace fs = std::filesystem;
+    const Scene::PreviewSuspension authoredValues(m_Scene);
 
     outError.clear();
 
@@ -942,6 +964,9 @@ bool SceneSerializer::Serialize(const std::filesystem::path& filepath, std::stri
         stream << "    {\n";
         stream << "      \"id\": " << static_cast<uint32_t>(handle) << ",\n";
         stream << "      \"name\": \"" << EscapeString(tag ? tag->tag : std::string("Entity")) << "\",\n";
+        if (const StableIdComponent* stable = registry.try_get<StableIdComponent>(handle); stable && stable->id != 0) {
+            stream << "      \"stableId\": \"" << stable->id << "\",\n"; // text: JSON numbers lose 64-bit ids
+        }
 
         stream << "      \"parent\": ";
         if (transform && transform->parent != entt::null) {
@@ -1157,7 +1182,19 @@ bool SceneSerializer::Serialize(const std::filesystem::path& filepath, std::stri
             oss << "          \"projection\": \"" << (camera->projection == CameraProjection::Orthographic ? "Orthographic" : "Perspective") << "\",\n";
             oss << "          \"isActive\": " << (camera->isActive ? "true" : "false") << ",\n";
             oss << "          \"isPrimary\": " << (camera->isPrimary || camera->isActive ? "true" : "false") << ",\n";
-            oss << "          \"showEditorMesh\": " << (camera->showEditorMesh ? "true" : "false") << "\n";
+            oss << "          \"showEditorMesh\": " << (camera->showEditorMesh ? "true" : "false")
+                << (camera->physical ? "," : "") << "\n";
+            if (camera->physical) { // written only for physical cameras, so older scenes save unchanged
+                oss << "          \"physical\": true,\n";
+                oss << "          \"focalLengthMm\": " << FormatFloat(camera->focalLengthMm) << ",\n";
+                oss << "          \"sensorWidthMm\": " << FormatFloat(camera->sensorWidthMm) << ",\n";
+                oss << "          \"sensorHeightMm\": " << FormatFloat(camera->sensorHeightMm) << ",\n";
+                oss << "          \"aperture\": " << FormatFloat(camera->aperture) << ",\n";
+                oss << "          \"focusDistance\": " << FormatFloat(camera->focusDistance) << ",\n";
+                oss << "          \"shutterAngle\": " << FormatFloat(camera->shutterAngle) << ",\n";
+                oss << "          \"depthOfField\": " << (camera->depthOfField ? "true" : "false") << ",\n";
+                oss << "          \"motionBlur\": " << (camera->motionBlur ? "true" : "false") << "\n";
+            }
             oss << "        }";
             componentBlocks.push_back(oss.str());
         }
@@ -1228,6 +1265,10 @@ bool SceneSerializer::Serialize(const std::filesystem::path& filepath, std::stri
 
         if (timeline) {
             componentBlocks.push_back(WriteTimelineJson(*timeline));
+        }
+
+        if (const auto* path = registry.try_get<PathComponent>(handle)) {
+            componentBlocks.push_back(std::string("        \"Path\": {\"closed\": ") + (path->closed ? "true" : "false") + "}");
         }
 
         if (character) {
@@ -1411,6 +1452,7 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
     }
 
     std::unordered_map<uint32_t, entt::entity> idToEntity;
+    std::unordered_set<std::uint64_t> stableIds;
     std::vector<std::pair<entt::entity, uint32_t>> pendingParents;
     entt::entity selectedHandle = entt::null;
 
@@ -1439,6 +1481,18 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
         // a prior reconstruction valid again when an authored id is repeated.
         Entity entity = scene.CreateEntity(entityName);
         idToEntity[entityId] = static_cast<entt::entity>(entity);
+
+        if (const JsonValue* stableValue = entityValue.Find("stableId"); stableValue && stableValue->IsString()) {
+            std::uint64_t stableId = 0;
+            const std::string& text = stableValue->AsString();
+            std::from_chars(text.data(), text.data() + text.size(), stableId);
+            if (stableId != 0 && !stableIds.insert(stableId).second) {
+                std::cerr << "[SceneSerializer] '" << entityName << "' repeats stable id " << stableId
+                          << "; it gets a new one, so sequences bound to the first keep their binding.\n";
+                stableId = Scene::NewStableId();
+            }
+            if (stableId != 0) entity.AddComponent<StableIdComponent>().id = stableId;
+        }
 
         const JsonValue* parentValue = entityValue.Find("parent");
         if (parentValue && parentValue->IsNumber()) {
@@ -1994,6 +2048,14 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
             if (const JsonValue* showMeshValue = cameraObj->Find("showEditorMesh")) {
                 camera.showEditorMesh = ParseBoolLike(*showMeshValue, camera.showEditorMesh);
             }
+            if (const JsonValue* v = cameraObj->Find("physical")) camera.physical = ParseBoolLike(*v, camera.physical);
+            if (const JsonValue* v = cameraObj->Find("depthOfField")) camera.depthOfField = ParseBoolLike(*v, camera.depthOfField);
+            if (const JsonValue* v = cameraObj->Find("motionBlur")) camera.motionBlur = ParseBoolLike(*v, camera.motionBlur);
+            for (auto [key, field] : {std::pair{"focalLengthMm", &CameraComponent::focalLengthMm}, std::pair{"sensorWidthMm", &CameraComponent::sensorWidthMm},
+                                      std::pair{"sensorHeightMm", &CameraComponent::sensorHeightMm}, std::pair{"aperture", &CameraComponent::aperture},
+                                      std::pair{"focusDistance", &CameraComponent::focusDistance}, std::pair{"shutterAngle", &CameraComponent::shutterAngle}}) {
+                if (const JsonValue* v = cameraObj->Find(key); v && v->IsNumber()) camera.*field = static_cast<float>(v->AsNumber());
+            }
         }
 
         if (const JsonValue* scriptsObj = components->Find("Scripts")) {
@@ -2141,6 +2203,10 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
             audio.runtimeHandle = 0;
             audio.runtimeStarted = false;
             audio.runtimeLastClip.clear();
+        }
+
+        if (const JsonValue* pathObj = components->Find("Path"); pathObj && pathObj->IsObject()) {
+            PrefabComponentIO::ApplyComponentJson(entity, "Path", *pathObj, true);
         }
 
         if (const JsonValue* timelineObj = components->Find("Timeline")) {
@@ -2591,6 +2657,7 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
 
 std::string SceneSerializer::SerializeToString() const
 {
+    const Scene::PreviewSuspension authoredValues(m_Scene);
     std::ostringstream stream;
     stream.imbue(std::locale::classic());
 
@@ -2679,6 +2746,9 @@ std::string SceneSerializer::SerializeToString() const
         stream << "    {\n";
         stream << "      \"id\": " << static_cast<uint32_t>(handle) << ",\n";
         stream << "      \"name\": \"" << EscapeString(tag ? tag->tag : std::string("Entity")) << "\",\n";
+        if (const StableIdComponent* stable = registry.try_get<StableIdComponent>(handle); stable && stable->id != 0) {
+            stream << "      \"stableId\": \"" << stable->id << "\",\n"; // text: JSON numbers lose 64-bit ids
+        }
 
         stream << "      \"parent\": ";
         if (transform && transform->parent != entt::null) {
@@ -2894,7 +2964,19 @@ std::string SceneSerializer::SerializeToString() const
             oss << "          \"projection\": \"" << (camera->projection == CameraProjection::Orthographic ? "Orthographic" : "Perspective") << "\",\n";
             oss << "          \"isActive\": " << (camera->isActive ? "true" : "false") << ",\n";
             oss << "          \"isPrimary\": " << (camera->isPrimary || camera->isActive ? "true" : "false") << ",\n";
-            oss << "          \"showEditorMesh\": " << (camera->showEditorMesh ? "true" : "false") << "\n";
+            oss << "          \"showEditorMesh\": " << (camera->showEditorMesh ? "true" : "false")
+                << (camera->physical ? "," : "") << "\n";
+            if (camera->physical) { // written only for physical cameras, so older scenes save unchanged
+                oss << "          \"physical\": true,\n";
+                oss << "          \"focalLengthMm\": " << FormatFloat(camera->focalLengthMm) << ",\n";
+                oss << "          \"sensorWidthMm\": " << FormatFloat(camera->sensorWidthMm) << ",\n";
+                oss << "          \"sensorHeightMm\": " << FormatFloat(camera->sensorHeightMm) << ",\n";
+                oss << "          \"aperture\": " << FormatFloat(camera->aperture) << ",\n";
+                oss << "          \"focusDistance\": " << FormatFloat(camera->focusDistance) << ",\n";
+                oss << "          \"shutterAngle\": " << FormatFloat(camera->shutterAngle) << ",\n";
+                oss << "          \"depthOfField\": " << (camera->depthOfField ? "true" : "false") << ",\n";
+                oss << "          \"motionBlur\": " << (camera->motionBlur ? "true" : "false") << "\n";
+            }
             oss << "        }";
             componentBlocks.push_back(oss.str());
         }
@@ -2949,6 +3031,10 @@ std::string SceneSerializer::SerializeToString() const
 
         if (timeline) {
             componentBlocks.push_back(WriteTimelineJson(*timeline));
+        }
+
+        if (const auto* path = registry.try_get<PathComponent>(handle)) {
+            componentBlocks.push_back(std::string("        \"Path\": {\"closed\": ") + (path->closed ? "true" : "false") + "}");
         }
 
         if (character) {

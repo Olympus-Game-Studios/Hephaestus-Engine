@@ -32,6 +32,9 @@ typedef struct GameModuleTestStats {
     int viewModelOfNonMeshRejected;
     unsigned long long gunEntity;
     unsigned long long clearedEntity;
+    int animPropertyRegistered;
+    int animBuiltInRejected;
+    float warpFactor;
 } GameModuleTestStats;
 
 GameModuleTestStats* TestGameModule_Stats(void);

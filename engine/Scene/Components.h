@@ -1,6 +1,7 @@
 #pragma once
 #include "../Core/Math.h"
 #include <entt/entt.hpp>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -30,6 +31,14 @@ struct TagComponent {
     TagComponent() = default;
     TagComponent(const TagComponent&) = default;
     TagComponent(const std::string& tag) : tag(tag) {}
+};
+
+/**
+ * An id that stays with an entity across saves, renames and reparenting, so sequences can bind to it. Added when
+ * something binds to the entity; a copy (duplicate, prefab instance) gets a new id.
+ */
+struct StableIdComponent {
+    uint64_t id = 0;
 };
 
 /**
@@ -518,6 +527,24 @@ struct CameraComponent {
     bool isPrimary = false;      // Legacy/compat: maps to isActive
     bool showEditorMesh = true;  // Show the Camera.glb preview mesh in editor
 
+    // Physical lens: when `physical` is on, the field of view comes from the focal length and sensor height
+    // (EffectiveFov). Aperture, focus and shutter feed depth of field and motion blur once those exist.
+    bool physical = false;
+    float focalLengthMm = 35.0f;
+    float sensorWidthMm = 36.0f;   // full frame
+    float sensorHeightMm = 24.0f;
+    float aperture = 2.8f;         // f-number
+    float focusDistance = 10.0f;   // metres
+    float shutterAngle = 180.0f;   // degrees
+    bool depthOfField = false;     // blur by aperture, focal length and focus distance (Play and games)
+    bool motionBlur = false;       // blur by movement during the shutter
+
+    /// Vertical field of view in degrees: `fov`, or the lens's when `physical` is on.
+    float EffectiveFov() const {
+        if (!physical || focalLengthMm <= 0.0f || sensorHeightMm <= 0.0f) return fov;
+        return 2.0f * std::atan(sensorHeightMm / (2.0f * focalLengthMm)) * 57.29577951f;
+    }
+
     CameraComponent() = default;
     CameraComponent(float fovVal, float nearVal, float farVal) 
         : fov(fovVal), nearPlane(nearVal), farPlane(farVal) {}
@@ -918,6 +945,14 @@ struct ProbeVolumeComponent {
         };
         return Vec3(axis(ix, probeCountX, size.x), axis(iy, probeCountY, size.y), axis(iz, probeCountZ, size.z));
     }
+};
+
+/**
+ * A path objects can travel along (a sequence's Motion track): a smooth curve through the entity's children, in
+ * hierarchy order, so its points are placed and moved like any object.
+ */
+struct PathComponent {
+    bool closed = false; ///< joins the last point back to the first
 };
 
 // ═══════════════════════════════════════════════════════════════

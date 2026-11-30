@@ -57,8 +57,33 @@ int main() {
         }
         pass &= Check(ReadRenderQualityFile(file) == RenderQuality::Low,
                       "only the quality key counts, whatever the spacing and case");
+        // Upscaling settings sit in the same file; saving the tier keeps them, and they keep the tier.
+        pass &= Check(ReadUpscaleSettings(file).mode == UpscaleMode::Native, "no upscaling saved reads as Native");
+        UpscaleSettings upscale;
+        upscale.mode = UpscaleMode::Balanced;
+        upscale.targetFps = 90.0f;
+        upscale.upscaler = Upscaler::Fsr1;
+        pass &= Check(WriteGraphicsSettings(file, RenderQuality::High, upscale), "graphics settings save");
+        pass &= Check(WriteRenderQualityFile(file, RenderQuality::Medium), "the tier saves on its own");
+        const UpscaleSettings read = ReadUpscaleSettings(file);
+        pass &= Check(read.mode == UpscaleMode::Balanced && read.targetFps == 90.0f && read.upscaler == Upscaler::Fsr1 &&
+                          ReadRenderQualityFile(file) == RenderQuality::Medium,
+                      "changing the tier keeps the upscaling settings");
         std::filesystem::remove_all(file.parent_path());
     }
+    for (UpscaleMode m : {UpscaleMode::Native, UpscaleMode::NativeAA, UpscaleMode::Quality, UpscaleMode::Balanced,
+                          UpscaleMode::Performance, UpscaleMode::Dynamic}) {
+        pass &= Check(ParseUpscaleMode(UpscaleModeName(m)) == m, "every upscaling mode name parses back");
+    }
+    pass &= Check(ParseUpscaleMode("native aa") == UpscaleMode::NativeAA && !ParseUpscaleMode("FSR"), "mode names are forgiving but checked");
+    for (Upscaler u : {Upscaler::Engine, Upscaler::Fsr1, Upscaler::Fsr3}) {
+        pass &= Check(ParseUpscaler(UpscalerName(u)) == u, "every upscaler name parses back");
+    }
+    pass &= Check(ParseUpscaler("FSR 3.1") == Upscaler::Fsr3 && ParseUpscaler("fsr 1") == Upscaler::Fsr1 && !ParseUpscaler("DLSS"),
+                  "upscaler names are forgiving but checked");
+    pass &= Check(UpscaleRenderScale(UpscaleMode::Native) == 1.0f && UpscaleRenderScale(UpscaleMode::Performance) == 0.5f &&
+                      UpscaleRenderScale(UpscaleMode::Quality) > UpscaleRenderScale(UpscaleMode::Balanced),
+                  "each mode draws a smaller share than the one before");
 
     if (pass) {
         std::cout << "RenderQualityTests passed\n";

@@ -48,7 +48,7 @@ bool FrameBenchmark::Begin(const Options& options, std::string& outError)
     }
     m_csv << "frame,gameTime,frameIntervalMs,cpuWaitMs,cpuRenderMs,cpuPresentMs,gpuTotalMs,gpuSunShadowsMs,gpuRayTracingMs,"
              "gpuLocalShadowsMs,gpuProbeVolumeMs,gpuSceneMs,gpuTemporalMs,gpuOverlaysMs,drawCalls,triangles,"
-             "meshesCulled,pointLights,spotLights,lightsDropped,localShadowTiles\n";
+             "meshesCulled,pointLights,spotLights,lightsDropped,localShadowTiles,meshesReduced,trianglesSaved\n";
     m_active = true;
     return true;
 }
@@ -64,6 +64,9 @@ bool FrameBenchmark::Record(const FrameStats& s, float gameDelta)
         m_cpuRender += s.cpuRenderMs;
         m_cpuWait += s.cpuWaitMs;
         m_cpuPresent += s.cpuPresentMs;
+        m_triangles += static_cast<double>(s.triangles);
+        m_trianglesSaved += static_cast<double>(s.trianglesSaved);
+        m_drawCalls += s.drawCalls;
         if (s.gpu.valid) {
             m_gpuTotal += s.gpu.totalMs;
             ++m_gpuSamples;
@@ -78,7 +81,8 @@ bool FrameBenchmark::Record(const FrameStats& s, float gameDelta)
         m_csv << ",,,,,,,,";
     }
     m_csv << ',' << s.drawCalls << ',' << s.triangles << ',' << s.meshesCulled << ',' << s.pointLights << ','
-          << s.spotLights << ',' << s.lightsDropped << ',' << s.localShadowTiles << '\n';
+          << s.spotLights << ',' << s.lightsDropped << ',' << s.localShadowTiles << ',' << s.meshesReduced << ','
+          << s.trianglesSaved << '\n';
     return m_gameTime < m_options.seconds;
 }
 
@@ -101,6 +105,8 @@ std::string FrameBenchmark::Finish(const std::string& description)
         << "  CPU ms: record " << m_cpuRender / n << ", wait " << m_cpuWait / n << ", present " << m_cpuPresent / n << "\n"
         << "  GPU ms: " << (m_gpuSamples ? m_gpuTotal / static_cast<double>(m_gpuSamples) : 0.0)
         << (m_gpuSamples ? "" : " (no timestamps)") << "\n"
+        << "  scene: " << std::setprecision(0) << m_drawCalls / n << " draws, " << m_triangles / n << " triangles, "
+        << m_trianglesSaved / n << " left out by automatic levels\n" << std::setprecision(2)
         << "  rows: " << m_options.csvPath.string() << "\n";
     std::ofstream summary(m_options.csvPath.string() + ".summary.txt", std::ios::trunc);
     summary << out.str();

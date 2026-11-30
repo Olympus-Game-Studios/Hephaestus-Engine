@@ -178,6 +178,39 @@ typedef enum HPLogLevel {
     HP_LOG_ERROR = 2
 } HPLogLevel;
 
+/* What an animatable property holds (see animationRegisterProperty). Numeric
+   kinds animate with one curve per channel; BOOL and INT change at keys and
+   use channel 0. */
+typedef enum HPAnimValueKind {
+    HP_ANIM_FLOAT = 0,
+    HP_ANIM_VEC2 = 1,
+    HP_ANIM_VEC3 = 2,
+    HP_ANIM_VEC4 = 3,
+    HP_ANIM_COLOUR3 = 4,
+    HP_ANIM_COLOUR4 = 5,
+    HP_ANIM_BOOL = 6,
+    HP_ANIM_INT = 7
+} HPAnimValueKind;
+
+/* A property a module adds to what animation can key. Strings are copied. */
+typedef struct HPAnimatableProperty {
+    uint32_t structSize;
+    const char* component;   /* the group it is listed under, e.g. "Warp" */
+    const char* path;        /* e.g. "factor"; sequences key "Warp.factor" */
+    const char* displayName; /* NULL uses path */
+    uint32_t kind;           /* an HPAnimValueKind */
+    const char* unit;        /* shown beside values ("m", "deg"); NULL for none */
+    int32_t hasRange;
+    float minimum;
+    float maximum;
+    /* Fill values[0..channels-1] and return 1, or return 0 when the entity
+       does not have the property. */
+    int32_t (*get)(void* userData, HPEntityId entity, float values[4]);
+    /* Apply values[0..channels-1]; return 1 when applied. */
+    int32_t (*set)(void* userData, HPEntityId entity, const float values[4]);
+    void* userData;
+} HPAnimatableProperty;
+
 /*
  * Engine services a language runtime can call. Functions returning int32_t
  * return 1 on success and 0 when the entity or value does not exist.
@@ -528,7 +561,25 @@ typedef struct HPScriptHostAPI {
        removes it. */
     HPEntityId (*lightSetPoint)(void* host, HPEntityId entity, const char* name, HPVec3 position, HPVec3 color,
                                 float intensity, float range);
+    /* Appended; check structSize. Adds a property sequences and timelines can animate, beside the engine's own
+       (Transform, Light, Camera, Material and others). get and set are called on the gameplay thread until the play
+       session ends, when the property is removed again. Returns 1, or 0 when the property is malformed or its
+       component and path are already defined. */
+    int32_t (*animationRegisterProperty)(void* host, const HPAnimatableProperty* property);
+    /* Appended; check structSize. Controls a playing timeline (HPTimelineAction): pause and resume it, seek it to
+       `seconds` without firing the keys between, or skip it (it ends as watching would: essential events fire, its
+       skip or next scene loads). HP_TIMELINE_CINEMATIC_ACTIVE ignores `entity` and returns 1 while a cinematic
+       holds the screen. Returns 1, or 0 without a timeline. */
+    int32_t (*timelineControl)(void* host, HPEntityId entity, uint32_t action, float seconds);
 } HPScriptHostAPI;
+
+typedef enum HPTimelineAction {
+    HP_TIMELINE_PAUSE = 0,
+    HP_TIMELINE_RESUME = 1,
+    HP_TIMELINE_SEEK = 2,
+    HP_TIMELINE_SKIP = 3,
+    HP_TIMELINE_CINEMATIC_ACTIVE = 4
+} HPTimelineAction;
 
 /* Describes the script a runtime is asked to load for one entity: its Script
    component's, or the character controller script of its Character

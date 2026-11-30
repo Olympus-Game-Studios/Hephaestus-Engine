@@ -27,8 +27,38 @@ RenderQuality DefaultRenderQuality(bool rayTracingAvailable);
 // High and Ultra run as Medium for lighting on GPUs without hardware ray tracing.
 RenderQualityProfile ResolveRenderQuality(RenderQuality requested, bool rayTracingAvailable);
 
+// How the picture is made from what the scene is drawn at, independent of the quality tier. Native draws at full
+// size as before; Native AA adds temporal anti-aliasing; Quality, Balanced and Performance draw at 67%, 58% and 50%
+// of each side and upscale temporally; Dynamic moves between 50% and full size to hold the target frame rate.
+enum class UpscaleMode { Native, NativeAA, Quality, Balanced, Performance, Dynamic };
+
+const char* UpscaleModeName(UpscaleMode mode);
+// Case-insensitive; "NativeAA" also reads "Native AA".
+std::optional<UpscaleMode> ParseUpscaleMode(std::string_view text);
+// The fraction of each side drawn (Dynamic's largest).
+float UpscaleRenderScale(UpscaleMode mode);
+
+// What makes the full-size picture from the smaller one: the engine's own temporal upscaler, AMD FSR 1 (spatial:
+// sharp and cheap, no temporal anti-aliasing) or AMD FSR 3.1 (temporal; needs amd_fidelityfx_vk.dll, otherwise the
+// engine's is used).
+enum class Upscaler { Engine, Fsr1, Fsr3 };
+
+const char* UpscalerName(Upscaler upscaler);
+// Case-insensitive: "Engine", "FSR1" ("FSR 1"), "FSR3" ("FSR 3", "FSR 3.1").
+std::optional<Upscaler> ParseUpscaler(std::string_view text);
+
+struct UpscaleSettings {
+    UpscaleMode mode = UpscaleMode::Native;
+    Upscaler upscaler = Upscaler::Engine;
+    float targetFps = 60.0f; ///< what Dynamic holds
+};
+
 // A player's saved tier: an ini file with "quality = <name>" (the packaged game's graphics.ini).
 std::optional<RenderQuality> ReadRenderQualityFile(const std::filesystem::path& file);
 bool WriteRenderQualityFile(const std::filesystem::path& file, RenderQuality quality);
+// The same file's "upscaling = <mode>" and "target_fps = <n>"; defaults when absent.
+UpscaleSettings ReadUpscaleSettings(const std::filesystem::path& file);
+// Writes every setting (quality, upscaling, target frame rate).
+bool WriteGraphicsSettings(const std::filesystem::path& file, RenderQuality quality, const UpscaleSettings& upscale);
 
 } // namespace Hephaestus

@@ -1,6 +1,7 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "ParticleEmitterInspector.h"
+#include "KeyDiamond.h"
 #include "EditorUndoCommand.h"
 
 #include "../../Scene/Components.h"
@@ -80,6 +81,8 @@ void ParticleEmitterInspector::buildUI()
 
     m_colorStart = new ColorRgbaPropertyEditor(tr("Color Start"), this);
     m_colorEnd = new ColorRgbaPropertyEditor(tr("Color End"), this);
+    AttachKeyDiamond(m_colorStart, [this]() { return GetEntity(); }, "ParticleEmitter.colorStart");
+    AttachKeyDiamond(m_colorEnd, [this]() { return GetEntity(); }, "ParticleEmitter.colorEnd");
     layout->addWidget(m_colorStart);
     layout->addWidget(m_colorEnd);
 

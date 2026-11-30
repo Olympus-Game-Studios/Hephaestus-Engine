@@ -168,7 +168,8 @@ void RegisterRenderStats(AutomationService& service)
     ToolDefinition tool;
     tool.name = "render.stats";
     tool.description = "Last rendered frame's statistics: frame interval, CPU wait and render time, GPU time per stage, "
-                       "draw calls, triangles, culled meshes, lights, shadow tiles, GPU memory and quality tier.";
+                       "draw calls, triangles, culled meshes, meshes drawn at automatic levels and the triangles they "
+                       "saved, lights, shadow tiles, GPU memory, quality tier and upscaler.";
     tool.inputSchema = {{"type", "object"}, {"properties", Json::object()}, {"additionalProperties", false}};
     tool.hostMask = HostMask::Editor | HostMask::Runtime;
     tool.mutatesProject = false;

@@ -65,6 +65,9 @@ private:
     bool RegisterSetting(const std::string&, const Plugins::SettingDescriptor&);
     bool RegisterMaterialNode(const std::string& owner, const Plugins::MaterialNodeDescriptor& descriptor);
     bool RegisterLevelCheck(const std::string& owner, const Plugins::LevelCheckDescriptor& descriptor);
+    bool RegisterAnimatableProperty(const std::string& owner, const Plugins::AnimatablePropertyDescriptor& descriptor);
+    struct OwnedProperty { std::string owner, component, path; };
+    std::vector<OwnedProperty> animatableProperties_;
     std::uint64_t CreatePrimitive(Plugins::PrimitiveKind, const char*);
     std::uint64_t CreatePrimitiveEx(const Plugins::PrimitiveRequest&);
     bool RegisterToolbarButton(const Plugins::PluginManifest&, const Plugins::ToolbarButtonDescriptor&);

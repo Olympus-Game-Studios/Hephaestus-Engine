@@ -38,7 +38,7 @@ bool StartsWithInsensitive(const std::string& value, const std::string& prefix) 
 bool IsIndexableExtension(const std::string& ext) {
     return ext == ".hpscene" || ext == ".hpprefab" || ext == ".hematerial" ||
            ext == ".hui" || ext == ".hpcharacter" || ext == ".heproject" || ext == ".json" || ext == ".hpmesh" ||
-           ext == ".hpkit";
+           ext == ".hpkit" || ext == ".heanim" || ext == ".hesequence";
 }
 
 bool LooksLikeAssetPath(const std::string& value) {
@@ -93,6 +93,9 @@ AssetReferenceFieldKind FieldKindFromKey(const std::string& key) {
     }
     if (key == "kit") {
         return AssetReferenceFieldKind::KitPath;
+    }
+    if (key == "animationPath" || key == "clipAsset") {
+        return AssetReferenceFieldKind::AnimationPath;
     }
     if (key == "prefabPath" || key == "blueprintPath" || key == "prefab") {
         return AssetReferenceFieldKind::PrefabPath;
@@ -155,7 +158,11 @@ bool AllowKeyForExtension(const std::string& ext, const std::string& key) {
                kind == AssetReferenceFieldKind::ClipPath ||
                kind == AssetReferenceFieldKind::HdriPath ||
                kind == AssetReferenceFieldKind::PrefabPath ||
-               kind == AssetReferenceFieldKind::CharacterPath;
+               kind == AssetReferenceFieldKind::CharacterPath ||
+               kind == AssetReferenceFieldKind::AnimationPath;
+    }
+    if (ext == ".heanim" || ext == ".hesequence") {
+        return kind == AssetReferenceFieldKind::AnimationPath;
     }
     if (ext == ".hpprefab") {
         return kind == AssetReferenceFieldKind::MeshSource ||
@@ -166,7 +173,8 @@ bool AllowKeyForExtension(const std::string& ext, const std::string& key) {
                kind == AssetReferenceFieldKind::HdriPath ||
                kind == AssetReferenceFieldKind::PrefabPath ||
                kind == AssetReferenceFieldKind::ResourcePath ||
-               kind == AssetReferenceFieldKind::CharacterPath;
+               kind == AssetReferenceFieldKind::CharacterPath ||
+               kind == AssetReferenceFieldKind::AnimationPath;
     }
     if (ext == ".hpcharacter") {
         return kind == AssetReferenceFieldKind::MeshSource ||
@@ -561,6 +569,8 @@ const char* ToString(AssetReferenceFieldKind kind) {
         return "NestedAssetPath";
     case AssetReferenceFieldKind::KitPath:
         return "KitPath";
+    case AssetReferenceFieldKind::AnimationPath:
+        return "AnimationPath";
     case AssetReferenceFieldKind::Unknown:
     default:
         return "Unknown";
@@ -733,7 +743,7 @@ void AssetReferenceIndex::ScanProject(const std::filesystem::path& projectRoot) 
             const auto& path = it->path();
             const std::string ext = ExtensionLower(path);
             if (ext == ".hpscene" || ext == ".hpprefab" || ext == ".hematerial" ||
-                ext == ".hui" || ext == ".hpcharacter" || ext == ".hpmesh" || ext == ".hpkit") {
+                ext == ".hui" || ext == ".hpcharacter" || ext == ".hpmesh" || ext == ".hpkit" || ext == ".heanim" || ext == ".hesequence") {
                 scanDocumentUnlocked(path);
             }
         }

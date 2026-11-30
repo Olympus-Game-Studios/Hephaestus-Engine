@@ -25,7 +25,8 @@ std::string Lower(std::string value) {
 bool IsDocument(const std::filesystem::path& path) {
     const std::string ext = Lower(path.extension().string());
     return ext == ".hpscene" || ext == ".hpprefab" || ext == ".hematerial" ||
-           ext == ".hui" || ext == ".hpcharacter" || ext == ".hpinput" || ext == ".hpkit";
+           ext == ".hui" || ext == ".hpcharacter" || ext == ".hpinput" || ext == ".hpkit" || ext == ".heanim" ||
+           ext == ".hesequence";
 }
 
 std::vector<std::filesystem::path> Documents(const std::filesystem::path& projectRoot) {

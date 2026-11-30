@@ -11,6 +11,7 @@ layout(push_constant) uniform BloomPush {
     float knee;
     float radius;
     uint mode;        // 0 bright pass + downsample, 1 downsample, 2 upsample and add
+    vec2 uvScale;     // the part of the source to read (the scene's drawn size when upscaling)
 } pc;
 
 vec3 downsample(vec2 uv) {
@@ -41,7 +42,7 @@ void main() {
         imageStore(target, pixel, vec4(current + upsample(uv) * pc.radius, 1.0));
         return;
     }
-    vec3 color = downsample(uv);
+    vec3 color = downsample(min(uv * pc.uvScale, pc.uvScale - pc.sourceTexel));
     if (pc.mode == 0u) {
         color = min(color, vec3(100.0));
         float brightness = max(color.r, max(color.g, color.b));

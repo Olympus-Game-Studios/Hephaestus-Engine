@@ -4,6 +4,8 @@
  */
 
 #include "EngineFrameRenderer.h"
+#include "../Assets/MeshLod.h"
+#include "LightGrid.h"
 #include "../Assets/MeshSettings.h"
 #include "VulkanDevice.h"
 #include "VulkanSwapchain.h"
@@ -220,8 +222,9 @@ struct BloomPush {
     float knee;
     float radius;
     uint32_t mode;
+    float uvScale[2]; // the bright pass reads the part of the HDR image the scene was drawn in
 };
-static_assert(sizeof(BloomPush) == 24, "BloomPush must match bloom.comp");
+static_assert(sizeof(BloomPush) == 32, "BloomPush must match bloom.comp");
 constexpr uint32_t kBloomMaxMips = 6;
 
 // Inverse of tonemap.frag, so the display-referred clear color shows unchanged after tone mapping.
@@ -278,6 +281,18 @@ struct LightingUBO {
     Vec4 rayReflectionParams;      // x = 0 off, 1 mirror, 2 glossy; y = mirror roughness cutoff; z = glossy cutoff; w = frame number
     Mat4 previousViewProj;         // camera of the previous temporal result (screen-space reflections)
     Vec4 ssrParams;                // x = 1 when screen-space reflections run, y = near plane, z = far plane
+    Vec4 lightGridMin;             // xyz = world corner of the light grid, w = 1 when the grid holds the frame's lights
+    Vec4 lightGridCells;           // xyz = cells along each axis, w = cell size (metres)
+};
+
+// One light of the frame's light grid (triangle.frag GridLight).
+struct LightGridLight {
+    Vec4 positionRange;
+    Vec4 colorIntensity;
+    Vec4 directionInner;
+    Vec4 attenuation;
+    Vec4 shadow;
+    Vec4 kind;
 };
 
 static bool MeshAllowsHiddenEditorOutline(const MeshRendererComponent& renderer,
@@ -529,6 +544,15 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
     if (!m_temporal.Init(m_device) || !m_temporal.CreateSwapchainResources(*m_swapchain)) {
         std::cerr << "[EngineFrameRenderer] Failed to create temporal accumulation resources\n";
         return false;
+    }
+    m_motionVectorsReady = m_motionVectors.Init(m_device, m_swapchain->depthFormat, m_skinned.boneSetLayout) &&
+                           m_motionVectors.CreateSwapchainResources(*m_swapchain, m_temporal.MotionVectorView());
+    m_postReady = m_post.Init(m_device) && m_post.CreateSwapchainResources(m_swapchain->extent, m_temporal);
+    if (!m_postReady) std::cerr << "[EngineFrameRenderer] Warning: depth of field and motion blur unavailable\n";
+    m_fsrReady = m_fsr.Init(m_device) && m_fsr.CreateSwapchainResources(*m_swapchain, m_temporal);
+    if (!m_fsrReady) std::cerr << "[EngineFrameRenderer] Warning: FSR unavailable; the engine's upscaler is used\n";
+    if (!m_motionVectorsReady) {
+        std::cerr << "[EngineFrameRenderer] Warning: motion vectors unavailable; moving objects reproject by the camera\n";
     }
     if (!createToneMapResources()) {
         std::cerr << "[EngineFrameRenderer] Failed to create tone map resources\n";
@@ -835,6 +859,10 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
             std::cerr << "[EngineFrameRenderer] Failed to recreate temporal accumulation resources\n";
             return false;
         }
+        m_motionVectorsReady = m_motionVectors.Ready() &&
+                               m_motionVectors.CreateSwapchainResources(*m_swapchain, m_temporal.MotionVectorView());
+        m_postReady = m_postReady && m_post.CreateSwapchainResources(m_swapchain->extent, m_temporal);
+        m_fsrReady = m_fsrReady && m_fsr.CreateSwapchainResources(*m_swapchain, m_temporal);
         if (!createToneMapResources()) {
             std::cerr << "[EngineFrameRenderer] Failed to recreate tone map resources\n";
             return false;
@@ -972,7 +1000,59 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     }
     
     vkResetFences(m_device->device, 1, &m_inFlightFences[m_currentFrame]);
+    if (imageIndex < m_instanceCursor.size()) m_instanceCursor[imageIndex] = 1;
     
+    // Upscaling (Play and games only: the editor's overlays test against full-size depth) draws the scene smaller
+    // and jittered; native temporal anti-aliasing jitters at full size.
+    {
+        // Dynamic resolution: the scene pass's GPU time scales with the pixels drawn, so step the size towards the
+        // budget (with headroom), a little at a time and not every frame, to avoid pumping.
+        if (m_upscale.mode == UpscaleMode::Dynamic && config.isPlaying && m_dynamicCooldown-- == 0) {
+            m_dynamicCooldown = 6;
+            const float budgetMs = 1000.0f / std::max(20.0f, m_upscale.targetFps) * 0.9f;
+            const float gpuMs = m_gpuTimer.Last().totalMs;
+            if (gpuMs > 0.0f) {
+                if (gpuMs > budgetMs) m_dynamicScale -= 0.04f;
+                else if (gpuMs < budgetMs * 0.75f) m_dynamicScale += 0.02f;
+                m_dynamicScale = std::clamp(m_dynamicScale, 0.5f, 1.0f);
+            }
+        }
+        const float settingScale = CurrentRenderScale();
+        const float scale = config.isPlaying ? std::clamp(std::min(config.renderScale, settingScale), 0.33f, 1.0f) : 1.0f;
+        m_internalExtent = {std::max(1u, static_cast<uint32_t>(std::lround(m_swapchain->extent.width * scale))),
+                            std::max(1u, static_cast<uint32_t>(std::lround(m_swapchain->extent.height * scale)))};
+        m_internalExtent.width = std::min(m_internalExtent.width, m_swapchain->extent.width);
+        m_internalExtent.height = std::min(m_internalExtent.height, m_swapchain->extent.height);
+        const bool temporal = config.isPlaying && (scale < 1.0f || config.temporalAntiAliasing || m_upscale.mode != UpscaleMode::Native);
+        // FSR 1 is spatial: it upscales an unjittered picture, and only when there is something to upscale. FSR 3.1
+        // also does native anti-aliasing. Either falls back to the engine's upscaler when it cannot run.
+        m_frameUpscaler = Upscaler::Engine;
+        if (m_upscale.upscaler == Upscaler::Fsr1 && scale < 1.0f && temporal && UpscalerAvailable(Upscaler::Fsr1)) {
+            m_frameUpscaler = Upscaler::Fsr1;
+        } else if (m_upscale.upscaler == Upscaler::Fsr3 && temporal && UpscalerAvailable(Upscaler::Fsr3)) {
+            m_frameUpscaler = Upscaler::Fsr3;
+        }
+        const bool jitter = temporal && m_frameUpscaler != Upscaler::Fsr1;
+        m_jitter = Vec2(0.0f, 0.0f);
+        if (jitter) {
+            // Halton (2, 3): eight positions that cover the pixel evenly, centred on it.
+            auto halton = [](uint32_t i, uint32_t base) {
+                float f = 1.0f, r = 0.0f;
+                for (; i > 0; i /= base) {
+                    f /= static_cast<float>(base);
+                    r += f * static_cast<float>(i % base);
+                }
+                return r;
+            };
+            // FSR 3.1 wants a longer sequence the more it upscales.
+            const uint32_t phases = m_frameUpscaler == Upscaler::Fsr3
+                                        ? FsrUpscaler::JitterPhaseCount(m_internalExtent.width, m_swapchain->extent.width)
+                                        : 8u;
+            const uint32_t n = (m_jitterIndex++ % phases) + 1u;
+            m_jitter = Vec2(halton(n, 2) - 0.5f, halton(n, 3) - 0.5f);
+        }
+    }
+
     // Update uniform buffers
     updateCameraUBO(imageIndex, camera, config);
     if (scene) {
@@ -1327,6 +1407,23 @@ size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshDat
     mesh.submeshes = data.submeshes;
     mesh.bounds = VertexBounds(data.vertices);  // culling relies on it, whoever built the MeshData
     mesh.imported = imported;
+    // Coarser levels follow the original's indices in the same buffer (the original stays at offset 0).
+    std::vector<uint32_t> indices = data.indices;
+    {
+        MeshData bounded;
+        bounded.vertices = data.vertices;
+        bounded.indices = data.indices;
+        bounded.submeshes = data.submeshes;
+        bounded.bounds = mesh.bounds;
+        const auto lodStart = std::chrono::steady_clock::now();
+        mesh.lods = BuildMeshLods(bounded, indices);
+        if (!mesh.lods.empty()) {
+            std::cout << "[MeshLod] " << name << ": " << data.indices.size() / 3 << " triangles, levels";
+            for (const MeshLodLevel& lod : mesh.lods) std::cout << ' ' << lod.indexCount / 3;
+            std::cout << " (" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - lodStart).count()
+                      << " ms)\n";
+        }
+    }
     if (m_editorOverlays) {
         mesh.cpuPositions.reserve(data.vertices.size());
         for (const Vertex& v : data.vertices) {
@@ -1344,7 +1441,7 @@ size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshDat
     mesh.vertexBuffer.Create(allocator, vbSize,
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rayTracingUsage,
         VMA_MEMORY_USAGE_GPU_ONLY);
-    const VkDeviceSize ibSize = data.indices.size() * sizeof(uint32_t);
+    const VkDeviceSize ibSize = indices.size() * sizeof(uint32_t);
     mesh.indexBuffer.Create(allocator, ibSize,
         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rayTracingUsage,
         VMA_MEMORY_USAGE_GPU_ONLY);
@@ -1359,7 +1456,7 @@ size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshDat
     VulkanBuffer stagingIB;
     stagingIB.Create(allocator, ibSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
     vmaMapMemory(allocator, stagingIB.allocation, &mapped);
-    std::memcpy(mapped, data.indices.data(), static_cast<size_t>(ibSize));
+    std::memcpy(mapped, indices.data(), static_cast<size_t>(ibSize));
     vmaUnmapMemory(allocator, stagingIB.allocation);
 
     VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1651,12 +1748,85 @@ void EngineFrameRenderer::destroyCharacterBonePalettes()
 void EngineFrameRenderer::releaseCharacterBonePalette(CharacterBoneGpu& gpu)
 {
     for (int slot = 0; slot < MAX_FRAMES_IN_FLIGHT; ++slot) {
-        if (gpu.sets[slot] != VK_NULL_HANDLE && m_skinned.bonePool != VK_NULL_HANDLE) {
-            vkFreeDescriptorSets(m_device->device, m_skinned.bonePool, 1, &gpu.sets[slot]);
+        for (VkDescriptorSet* set : {&gpu.sets[slot], &gpu.previousSets[slot]}) {
+            if (*set != VK_NULL_HANDLE && m_skinned.bonePool != VK_NULL_HANDLE) {
+                vkFreeDescriptorSets(m_device->device, m_skinned.bonePool, 1, set);
+            }
+            *set = VK_NULL_HANDLE;
         }
-        gpu.sets[slot] = VK_NULL_HANDLE;
         gpu.buffers[slot].Destroy(m_device->allocator);
+        gpu.previousBuffers[slot].Destroy(m_device->allocator);
     }
+    gpu.lastPalette.clear();
+}
+
+void EngineFrameRenderer::SetUpscaling(const UpscaleSettings& settings)
+{
+    m_upscale = settings;
+    m_dynamicScale = 1.0f;
+    m_resetHistoryNextFrame = true;
+}
+
+uint32_t EngineFrameRenderer::batchInstance(uint32_t slot, const Mat4& model)
+{
+    if (!m_instanceBatching || slot >= m_instanceMapped.size() || !m_instanceMapped[slot]) return 0;
+    uint32_t& cursor = m_instanceCursor[slot];
+    if (cursor >= kMaxBatchedInstances) return 0;
+    m_instanceStaging[slot][cursor] = model;
+    return cursor++;
+}
+
+void EngineFrameRenderer::uploadInstances(uint32_t slot, uint32_t first, uint32_t count)
+{
+    // One bulk copy per batch: the mapped buffer may be device memory across the bus, slow to write piecemeal.
+    std::memcpy(m_instanceMapped[slot] + first, m_instanceStaging[slot].data() + first, sizeof(Mat4) * count);
+}
+
+const MeshLodLevel* EngineFrameRenderer::drawnLod(uint32_t key, const MeshGPU& mesh, const Mat4& model, bool remember)
+{
+    if (mesh.lods.empty() || m_lodPixelError <= 0.0f) return nullptr;
+    // Pixels per mesh unit at the mesh's nearest point: projection scale over distance, times the object's scale.
+    const Vec3 lo = mesh.bounds.min, hi = mesh.bounds.max;
+    const Vec3 local((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
+    const float* m = model.m;
+    const Vec3 centre(m[0] * local.x + m[4] * local.y + m[8] * local.z + m[12],
+                      m[1] * local.x + m[5] * local.y + m[9] * local.z + m[13],
+                      m[2] * local.x + m[6] * local.y + m[10] * local.z + m[14]);
+    const float scale = std::max({vlen(Vec3(m[0], m[1], m[2])), vlen(Vec3(m[4], m[5], m[6])), vlen(Vec3(m[8], m[9], m[10]))});
+    const float radius = 0.5f * vlen(vsub(hi, lo)) * scale;
+    const float height = static_cast<float>(m_internalExtent.height ? m_internalExtent.height : m_swapchain->extent.height);
+    const float projection = std::fabs(m_frameProjectionMatrix.m[5]) * height * 0.5f;
+    const bool perspective = m_cameraDepth.z > 0.5f;
+    const float distance = std::max(vlen(vsub(centre, m_frameCameraPos)) - radius, std::max(0.01f, m_cameraDepth.x));
+    const float pixelsPerUnit = projection * scale / (perspective ? distance : 1.0f);
+    uint32_t& level = m_lodLevels[key];
+    const uint32_t chosen = SelectMeshLod(mesh.lods, pixelsPerUnit, m_lodPixelError, level);
+    if (remember) level = chosen;
+    return chosen == 0 ? nullptr : &mesh.lods[chosen - 1];
+}
+
+bool EngineFrameRenderer::UpscalerAvailable(Upscaler upscaler) const
+{
+    if (upscaler == Upscaler::Engine) return true;
+    return m_fsrReady && (upscaler == Upscaler::Fsr1 || m_fsr.Fsr3Available());
+}
+
+std::string EngineFrameRenderer::UpscalerInUse() const
+{
+    if (UpscalerAvailable(m_upscale.upscaler)) return UpscalerName(m_upscale.upscaler);
+    return std::string("Engine (") + (m_upscale.upscaler == Upscaler::Fsr3 ? "FSR 3.1" : "FSR 1") + " unavailable)";
+}
+
+float EngineFrameRenderer::CurrentRenderScale() const
+{
+    return m_upscale.mode == UpscaleMode::Dynamic ? m_dynamicScale : UpscaleRenderScale(m_upscale.mode);
+}
+
+VkDescriptorSet EngineFrameRenderer::previousSkinnedBoneSet(entt::entity entity)
+{
+    const auto it = m_characterBonePalettes.find(static_cast<uint32_t>(entity));
+    if (it == m_characterBonePalettes.end()) return VK_NULL_HANDLE;
+    return it->second.previousSets[m_currentFrame];
 }
 
 VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(entt::entity entity,
@@ -1714,6 +1884,37 @@ VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(entt::entity entity,
         std::memcpy(mapped, palette.data(), static_cast<size_t>(kBoneUboSize));
         vmaFlushAllocation(m_device->allocator, buffer.allocation, 0, VK_WHOLE_SIZE);
         vmaUnmapMemory(m_device->allocator, buffer.allocation);
+        // Last frame's pose beside it (this frame's on the first), for the motion vectors.
+        VulkanBuffer& previous = gpu.previousBuffers[slot];
+        VkDescriptorSet& previousSet = gpu.previousSets[slot];
+        if (previous.buffer == VK_NULL_HANDLE) {
+            previous.Create(m_device->allocator, kBoneUboSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
+            VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            alloc.descriptorPool = m_skinned.bonePool;
+            alloc.descriptorSetCount = 1;
+            alloc.pSetLayouts = &m_skinned.boneSetLayout;
+            if (vkAllocateDescriptorSets(m_device->device, &alloc, &previousSet) == VK_SUCCESS) {
+                const VkDescriptorBufferInfo info{previous.buffer, 0, kBoneUboSize};
+                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                write.dstSet = previousSet;
+                write.dstBinding = 0;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                write.descriptorCount = 1;
+                write.pBufferInfo = &info;
+                vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
+            } else {
+                previousSet = VK_NULL_HANDLE; // the pool is full: this character's motion follows its root only
+                previous.Destroy(m_device->allocator);
+            }
+        }
+        void* previousMapped = nullptr;
+        if (previous.buffer != VK_NULL_HANDLE && vmaMapMemory(m_device->allocator, previous.allocation, &previousMapped) == VK_SUCCESS) {
+            const std::vector<Mat4>& last = gpu.lastPalette.size() == palette.size() ? gpu.lastPalette : palette;
+            std::memcpy(previousMapped, last.data(), static_cast<size_t>(kBoneUboSize));
+            vmaFlushAllocation(m_device->allocator, previous.allocation, 0, VK_WHOLE_SIZE);
+            vmaUnmapMemory(m_device->allocator, previous.allocation);
+        }
+        gpu.lastPalette = std::move(palette);
     }
     return set != VK_NULL_HANDLE ? set : mesh.boneDescriptorSet;
 }
@@ -2853,6 +3054,15 @@ bool EngineFrameRenderer::createUniformBuffers()
     }
     
     // Lighting UBO
+    m_lightGridLights.resize(imageCount);
+    m_lightGridCells.resize(imageCount);
+    for (size_t i = 0; i < imageCount; ++i) {
+        m_lightGridLights[i].Create(m_device->allocator, sizeof(LightGridLight) * kMaxGridLights,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
+        m_lightGridCells[i].Create(m_device->allocator, sizeof(uint32_t) * (kMaxGridCells * 2 + kMaxGridRefs),
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
+    }
+
     m_lightingBuffers.resize(imageCount);
     for (auto& buffer : m_lightingBuffers) {
         buffer.Create(m_device->allocator, sizeof(LightingUBO),
@@ -2872,6 +3082,19 @@ bool EngineFrameRenderer::createUniformBuffers()
     
     VkDeviceSize totalMaterialSize = materialStride * kMaxMaterialsPerFrame;
     
+    m_instanceBuffers.resize(slotCount);
+    m_instanceMapped.assign(slotCount, nullptr);
+    m_instanceStaging.assign(slotCount, std::vector<Mat4>(kMaxBatchedInstances));
+    m_instanceCursor.assign(slotCount, 1);
+    for (size_t i = 0; i < slotCount; ++i) {
+        m_instanceBuffers[i].Create(m_device->allocator, sizeof(Mat4) * kMaxBatchedInstances,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
+        void* mapped = nullptr;
+        if (vmaMapMemory(m_device->allocator, m_instanceBuffers[i].allocation, &mapped) == VK_SUCCESS) {
+            m_instanceMapped[i] = static_cast<Mat4*>(mapped);
+        }
+    }
+
     m_materialBuffers.resize(slotCount);
     for (auto& buffer : m_materialBuffers) {
         buffer.Create(m_device->allocator, totalMaterialSize,
@@ -2931,13 +3154,14 @@ bool EngineFrameRenderer::createDescriptorSets()
     VkDescriptorPoolSize poolSizes[] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(imageCount) },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, static_cast<uint32_t>(imageCount) },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(imageCount) * 3 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(imageCount) },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(imageCount) * (kTextureArraySize + 4) }
     };
     
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.poolSizeCount = 4;
+    poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(poolSizes));
     poolInfo.pPoolSizes = poolSizes;
     poolInfo.maxSets = static_cast<uint32_t>(imageCount);
     
@@ -3079,6 +3303,62 @@ bool EngineFrameRenderer::createDescriptorSets()
         descriptorWrites[7].pImageInfo = &environmentMapInfo;
 
         vkUpdateDescriptorSets(m_device->device, 8, descriptorWrites, 0, nullptr);
+        if (!m_lightGridLights.empty()) {
+            const size_t g = i % m_lightGridLights.size();  // views share the frame's lights, as the lighting UBO
+            const VkDescriptorBufferInfo infos[2] = {{m_lightGridLights[g].buffer, 0, VK_WHOLE_SIZE},
+                                                     {m_lightGridCells[g].buffer, 0, VK_WHOLE_SIZE}};
+            VkWriteDescriptorSet writes[2] = {};
+            for (uint32_t b = 0; b < 2; ++b) {
+                writes[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                writes[b].dstSet = m_descriptorSets[i];
+                writes[b].dstBinding = 9 + b;
+                writes[b].descriptorCount = 1;
+                writes[b].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                writes[b].pBufferInfo = &infos[b];
+            }
+            vkUpdateDescriptorSets(m_device->device, 2, writes, 0, nullptr);
+        }
+        if (i < m_instanceBuffers.size()) {
+            const VkDescriptorBufferInfo instanceInfo{m_instanceBuffers[i].buffer, 0, VK_WHOLE_SIZE};
+            VkWriteDescriptorSet instanceWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            instanceWrite.dstSet = m_descriptorSets[i];
+            instanceWrite.dstBinding = 8;
+            instanceWrite.descriptorCount = 1;
+            instanceWrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            instanceWrite.pBufferInfo = &instanceInfo;
+            vkUpdateDescriptorSets(m_device->device, 1, &instanceWrite, 0, nullptr);
+        }
+        if (m_shadowInstanceSetLayout && i < m_instanceBuffers.size()) {
+            if (i == 0) {
+                if (m_shadowInstancePool) vkDestroyDescriptorPool(m_device->device, m_shadowInstancePool, nullptr);
+                const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(imageCount)};
+                VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+                pool.maxSets = static_cast<uint32_t>(imageCount);
+                pool.poolSizeCount = 1;
+                pool.pPoolSizes = &size;
+                m_shadowInstancePool = VK_NULL_HANDLE;
+                vkCreateDescriptorPool(m_device->device, &pool, nullptr, &m_shadowInstancePool);
+                m_shadowInstanceSets.assign(imageCount, VK_NULL_HANDLE);
+                std::vector<VkDescriptorSetLayout> layouts(imageCount, m_shadowInstanceSetLayout);
+                VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                alloc.descriptorPool = m_shadowInstancePool;
+                alloc.descriptorSetCount = static_cast<uint32_t>(imageCount);
+                alloc.pSetLayouts = layouts.data();
+                if (!m_shadowInstancePool || vkAllocateDescriptorSets(m_device->device, &alloc, m_shadowInstanceSets.data()) != VK_SUCCESS) {
+                    m_shadowInstanceSets.clear();
+                }
+            }
+            if (i < m_shadowInstanceSets.size()) {
+                const VkDescriptorBufferInfo instanceInfo{m_instanceBuffers[i].buffer, 0, VK_WHOLE_SIZE};
+                VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                write.dstSet = m_shadowInstanceSets[i];
+                write.dstBinding = 0;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                write.pBufferInfo = &instanceInfo;
+                vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
+            }
+        }
     }
     
     return true;
@@ -3232,8 +3512,17 @@ bool EngineFrameRenderer::createShadowResources()
     pushRange.offset = 0;
     pushRange.size = sizeof(ShadowPushConstants);
     
+    if (!m_shadowInstanceSetLayout) {
+        const VkDescriptorSetLayoutBinding instanceBinding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+        VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        setInfo.bindingCount = 1;
+        setInfo.pBindings = &instanceBinding;
+        if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &m_shadowInstanceSetLayout) != VK_SUCCESS) return false;
+    }
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipelineLayoutInfo.setLayoutCount = 1;
+    pipelineLayoutInfo.pSetLayouts = &m_shadowInstanceSetLayout;
     pipelineLayoutInfo.pushConstantRangeCount = 1;
     pipelineLayoutInfo.pPushConstantRanges = &pushRange;
     
@@ -3722,6 +4011,19 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderCamer
     m_frameCameraPos = position;
     m_frameViewFrame = viewFrame;
     m_viewProj = Mat4::Multiply(ubo.proj, ubo.view);
+    if (!m_recordingCameraView && (m_jitter.x != 0.0f || m_jitter.y != 0.0f)) {
+        // Clip x and y gain jitter * w: the picture moves by the jitter in internal pixels.
+        const float w = static_cast<float>(std::max(1u, m_internalExtent.width));
+        const float h = static_cast<float>(std::max(1u, m_internalExtent.height));
+        if (camera.projectionMode == ProjectionMode::Orthographic) {
+            ubo.proj.m[12] += 2.0f * m_jitter.x / w;
+            ubo.proj.m[13] += 2.0f * m_jitter.y / h;
+        } else {
+            ubo.proj.m[8] += 2.0f * m_jitter.x / w;
+            ubo.proj.m[9] += 2.0f * m_jitter.y / h;
+        }
+    }
+    m_jitteredViewProj = Mat4::Multiply(ubo.proj, ubo.view);
     m_cameraDepth = Vec4(camera.nearPlane, camera.farPlane,
                          camera.projectionMode == ProjectionMode::Orthographic ? 0.0f : 1.0f, 0.0f);
     // Wireframe still uses Lit/Unlit shading branch; polygon mode is selected per draw.
@@ -3811,6 +4113,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
         auto lightView = scene->GetEntitiesWith<LightComponent>();
         int pointLightIndex = 0;
         int spotLightIndex = 0;
+        std::vector<LightGridLight> gridLights;
         
         for (auto entityHandle : lightView) {
             Entity entity(entityHandle, scene);
@@ -3837,6 +4140,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                 }
             }
             
+            const int pointBefore = pointLightIndex, spotBefore = spotLightIndex;
             if (light.type == LightType::Directional) {
                 lightUBO.dirLightDirIntensity = Vec4(lightDir.x, lightDir.y, 
                                                      lightDir.z, light.intensity);
@@ -3943,15 +4247,38 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     ++shadowedSpots;
                 }
                 ++spotLightIndex;
-            } else if (light.type != LightType::Directional) {
-                ++m_frameLights.dropped;  // past the 16 point / 16 spot slots of the lighting UBO
+            }
+            // Every point and spot light goes into the light grid; the first 16 of each kind also stay in the UBO
+            // for the probes, and keep the shadow tiles given to them above.
+            if (light.type == LightType::Point || light.type == LightType::Spot) {
+                const bool spot = light.type == LightType::Spot;
+                LightGridLight g{};
+                g.positionRange = Vec4(lightPos.x, lightPos.y, lightPos.z, light.range);
+                g.colorIntensity = Vec4(light.color.x, light.color.y, light.color.z, light.intensity);
+                g.directionInner = Vec4(lightDir.x, lightDir.y, lightDir.z, light.innerConeAngle);
+                g.attenuation = Vec4(light.constant, light.linear, light.quadratic, light.outerConeAngle);
+                const bool inUbo = spot ? spotLightIndex > spotBefore : pointLightIndex > pointBefore;
+                if (inUbo) {
+                    g.shadow = spot ? lightUBO.spotShadowParams[spotBefore] : lightUBO.pointShadowParams[pointBefore];
+                } else if (light.castShadows && canTrace && light.rayTracedShadows) {
+                    g.shadow = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
+                    m_traceShadows = true;
+                } else {
+                    g.shadow = Vec4(-1.0f, 0.0f, 0.0f, 0.0f);
+                }
+                g.kind = Vec4(spot ? 1.0f : 0.0f, !spot && light.addsToBakedLight ? 1.0f : 0.0f, 0.0f, 0.0f);
+                if (gridLights.size() < kMaxGridLights) {
+                    gridLights.push_back(g);
+                    ++(spot ? m_frameLights.spot : m_frameLights.point);
+                } else {
+                    ++m_frameLights.dropped;  // past the grid's light budget
+                }
             }
         }
-        
+
         lightUBO.pointLightCount = pointLightIndex;
         lightUBO.spotLightCount = spotLightIndex;
-        m_frameLights.point = pointLightIndex;
-        m_frameLights.spot = spotLightIndex;
+        buildLightGrid(imageIndex, gridLights, lightUBO.lightGridMin, lightUBO.lightGridCells);
     }
     
     void* mapped = nullptr;
@@ -3959,6 +4286,25 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
     std::memcpy(mapped, &lightUBO, sizeof(lightUBO));
     vmaFlushAllocation(m_device->allocator, m_lightingBuffers[imageIndex].allocation, 0, VK_WHOLE_SIZE);
     vmaUnmapMemory(m_device->allocator, m_lightingBuffers[imageIndex].allocation);
+}
+
+void EngineFrameRenderer::buildLightGrid(uint32_t slot, const std::vector<LightGridLight>& lights, Vec4& outMin, Vec4& outCells)
+{
+    outMin = Vec4(0.0f, 0.0f, 0.0f, 0.0f);
+    outCells = Vec4(1.0f, 1.0f, 1.0f, 1.0f);
+    if (lights.empty() || slot >= m_lightGridLights.size()) return;
+    const LightGrid grid = BuildLightGrid(lights.data(), sizeof(LightGridLight), lights.size(), 32, kMaxGridRefs);
+    if (grid.cells.empty()) return;
+    void* mapped = nullptr;
+    if (vmaMapMemory(m_device->allocator, m_lightGridLights[slot].allocation, &mapped) != VK_SUCCESS) return;
+    std::memcpy(mapped, lights.data(), lights.size() * sizeof(LightGridLight));
+    vmaUnmapMemory(m_device->allocator, m_lightGridLights[slot].allocation);
+    if (vmaMapMemory(m_device->allocator, m_lightGridCells[slot].allocation, &mapped) != VK_SUCCESS) return;
+    std::memcpy(mapped, grid.cells.data(), grid.cells.size() * sizeof(uint32_t));
+    vmaUnmapMemory(m_device->allocator, m_lightGridCells[slot].allocation);
+    outMin = Vec4(grid.min.x, grid.min.y, grid.min.z, 1.0f);
+    outCells = Vec4(static_cast<float>(grid.dims[0]), static_cast<float>(grid.dims[1]), static_cast<float>(grid.dims[2]),
+                    grid.cellSize);
 }
 
 void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const RenderCamera& camera,
@@ -4087,12 +4433,33 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
         enum class ShadowPipeline { Plain, Skinned, Masked };
         ShadowPipeline boundPipeline = ShadowPipeline::Plain;
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_directionalShadow.pipeline);
+        const bool batching = imageIndex < m_shadowInstanceSets.size();
+        auto bindInstances = [&] {
+            if (batching) {
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_directionalShadow.pipelineLayout, 0, 1,
+                                        &m_shadowInstanceSets[imageIndex], 0, nullptr);
+            }
+        };
+        bindInstances();
+        // Instance batching: a run of plain casters drawing the same mesh range is one instanced draw.
+        struct ShadowBatch {
+            VkBuffer vertices = VK_NULL_HANDLE, indices = VK_NULL_HANDLE;
+            uint32_t offset = 0, count = 0, first = 0, instances = 0;
+        } batch;
+        auto flushBatch = [&] {
+            if (batch.instances == 0) return;
+            uploadInstances(imageIndex, batch.first, batch.instances);
+            vkCmdDrawIndexed(cmd, batch.count, batch.instances, batch.offset, 0, batch.first);
+            batch.instances = 0;
+        };
         auto bindPipeline = [&](ShadowPipeline wanted) {
             if (wanted == boundPipeline) return;
+            flushBatch();
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                               wanted == ShadowPipeline::Skinned  ? m_skinned.shadowPipeline
                               : wanted == ShadowPipeline::Masked ? m_maskedShadowPipeline
                                                                  : m_directionalShadow.pipeline);
+            if (wanted == ShadowPipeline::Plain) bindInstances();
             if (wanted == ShadowPipeline::Masked) {
                 // Set 0 may hold a skinned bone set since the last masked draw.
                 const uint32_t dynamicOffset = 0;
@@ -4124,16 +4491,23 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
                 if (handle >= m_meshLibrary.size()) continue;
                 const MeshGPU& mesh = m_meshLibrary[handle];
                 if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
+                const Mat4 model = CharacterAwareModelMatrix(scene, owner, meshComp);
+                // A cascade only needs the casters over its area (skinned bounds are the bind pose: kept).
+                if (!cullCenter && !mesh.skinned && AabbOutsideClip(Mat4::Multiply(viewProj, model), mesh.bounds, 4)) continue;
                 VkDescriptorSet boneSet = resolveSkinnedBoneSet(entity, character, mesh);
                 const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
                                      m_skinned.shadowPipeline != VK_NULL_HANDLE;
 
+                // Shadows use the level the camera draws, so shadows match what casts them.
+                const MeshLodLevel* lod = mesh.skinned ? nullptr
+                    : drawnLod(static_cast<uint32_t>(entity) * 16u + static_cast<uint32_t>(handle & 15u), mesh, model, false);
+                const std::vector<MeshData::Submesh>& casterSubmeshes = lod ? lod->submeshes : mesh.submeshes;
                 ranges.clear();
-                if (skinned || mesh.submeshes.empty()) {
+                if (skinned || casterSubmeshes.empty()) {
                     ranges.push_back({0, mesh.indexCount, surface});
                 } else {
                     bool allOpaque = true;
-                    for (const auto& submesh : mesh.submeshes) {
+                    for (const auto& submesh : casterSubmeshes) {
                         if (submesh.indexCount == 0) continue;
                         const MaterialComponent* material =
                             resolveMaterialForSlot(owner, meshComp, submesh.materialSlot);
@@ -4141,11 +4515,10 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
                         allOpaque &= !material || material->blendMode == MaterialBlendMode::Opaque;
                     }
                     if (allOpaque) {
-                        ranges.assign(1, {0, mesh.indexCount, nullptr});
+                        ranges.assign(1, {lod ? lod->indexOffset : 0, lod ? lod->indexCount : mesh.indexCount, nullptr});
                     }
                 }
 
-                const Mat4 model = CharacterAwareModelMatrix(scene, owner, meshComp);
                 if (cullCenter) {
                     // Bounding sphere of the mesh AABB against the light's range.
                     const Vec3 lo = mesh.bounds.min, hi = mesh.bounds.max;
@@ -4168,6 +4541,16 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
                     const ShadowPipeline wanted = masked    ? ShadowPipeline::Masked
                                                   : skinned ? ShadowPipeline::Skinned
                                                             : ShadowPipeline::Plain;
+                    const bool plain = wanted == ShadowPipeline::Plain && batching;
+                    if (plain && batch.instances > 0 && wanted == boundPipeline && batch.vertices == mesh.vertexBuffer.buffer &&
+                        batch.indices == mesh.indexBuffer.buffer && batch.offset == range.indexOffset &&
+                        batch.count == range.indexCount) {
+                        if (batchInstance(imageIndex, model) == batch.first + batch.instances) {
+                            ++batch.instances;
+                            continue;
+                        }
+                    }
+                    flushBatch();
                     if (wanted != boundPipeline) {
                         bindPipeline(wanted);
                         currentVertexBuffer = VK_NULL_HANDLE;
@@ -4202,11 +4585,19 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
                         const ShadowPushConstants pc{viewProj, model};
                         vkCmdPushConstants(cmd, skinned ? m_skinned.shadowLayout : m_directionalShadow.pipelineLayout,
                                            VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                        if (plain) {
+                            if (const uint32_t first = batchInstance(imageIndex, model)) {
+                                batch = {mesh.vertexBuffer.buffer, mesh.indexBuffer.buffer, range.indexOffset, range.indexCount,
+                                         first, 1};
+                                continue;
+                            }
+                        }
                     }
                     vkCmdDrawIndexed(cmd, range.indexCount, 1, range.indexOffset, 0, 0);
                 }
             }
         }
+        flushBatch();
     }
 }
 
@@ -5016,6 +5407,10 @@ void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, Scene* scene
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_directionalShadow.pipeline);
+    if (!m_shadowInstanceSets.empty()) {  // read only by batched draws; these are single ones
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_directionalShadow.pipelineLayout, 0, 1,
+                                &m_shadowInstanceSets[0], 0, nullptr);
+    }
 
     struct ShadowPushConstants {
         Mat4 lightViewProj;
@@ -5117,6 +5512,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     if (!m_recordingCameraView) {
         syncRenderTargets();
         serviceScreenshots();
+    } else if (frameSlot < m_instanceCursor.size()) {
+        m_instanceCursor[frameSlot] = 1;
     }
     VkClearValue clearValues[3];
     clearValues[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -5160,13 +5557,23 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     viewport.minDepth = 0.0f;
     viewport.maxDepth = 1.0f;
     VkRect2D scissor{{0, 0}, m_swapchain->extent};
-    vkCmdSetScissor(cmd, 0, 1, &scissor);
+    // The scene is drawn at the internal size (smaller when upscaling) at the top left of its images.
+    const VkExtent2D internal = m_recordingCameraView || m_internalExtent.width == 0 ? m_swapchain->extent : m_internalExtent;
+    VkViewport sceneViewport = viewport;
+    sceneViewport.width = static_cast<float>(internal.width);
+    sceneViewport.height = static_cast<float>(internal.height);
+    const VkRect2D sceneScissor{{0, 0}, internal};
+    vkCmdSetScissor(cmd, 0, 1, &sceneScissor);
+    m_motionDraws.clear();
+    m_thisModels.clear();
 
     // In play, view models own the nearest slice of the depth range and draw-over-world meshes the next one, so
     // world geometry never covers either and the player's own body never covers the arms and weapon.
     constexpr float kViewModelDepthEnd = 0.025f;
     constexpr float kOverWorldDepthEnd = 0.05f;
     std::optional<Mat4> viewModelRebase;
+    // A cinematic camera holds the view: the player's arms and weapon are not in its shots.
+    const bool cinematicView = scene && config.isPlaying && Hephaestus::GetCinematicCamera(*scene) != nullptr;
     if (scene && config.isPlaying) {
         if (const auto activeCamera = Hephaestus::TryReadActiveCameraView(*scene)) {
             const Mat4 cameraWorld = scene->GetWorldTransform(Entity(activeCamera->entity, scene));
@@ -5181,7 +5588,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         }
     }
     enum DepthLayer { kWorldLayer = 0, kOverWorldLayer = 1, kViewModelLayer = 2 };
-    VkViewport layerViewports[3] = {viewport, viewport, viewport};
+    VkViewport layerViewports[3] = {sceneViewport, sceneViewport, sceneViewport};
     if (viewModelRebase) {
         layerViewports[kWorldLayer].minDepth = kOverWorldDepthEnd;
         layerViewports[kOverWorldLayer].minDepth = kViewModelDepthEnd;
@@ -5251,6 +5658,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         int skippedCount = 0;
         int culledCount = 0;
         uint64_t trianglesDrawn = 0;
+        int reducedCount = 0;
+        uint64_t savedTriangles = 0;
 
         // ── Map the dynamic material UBO for this frame ──────────
         void* matMappedBaseVoid = nullptr;
@@ -5524,12 +5933,33 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
 
             return slot;
         };
+        // Instance batching: consecutive draws of the same mesh range with the same material, pipeline and
+        // buffers become one instanced draw (unskinned meshes in the scene loop; batchModel is the draw's model).
+        struct SceneBatch {
+            uint32_t offset = 0, count = 0, first = 0, instances = 0, dynOffset = 0;
+        } batch;
+        const Mat4* batchModel = nullptr;
+        auto flushBatch = [&] {
+            if (batch.instances == 0) return;
+            uploadInstances(frameSlot, batch.first, batch.instances);
+            vkCmdDrawIndexed(cmd, batch.count, batch.instances, batch.offset, 0, batch.first);
+            drawnCount++;
+            batch.instances = 0;
+        };
         auto drawWithMaterial = [&](const MaterialComponent* material,
                                     uint32_t indexOffset, uint32_t indexCount,
                                     const char* entityName, int submeshIdx, int submeshMatSlot) {
             if (indexCount == 0) return;
             const uint32_t slot = materialSlotFor(material, entityName, submeshIdx, submeshMatSlot);
             const uint32_t dynOffset = static_cast<uint32_t>(static_cast<VkDeviceSize>(slot) * m_materialStride);
+            const bool batchable = batchModel && currentBoneSet == VK_NULL_HANDLE;
+            if (batchable && batch.instances > 0 && batch.offset == indexOffset && batch.count == indexCount &&
+                batch.dynOffset == dynOffset && batchInstance(frameSlot, *batchModel) == batch.first + batch.instances) {
+                ++batch.instances;
+                trianglesDrawn += indexCount / 3;
+                return;
+            }
+            flushBatch();
             if (currentBoneSet != VK_NULL_HANDLE) {
                 VkDescriptorSet sets[] = {m_descriptorSets[frameSlot], currentBoneSet};
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout,
@@ -5538,9 +5968,15 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout,
                                         0, 1, &m_descriptorSets[frameSlot], 1, &dynOffset);
             }
+            trianglesDrawn += indexCount / 3;
+            if (batchable) {
+                if (const uint32_t first = batchInstance(frameSlot, *batchModel)) {
+                    batch = {indexOffset, indexCount, first, 1, dynOffset};
+                    return;
+                }
+            }
             vkCmdDrawIndexed(cmd, indexCount, 1, indexOffset, 0, 0);
             drawnCount++;
-            trianglesDrawn += indexCount / 3;
         };
 
         m_renderTargetDraws.clear();
@@ -5638,6 +6074,14 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     continue;
                 }
 
+                if (cinematicView && renderer.viewModel) continue;
+                const uint32_t lodKey = static_cast<uint32_t>(entityHandle) * 16u + static_cast<uint32_t>(handle & 15u);
+                const MeshLodLevel* lod = renderer.viewModel ? nullptr : drawnLod(lodKey, mesh, entityModel, !m_recordingCameraView);
+                if (lod && !m_recordingCameraView) {
+                    ++reducedCount;
+                    savedTriangles += (mesh.indexCount - lod->indexCount) / 3;
+                }
+                const std::vector<MeshData::Submesh>& drawnSubmeshes = lod ? lod->submeshes : mesh.submeshes;
                 const bool wantWireframe = (config.shadingMode == ViewShadingMode::Wireframe);
                 VkDescriptorSet boneSet = resolveSkinnedBoneSet(entityHandle, character, mesh);
                 const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
@@ -5649,12 +6093,15 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     continue;
                 }
                 if (desiredPipeline != currentPipeline) {
+                    flushBatch();
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
                     currentPipeline = desiredPipeline;
                 }
+                if (skinned) flushBatch();  // its bone set is bound with set 0
                 currentDrawLayout = skinned ? m_skinned.pipelineLayout : m_pipeline->layout;
                 currentBoneSet = skinned ? boneSet : VK_NULL_HANDLE;
                 if (currentDrawLayout != probeSetLayout) {
+                    flushBatch();
                     // Set 2 layouts differ in set 1 between the two pipelines, so switching disturbs it.
                     const VkDescriptorSet probeSet = m_probeGI.DrawSet(imageIndex);
                     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout, 2, 1, &probeSet,
@@ -5663,6 +6110,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 }
 
                 if (mesh.vertexBuffer.buffer != currentVertexBuffer) {
+                    flushBatch();
                     VkBuffer vb = mesh.vertexBuffer.buffer;
                     VkDeviceSize vbOffset = 0;
                     vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
@@ -5670,6 +6118,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 }
 
                 if (mesh.indexBuffer.buffer != currentIndexBuffer) {
+                    flushBatch();
                     vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
                     currentIndexBuffer = mesh.indexBuffer.buffer;
                 }
@@ -5683,11 +6132,40 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     modelMatrix = Mat4::Multiply(*viewModelRebase, modelMatrix);
                 }
                 if (depthLayer != boundDepthLayer) {
+                    flushBatch();
                     vkCmdSetViewport(cmd, 0, 1, &layerViewports[depthLayer]);
                     boundDepthLayer = depthLayer;
                 }
                 vkCmdPushConstants(cmd, currentDrawLayout, VK_SHADER_STAGE_VERTEX_BIT,
                                   0, sizeof(Mat4), modelMatrix.m);
+                batchModel = skinned ? nullptr : &modelMatrix;
+
+                // Motion vectors: what moved since last frame, skinned meshes, and view models (fixed to the
+                // screen, so no motion of their own).
+                MotionDraw motion;
+                if (m_motionVectorsReady && !m_recordingCameraView) {
+                    const uint32_t key = static_cast<uint32_t>(entityHandle) * 16u + static_cast<uint32_t>(handle & 15u);
+                    m_thisModels[key] = modelMatrix;
+                    const auto last = m_lastModels.find(key);
+                    const bool moved = last != m_lastModels.end() && std::memcmp(last->second.m, modelMatrix.m, sizeof(modelMatrix.m)) != 0;
+                    const bool viewModel = depthLayer == kViewModelLayer;
+                    if (moved || skinned || viewModel) {
+                        motion.vertexBuffer = mesh.vertexBuffer.buffer;
+                        motion.indexBuffer = mesh.indexBuffer.buffer;
+                        motion.indexOffset = lod ? lod->indexOffset : 0;  // the surface drawn, so depths match
+                        motion.indexCount = lod ? lod->indexCount : mesh.indexCount;
+                        motion.drawn = Mat4::Multiply(m_jitteredViewProj, modelMatrix);
+                        motion.current = Mat4::Multiply(m_viewProj, modelMatrix);
+                        motion.previous = viewModel ? motion.current
+                                                    : Mat4::Multiply(m_lastViewProj, last != m_lastModels.end() ? last->second : modelMatrix);
+                        motion.skinned = skinned;
+                        motion.bones = skinned ? boneSet : VK_NULL_HANDLE;
+                        motion.previousBones = skinned ? previousSkinnedBoneSet(entityHandle) : VK_NULL_HANDLE;
+                        if (skinned && !motion.previousBones) motion.previousBones = boneSet;
+                        motion.viewport = depthLayer;
+                        m_motionDraws.push_back(motion);
+                    }
+                }
 
                 const char* entityName = nullptr;
                 if (entity.HasComponent<TagComponent>()) {
@@ -5698,6 +6176,19 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 auto drawOrDefer = [&](const MaterialComponent* mat, uint32_t offset, uint32_t count, int si, int slot) {
                     if (mat && IsTranslucentBlendMode(mat->blendMode) && !skinned &&
                         m_pipeline->GetTranslucentPipeline(1) != VK_NULL_HANDLE) {
+                        if (m_motionVectorsReady && !m_recordingCameraView) {
+                            // Transparent surfaces mark their pixels reactive.
+                            MotionDraw reactive;
+                            reactive.vertexBuffer = mesh.vertexBuffer.buffer;
+                            reactive.indexBuffer = mesh.indexBuffer.buffer;
+                            reactive.indexOffset = offset;
+                            reactive.indexCount = count;
+                            reactive.drawn = Mat4::Multiply(m_jitteredViewProj, modelMatrix);
+                            reactive.current = reactive.previous = Mat4::Multiply(m_viewProj, modelMatrix);
+                            reactive.reactive = true;
+                            reactive.viewport = depthLayer;
+                            m_motionDraws.push_back(reactive);
+                        }
                         TranslucentDraw draw;
                         draw.mesh = &mesh;
                         draw.material = mat;
@@ -5720,16 +6211,17 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                         }
                     }
                     if (surfacePipeline != currentPipeline) {
+                        flushBatch();
                         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, surfacePipeline);
                         currentPipeline = surfacePipeline;
                     }
                     drawWithMaterial(mat, offset, count, entityName, si, slot);
                 };
-                if (mesh.submeshes.empty()) {
+                if (drawnSubmeshes.empty()) {
                     drawOrDefer(resolveMaterialForSlot(entity, renderer, 0), 0, mesh.indexCount, 0, 0);
                 } else {
-                    for (size_t si = 0; si < mesh.submeshes.size(); ++si) {
-                        const auto& submesh = mesh.submeshes[si];
+                    for (size_t si = 0; si < drawnSubmeshes.size(); ++si) {
+                        const auto& submesh = drawnSubmeshes[si];
                         if (submesh.indexCount == 0) continue;
                         drawOrDefer(resolveMaterialForSlot(entity, renderer, submesh.materialSlot),
                                     submesh.indexOffset, submesh.indexCount, static_cast<int>(si),
@@ -5742,6 +6234,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 skippedCount++;
             }
         }
+        flushBatch();
+        batchModel = nullptr;  // later draws (camera meshes, translucency) are single
         
         const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
         if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0) {
@@ -5903,6 +6397,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         m_lastFrameStats.entitiesSkipped = skippedCount;
         m_lastFrameStats.meshesCulled    = culledCount;
         m_lastFrameStats.triangles       = trianglesDrawn;
+        m_lastFrameStats.meshesReduced   = reducedCount;
+        m_lastFrameStats.trianglesSaved  = savedTriangles;
     } else {
         m_lastFrameStats = {};
         if (debugPrint) {
@@ -5912,7 +6408,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     }
     
     if (viewModelRebase) {
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
+        vkCmdSetViewport(cmd, 0, 1, &sceneViewport);
     }
     if (config.isEditorMode && !config.isPlaying && m_probeGI.Active()) {
         m_probeGI.RecordDebug(cmd, imageIndex, m_descriptorSets[imageIndex]);
@@ -5926,13 +6422,68 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     vkCmdEndRenderPass(cmd);
     const bool timed = imageIndex < kMaxTimedImages && !m_recordingCameraView;  // camera views reuse this image's queries
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::Scene);
-    bool resetHistory = false;
+    bool resetHistory = m_resetHistoryNextFrame;
+    m_resetHistoryNextFrame = false;
     if (scene) {
         const std::pair<uint64_t, uint64_t> sceneKey{scene->GetIdentity(), scene->GetRuntimeGeneration()};
-        resetHistory = sceneKey != m_temporalScene;
+        resetHistory = resetHistory || sceneKey != m_temporalScene;
         m_temporalScene = sceneKey;
+        // A camera cut (another camera, or the view jumping) starts the picture afresh rather than smearing the last
+        // shot into the next.
+        if (const auto view = Hephaestus::TryReadActiveCameraView(*scene); view && !m_recordingCameraView) {
+            const bool otherCamera = view->entity != m_lastViewCamera;
+            const bool jumped = vlen(vsub(view->position, m_lastViewPosition)) > 5.0f;
+            resetHistory = resetHistory || ((otherCamera || jumped) && m_lastViewCamera != entt::null);
+            m_lastViewCamera = view->entity;
+            m_lastViewPosition = view->position;
+        }
     }
-    m_temporal.Record(cmd, m_viewProj, m_cameraDepth, resetHistory);
+    const bool withMotion = m_motionVectorsReady && !m_recordingCameraView;
+    if (withMotion) {
+        m_motionVectors.Record(cmd, m_motionDraws, layerViewports, 3, sceneScissor);
+    }
+    if (!m_recordingCameraView) std::swap(m_lastModels, m_thisModels);
+    m_lastViewProj = m_viewProj;
+    bool fromUpscaled = false;
+    if (!m_recordingCameraView && m_frameUpscaler == Upscaler::Fsr1) {
+        m_fsr.RecordFsr1(cmd, internal);
+        fromUpscaled = true;
+    } else if (!m_recordingCameraView && m_frameUpscaler == Upscaler::Fsr3) {
+        const auto now = std::chrono::steady_clock::now();
+        const float frameMs = m_lastUpscaleTime.time_since_epoch().count() == 0
+                                  ? 16.7f
+                                  : std::chrono::duration<float, std::milli>(now - m_lastUpscaleTime).count();
+        m_lastUpscaleTime = now;
+        const float fovY = 2.0f * std::atan(1.0f / std::max(1e-4f, std::fabs(m_frameProjectionMatrix.m[5])));
+        fromUpscaled = m_fsr.RecordFsr3(cmd, internal, m_jitter, m_temporal.ReprojectionFor(m_viewProj), withMotion, resetHistory,
+                                        frameMs, m_cameraDepth, fovY);
+    }
+    m_temporal.Record(cmd, m_viewProj, m_cameraDepth, resetHistory, internal, m_jitter, withMotion, fromUpscaled);
+    // Depth of field and motion blur, from the active camera's lens (Play and games).
+    m_postThisFrame = false;
+    if (m_postReady && scene && config.isPlaying && !m_recordingCameraView) {
+        if (const auto view = Hephaestus::TryReadActiveCameraView(*scene)) {
+            const auto* lens = scene->GetRegistry().try_get<CameraComponent>(view->entity);
+            if (lens && (lens->depthOfField || lens->motionBlur)) {
+                const float height = static_cast<float>(m_swapchain->extent.height);
+                PostEffects::Settings post;
+                post.depthOfField = lens->depthOfField;
+                const float f = std::max(0.001f, lens->focalLengthMm / 1000.0f);
+                const float focus = std::max(lens->focusDistance, f * 1.01f);
+                const float sensor = std::max(0.001f, lens->sensorHeightMm / 1000.0f);
+                post.cocScale = f * f / (std::max(0.5f, lens->aperture) * (focus - f)) / sensor * height;
+                post.focusDistance = focus;
+                post.maxRadius = 12.0f * height / 1080.0f;
+                post.motionBlur = lens->motionBlur;
+                post.shutter = std::clamp(lens->shutterAngle / 360.0f, 0.0f, 1.0f);
+                post.maxBlur = 32.0f * height / 1080.0f;
+                m_post.Record(cmd, m_temporal.LastResultIndex(), post, m_temporal.CurrentToPrevious(), m_cameraDepth,
+                              Vec2(static_cast<float>(internal.width) / std::max(1u, m_swapchain->extent.width),
+                                   static_cast<float>(internal.height) / std::max(1u, m_swapchain->extent.height)));
+                m_postThisFrame = true;
+            }
+        }
+    }
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::Temporal);
     if (m_toneMap.bloomThisFrame) {
         const EnvironmentComponent* env = scene ? findEnvironment(scene) : nullptr;
@@ -6370,6 +6921,9 @@ void EngineFrameRenderer::cleanupSwapchainResources()
     destroyRenderTargetPipeline();
     destroyMaterialShaderPipelines();
     cleanupToneMapResources();
+    m_motionVectors.DestroySwapchainResources();
+    m_post.DestroySwapchainResources();
+    m_fsr.DestroySwapchainResources();
     m_temporal.DestroySwapchainResources();
     m_probeGI.DestroySwapchainResources();
 
@@ -6418,7 +6972,19 @@ void EngineFrameRenderer::cleanupSwapchainResources()
     }
     m_uniformBuffers.clear();
     m_lightingBuffers.clear();
+    for (auto& buffer : m_lightGridLights) buffer.Destroy(m_device->allocator);
+    for (auto& buffer : m_lightGridCells) buffer.Destroy(m_device->allocator);
+    m_lightGridLights.clear();
+    m_lightGridCells.clear();
     m_materialBuffers.clear();
+    for (size_t i = 0; i < m_instanceBuffers.size(); ++i) {
+        if (i < m_instanceMapped.size() && m_instanceMapped[i]) vmaUnmapMemory(m_device->allocator, m_instanceBuffers[i].allocation);
+        m_instanceBuffers[i].Destroy(m_device->allocator);
+    }
+    m_instanceBuffers.clear();
+    m_instanceMapped.clear();
+    m_instanceStaging.clear();
+    m_instanceCursor.clear();
 
     if (!m_commandBuffers.empty()) {
         vkFreeCommandBuffers(m_device->device, m_device->commandPool,
@@ -6524,7 +7090,19 @@ void EngineFrameRenderer::destroyAllResources()
     }
     m_uniformBuffers.clear();
     m_lightingBuffers.clear();
+    for (auto& buffer : m_lightGridLights) buffer.Destroy(m_device->allocator);
+    for (auto& buffer : m_lightGridCells) buffer.Destroy(m_device->allocator);
+    m_lightGridLights.clear();
+    m_lightGridCells.clear();
     m_materialBuffers.clear();
+    for (size_t i = 0; i < m_instanceBuffers.size(); ++i) {
+        if (i < m_instanceMapped.size() && m_instanceMapped[i]) vmaUnmapMemory(m_device->allocator, m_instanceBuffers[i].allocation);
+        m_instanceBuffers[i].Destroy(m_device->allocator);
+    }
+    m_instanceBuffers.clear();
+    m_instanceMapped.clear();
+    m_instanceStaging.clear();
+    m_instanceCursor.clear();
     
     // Cleanup dummy texture
     m_dummyTexture.Destroy(m_device->allocator, m_device->device);
@@ -6611,6 +7189,11 @@ void EngineFrameRenderer::destroyAllResources()
         vkDestroyPipeline(m_device->device, m_directionalShadow.pipeline, nullptr);
         m_directionalShadow.pipeline = VK_NULL_HANDLE;
     }
+    if (m_shadowInstancePool) vkDestroyDescriptorPool(m_device->device, m_shadowInstancePool, nullptr);
+    m_shadowInstancePool = VK_NULL_HANDLE;
+    m_shadowInstanceSets.clear();
+    if (m_shadowInstanceSetLayout) vkDestroyDescriptorSetLayout(m_device->device, m_shadowInstanceSetLayout, nullptr);
+    m_shadowInstanceSetLayout = VK_NULL_HANDLE;
     if (m_directionalShadow.pipelineLayout != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(m_device->device, m_directionalShadow.pipelineLayout, nullptr);
         m_directionalShadow.pipelineLayout = VK_NULL_HANDLE;
@@ -6643,6 +7226,9 @@ void EngineFrameRenderer::destroyAllResources()
         m_pipeline->Cleanup();
         m_pipeline.reset();
     }
+    m_motionVectors.Shutdown();
+    m_post.Shutdown();
+    m_fsr.Shutdown();
     m_temporal.Shutdown();
     m_gpuTimer.Shutdown();
     m_probeGI.Shutdown();  // after every pipeline layout that uses its set layouts
@@ -7405,9 +7991,9 @@ bool EngineFrameRenderer::createToneMapResources()
         return false;
     }
 
-    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4};
+    VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6};
     VkDescriptorPoolCreateInfo poolCI{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolCI.maxSets = 2;
+    poolCI.maxSets = 3;
     poolCI.poolSizeCount = 1;
     poolCI.pPoolSizes = &poolSize;
     if (vkCreateDescriptorPool(device, &poolCI, nullptr, &m_toneMap.descriptorPool) != VK_SUCCESS) {
@@ -7415,10 +8001,10 @@ bool EngineFrameRenderer::createToneMapResources()
         return false;
     }
 
-    const VkDescriptorSetLayout layouts[2] = {m_toneMap.setLayout, m_toneMap.setLayout};
+    const VkDescriptorSetLayout layouts[3] = {m_toneMap.setLayout, m_toneMap.setLayout, m_toneMap.setLayout};
     VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocInfo.descriptorPool = m_toneMap.descriptorPool;
-    allocInfo.descriptorSetCount = 2;
+    allocInfo.descriptorSetCount = 3;
     allocInfo.pSetLayouts = layouts;
     if (vkAllocateDescriptorSets(device, &allocInfo, m_toneMap.descriptorSets) != VK_SUCCESS) {
         cleanupToneMapResources();
@@ -7426,9 +8012,12 @@ bool EngineFrameRenderer::createToneMapResources()
     }
     // The tone map reads the temporal result in place (no copy back into the HDR attachment).
     const VkDescriptorImageInfo bloomInfo{m_bloom.sampler, m_bloom.mipViews[0], VK_IMAGE_LAYOUT_GENERAL};
-    for (uint32_t i = 0; i < 2; ++i) {
-        const VkDescriptorImageInfo resultInfo{m_temporal.LinearSampler(), m_temporal.ResultView(i),
-                                               VK_IMAGE_LAYOUT_GENERAL};
+    for (uint32_t i = 0; i < 3; ++i) {
+        // Sets 0 and 1 read the temporal history images; set 2 the post effects' output (when they run).
+        const bool post = i == 2;
+        if (post && !m_postReady) continue;
+        const VkDescriptorImageInfo resultInfo{post ? m_post.Sampler() : m_temporal.LinearSampler(),
+                                               post ? m_post.OutputView() : m_temporal.ResultView(i), VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet writes[2]{};
         writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_toneMap.descriptorSets[i], 0, 0, 1,
                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &resultInfo, nullptr, nullptr};
@@ -7533,7 +8122,7 @@ void EngineFrameRenderer::cleanupToneMapResources()
         vkDestroyDescriptorPool(device, m_toneMap.descriptorPool, nullptr);
         m_toneMap.descriptorPool = VK_NULL_HANDLE;
     }
-    m_toneMap.descriptorSets[0] = m_toneMap.descriptorSets[1] = VK_NULL_HANDLE;
+    m_toneMap.descriptorSets[0] = m_toneMap.descriptorSets[1] = m_toneMap.descriptorSets[2] = VK_NULL_HANDLE;
     if (m_toneMap.setLayout) {
         vkDestroyDescriptorSetLayout(device, m_toneMap.setLayout, nullptr);
         m_toneMap.setLayout = VK_NULL_HANDLE;
@@ -7751,6 +8340,10 @@ void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComp
         push.knee = std::max(threshold * 0.5f, 1.0e-3f);
         push.radius = post.bloomRadius;
         push.mode = mode;
+        const bool fromScene = step == 0;
+        push.uvScale[0] = fromScene ? static_cast<float>(m_internalExtent.width) / std::max(1u, m_swapchain->extent.width) : 1.0f;
+        push.uvScale[1] = fromScene ? static_cast<float>(m_internalExtent.height) / std::max(1u, m_swapchain->extent.height) : 1.0f;
+        if (m_internalExtent.width == 0) push.uvScale[0] = push.uvScale[1] = 1.0f;
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bloom.pipelineLayout, 0, 1,
                                 &m_bloom.sets[step], 0, nullptr);
         vkCmdPushConstants(cmd, m_bloom.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
@@ -7780,7 +8373,7 @@ void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, Scene* scene)
     vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_toneMap.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_toneMap.pipelineLayout,
-                            0, 1, &m_toneMap.descriptorSets[m_temporal.LastResultIndex()], 0, nullptr);
+                            0, 1, &m_toneMap.descriptorSets[m_postThisFrame ? 2u : m_temporal.LastResultIndex()], 0, nullptr);
     ToneMapPush push{};
     push.outputIsSrgb = IsSrgbFormat(m_swapchain->format) ? 1u : 0u;
     push.exposure = post.exposure;

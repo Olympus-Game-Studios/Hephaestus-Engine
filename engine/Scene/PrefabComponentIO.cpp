@@ -8,6 +8,8 @@
 #include "../Scripting/ScriptComponent.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <iostream>
 #include <cmath>
 #include <sstream>
 #include <unordered_set>
@@ -584,6 +586,17 @@ void CaptureCamera(const CameraComponent& camera, JsonValue& data) {
     data.objectValue["isActive"] = MakeBool(camera.isActive);
     data.objectValue["isPrimary"] = MakeBool(camera.isPrimary || camera.isActive);
     data.objectValue["showEditorMesh"] = MakeBool(camera.showEditorMesh);
+    if (camera.physical) {
+        data.objectValue["physical"] = MakeBool(true);
+        data.objectValue["focalLengthMm"] = MakeNumber(camera.focalLengthMm);
+        data.objectValue["sensorWidthMm"] = MakeNumber(camera.sensorWidthMm);
+        data.objectValue["sensorHeightMm"] = MakeNumber(camera.sensorHeightMm);
+        data.objectValue["aperture"] = MakeNumber(camera.aperture);
+        data.objectValue["focusDistance"] = MakeNumber(camera.focusDistance);
+        data.objectValue["shutterAngle"] = MakeNumber(camera.shutterAngle);
+        data.objectValue["depthOfField"] = MakeBool(camera.depthOfField);
+        data.objectValue["motionBlur"] = MakeBool(camera.motionBlur);
+    }
 }
 
 void ApplyCamera(CameraComponent& camera, const JsonValue& data) {
@@ -626,6 +639,14 @@ void ApplyCamera(CameraComponent& camera, const JsonValue& data) {
     }
     if (const JsonValue* showMeshValue = data.Find("showEditorMesh")) {
         camera.showEditorMesh = ParseBoolLike(*showMeshValue, camera.showEditorMesh);
+    }
+    if (const JsonValue* v = data.Find("physical")) camera.physical = ParseBoolLike(*v, camera.physical);
+    if (const JsonValue* v = data.Find("depthOfField")) camera.depthOfField = ParseBoolLike(*v, camera.depthOfField);
+    if (const JsonValue* v = data.Find("motionBlur")) camera.motionBlur = ParseBoolLike(*v, camera.motionBlur);
+    for (auto [key, field] : {std::pair{"focalLengthMm", &CameraComponent::focalLengthMm}, std::pair{"sensorWidthMm", &CameraComponent::sensorWidthMm},
+                              std::pair{"sensorHeightMm", &CameraComponent::sensorHeightMm}, std::pair{"aperture", &CameraComponent::aperture},
+                              std::pair{"focusDistance", &CameraComponent::focusDistance}, std::pair{"shutterAngle", &CameraComponent::shutterAngle}}) {
+        if (const JsonValue* v = data.Find(key); v && v->IsNumber()) camera.*field = static_cast<float>(v->AsNumber());
     }
 }
 
@@ -829,6 +850,9 @@ void CaptureTimeline(const Hephaestus::TimelineComponent& timeline, JsonValue& d
     data.objectValue["speed"] = MakeNumber(timeline.speed);
     data.objectValue["playOnStart"] = MakeBool(timeline.playOnStart);
     data.objectValue["loop"] = MakeBool(timeline.loop);
+    if (timeline.blockInput) data.objectValue["blockInput"] = MakeBool(true);
+    if (timeline.skippable) data.objectValue["skippable"] = MakeBool(true);
+    if (!timeline.startTrigger.empty()) data.objectValue["startTrigger"] = MakeString(timeline.startTrigger);
     JsonValue tracks = MakeArray();
     for (const TimelineTrack& track : timeline.tracks) {
         JsonValue trackJson = MakeObject();
@@ -858,6 +882,81 @@ void CaptureTimeline(const Hephaestus::TimelineComponent& timeline, JsonValue& d
         tracks.arrayValue.push_back(std::move(trackJson));
     }
     data.objectValue["tracks"] = std::move(tracks);
+    if (!timeline.sequence.tracks.empty() || !timeline.sequence.layers.empty() || !timeline.sequence.bindings.empty() ||
+        timeline.sequence.letterbox > 0.0f || !timeline.sequence.nextScene.empty() || !timeline.sequence.skipScene.empty()) {
+        JsonValue sequence;
+        std::string error;
+        if (JsonParser(WriteAnimationAsset(timeline.sequence)).Parse(sequence, error)) {
+            data.objectValue["sequence"] = std::move(sequence);
+        }
+    }
+    if (!timeline.animationPath.empty()) data.objectValue["animationPath"] = MakeString(timeline.animationPath);
+    if (!timeline.bindingOverrides.empty()) {
+        JsonValue overrides = MakeArray();
+        for (const BindingSlot& b : timeline.bindingOverrides) {
+            JsonValue o = MakeObject();
+            o.objectValue["name"] = MakeString(b.name);
+            o.objectValue["stableId"] = MakeString(std::to_string(b.stableId));
+            o.objectValue["path"] = MakeString(b.path);
+            o.objectValue["self"] = MakeBool(b.self);
+            overrides.arrayValue.push_back(std::move(o));
+        }
+        data.objectValue["bindingOverrides"] = std::move(overrides);
+    }
+}
+
+// JSON text of a parsed value, for handing a nested document to its own reader.
+void AppendJsonText(const JsonValue& value, std::string& out) {
+    switch (value.type) {
+    case JsonValue::Type::Null: out += "null"; return;
+    case JsonValue::Type::Bool: out += value.boolValue ? "true" : "false"; return;
+    case JsonValue::Type::Number: {
+        char buffer[32];
+        std::snprintf(buffer, sizeof buffer, "%.17g", value.numberValue);
+        out += buffer;
+        return;
+    }
+    case JsonValue::Type::String:
+        out += '"';
+        for (const char c : value.stringValue) {
+            if (c == '"' || c == '\\') {
+                out += '\\';
+                out += c;
+            } else if (static_cast<unsigned char>(c) < 0x20) {
+                char buffer[8];
+                std::snprintf(buffer, sizeof buffer, "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
+                out += buffer;
+            } else {
+                out += c;
+            }
+        }
+        out += '"';
+        return;
+    case JsonValue::Type::Array:
+        out += '[';
+        for (size_t i = 0; i < value.arrayValue.size(); ++i) {
+            if (i) out += ',';
+            AppendJsonText(value.arrayValue[i], out);
+        }
+        out += ']';
+        return;
+    case JsonValue::Type::Object: {
+        out += '{';
+        bool first = true;
+        for (const auto& [key, element] : value.objectValue) {
+            if (!first) out += ',';
+            first = false;
+            JsonValue name;
+            name.type = JsonValue::Type::String;
+            name.stringValue = key;
+            AppendJsonText(name, out);
+            out += ':';
+            AppendJsonText(element, out);
+        }
+        out += '}';
+        return;
+    }
+    }
 }
 
 void ApplyTimeline(Hephaestus::TimelineComponent& timeline, const JsonValue& data) {
@@ -870,8 +969,35 @@ void ApplyTimeline(Hephaestus::TimelineComponent& timeline, const JsonValue& dat
     };
     readFloat(data, "duration", timeline.duration);
     readFloat(data, "speed", timeline.speed);
+    if (const JsonValue* sequence = data.Find("sequence"); sequence && sequence->IsObject()) {
+        std::string text, error;
+        AppendJsonText(*sequence, text);
+        AnimationAsset asset;
+        if (ReadAnimationAsset(text, asset, error)) {
+            asset.kind = AnimationAssetKind::Sequence;
+            timeline.sequence = std::move(asset);
+        } else {
+            std::cerr << "[Timeline] Ignoring the timeline's sequence: " << error << '\n';
+        }
+    }
+    if (const JsonValue* path = data.Find("animationPath"); path && path->IsString()) timeline.animationPath = path->AsString();
+    if (const JsonValue* overrides = data.Find("bindingOverrides"); overrides && overrides->IsArray()) {
+        timeline.bindingOverrides.clear();
+        for (const JsonValue& o : overrides->AsArray()) {
+            if (!o.IsObject()) continue;
+            BindingSlot b;
+            if (const JsonValue* v = o.Find("name"); v && v->IsString()) b.name = v->AsString();
+            if (const JsonValue* v = o.Find("path"); v && v->IsString()) b.path = v->AsString();
+            if (const JsonValue* v = o.Find("stableId"); v && v->IsString()) b.stableId = std::strtoull(v->AsString().c_str(), nullptr, 10);
+            if (const JsonValue* v = o.Find("self")) b.self = ParseBoolLike(*v, false);
+            timeline.bindingOverrides.push_back(std::move(b));
+        }
+    }
     if (const JsonValue* value = data.Find("playOnStart")) timeline.playOnStart = ParseBoolLike(*value, timeline.playOnStart);
     if (const JsonValue* value = data.Find("loop")) timeline.loop = ParseBoolLike(*value, timeline.loop);
+    if (const JsonValue* value = data.Find("blockInput")) timeline.blockInput = ParseBoolLike(*value, timeline.blockInput);
+    if (const JsonValue* value = data.Find("skippable")) timeline.skippable = ParseBoolLike(*value, timeline.skippable);
+    if (const JsonValue* value = data.Find("startTrigger"); value && value->IsString()) timeline.startTrigger = value->AsString();
     const JsonValue* tracks = data.Find("tracks");
     if (!tracks || !tracks->IsArray()) {
         return;
@@ -1416,6 +1542,11 @@ bool CaptureComponent(Entity entity, const std::string& type, PrefabComponentEnt
         CaptureTimeline(entity.GetComponent<Hephaestus::TimelineComponent>(), out.data);
         return true;
     }
+    if (type == "Path" && entity.HasComponent<PathComponent>()) {
+        out.data = MakeObject();
+        out.data.objectValue["closed"] = MakeBool(entity.GetComponent<PathComponent>().closed);
+        return true;
+    }
     if (type == "ConstructionShape" && entity.HasComponent<ConstructionShapeComponent>()) {
         out.data = Hephaestus::Construction::ShapeToJson(entity.GetComponent<ConstructionShapeComponent>());
         return true;
@@ -1573,6 +1704,13 @@ bool ApplyComponentJson(Entity entity, const std::string& type, const JsonValue&
         ApplyTimeline(timeline, data);
         return true;
     }
+    if (type == "Path") {
+        auto& path = entity.HasComponent<PathComponent>() ? entity.GetComponent<PathComponent>() : entity.AddComponent<PathComponent>();
+        if (data.IsObject()) {
+            if (const JsonValue* closed = data.Find("closed")) path.closed = ParseBoolLike(*closed, path.closed);
+        }
+        return true;
+    }
     if (type == "ConstructionShape") {
         auto& shape = entity.HasComponent<ConstructionShapeComponent>()
             ? entity.GetComponent<ConstructionShapeComponent>()
@@ -1632,6 +1770,7 @@ bool HasComponent(Entity entity, const std::string& type) {
     if (type == "ParticleEmitter") return entity.HasComponent<ParticleEmitterComponent>();
     if (type == "ConstructionShape") return entity.HasComponent<ConstructionShapeComponent>();
     if (type == "Timeline") return entity.HasComponent<Hephaestus::TimelineComponent>();
+    if (type == "Path") return entity.HasComponent<PathComponent>();
     if (type == "Character") return entity.HasComponent<CharacterComponent>();
     if (type == "CharacterController") return entity.HasComponent<CharacterControllerComponent>();
     return false;
@@ -1665,6 +1804,7 @@ bool RemoveComponent(Entity entity, const std::string& type) {
     else if (type == "ParticleEmitter") entity.RemoveComponent<ParticleEmitterComponent>();
     else if (type == "ConstructionShape") entity.RemoveComponent<ConstructionShapeComponent>();
     else if (type == "Timeline") entity.RemoveComponent<Hephaestus::TimelineComponent>();
+    else if (type == "Path") entity.RemoveComponent<PathComponent>();
     else if (type == "Character") entity.RemoveComponent<CharacterComponent>();
     else if (type == "CharacterController") entity.RemoveComponent<CharacterControllerComponent>();
     else return false;
@@ -1675,7 +1815,7 @@ const std::vector<std::string>& SupportedTypes() {
     static const std::vector<std::string> kTypes = {
         "MeshRenderer", "MeshCollider", "PhysicsShape", "RigidBody",
         "Material", "Light", "Camera", "LuaScript", "ScriptComponent", "AudioSource", "Character",
-        "CharacterController", "ParticleEmitter", "ConstructionShape", "Timeline"
+        "CharacterController", "ParticleEmitter", "ConstructionShape", "Timeline", "Path"
     };
     return kTypes;
 }

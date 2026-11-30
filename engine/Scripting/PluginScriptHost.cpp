@@ -3,6 +3,7 @@
 #include "LuaScriptComponent.h"
 #include "LuaScriptEngine.h"
 #include "ScriptLanguageRegistry.h"
+#include "../Animation/AnimatableProperties.h"
 #include "../Animation/CharacterPlayback.h"
 #include "../Animation/Timeline.h"
 #include "../Assets/MeshAsset.h"
@@ -113,6 +114,9 @@ static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::ImageTint
               "HPUIProperty must list LuaScriptEngine::UIWidgetProperty in the same order");
 static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetKind::Grid) == HP_UI_GRID,
               "HPUIWidgetKind must list LuaScriptEngine::UIWidgetKind in the same order");
+static_assert(static_cast<uint32_t>(Hephaestus::AnimValueKind::Colour4) == HP_ANIM_COLOUR4 &&
+                  static_cast<uint32_t>(Hephaestus::AnimValueKind::Int) == HP_ANIM_INT,
+              "HPAnimValueKind must list AnimValueKind in the same order");
 
 struct PluginScriptHost::HostApi {
     static PluginScriptHost& Host(void* host) { return *static_cast<PluginScriptHost*>(host); }
@@ -1012,6 +1016,7 @@ struct PluginScriptHost::HostApi {
         api.audioSetListener = &AudioSetListener;
         api.colliderAddMesh = &ColliderAddMesh;
         api.bodyCreateSphere = &BodyCreateSphere;
+        api.animationRegisterProperty = &AnimationRegisterProperty;
         api.screenshotSave = [](void*, const char* path, uint32_t maxWidth) -> int32_t {
             if (!path || !*path) return 0;
             Hephaestus::ScreenshotRequests::Instance().Request({path, maxWidth});
@@ -1036,6 +1041,21 @@ struct PluginScriptHost::HostApi {
         api.timelineIsPlaying = [](void* host, HPEntityId entity) -> int32_t {
             const Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
             return timeline && timeline->playing ? 1 : 0;
+        };
+        api.timelineControl = [](void* host, HPEntityId entity, uint32_t action, float seconds) -> int32_t {
+            if (action == HP_TIMELINE_CINEMATIC_ACTIVE) {
+                Scene* scene = static_cast<PluginScriptHost*>(host)->m_Scene;
+                return scene && Hephaestus::Timeline::IsCinematicActive(*scene) ? 1 : 0;
+            }
+            Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            if (!timeline) return 0;
+            switch (action) {
+            case HP_TIMELINE_PAUSE: Hephaestus::Timeline::Pause(*timeline); return 1;
+            case HP_TIMELINE_RESUME: Hephaestus::Timeline::Resume(*timeline); return 1;
+            case HP_TIMELINE_SEEK: Hephaestus::Timeline::Seek(*timeline, seconds); return 1;
+            case HP_TIMELINE_SKIP: Hephaestus::Timeline::Skip(*timeline); return 1;
+            default: return 0;
+            }
         };
         api.lightSetPoint = &LightSetPoint;
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
@@ -1283,6 +1303,37 @@ struct PluginScriptHost::HostApi {
             return 0;
         }
         renderer->renderTarget = imageId ? imageId : "";
+        return 1;
+    }
+
+    static int32_t AnimationRegisterProperty(void* host, const HPAnimatableProperty* in) {
+        using namespace Hephaestus;
+        if (!in || in->structSize < sizeof(HPAnimatableProperty) || !in->component || !*in->component || !in->path ||
+            !*in->path || !in->get || !in->set || in->kind > HP_ANIM_INT) {
+            return 0;
+        }
+        AnimatablePropertyRegistry& registry = AnimatablePropertyRegistry::Instance();
+        if (registry.Find(in->component, in->path)) return 0; // never replace the engine's or another module's
+        AnimatableProperty property;
+        property.component = in->component;
+        property.path = in->path;
+        property.displayName = in->displayName ? in->displayName : in->path;
+        property.kind = static_cast<AnimValueKind>(in->kind); // HPAnimValueKind mirrors AnimValueKind up to Int
+        property.unit = in->unit ? in->unit : "";
+        property.hasRange = in->hasRange != 0;
+        property.minimum = in->minimum;
+        property.maximum = in->maximum;
+        const auto get = in->get;
+        const auto set = in->set;
+        void* userData = in->userData;
+        property.get = [get, userData](Entity& entity, AnimValue& value) {
+            return get(userData, ToHandle(static_cast<uint32_t>(static_cast<entt::entity>(entity))), value.data()) != 0;
+        };
+        property.set = [set, userData](Entity& entity, const AnimValue& value) {
+            return set(userData, ToHandle(static_cast<uint32_t>(static_cast<entt::entity>(entity))), value.data()) != 0;
+        };
+        if (!registry.Register(std::move(property))) return 0;
+        Host(host).m_SessionAnimProperties.emplace_back(in->component, in->path);
         return 1;
     }
 
@@ -1882,6 +1933,10 @@ void PluginScriptHost::StopGameModules() {
     m_SessionColliders.clear();
     for (const std::string& imageId : m_SessionRenderTargets) Hephaestus::RenderTargetRequests::Instance().Remove(imageId);
     m_SessionRenderTargets.clear();
+    for (const auto& [component, path] : m_SessionAnimProperties) {
+        Hephaestus::AnimatablePropertyRegistry::Instance().Unregister(component, path);
+    }
+    m_SessionAnimProperties.clear();
 }
 
 void PluginScriptHost::OnSimulationStopped() {

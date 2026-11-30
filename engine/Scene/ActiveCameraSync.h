@@ -54,7 +54,22 @@ Mat4 MakeCameraViewFrame(const Vec3& position, float yawRadians, float pitchRadi
 /// if projected at viewModelFovDegrees (both vertical). Identity when viewModelFovDegrees is 0 or equal.
 Mat4 MakeViewModelFovAdjust(const Mat4& view, float worldFovDegrees, float viewModelFovDegrees);
 
-/// First CameraComponent with isActive, otherwise the first with isPrimary.
+/// A cinematic's hold on the view: while set, the view comes from `camera`, moved from `from`'s view by `weight`
+/// (1 is all `camera`) during a blend. Gameplay cameras are not changed, so clearing it gives the view back as it was.
+struct CinematicCameraOverride {
+    entt::entity owner = entt::null; ///< the sequence's director
+    entt::entity camera = entt::null;
+    entt::entity from = entt::null;
+    float weight = 1.0f;
+};
+
+void SetCinematicCamera(Scene& scene, const CinematicCameraOverride& value);
+/// Clears the override when `owner` set it (null clears any).
+void ClearCinematicCamera(Scene& scene, entt::entity owner = entt::null);
+const CinematicCameraOverride* GetCinematicCamera(Scene& scene);
+
+/// The cinematic camera while one holds the view, else the first CameraComponent with isActive, otherwise the
+/// first with isPrimary.
 std::optional<ActiveCameraView> TryReadActiveCameraView(Scene& scene);
 
 bool WriteActiveCameraLocalPosition(Scene& scene, const Vec3& localPosition);

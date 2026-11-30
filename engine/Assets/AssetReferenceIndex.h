@@ -37,6 +37,7 @@ enum class AssetReferenceFieldKind {
     CharacterPath,
     NestedAssetPath, ///< Heuristic assets/-like string (advisory)
     KitPath,
+    AnimationPath, ///< a .heanim or .hesequence a Timeline or a layer plays
     Unknown
 };
 

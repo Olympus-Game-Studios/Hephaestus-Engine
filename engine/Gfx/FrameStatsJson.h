@@ -21,6 +21,9 @@ inline nlohmann::json FrameStatsJson(const EngineFrameRenderer& renderer)
         {"drawCalls", s.drawCalls},
         {"triangles", s.triangles},
         {"meshesCulled", s.meshesCulled},
+        {"meshesReduced", s.meshesReduced},
+        {"trianglesSaved", s.trianglesSaved},
+        {"lodPixelError", renderer.GetMeshLodPixelError()},
         {"entitiesSkipped", s.entitiesSkipped},
         {"pointLights", s.pointLights},
         {"spotLights", s.spotLights},
@@ -29,6 +32,7 @@ inline nlohmann::json FrameStatsJson(const EngineFrameRenderer& renderer)
         {"gpuMemoryUsedMB", static_cast<double>(usedBytes) / (1024.0 * 1024.0)},
         {"gpuMemoryBudgetMB", static_cast<double>(budgetBytes) / (1024.0 * 1024.0)},
         {"quality", RenderQualityName(renderer.GetRenderQuality())},
+        {"upscaler", renderer.UpscalerInUse()},
         {"device", renderer.GetDevice() ? renderer.GetDevice()->DescribeCapabilities() : std::string()},
     };
     if (s.gpu.valid) {

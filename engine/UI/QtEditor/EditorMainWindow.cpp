@@ -20,6 +20,9 @@
 #include "CharacterEditorWindow.h"
 #include "PrefabInstanceBar.h"
 #include "LightInspector.h"
+#include "MaterialInspector.h"
+#include "KeyDiamond.h"
+#include "AnimatablePropertiesCard.h"
 #include "EnvironmentInspector.h"
 #include "ProbeVolumeInspector.h"
 #include "ConstructionShapeInspector.h"
@@ -35,7 +38,9 @@
 #include "AudioSourceInspector.h"
 #include "KeyValuesInspector.h"
 #include "TimelineInspector.h"
+#include "PathInspector.h"
 #include "TimelinePanel.h"
+#include "SequencerPanel.h"
 #include "CameraPanel.h"
 #include "ParticleEmitterInspector.h"
 #include "CharacterInspector.h"
@@ -103,6 +108,7 @@
 #include "../../Automation/EditorAutomation.h"
 #include "../../Automation/ViewportAutomation.h"
 #include "../../Automation/AssetAutomation.h"
+#include "../../Automation/AnimationAutomation.h"
 #include "../../Automation/CharacterAutomation.h"
 #include "../../Automation/MaterialAutomation.h"
 #include "../../Automation/SceneAutomation.h"
@@ -1312,6 +1318,7 @@ void EditorMainWindow::SetupAutomation()
     Automation::RegisterAssetAutomation(*m_automationService);
     Automation::RegisterMaterialAutomation(*m_automationService);
     Automation::RegisterCharacterAutomation(*m_automationService);
+    Automation::RegisterAnimationAutomation(*m_automationService);
     Automation::RegisterScriptAutomation(*m_automationService);
     Automation::RegisterUIAutomation(*m_automationService);
     Automation::RegisterPhysicsAutomation(*m_automationService);
@@ -2705,9 +2712,16 @@ void EditorMainWindow::setupDockWidgets()
     // Position (large range)
     QWidget* posRow = createVec3Row(m_posX, m_posY, m_posZ, -100000.0, 100000.0, 0.1, 3, 0.0);
     transformLayout->addRow(tr("Position"), posRow);
+    auto selectedEntity = [this]() {
+        auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr;
+        return ctx ? ctx->GetSelectedEntity() : entt::null;
+    };
+    AttachKeyDiamond(posRow, selectedEntity, "Transform.position");
     
     // Rotation (degrees)
-    QWidget* rotRow = createVec3Row(m_rotX, m_rotY, m_rotZ, -360.0, 360.0, 1.0, 2, 0.0);
+    // Wide range: a Spin rotation keys whole turns (720 is two).
+    QWidget* rotRow = createVec3Row(m_rotX, m_rotY, m_rotZ, -36000.0, 36000.0, 1.0, 2, 0.0);
+    AttachKeyDiamond(rotRow, selectedEntity, "Transform.rotation");
     m_rotX->setSuffix(QString::fromUtf8("\xC2\xB0"));
     m_rotY->setSuffix(QString::fromUtf8("\xC2\xB0"));
     m_rotZ->setSuffix(QString::fromUtf8("\xC2\xB0"));
@@ -2721,6 +2735,7 @@ void EditorMainWindow::setupDockWidgets()
     uniformScaleBtn->setProperty("quiet", true);
     QWidget* scaleRow = createVec3Row(m_scaleX, m_scaleY, m_scaleZ, 0.001, 10000.0, 0.1, 3, 1.0, uniformScaleBtn);
     transformLayout->addRow(tr("Scale"), scaleRow);
+    AttachKeyDiamond(scaleRow, selectedEntity, "Transform.scale");
 
     auto bindUniformScale = [this](QDoubleSpinBox* x, QDoubleSpinBox* y, QDoubleSpinBox* z,
                                    QToolButton* uniformScaleBtn) {
@@ -3163,6 +3178,84 @@ void EditorMainWindow::setupDockWidgets()
     InstallDockTitleBar(m_timelineDock);
     addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
     tabifyDockWidget(m_assetBrowserDock, m_timelineDock);
+
+    m_sequencerDock = new QDockWidget(tr("Sequencer"), this);
+    m_sequencerDock->setObjectName("SequencerDock");
+    m_sequencerPanel = new SequencerPanel(
+        [this]() { return m_engine ? m_engine->GetEditorContext() : nullptr; },
+        [this]() { return m_engine && (m_engine->IsPlaying() || m_engine->IsPaused()); },
+        m_sequencerDock);
+    m_sequencerPanel->onComponentsChanged = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            refreshDetailsPanel();
+            rebuildOutliner();
+        }, Qt::QueuedConnection);
+    };
+    m_sequencerPanel->onSelectEntity = [this](entt::entity entity) {
+        if (auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr) {
+            ctx->SelectEntity(entity);
+            refreshDetailsPanel();
+        }
+    };
+    if (SequencerDocument* doc = m_sequencerPanel->Document()) {
+        // Recording a camera move flies the recorded camera with the viewport camera.
+        doc->viewportCamera = [this](Vec3& position, float& yaw, float& pitch) {
+            if (!m_engine || !m_engine->GetCameraController()) return false;
+            const auto* camera = m_engine->GetCameraController();
+            position = Vec3(camera->positionX, camera->positionY, camera->positionZ);
+            yaw = camera->yawDeg;
+            pitch = camera->pitchDeg;
+            return true;
+        };
+        // The selected object's motion trail: a line through every frame, a tick per frame and a dot at each key.
+        connect(doc, &SequencerDocument::trailChanged, this, [this, doc]() {
+            if (!m_engine) return;
+            std::vector<Vec3> positions;
+            std::vector<bool> keyed;
+            doc->MotionTrail(positions, keyed);
+            std::vector<EditorDebugLine> lines;
+            std::vector<EditorDebugPoint> points;
+            const Vec3 line(0.45f, 0.75f, 1.0f), tick(0.7f, 0.85f, 1.0f), key(1.0f, 0.6f, 0.15f);
+            for (size_t i = 0; i < positions.size(); ++i) {
+                if (i > 0) lines.push_back({positions[i - 1], positions[i], line});
+                points.push_back({positions[i], keyed[i] ? key : tick, keyed[i] ? 0.3f : 0.08f});
+            }
+            m_engine->SetMotionTrail(std::move(lines), std::move(points));
+        });
+    }
+    m_sequencerPanel->chooseAssetFile = [this](const QString& title, const QString& filter, bool save) -> QString {
+        if (!m_projectContext) return {};
+        const QString root = QString::fromStdString(m_projectContext->GetProjectRootDir());
+        const QString start = root + QStringLiteral("/assets");
+        const QString file = save ? QFileDialog::getSaveFileName(this, title, start, filter)
+                                  : QFileDialog::getOpenFileName(this, title, start, filter);
+        if (file.isEmpty()) return {};
+        const std::string portable = AssetPathPolicy::ToPortableKey(m_projectContext->GetProjectRootDir(), file.toStdString());
+        if (portable.rfind("assets/", 0) != 0) {
+            QMessageBox::warning(this, title, tr("Animation assets must be inside the project's assets folder."));
+            return {};
+        }
+        return QString::fromStdString(portable);
+    };
+    {
+        // Scrubbing and keying change values on the scene: show them in the Inspector, at most every 50 ms.
+        auto* refresh = new QTimer(this);
+        refresh->setSingleShot(true);
+        refresh->setInterval(50);
+        connect(refresh, &QTimer::timeout, this, [this]() {
+            for (ComponentInspector* inspector : m_componentInspectors) inspector->Refresh();
+            if (m_animatableCard) m_animatableCard->Refresh();
+            syncTransformFieldsFromScene();
+        });
+        SequencerDocument* doc = m_sequencerPanel->Document();
+        connect(doc, &SequencerDocument::timeChanged, refresh, qOverload<>(&QTimer::start));
+        connect(doc, &SequencerDocument::assetChanged, refresh, qOverload<>(&QTimer::start));
+        connect(doc, &SequencerDocument::stateChanged, refresh, qOverload<>(&QTimer::start));
+    }
+    m_sequencerDock->setWidget(m_sequencerPanel);
+    InstallDockTitleBar(m_sequencerDock);
+    addDockWidget(Qt::BottomDockWidgetArea, m_sequencerDock);
+    tabifyDockWidget(m_assetBrowserDock, m_sequencerDock);
     m_assetBrowserDock->raise();
 
     m_cameraDock = new QDockWidget(tr("Cameras"), this);
@@ -3232,6 +3325,7 @@ void EditorMainWindow::setupDockWidgets()
         viewMenu->addAction(m_codeEditorDock->toggleViewAction());
         viewMenu->addAction(m_searchDock->toggleViewAction());
         viewMenu->addAction(m_debuggerDock->toggleViewAction());
+        viewMenu->addAction(m_sequencerDock->toggleViewAction());
         viewMenu->addAction(m_timelineDock->toggleViewAction());
         viewMenu->addAction(m_cameraDock->toggleViewAction());
         
@@ -3725,6 +3819,7 @@ bool EditorMainWindow::initializeEngine()
     m_engine = std::make_unique<QtEditorEngine>(this);
     m_engine->SetBeforePlayCallback([this]() {
         if (m_timelinePanel) m_timelinePanel->EndPreview();
+        if (m_sequencerPanel) m_sequencerPanel->EndPreview();
     });
     if (auto* context = m_engine->GetEditorContext()) {
         const bool snapDefault = m_engineSettingsManager.Value(
@@ -3789,8 +3884,8 @@ bool EditorMainWindow::initializeEngine()
         }
         if (m_runtimeUIOverlay) {
             const auto& runtimeUICommands = m_engine->GetRuntimeUIDrawCommands();
-            const bool showUI = (playing || paused) && !runtimeUICommands.empty() &&
-                                !m_engine->IsPresentingToPlayWindow();
+            // While editing, only a cinematic preview draws here (letterbox, titles, guides).
+            const bool showUI = !runtimeUICommands.empty() && !m_engine->IsPresentingToPlayWindow();
             m_runtimeUIOverlay->setVisible(showUI);
             m_runtimeUIOverlay->SetMouseEventsEnabled(
                 showUI && m_engine->IsRuntimeUICursorMode());
@@ -4037,13 +4132,12 @@ void EditorMainWindow::onFrameRendered(float dt)
                 QRect(globalTopLeft, m_viewportContainer->size()));
         }
         const auto& runtimeUICommands = m_engine->GetRuntimeUIDrawCommands();
-        const bool showRuntimeUI = (m_engine->IsPlaying() || m_engine->IsPaused()) &&
-                                   !runtimeUICommands.empty() && !m_engine->IsPresentingToPlayWindow();
+        const bool showRuntimeUI = !runtimeUICommands.empty() && !m_engine->IsPresentingToPlayWindow();
         m_runtimeUIOverlay->setVisible(showRuntimeUI);
         // Only route mouse to the overlay in UI cursor mode (menus). Game/FPS
         // cursor capture must keep events on the viewport.
         m_runtimeUIOverlay->SetMouseEventsEnabled(
-            showRuntimeUI && m_engine->IsRuntimeUICursorMode());
+            showRuntimeUI && (m_engine->IsPlaying() || m_engine->IsPaused()) && m_engine->IsRuntimeUICursorMode());
         m_runtimeUIOverlay->SetDrawCommands(runtimeUICommands);
         if (showRuntimeUI) {
             m_runtimeUIOverlay->raise();
@@ -4682,6 +4776,14 @@ void EditorMainWindow::onOutlinerContextMenu(const QPoint& pos)
         });
     }
 
+    if (entity != entt::null && !isFolder && !isEnv && m_sequencerPanel) {
+        QMenu* quick = menu.addMenu(tr("Quick Animate"));
+        m_sequencerPanel->PopulateQuickAnimateMenu(quick, entity);
+        connect(quick, &QMenu::triggered, this, [this]() {
+            m_sequencerDock->show();
+            m_sequencerDock->raise();
+        });
+    }
     if (m_pluginHost) m_pluginHost->PopulateContextMenu("sceneHierarchy", menu);
     menu.exec(m_outlinerTree->viewport()->mapToGlobal(pos));
 }
@@ -4828,7 +4930,7 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
     const QList<QDockWidget*> editorDocks = { m_outlinerDock, m_detailsDock, m_assetBrowserDock,
                                               m_consoleDock, m_buildOutputDock, m_addActorsDock,
                                               m_codeEditorDock, m_searchDock, m_debuggerDock, m_timelineDock,
-                                              m_cameraDock };
+                                              m_sequencerDock, m_cameraDock };
     for (QDockWidget* dock : editorDocks) {
         dock->setFloating(false);
         removeDockWidget(dock);
@@ -4842,11 +4944,12 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
     };
     // Default, Artist and Animation: Content Browser, Timeline, Console, Output, Search, Debugger as one tab group.
     auto placeBottomTabs = [this, &place]() {
-        for (QDockWidget* dock : { m_assetBrowserDock, m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock,
-                                   m_debuggerDock }) {
+        for (QDockWidget* dock : { m_assetBrowserDock, m_sequencerDock, m_timelineDock, m_consoleDock, m_buildOutputDock,
+                                   m_searchDock, m_debuggerDock }) {
             place(dock, Qt::BottomDockWidgetArea);
         }
-        for (QDockWidget* dock : { m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
+        for (QDockWidget* dock : { m_sequencerDock, m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock,
+                                   m_debuggerDock }) {
             tabifyDockWidget(m_assetBrowserDock, dock);
         }
         m_assetBrowserDock->raise();
@@ -4875,7 +4978,7 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
             break;
         case EditorMode::Animation:
             resizeDocks({ m_outlinerDock, m_detailsDock }, { 260, 340 }, Qt::Horizontal);
-            resizeDocks({ m_timelineDock }, { 340 }, Qt::Vertical);
+            resizeDocks({ m_sequencerDock }, { 360 }, Qt::Vertical);
             break;
         }
     });
@@ -4914,14 +5017,17 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
         tabifyDockWidget(m_consoleDock, m_timelineDock);
         m_timelineDock->hide();
+        addDockWidget(Qt::BottomDockWidgetArea, m_sequencerDock);
+        tabifyDockWidget(m_consoleDock, m_sequencerDock);
+        m_sequencerDock->hide();
         break;
     case EditorMode::Animation:
-        // The Timeline spans the bottom under the viewport, with the other bottom panels a tab away.
+        // The Sequencer spans the bottom under the viewport, with the other bottom panels a tab away.
         place(m_outlinerDock, Qt::LeftDockWidgetArea);
         place(m_detailsDock, Qt::RightDockWidgetArea);
         splitDockWidget(m_detailsDock, m_cameraDock, Qt::Vertical);
         placeBottomTabs();
-        m_timelineDock->raise();
+        m_sequencerDock->raise();
         placeHiddenCodeDock(Qt::LeftDockWidgetArea);
         break;
     }
@@ -5227,6 +5333,11 @@ void EditorMainWindow::clearDetailsPanel()
         delete card;
     }
     m_componentInspectors.clear();
+    if (m_animatableCard) {
+        m_detailsLayout->removeWidget(m_animatableCard);
+        delete m_animatableCard;
+        m_animatableCard = nullptr;
+    }
 
     blockDetailSignals(false);
     m_updatingDetails = false;
@@ -5250,6 +5361,9 @@ void EditorMainWindow::refreshDetailsPanel()
     InspectorSelectionModel model = resolveInspectorSelection();
     if (m_timelinePanel) {
         m_timelinePanel->SetSelection(model.Empty() ? entt::null : model.primary);
+    }
+    if (m_sequencerPanel) {
+        m_sequencerPanel->SetSelection(model.Empty() ? entt::null : model.primary);
     }
 
     if (model.pinnedMissing) {
@@ -5275,6 +5389,11 @@ void EditorMainWindow::refreshDetailsPanel()
             delete card;
         }
         m_componentInspectors.clear();
+    if (m_animatableCard) {
+        m_detailsLayout->removeWidget(m_animatableCard);
+        delete m_animatableCard;
+        m_animatableCard = nullptr;
+    }
         if (m_lightInspector) {
             m_detailsLayout->removeWidget(m_lightInspector);
             delete m_lightInspector;
@@ -5912,6 +6031,14 @@ void EditorMainWindow::showViewportContextMenu(float x, float y)
         context->MarkDirty();
         rebuildOutliner();
     });
+    if (hasSelection && m_sequencerPanel) {
+        QMenu* quick = menu.addMenu(tr("Quick Animate"));
+        m_sequencerPanel->PopulateQuickAnimateMenu(quick, ctx->GetSelectedEntity());
+        connect(quick, &QMenu::triggered, this, [this]() {
+            m_sequencerDock->show();
+            m_sequencerDock->raise();
+        });
+    }
     if (m_pluginHost) m_pluginHost->PopulateContextMenu("viewport", menu);
     menu.exec(QCursor::pos());
 }
@@ -8018,6 +8145,14 @@ void EditorMainWindow::registerComponentInspectors()
         });
 
     // ── Light (order 8) ─────────────────────────────────────────────────
+    reg.Register("Material", 11,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<MaterialComponent>(e);
+        },
+        [](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            return new MaterialInspector(ctx, e, parent);
+        });
+
     reg.Register("Light", 8,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<LightComponent>(e);
@@ -8085,6 +8220,16 @@ void EditorMainWindow::registerComponentInspectors()
             return new TimelineInspector(ctx, e, parent);
         });
 
+    reg.Register("Path", 46,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<PathComponent>(e);
+        },
+        [this](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            auto* inspector = new PathInspector(ctx, e, parent);
+            connect(inspector, &PathInspector::pointsChanged, this, [this]() { rebuildOutliner(); });
+            return inspector;
+        });
+
     reg.Register("Camera", 50,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<CameraComponent>(e);
@@ -8131,6 +8276,11 @@ void EditorMainWindow::rebuildComponentInspectors()
         delete card;
     }
     m_componentInspectors.clear();
+    if (m_animatableCard) {
+        m_detailsLayout->removeWidget(m_animatableCard);
+        delete m_animatableCard;
+        m_animatableCard = nullptr;
+    }
 
     int stretchIndex = m_detailsLayout->count();
     for (int i = 0; i < m_detailsLayout->count(); ++i) {
@@ -8174,6 +8324,11 @@ void EditorMainWindow::rebuildComponentInspectors()
         connect(insp, &ComponentInspector::resetComponentRequested, this,
                 [this](const QString& typeName) { resetInspectorComponent(typeName.toStdString()); });
         if (auto* timeline = qobject_cast<TimelineInspector*>(insp)) {
+            connect(timeline, &TimelineInspector::openSequencerRequested, this, [this, entity = model.primary]() {
+                m_sequencerDock->show();
+                m_sequencerDock->raise();
+                m_sequencerPanel->SetSelection(entity);
+            });
             connect(timeline, &TimelineInspector::openTimelineRequested, this, [this, entity = model.primary]() {
                 m_timelineDock->show();
                 m_timelineDock->raise();
@@ -8217,6 +8372,23 @@ void EditorMainWindow::rebuildComponentInspectors()
         }
         ++stretchIndex;
         m_componentInspectors.push_back(insp);
+    }
+
+    // Keying comes from the animatable property registry: rows that show a registered property get a key diamond,
+    // and the properties no card shows (plugin and game-module ones included) are listed in one more card.
+    std::set<std::string> keyable = DiamondProperties(m_detailsLayout->parentWidget());
+    for (ComponentInspector* insp : m_componentInspectors) {
+        const auto attached = AttachRegistryDiamonds(insp, insp->TypeName(), [insp]() { return insp->GetEntity(); });
+        keyable.insert(attached.begin(), attached.end());
+    }
+    if (m_environmentInspector) {
+        const entt::entity env = model.primary;
+        const auto attached = AttachRegistryDiamonds(m_environmentInspector, "Environment", [env]() { return env; });
+        keyable.insert(attached.begin(), attached.end());
+    }
+    if (model.Count() == 1) {
+        m_animatableCard = new AnimatablePropertiesCard(ctx, model.primary, keyable, m_detailsLayout->parentWidget());
+        m_detailsLayout->insertWidget(stretchIndex, m_animatableCard);
     }
 }
 

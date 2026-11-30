@@ -36,6 +36,18 @@ ma_result InitSoundFromFile(ma_engine* engine, const std::filesystem::path& path
 #endif
 }
 
+bool SeekSound(ma_sound& sound, float seconds)
+{
+    ma_uint32 sampleRate = 0;
+    if (ma_sound_get_data_format(&sound, nullptr, nullptr, &sampleRate, nullptr, 0) != MA_SUCCESS || sampleRate == 0) {
+        return false;
+    }
+    ma_uint64 frame = static_cast<ma_uint64>(std::max(0.0, static_cast<double>(seconds)) * sampleRate);
+    ma_uint64 length = 0;
+    if (ma_sound_get_length_in_pcm_frames(&sound, &length) == MA_SUCCESS && length > 0) frame = std::min(frame, length - 1);
+    return ma_sound_seek_to_pcm_frame(&sound, frame) == MA_SUCCESS;
+}
+
 } // namespace
 
 struct AudioEngine::Impl {
@@ -351,6 +363,7 @@ AudioEngine::SoundHandle AudioEngine::Play(const std::string& path, const PlayPa
         }
     }
     impl.ApplyVoiceVolume(*voice);
+    if (params.startOffset > 0.0f) SeekSound(voice->sound, params.startOffset);
     voice->startOrder = impl.nextStartOrder++;
     if (ma_sound_start(&voice->sound) != MA_SUCCESS) {
         Impl::Uninit(*voice);
@@ -431,12 +444,63 @@ bool AudioEngine::SetPosition(SoundHandle handle, const Vec3& position, float mi
     return true;
 }
 
+bool AudioEngine::Seek(SoundHandle handle, float seconds)
+{
+    if (!m_Impl) return false;
+    const auto it = m_Impl->voices.find(handle);
+    return it != m_Impl->voices.end() && SeekSound(it->second->sound, seconds);
+}
+
+float AudioEngine::GetCursorSeconds(SoundHandle handle) const
+{
+    if (!m_Impl) return -1.0f;
+    const auto it = m_Impl->voices.find(handle);
+    float seconds = 0.0f;
+    if (it == m_Impl->voices.end() || ma_sound_get_cursor_in_seconds(&it->second->sound, &seconds) != MA_SUCCESS) return -1.0f;
+    return seconds;
+}
+
 bool AudioEngine::IsPlaying(SoundHandle handle) const
 {
     if (!m_Impl) return false;
     const auto it = m_Impl->voices.find(handle);
     if (it == m_Impl->voices.end() || it->second->paused) return false;
     return ma_sound_is_playing(&it->second->sound) == MA_TRUE;
+}
+
+namespace {
+bool DecodePeaks(const std::filesystem::path& file, double windowSeconds, std::vector<float>& peaks, ma_uint32& framesPerWindow,
+                 double& seconds)
+{
+    peaks.clear();
+    seconds = 0.0;
+    const ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 1, 0);
+    ma_decoder decoder;
+#ifdef _WIN32
+    const ma_result opened = ma_decoder_init_file_w(file.wstring().c_str(), &config, &decoder);
+#else
+    const ma_result opened = ma_decoder_init_file(file.string().c_str(), &config, &decoder);
+#endif
+    if (opened != MA_SUCCESS) return false;
+    framesPerWindow = std::max<ma_uint32>(1, static_cast<ma_uint32>(decoder.outputSampleRate * windowSeconds));
+    std::vector<float> window(framesPerWindow);
+    ma_uint64 read = 0, total = 0;
+    while (ma_decoder_read_pcm_frames(&decoder, window.data(), framesPerWindow, &read) == MA_SUCCESS && read > 0) {
+        float peak = 0.0f;
+        for (ma_uint64 i = 0; i < read; ++i) peak = std::max(peak, std::fabs(window[static_cast<size_t>(i)]));
+        peaks.push_back(std::min(peak, 1.0f));
+        total += read;
+    }
+    seconds = decoder.outputSampleRate > 0 ? static_cast<double>(total) / decoder.outputSampleRate : 0.0;
+    ma_decoder_uninit(&decoder);
+    return true;
+}
+} // namespace
+
+bool AudioEngine::ReadWaveform(const std::filesystem::path& file, double windowSeconds, std::vector<float>& peaks, double& lengthSeconds)
+{
+    ma_uint32 frames = 1;
+    return DecodePeaks(file, std::max(0.001, windowSeconds), peaks, frames, lengthSeconds);
 }
 
 float AudioEngine::GetLevel(SoundHandle handle)
@@ -449,25 +513,9 @@ float AudioEngine::GetLevel(SoundHandle handle)
     auto envelope = impl.envelopes.find(voice.source);
     if (envelope == impl.envelopes.end()) {
         Impl::Envelope made;
-        // Mono at the file's own rate, so the sound's cursor indexes it directly.
-        const ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 1, 0);
-        ma_decoder decoder;
-#ifdef _WIN32
-        const ma_result opened = ma_decoder_init_file_w(std::filesystem::u8path(voice.source).wstring().c_str(), &config, &decoder);
-#else
-        const ma_result opened = ma_decoder_init_file(voice.source.c_str(), &config, &decoder);
-#endif
-        if (opened == MA_SUCCESS) {
-            made.framesPerWindow = std::max<ma_uint32>(1, decoder.outputSampleRate / 50);
-            std::vector<float> window(made.framesPerWindow);
-            ma_uint64 read = 0;
-            while (ma_decoder_read_pcm_frames(&decoder, window.data(), made.framesPerWindow, &read) == MA_SUCCESS && read > 0) {
-                float peak = 0.0f;
-                for (ma_uint64 i = 0; i < read; ++i) peak = std::max(peak, std::fabs(window[static_cast<size_t>(i)]));
-                made.peaks.push_back(std::min(peak, 1.0f));
-            }
-            ma_decoder_uninit(&decoder);
-        }
+        double seconds = 0.0;
+        // Mono at the file's own rate, so the sound's cursor indexes it directly (20 ms windows).
+        DecodePeaks(std::filesystem::u8path(voice.source), 0.02, made.peaks, made.framesPerWindow, seconds);
         envelope = impl.envelopes.emplace(voice.source, std::move(made)).first;
     }
     ma_uint64 cursor = 0;

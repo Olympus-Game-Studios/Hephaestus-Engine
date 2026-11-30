@@ -149,6 +149,7 @@ private:
     MeshSink m_MeshSink;
     std::vector<size_t> m_SessionMeshes;
     std::set<std::string> m_SessionRenderTargets; // renderTargetSet's, dropped when the modules stop
+    std::vector<std::pair<std::string, std::string>> m_SessionAnimProperties; // animationRegisterProperty's
     std::unordered_map<uint32_t, std::vector<uint32_t>> m_SessionColliders; // owner entity -> its hull colliders
     Hephaestus::ArchiveFileSystem m_Archives;
     std::unordered_map<uint32_t, std::unique_ptr<Hephaestus::VideoPlayer>> m_Videos; // videoPlay handles

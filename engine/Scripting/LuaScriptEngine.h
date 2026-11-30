@@ -368,6 +368,8 @@ public:
     void BeginScriptPass();
     void EndScriptPass(Scene& scene);
     bool IsSceneReloadRequested() const { return m_SceneReloadRequested; }
+    /// Asks the host to load `scenePath` at the next safe point, as Scene.load does; false when one is pending.
+    bool RequestSceneLoad(const std::string& scenePath);
     Entity FindActiveCamera() const;
     bool SetCameraActive(uint32_t entityId, bool active);
     bool EvaluateSocket(uint32_t entityId, const std::string& socketName, bool sceneWorld,
@@ -630,6 +632,13 @@ private:
     static int Lua_Timeline_stop(lua_State* L);
     static int Lua_Timeline_isPlaying(lua_State* L);
     static int Lua_Timeline_time(lua_State* L);
+    static int Lua_Graphics_setUpscaling(lua_State* L);
+    static int Lua_Graphics_getUpscaling(lua_State* L);
+    static int Lua_Timeline_pause(lua_State* L);
+    static int Lua_Timeline_resume(lua_State* L);
+    static int Lua_Timeline_seek(lua_State* L);
+    static int Lua_Timeline_skip(lua_State* L);
+    static int Lua_Timeline_isCinematicActive(lua_State* L);
 
     static int Lua_Entity_isValid(lua_State* L);
     static int Lua_Entity_getName(lua_State* L);

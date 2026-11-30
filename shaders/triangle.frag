@@ -85,6 +85,23 @@ layout(set = 0, binding = 5) uniform sampler2D environmentMap;
 #define LIGHTING_SET 0
 #define LIGHTING_BINDING 2
 #include "lighting_common.glsl"
+
+// Adaptive Lighting: every point and spot light of the frame (EngineFrameRenderer::LightGridLight), and a world-space
+// grid whose cells list the lights reaching them, so a pixel only visits the lights that can light it.
+struct GridLight {
+    vec4 positionRange;   // xyz, range
+    vec4 colorIntensity;  // rgb, intensity
+    vec4 directionInner;  // spot: xyz direction, w inner cone (full aperture)
+    vec4 attenuation;     // xyz constant/linear/quadratic, w outer cone (spot)
+    vec4 shadow;          // as pointShadowParams / spotShadowParams
+    vec4 kind;            // x = 0 point, 1 spot; y = 1 when it adds onto baked light
+};
+layout(std430, set = 0, binding = 9) readonly buffer GridLights {
+    GridLight gridLights[];
+};
+layout(std430, set = 0, binding = 10) readonly buffer GridCells {
+    uint gridCells[];  // per cell: first index, count; then the light indices
+};
 #define GI_SET 2
 #include "probe_common.glsl"
 #include "material_common.glsl"
@@ -447,8 +464,7 @@ float tracedLocalShadow(vec3 lightPos, float strength) {
 }
 #endif
 
-float pointShadow(int light, vec3 lightPos) {
-    vec4 params = lighting.pointShadowParams[light];
+float pointShadowWith(vec4 params, vec3 lightPos) {
 #ifdef RAY_TRACED_SHADOWS
     if (params.x < -1.5) {
         return tracedLocalShadow(lightPos, params.y);
@@ -465,14 +481,32 @@ float pointShadow(int light, vec3 lightPos) {
     return localShadow(int(params.x) + face, lightPos, params);
 }
 
-float spotShadow(int light, vec3 lightPos) {
-    vec4 params = lighting.spotShadowParams[light];
+float pointShadow(int light, vec3 lightPos) {
+    return pointShadowWith(lighting.pointShadowParams[light], lightPos);
+}
+
+float spotShadowWith(vec4 params, vec3 lightPos) {
 #ifdef RAY_TRACED_SHADOWS
     if (params.x < -1.5) {
         return tracedLocalShadow(lightPos, params.y);
     }
 #endif
     return params.x < 0.0 ? 1.0 : localShadow(int(params.x), lightPos, params);
+}
+
+float spotShadow(int light, vec3 lightPos) {
+    return spotShadowWith(lighting.spotShadowParams[light], lightPos);
+}
+
+// The light grid cell this fragment is in: x = first index into gridCells, y = count (0 outside the grid).
+uvec2 lightGridCell() {
+    if (lighting.lightGridMin.w < 0.5) return uvec2(0u);
+    vec3 cell = floor((fragWorldPos - lighting.lightGridMin.xyz) / lighting.lightGridCells.w);
+    if (any(lessThan(cell, vec3(0.0))) || any(greaterThanEqual(cell, lighting.lightGridCells.xyz))) return uvec2(0u);
+    uvec3 c = uvec3(cell);
+    uvec3 dims = uvec3(lighting.lightGridCells.xyz);
+    uint index = (c.z * dims.y + c.y) * dims.x + c.x;
+    return uvec2(gridCells[index * 2u], gridCells[index * 2u + 1u]);
 }
 
 // Fraction of the 16 Poisson taps in shadow for one cascade.
@@ -626,14 +660,16 @@ float dynamicFalloff(float distance, float range) {
 // round the surface so a blast against a wall lights it, and nothing behind it.
 vec3 bakedDynamicLight(vec3 N) {
     vec3 sum = vec3(0.0);
-    for (int i = 0; i < lighting.pointLightCount && i < 16; ++i) {
-        if (lighting.pointLightAttenuation[i].w < 0.5) continue;
-        vec3 L = lighting.pointLightPositions[i].xyz - fragWorldPos;
-        float range = lighting.pointLightPositions[i].w;
+    uvec2 cell = lightGridCell();
+    for (uint k = 0u; k < cell.y; ++k) {
+        GridLight light = gridLights[gridCells[cell.x + k]];
+        if (light.kind.x > 0.5 || light.kind.y < 0.5) continue;
+        vec3 L = light.positionRange.xyz - fragWorldPos;
+        float range = light.positionRange.w;
         float distance = length(L);
         if (distance >= range) continue;
         float facing = clamp((dot(N, L / max(distance, 1e-4)) + 0.25) / 1.25, 0.0, 1.0);
-        sum += lighting.pointLightColors[i].rgb * lighting.pointLightColors[i].w * dynamicFalloff(distance, range) * facing;
+        sum += light.colorIntensity.rgb * light.colorIntensity.w * dynamicFalloff(distance, range) * facing;
     }
     return sum;
 }
@@ -743,13 +779,16 @@ void main() {
         Lo += (kD * albedo / PI + specular) * radiance * NdotL * shadowFactor;
     }
     
-    // ── Point Lights ─────────────────────────────────────────
-    for (int i = 0; i < lighting.pointLightCount && i < 16; ++i) {
-        vec3 lightPos = lighting.pointLightPositions[i].xyz;
-        float range = lighting.pointLightPositions[i].w;
-        vec3 lightColor = lighting.pointLightColors[i].rgb;
-        float intensity = lighting.pointLightColors[i].w;
-        vec3 attenuation = lighting.pointLightAttenuation[i].xyz;
+    // ── Point and spot lights, from the light grid ───────────
+    uvec2 gridCell = lightGridCell();
+    for (uint k = 0u; k < gridCell.y; ++k) {
+        GridLight gridLight = gridLights[gridCells[gridCell.x + k]];
+        if (gridLight.kind.x > 0.5) continue;  // spots below
+        vec3 lightPos = gridLight.positionRange.xyz;
+        float range = gridLight.positionRange.w;
+        vec3 lightColor = gridLight.colorIntensity.rgb;
+        float intensity = gridLight.colorIntensity.w;
+        vec3 attenuation = gridLight.attenuation.xyz;
         
         vec3 L = lightPos - fragWorldPos;
         float distance = length(L);
@@ -760,9 +799,8 @@ void main() {
         L = L / distance; // Normalize
         vec3 H = normalize(V + L);
         
-        float atten = lighting.pointLightAttenuation[i].w > 0.5 ? dynamicFalloff(distance, range)
-                                                                 : calculateAttenuation(distance, attenuation);
-        vec3 radiance = lightColor * intensity * atten * pointShadow(i, lightPos);
+        float atten = gridLight.kind.y > 0.5 ? dynamicFalloff(distance, range) : calculateAttenuation(distance, attenuation);
+        vec3 radiance = lightColor * intensity * atten * pointShadowWith(gridLight.shadow, lightPos);
         
         // Cook-Torrance BRDF
         float NDF = DistributionGGX(N, H, roughness);
@@ -782,15 +820,17 @@ void main() {
     }
     
     // ── Spot Lights ──────────────────────────────────────────
-    for (int i = 0; i < lighting.spotLightCount && i < 16; ++i) {
-        vec3 lightPos = lighting.spotLightPositions[i].xyz;
-        float range = lighting.spotLightPositions[i].w;
-        vec3 lightDir = lighting.spotLightDirections[i].xyz;
-        float innerAngle = lighting.spotLightDirections[i].w;
-        vec3 lightColor = lighting.spotLightColors[i].rgb;
-        float intensity = lighting.spotLightColors[i].w;
-        vec3 attenuation = lighting.spotLightAttenuation[i].xyz;
-        float outerAngle = lighting.spotLightAttenuation[i].w;
+    for (uint k = 0u; k < gridCell.y; ++k) {
+        GridLight gridLight = gridLights[gridCells[gridCell.x + k]];
+        if (gridLight.kind.x < 0.5) continue;
+        vec3 lightPos = gridLight.positionRange.xyz;
+        float range = gridLight.positionRange.w;
+        vec3 lightDir = gridLight.directionInner.xyz;
+        float innerAngle = gridLight.directionInner.w;
+        vec3 lightColor = gridLight.colorIntensity.rgb;
+        float intensity = gridLight.colorIntensity.w;
+        vec3 attenuation = gridLight.attenuation.xyz;
+        float outerAngle = gridLight.attenuation.w;
         
         vec3 L = lightPos - fragWorldPos;
         float distance = length(L);
@@ -808,7 +848,7 @@ void main() {
         vec3 H = normalize(V + L);
         
         float atten = calculateAttenuation(distance, attenuation);
-        vec3 radiance = lightColor * intensity * atten * spotFalloff * spotShadow(i, lightPos);
+        vec3 radiance = lightColor * intensity * atten * spotFalloff * spotShadowWith(gridLight.shadow, lightPos);
         
         // Cook-Torrance BRDF
         float NDF = DistributionGGX(N, H, roughness);

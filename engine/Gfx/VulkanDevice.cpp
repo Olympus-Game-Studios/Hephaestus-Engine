@@ -279,6 +279,9 @@ void VulkanDevice::createLogicalDevice() {
   if (m_fillModeNonSolid) {
     features.fillModeNonSolid = VK_TRUE;
   }
+  // 16-bit shader arithmetic where the GPU has it: AMD's FSR 3.1 runtime picks its fp16 shaders from what the
+  // device reports, so the device must also enable them.
+  features.shaderInt16 = supportedFeatures.shaderInt16;
   // Optional hardware ray queries for probe GI: needs Vulkan 1.2 buffer device addresses plus the KHR extensions.
   VkPhysicalDeviceProperties deviceProps{};
   vkGetPhysicalDeviceProperties(physicalDevice, &deviceProps);
@@ -320,9 +323,16 @@ void VulkanDevice::createLogicalDevice() {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   enableAccel.accelerationStructure = VK_TRUE;
   enableAccel.pNext = &enableRayQuery;
+  VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  if (deviceProps.apiVersion >= VK_API_VERSION_1_2) {
+    VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    query.pNext = &supported12;
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+  }
   VkPhysicalDeviceVulkan12Features enable12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-  enable12.bufferDeviceAddress = VK_TRUE;
-  enable12.pNext = &enableAccel;
+  enable12.bufferDeviceAddress = m_rayQuery ? VK_TRUE : VK_FALSE;
+  enable12.shaderFloat16 = supported12.shaderFloat16;
+  enable12.pNext = m_rayQuery ? &enableAccel : nullptr;
   VkPhysicalDeviceFeatures2 enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   enable.features = features;
   enable.pNext = &enable12;
@@ -335,6 +345,8 @@ void VulkanDevice::createLogicalDevice() {
     deviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
     deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
     deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+    ci.pNext = &enable;
+  } else if (deviceProps.apiVersion >= VK_API_VERSION_1_2) {
     ci.pNext = &enable;
   } else {
     ci.pEnabledFeatures = &features;

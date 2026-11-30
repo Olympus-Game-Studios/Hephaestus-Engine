@@ -7,6 +7,7 @@
 #include "AppPaths.h"
 #include "../Scene/Json.h"
 #include "../Scene/PrefabOverrideSystem.h"
+#include "../Animation/AnimationLibrary.h"
 #include "../Assets/AssetManager.h"
 
 #include <fstream>
@@ -93,6 +94,7 @@ bool ProjectContext::LoadProject(const std::string& projectFilePath, std::string
     assetMgr.Refresh();
 
     PrefabOverrideSystem::SetProjectRoot(fs::path(m_projectRootDir));
+    Hephaestus::AnimationLibrary::SetProjectRoot(fs::path(m_projectRootDir));
 
     // Synchronise built-in engine assets into <projectRoot>/.engine/
     SyncEngineAssets();
@@ -122,6 +124,7 @@ void ProjectContext::CloseProject()
     // Clear AssetManager
     Hephaestus::AssetManager::GetInstance().Clear();
     PrefabOverrideSystem::SetProjectRoot({});
+    Hephaestus::AnimationLibrary::SetProjectRoot({});
     PrefabOverrideSystem::InvalidateAssetCache();
 
     // Notify listeners

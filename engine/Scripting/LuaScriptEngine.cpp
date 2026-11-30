@@ -1278,6 +1278,16 @@ void LuaScriptEngine::RegisterTimelineBindings() {
     lua_setfield(m_State, -2, "isPlaying");
     lua_pushcfunction(m_State, Lua_Timeline_time);
     lua_setfield(m_State, -2, "time");
+    lua_pushcfunction(m_State, Lua_Timeline_pause);
+    lua_setfield(m_State, -2, "pause");
+    lua_pushcfunction(m_State, Lua_Timeline_resume);
+    lua_setfield(m_State, -2, "resume");
+    lua_pushcfunction(m_State, Lua_Timeline_seek);
+    lua_setfield(m_State, -2, "seek");
+    lua_pushcfunction(m_State, Lua_Timeline_skip);
+    lua_setfield(m_State, -2, "skip");
+    lua_pushcfunction(m_State, Lua_Timeline_isCinematicActive);
+    lua_setfield(m_State, -2, "isCinematicActive");
     lua_setglobal(m_State, "Timeline");
 #endif
 }
@@ -1350,6 +1360,69 @@ int LuaScriptEngine::Lua_Timeline_time(lua_State* L) {
         return 1;
     }
     lua_pushnumber(L, timeline->time);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_pause(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Pause(*timeline);
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_resume(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Resume(*timeline);
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_seek(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Seek(*timeline, static_cast<float>(luaL_optnumber(L, arg, 0.0)));
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_skip(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Skip(*timeline);
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_isCinematicActive(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_pushboolean(L, engine && engine->m_Scene && Hephaestus::Timeline::IsCinematicActive(*engine->m_Scene));
     return 1;
 #else
     (void)L;
@@ -1645,6 +1718,10 @@ void LuaScriptEngine::RegisterGraphicsBindings() {
     lua_setfield(m_State, -2, "setQuality");
     lua_pushcfunction(m_State, Lua_Graphics_isRayTracingAvailable);
     lua_setfield(m_State, -2, "isRayTracingAvailable");
+    lua_pushcfunction(m_State, Lua_Graphics_setUpscaling);
+    lua_setfield(m_State, -2, "setUpscaling");
+    lua_pushcfunction(m_State, Lua_Graphics_getUpscaling);
+    lua_setfield(m_State, -2, "getUpscaling");
     lua_setglobal(m_State, "Graphics");
 #endif
 }
@@ -1744,6 +1821,62 @@ int LuaScriptEngine::Lua_Graphics_setQuality(lua_State* L) {
     }
     lua_pushboolean(L, 1);
     return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setUpscaling(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const char* name = luaL_checkstring(L, 1);
+    const auto mode = Hephaestus::ParseUpscaleMode(name);
+    if (!mode) {
+        return luaL_error(L, "Graphics.setUpscaling: unknown mode '%s' (use Native, NativeAA, Quality, Balanced, Performance or Dynamic)", name);
+    }
+    if (!engine || !engine->m_FrameRenderer) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    Hephaestus::UpscaleSettings settings = engine->m_FrameRenderer->GetUpscaling();
+    settings.mode = *mode;
+    if (lua_isnumber(L, 2)) settings.targetFps = std::clamp(static_cast<float>(lua_tonumber(L, 2)), 20.0f, 360.0f);
+    if (lua_isstring(L, 3)) {
+        const char* upscalerName = lua_tostring(L, 3);
+        const auto upscaler = Hephaestus::ParseUpscaler(upscalerName);
+        if (!upscaler) return luaL_error(L, "Graphics.setUpscaling: unknown upscaler '%s' (use Engine, FSR1 or FSR3)", upscalerName);
+        settings.upscaler = *upscaler;
+    }
+    engine->m_FrameRenderer->SetUpscaling(settings);
+    if (engine->m_GraphicsQualityChangedCallback) {
+        engine->m_GraphicsQualityChangedCallback(Hephaestus::RenderQualityName(engine->m_FrameRenderer->GetRenderQuality()));
+    }
+    lua_pushboolean(L, 1);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_getUpscaling(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine || !engine->m_FrameRenderer) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const Hephaestus::UpscaleSettings& settings = engine->m_FrameRenderer->GetUpscaling();
+    const VkExtent2D drawn = engine->m_FrameRenderer->InternalExtent();
+    lua_pushstring(L, Hephaestus::UpscaleModeName(settings.mode));
+    lua_pushnumber(L, settings.targetFps);
+    lua_pushnumber(L, engine->m_FrameRenderer->CurrentRenderScale());
+    lua_pushinteger(L, static_cast<lua_Integer>(drawn.width));
+    lua_pushinteger(L, static_cast<lua_Integer>(drawn.height));
+    lua_pushstring(L, engine->m_FrameRenderer->UpscalerInUse().c_str());
+    lua_pushboolean(L, engine->m_FrameRenderer->UpscalerAvailable(Hephaestus::Upscaler::Fsr3));
+    return 7;
 #else
     (void)L;
     return 0;
@@ -9354,6 +9487,19 @@ int LuaScriptEngine::Lua_Scene_Reload(lua_State* L) {
     (void)L;
     return 0;
 #endif
+}
+
+bool LuaScriptEngine::RequestSceneLoad(const std::string& scenePath)
+{
+    if (!m_SceneReloadCallback || scenePath.empty()) return false;
+    try {
+        if (!m_SceneReloadCallback(scenePath)) return false;
+    } catch (const std::exception& exception) {
+        LogBindingError(nullptr, std::string("Loading scene '") + scenePath + "' failed: " + exception.what());
+        return false;
+    }
+    m_SceneReloadRequested = true;
+    return true;
 }
 
 int LuaScriptEngine::Lua_Scene_Load(lua_State* L) {

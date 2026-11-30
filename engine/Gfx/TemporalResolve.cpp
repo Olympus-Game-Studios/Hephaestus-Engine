@@ -4,6 +4,7 @@
 #include "VulkanDevice.h"
 #include "VulkanSwapchain.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <utility>
@@ -18,6 +19,8 @@ struct Push {
     Mat4 currentToPrevious;
     Vec4 params;
     Vec4 cameraDepth;
+    Vec4 internalFrame;
+    Vec4 imageSize;
 };
 
 // General 4x4 inverse (Gauss-Jordan, partial pivoting) of a column-major matrix; identity when singular.
@@ -69,6 +72,8 @@ bool TemporalResolve::Init(VulkanDevice* device) {
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layoutInfo.bindingCount = static_cast<uint32_t>(std::size(bindings));
@@ -96,7 +101,8 @@ bool TemporalResolve::Init(VulkanDevice* device) {
 bool TemporalResolve::CreateSwapchainResources(const VulkanSwapchain& swapchain) {
     VkDevice device = m_device->device;
     m_extent = swapchain.extent;
-    for (Image& history : m_history) {
+    for (Image* target : {&m_history[0], &m_history[1], &m_upscaled}) {
+        Image& history = *target;
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         image.imageType = VK_IMAGE_TYPE_2D;
         image.format = VulkanSwapchain::kHdrFormat;
@@ -119,8 +125,42 @@ bool TemporalResolve::CreateSwapchainResources(const VulkanSwapchain& swapchain)
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (vkCreateImageView(device, &view, nullptr, &history.view) != VK_SUCCESS) return false;
     }
+    {
+        // Motion vectors: drawn as a colour attachment, read here.
+        VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        image.imageType = VK_IMAGE_TYPE_2D;
+        image.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        image.extent = {m_extent.width, m_extent.height, 1};
+        image.mipLevels = 1;
+        image.arrayLayers = 1;
+        image.samples = VK_SAMPLE_COUNT_1_BIT;
+        image.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+        if (vmaCreateImage(m_device->allocator, &image, &alloc, &m_motion.image, &m_motion.allocation, nullptr) != VK_SUCCESS) {
+            return false;
+        }
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = m_motion.image;
+        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(device, &view, nullptr, &m_motion.view) != VK_SUCCESS) return false;
+    }
     ProbeGpu::SubmitOnce(m_device, [&](VkCommandBuffer cmd) {
-        for (Image& history : m_history) {
+        // Read before the first motion pass draws it: start it readable.
+        VkImageMemoryBarrier motionReadable{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        motionReadable.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        motionReadable.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        motionReadable.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        motionReadable.srcQueueFamilyIndex = motionReadable.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        motionReadable.image = m_motion.image;
+        motionReadable.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &motionReadable);
+        for (Image* target : {&m_history[0], &m_history[1], &m_upscaled}) {
+            Image& history = *target;
             VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
             toGeneral.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             toGeneral.newLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -134,7 +174,7 @@ bool TemporalResolve::CreateSwapchainResources(const VulkanSwapchain& swapchain)
     });
 
     const VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 10},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
     };
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -149,15 +189,18 @@ bool TemporalResolve::CreateSwapchainResources(const VulkanSwapchain& swapchain)
     alloc.pSetLayouts = layouts;
     if (vkAllocateDescriptorSets(device, &alloc, m_sets) != VK_SUCCESS) return false;
     for (uint32_t parity = 0; parity < 2; ++parity) {
-        const VkDescriptorImageInfo current{m_pointSampler, swapchain.hdrImageView,
+        // Linear: an upscaled output pixel reads between the drawn ones (texelFetch ignores the filter).
+        const VkDescriptorImageInfo current{m_linearSampler, swapchain.hdrImageView,
                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkDescriptorImageInfo depth{m_pointSampler, swapchain.depthImageView,
                                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         const VkDescriptorImageInfo history{m_linearSampler, m_history[1 - parity].view, VK_IMAGE_LAYOUT_GENERAL};
         const VkDescriptorImageInfo resolved{VK_NULL_HANDLE, m_history[parity].view, VK_IMAGE_LAYOUT_GENERAL};
-        const VkDescriptorImageInfo* infos[4] = {&current, &depth, &history, &resolved};
-        VkWriteDescriptorSet writes[4] = {};
-        for (uint32_t b = 0; b < 4; ++b) {
+        const VkDescriptorImageInfo motion{m_pointSampler, m_motion.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        const VkDescriptorImageInfo upscaled{m_pointSampler, m_upscaled.view, VK_IMAGE_LAYOUT_GENERAL};
+        const VkDescriptorImageInfo* infos[6] = {&current, &depth, &history, &resolved, &motion, &upscaled};
+        VkWriteDescriptorSet writes[6] = {};
+        for (uint32_t b = 0; b < 6; ++b) {
             writes[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[b].dstSet = m_sets[parity];
             writes[b].dstBinding = b;
@@ -165,7 +208,7 @@ bool TemporalResolve::CreateSwapchainResources(const VulkanSwapchain& swapchain)
             writes[b].descriptorType = b == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[b].pImageInfo = infos[b];
         }
-        vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+        vkUpdateDescriptorSets(device, 6, writes, 0, nullptr);
     }
     m_historyValid = false;
     return true;
@@ -174,10 +217,10 @@ bool TemporalResolve::CreateSwapchainResources(const VulkanSwapchain& swapchain)
 void TemporalResolve::DestroySwapchainResources() {
     if (!m_device) return;
     VkDevice device = m_device->device;
-    for (Image& history : m_history) {
-        if (history.view) vkDestroyImageView(device, history.view, nullptr);
-        if (history.image) vmaDestroyImage(m_device->allocator, history.image, history.allocation);
-        history = Image{};
+    for (Image* image : {&m_history[0], &m_history[1], &m_motion, &m_upscaled}) {
+        if (image->view) vkDestroyImageView(device, image->view, nullptr);
+        if (image->image) vmaDestroyImage(m_device->allocator, image->image, image->allocation);
+        *image = Image{};
     }
     if (m_pool) vkDestroyDescriptorPool(device, m_pool, nullptr);
     m_pool = VK_NULL_HANDLE;
@@ -201,7 +244,12 @@ void TemporalResolve::Shutdown() {
     m_device = nullptr;
 }
 
-void TemporalResolve::Record(VkCommandBuffer cmd, const Mat4& viewProj, const Vec4& cameraDepth, bool reset) {
+Mat4 TemporalResolve::ReprojectionFor(const Mat4& viewProj) const {
+    return Mat4::Multiply(m_previousViewProj, Inverse(viewProj));
+}
+
+void TemporalResolve::Record(VkCommandBuffer cmd, const Mat4& viewProj, const Vec4& cameraDepth, bool reset, VkExtent2D internal,
+                             Vec2 jitter, bool withMotion, bool fromUpscaled) {
     // Earlier frames' passes, tone maps and reflections are done with the history images.
     VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     before.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
@@ -210,9 +258,17 @@ void TemporalResolve::Record(VkCommandBuffer cmd, const Mat4& viewProj, const Ve
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &before, 0, nullptr, 0, nullptr);
 
     Push push;
-    push.currentToPrevious = Mat4::Multiply(m_previousViewProj, Inverse(viewProj));
-    push.params = Vec4(kCurrentWeight, (reset || !m_historyValid) ? 1.0f : 0.0f, 0.0f, 0.0f);
+    push.currentToPrevious = ReprojectionFor(viewProj);
+    m_currentToPrevious = push.currentToPrevious;
+    // Coming back from FSR, the last result is FSR's picture, not this resolve's history: start afresh.
+    const bool restart = reset || !m_historyValid || (m_lastFromUpscaled && !fromUpscaled);
+    m_lastFromUpscaled = fromUpscaled;
+    push.params = Vec4(kCurrentWeight, restart ? 1.0f : 0.0f, withMotion ? 1.0f : 0.0f, fromUpscaled ? 1.0f : 0.0f);
     push.cameraDepth = cameraDepth;
+    internal.width = std::clamp(internal.width, 1u, m_extent.width);
+    internal.height = std::clamp(internal.height, 1u, m_extent.height);
+    push.internalFrame = Vec4(static_cast<float>(internal.width), static_cast<float>(internal.height), jitter.x, jitter.y);
+    push.imageSize = Vec4(static_cast<float>(m_extent.width), static_cast<float>(m_extent.height), 0.0f, 0.0f);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, 1, &m_sets[m_parity], 0,
                             nullptr);

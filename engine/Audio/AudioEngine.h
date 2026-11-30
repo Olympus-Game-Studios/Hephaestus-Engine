@@ -34,6 +34,7 @@ public:
         /// loopStart once it reaches loopEnd). loopEnd <= 0 is the end of the sound.
         float loopStart = 0.0f;
         float loopEnd = 0.0f;
+        float startOffset = 0.0f; ///< seconds into the sound to start from (sequences starting mid-sound)
         std::string bus = "sfx";
         int priority = 0; ///< a full voice budget never drops a sound for one of lower priority
         bool spatial = false;
@@ -66,10 +67,17 @@ public:
     /// Makes the voice 3D at `position`; a minDistance or maxDistance of 0 or less keeps the voice's own.
     bool SetPosition(SoundHandle handle, const Vec3& position, float minDistance = 0.0f, float maxDistance = 0.0f);
     bool IsPlaying(SoundHandle handle) const;
+    /// Moves playback to `seconds` into the sound (clamped to its length).
+    bool Seek(SoundHandle handle, float seconds);
+    /// Seconds into the sound that playback has reached; -1 for an unknown handle.
+    float GetCursorSeconds(SoundHandle handle) const;
     /// How loud the sound is where it is playing now, 0 to 1: the peak of the 20 ms of its file around the
     /// playback position (for lip flaps). The file is decoded once for this the first time it is asked. 0 when the
     /// sound is not playing.
     float GetLevel(SoundHandle handle);
+    /// The loudness of a file over time for drawing its waveform: the peak (0 to 1) of each `windowSeconds` of it,
+    /// and its length. Decodes the whole file; false when it cannot be read. Needs no initialised engine.
+    static bool ReadWaveform(const std::filesystem::path& file, double windowSeconds, std::vector<float>& peaks, double& lengthSeconds);
     void StopAll();
 
     void SetListener(const Vec3& position, const Vec3& forward, const Vec3& up);

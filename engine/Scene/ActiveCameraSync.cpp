@@ -4,6 +4,7 @@
 #include "Entity.h"
 #include "Scene.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace Hephaestus {
@@ -98,7 +99,7 @@ bool TryMakeCameraView(Scene& scene, Entity camera, ActiveCameraView& out)
     out.position = Vec3(world.m[12], world.m[13], world.m[14]);
     AssignAnglesFromForward(forward, out);
     out.rollRadians = euler.z;
-    out.fovDegrees = cameraComponent.fov;
+    out.fovDegrees = cameraComponent.EffectiveFov();
     out.nearPlane = cameraComponent.nearPlane;
     out.farPlane = cameraComponent.farPlane;
     out.viewModelFovDegrees = cameraComponent.viewModelFov;
@@ -134,8 +135,45 @@ Mat4 MakeViewModelFovAdjust(const Mat4& view, float worldFovDegrees, float viewM
     return Mat4::Multiply(Mat4::Invert(view), Mat4::Multiply(Mat4::Scale(Vec3(k, k, 1.0f)), view));
 }
 
+void SetCinematicCamera(Scene& scene, const CinematicCameraOverride& value)
+{
+    scene.GetRegistry().ctx().insert_or_assign(value);
+}
+
+void ClearCinematicCamera(Scene& scene, entt::entity owner)
+{
+    auto& ctx = scene.GetRegistry().ctx();
+    const auto* current = ctx.find<CinematicCameraOverride>();
+    if (current && (owner == entt::null || current->owner == owner)) ctx.erase<CinematicCameraOverride>();
+}
+
+const CinematicCameraOverride* GetCinematicCamera(Scene& scene)
+{
+    return scene.GetRegistry().ctx().find<CinematicCameraOverride>();
+}
+
 std::optional<ActiveCameraView> TryReadActiveCameraView(Scene& scene)
 {
+    if (const CinematicCameraOverride* cut = GetCinematicCamera(scene)) {
+        auto& registry = scene.GetRegistry();
+        ActiveCameraView view;
+        if (registry.valid(cut->camera) && TryMakeCameraView(scene, Entity(cut->camera, &scene), view)) {
+            ActiveCameraView from;
+            const float w = std::clamp(cut->weight, 0.0f, 1.0f);
+            if (w < 1.0f && registry.valid(cut->from) && TryMakeCameraView(scene, Entity(cut->from, &scene), from)) {
+                auto lerpAngle = [&](float a, float b) {
+                    const float d = WrapPi(b - a);
+                    return a + d * w;
+                };
+                view.position = vadd(from.position, vscale(vsub(view.position, from.position), w));
+                view.yawRadians = lerpAngle(from.yawRadians, view.yawRadians);
+                view.pitchRadians = lerpAngle(from.pitchRadians, view.pitchRadians);
+                view.rollRadians = lerpAngle(from.rollRadians, view.rollRadians);
+                view.fovDegrees = from.fovDegrees + (view.fovDegrees - from.fovDegrees) * w;
+            }
+            return view;
+        }
+    }
     Entity camera = FindActiveCameraEntity(scene);
     if (!camera) {
         return std::nullopt;

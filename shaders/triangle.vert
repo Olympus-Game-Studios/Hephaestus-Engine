@@ -34,6 +34,12 @@ layout(push_constant) uniform PushConstants {
     mat4 model;
 } pc;
 
+// Instance batching (EngineFrameRenderer): a run of identical draws is one instanced draw whose instances, from 1
+// up, read their model matrix here; a single draw (instance 0) keeps it in the push constant.
+layout(std430, set = 0, binding = 8) readonly buffer Instances {
+    mat4 models[];
+} instances;
+
 layout(std140, set = 0, binding = 2) uniform LightingUBO {
     mat4 dirLightViewProj;
     vec4 dirShadowParams;
@@ -65,21 +71,22 @@ layout(location = 5) flat out vec3 fragObjectPos;
 layout(location = 6) out vec2 fragLightmapUV;
 
 void main() {
-    vec4 worldPos = pc.model * vec4(inPosition, 1.0);
+    mat4 model = gl_InstanceIndex == 0 ? pc.model : instances.models[gl_InstanceIndex];
+    vec4 worldPos = model * vec4(inPosition, 1.0);
     if (material.deformParams.x > 8.5) { // RB_CalcBulgeVertexes: a sine along u
-        worldPos.xyz += normalize(mat3(pc.model) * inNormal) *
+        worldPos.xyz += normalize(mat3(model) * inNormal) *
                         (sin(inTexCoord.x * material.deformWave.x + ubo.time * material.deformWave.w) * material.deformWave.y);
     } else if (material.deformParams.x > 0.5) { // RB_CalcDeformVertexes
-        worldPos.xyz += normalize(mat3(pc.model) * inNormal) * deformAt(worldPos.xyz);
+        worldPos.xyz += normalize(mat3(model) * inNormal) * deformAt(worldPos.xyz);
     }
     gl_Position = ubo.proj * ubo.view * worldPos;
     
     fragWorldPos = worldPos.xyz;
     fragLightSpacePos = lighting.dirLightViewProj * worldPos;
-    fragObjectPos = pc.model[3].xyz;
+    fragObjectPos = model[3].xyz;
     
     // Transform normal to world space
-    mat3 normalMatrix = mat3(transpose(inverse(mat3(pc.model))));
+    mat3 normalMatrix = mat3(transpose(inverse(mat3(model))));
     fragNormal = normalize(normalMatrix * inNormal);
     
     fragColor = inColor;

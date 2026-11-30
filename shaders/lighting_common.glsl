@@ -31,6 +31,8 @@ layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingU
     vec4 rayReflectionParams;      // x = 0 off, 1 mirror, 2 glossy; y = mirror roughness cutoff; z = glossy cutoff; w = frame number
     mat4 previousViewProj;         // camera of the previous temporal result (screen-space reflections)
     vec4 ssrParams;                // x = 1 when screen-space reflections run, y = near plane, z = far plane
+    vec4 lightGridMin;             // xyz = world corner of the light grid, w = 1 when the grid holds the frame's lights
+    vec4 lightGridCells;           // xyz = cells along each axis, w = cell size (metres)
 } lighting;
 
 // Calculate light attenuation for point lights

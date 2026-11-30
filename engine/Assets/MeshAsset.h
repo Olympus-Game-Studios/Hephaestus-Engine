@@ -29,6 +29,16 @@ struct MeshData {
     }
 };
 
+// A coarser version of a static mesh (AG1, MeshLod.h): the original's vertices, fewer triangles. Its index ranges sit
+// after the original's in the mesh's index buffer, so the original stays at offset 0 (ray tracing and editor tools
+// use it).
+struct MeshLodLevel {
+    float error = 0.0f;  // the largest distance from the original surface, in mesh units
+    uint32_t indexOffset = 0;
+    uint32_t indexCount = 0;
+    std::vector<MeshData::Submesh> submeshes;  // one per original submesh, same materials, offsets into the buffer
+};
+
 struct MeshGPU {
     std::string name;
     std::filesystem::path sourcePath;
@@ -38,6 +48,7 @@ struct MeshGPU {
     uint32_t vertexCount = 0;
     uint32_t indexCount = 0;
     std::vector<MeshData::Submesh> submeshes;
+    std::vector<MeshLodLevel> lods;  // coarser levels, finest first (automatic decimation)
     AABB bounds{};
     bool imported = false;
     bool skinned = false;
@@ -58,6 +69,7 @@ struct MeshGPU {
         skinned = false;
         boneDescriptorSet = VK_NULL_HANDLE;
         submeshes.clear();
+        lods.clear();
         cpuPositions.clear();
         cpuIndices.clear();
         imported = false;

@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <fstream>
+#include <algorithm>
 #include <string>
 
 namespace Hephaestus {
@@ -60,10 +61,94 @@ std::optional<RenderQuality> ReadRenderQualityFile(const std::filesystem::path& 
 }
 
 bool WriteRenderQualityFile(const std::filesystem::path& file, RenderQuality quality) {
+    // The upscaling settings in the file are kept.
+    return WriteGraphicsSettings(file, quality, ReadUpscaleSettings(file));
+}
+
+const char* UpscaleModeName(UpscaleMode mode) {
+    switch (mode) {
+    case UpscaleMode::NativeAA: return "NativeAA";
+    case UpscaleMode::Quality: return "Quality";
+    case UpscaleMode::Balanced: return "Balanced";
+    case UpscaleMode::Performance: return "Performance";
+    case UpscaleMode::Dynamic: return "Dynamic";
+    default: return "Native";
+    }
+}
+
+std::optional<UpscaleMode> ParseUpscaleMode(std::string_view text) {
+    std::string t;
+    for (char c : text) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') t += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    for (UpscaleMode m : {UpscaleMode::Native, UpscaleMode::NativeAA, UpscaleMode::Quality, UpscaleMode::Balanced,
+                          UpscaleMode::Performance, UpscaleMode::Dynamic}) {
+        std::string name = UpscaleModeName(m);
+        for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (t == name) return m;
+    }
+    return std::nullopt;
+}
+
+const char* UpscalerName(Upscaler upscaler) {
+    switch (upscaler) {
+    case Upscaler::Fsr1: return "FSR1";
+    case Upscaler::Fsr3: return "FSR3";
+    default: return "Engine";
+    }
+}
+
+std::optional<Upscaler> ParseUpscaler(std::string_view text) {
+    std::string t;
+    for (char c : text) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') t += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (t == "engine") return Upscaler::Engine;
+    if (t == "fsr1") return Upscaler::Fsr1;
+    if (t == "fsr3" || t == "fsr3.1") return Upscaler::Fsr3;
+    return std::nullopt;
+}
+
+float UpscaleRenderScale(UpscaleMode mode) {
+    switch (mode) {
+    case UpscaleMode::Quality: return 0.667f;
+    case UpscaleMode::Balanced: return 0.58f;
+    case UpscaleMode::Performance: return 0.5f;
+    default: return 1.0f;
+    }
+}
+
+UpscaleSettings ReadUpscaleSettings(const std::filesystem::path& file) {
+    UpscaleSettings settings;
+    std::ifstream in(file);
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0, eq);
+        key.erase(0, key.find_first_not_of(" \t"));
+        key.erase(key.find_last_not_of(" \t") + 1);
+        const std::string value = line.substr(eq + 1);
+        if (key == "upscaling") {
+            if (const auto mode = ParseUpscaleMode(value)) settings.mode = *mode;
+        } else if (key == "upscaler") {
+            if (const auto upscaler = ParseUpscaler(value)) settings.upscaler = *upscaler;
+        } else if (key == "target_fps") {
+            try {
+                settings.targetFps = std::clamp(std::stof(value), 20.0f, 360.0f);
+            } catch (...) {
+            }
+        }
+    }
+    return settings;
+}
+
+bool WriteGraphicsSettings(const std::filesystem::path& file, RenderQuality quality, const UpscaleSettings& upscale) {
     std::error_code ec;
     if (file.has_parent_path()) std::filesystem::create_directories(file.parent_path(), ec);
     std::ofstream out(file, std::ios::trunc);
-    out << "[Graphics]\nquality = " << RenderQualityName(quality) << "\n";
+    out << "[Graphics]\nquality = " << RenderQualityName(quality) << "\nupscaling = " << UpscaleModeName(upscale.mode)
+        << "\nupscaler = " << UpscalerName(upscale.upscaler) << "\ntarget_fps = " << upscale.targetFps << "\n";
     return static_cast<bool>(out);
 }
 

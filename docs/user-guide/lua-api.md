@@ -84,6 +84,10 @@ Plays an entity's Timeline component (made in the Timeline panel). Each call act
 | `Timeline.play([name], [fromSeconds])` | Play from the start, or from `fromSeconds`. Keys at that time fire too. Returns false when there is no such timeline. |
 | `Timeline.stop([name])` | Stop where it is; transforms keep their last pose. |
 | `Timeline.isPlaying([name])` / `Timeline.time([name])` | Whether it is playing, and its time in seconds (nil without a timeline). |
+| `Timeline.pause([name])` / `Timeline.resume([name])` | Hold it where it is (its sounds too) and carry on. |
+| `Timeline.seek([name], seconds)` | Move it to a time without firing the keys in between. |
+| `Timeline.skip([name])` | End it as watching would: essential events run, its skip (or next) scene loads. |
+| `Timeline.isCinematicActive()` | Whether a cinematic holds the screen (for keeping a game's own menus and HUD out of its way). |
 
 Event keys call a function, with no arguments, on the script of the track's target entity (Lua, or a game module's script).
 

@@ -4,6 +4,7 @@
 #include <vector>
 #include <optional>
 #include <cstdint>
+#include <functional>
 #include "Entity.h"
 #include "Components.h"
 
@@ -32,6 +33,9 @@ public:
 
     // Scene queries
     Entity FindEntityByName(const std::string& name);
+    /** The entity's StableIdComponent id, adding one with a new random id when it has none. */
+    std::uint64_t EnsureStableId(Entity entity);
+    static std::uint64_t NewStableId();
     std::vector<Entity> FindEntitiesWithNamePrefix(const std::string& prefix);
     template<typename... Components>
     auto GetEntitiesWith() {
@@ -52,6 +56,8 @@ public:
     std::uint64_t GetIdentity() const { return m_SceneIdentity; }
     std::uint64_t GetRuntimeGeneration() const { return m_RuntimeGeneration; }
     void MarkReconstructedFromSource() { ++m_RuntimeGeneration; }
+    /// Changes whenever the scene is cleared (reloaded, undone): entity handles from before may name other entities.
+    std::uint64_t GetContentGeneration() const { return m_ContentGeneration; }
 
     // Selection management
     Entity GetSelectedEntity();
@@ -79,7 +85,32 @@ public:
     entt::registry& GetRegistry() { return m_Registry; }
     const entt::registry& GetRegistry() const { return m_Registry; }
 
+    /**
+     * An editor preview that changes values for a moment (animation scrubbing) puts the authored values back while
+     * the scene is saved, snapshotted for undo or copied: the hook is called with true before and false after.
+     */
+    void SetPreviewHook(std::function<void(bool suspend)> hook) { m_PreviewHook = std::move(hook); }
+    class PreviewSuspension {
+    public:
+        explicit PreviewSuspension(const Scene& scene) : m_Scene(scene)
+        {
+            if (m_Scene.m_PreviewHook && m_Scene.m_PreviewDepth++ == 0) m_Scene.m_PreviewHook(true);
+        }
+        ~PreviewSuspension()
+        {
+            if (m_Scene.m_PreviewHook && --m_Scene.m_PreviewDepth == 0) m_Scene.m_PreviewHook(false);
+        }
+        PreviewSuspension(const PreviewSuspension&) = delete;
+        PreviewSuspension& operator=(const PreviewSuspension&) = delete;
+
+    private:
+        const Scene& m_Scene;
+    };
+
 private:
+    std::function<void(bool)> m_PreviewHook;
+    std::uint64_t m_ContentGeneration = 0;
+    mutable int m_PreviewDepth = 0;
     std::string m_Name;
     std::string m_SourceAssetPath;
     std::uint64_t m_SceneIdentity = 0;
