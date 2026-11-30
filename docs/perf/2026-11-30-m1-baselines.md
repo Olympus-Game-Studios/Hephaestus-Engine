@@ -50,6 +50,20 @@ spot lights in the lighting UBO, so the 16 + 16 light limit was not reached here
 6. The persistent pipeline cache made no difference to renderer start-up on this machine (about 80 ms either
    way) because the NVIDIA driver keeps its own shader cache.
 
+## After the video fixes (same day)
+
+Findings 1 and 2 were traced with temporary section timers in `RenderFrame` and the HUI renderer.
+
+- **CPU record time:** almost all of it was `VulkanHUIRenderer::ResolveDynamicTexture` uploading each new 1080p
+  cutscene frame after `vkQueueWaitIdle` (6 to 8 ms). Video frames are now staged and copied in the frame's own
+  command buffer. EF voy1, High, real time: record **8.66 → 2.48 ms**, p95 **20.60 → 16.98 ms**, p99 **22.38 →
+  17.61 ms**. Vulkan validation is clean on that path. The remaining ~2.4 ms is mostly copying 8 MB video frames
+  twice on the CPU (decoder to `UIDynamicImages`, then to staging).
+- **The stall:** it is the gap between the cutscenes st_01 and st_04. About 200 ms of it was the media engine
+  shutting down on the main thread when st_01 ended; that now happens on a worker. Worst frame **2152 → 1922 ms**.
+  The remaining 1.9 s is spent in the Elite Force game module on the first gameplay frame after st_01 ends,
+  before it starts st_04. It is game code, not engine code, and is not yet attributed further.
+
 ## Not measured
 
 - Steam Deck (Proton and native) — no hardware.
