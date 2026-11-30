@@ -230,6 +230,8 @@ void VulkanHUIRenderer::Shutdown() {
     }
     m_Textures.clear();
     m_TextureLookup.clear();
+    for (auto& [id, entry] : m_DynamicTextures) DestroyDynamicStaging(entry);
+    m_DynamicTextures.clear();
     m_ExternalImages.clear();
     m_MissingAssetsLogged.clear();
 
@@ -503,6 +505,42 @@ UITextureInfo VulkanHUIRenderer::ResolveTexture(const std::string& imageId) {
     return {static_cast<int32_t>(slot), m_Textures[slot].width, m_Textures[slot].height};
 }
 
+void VulkanHUIRenderer::DestroyDynamicStaging(DynamicTextureEntry& entry) {
+    for (VulkanBuffer& buffer : entry.staging) buffer.Destroy(m_Allocator);
+    entry.staging.clear();
+    entry.nextStaging = 0;
+    entry.pendingStaging = -1;
+}
+
+void VulkanHUIRenderer::RecordUploads(VkCommandBuffer cmd) {
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    for (auto& [id, dynamic] : m_DynamicTextures) {
+        if (dynamic.pendingStaging < 0) continue;
+        UITextureEntry& entry = m_Textures[dynamic.slot];
+        const VulkanBuffer& staging = dynamic.staging[static_cast<std::size_t>(dynamic.pendingStaging)];
+        dynamic.pendingStaging = -1;
+        if (!entry.valid || entry.texture.image == VK_NULL_HANDLE) continue;
+        // Earlier frames' fragment reads of the old picture finish before the copy overwrites it.
+        VkImageMemoryBarrier toWrite{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toWrite.srcAccessMask = 0;
+        toWrite.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toWrite.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        toWrite.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toWrite.srcQueueFamilyIndex = toWrite.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toWrite.image = entry.texture.image;
+        toWrite.subresourceRange = range;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr,
+                             0, nullptr, 1, &toWrite);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {entry.width, entry.height, 1};
+        vkCmdCopyBufferToImage(cmd, staging.buffer, entry.texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &region);
+        TransitionImageLayout(cmd, entry.texture.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, range);
+    }
+}
+
 UITextureInfo VulkanHUIRenderer::ResolveDynamicTexture(const std::string& imageId) {
     auto found = m_DynamicTextures.find(imageId);
     UIDynamicImages::Image image;
@@ -510,14 +548,29 @@ UITextureInfo VulkanHUIRenderer::ResolveDynamicTexture(const std::string& imageI
     if (UIDynamicImages::Instance().CopyIfNewer(imageId, known, image)) {
         if (found != m_DynamicTextures.end() && m_Textures[found->second.slot].valid &&
             m_Textures[found->second.slot].width == image.width && m_Textures[found->second.slot].height == image.height) {
-            // Same size: overwrite in place. Frames still in flight may sample it, so let them finish first; this
-            // only runs while a dynamic image (a video) is changing.
-            vkQueueWaitIdle(m_Device->graphicsQueue);
-            CopyPixelsToTexture(m_Textures[found->second.slot].texture, image.rgba.data(), image.width, image.height);
-            found->second.version = image.version;
+            // Same size: stage it now and copy it in this frame's command buffer (RecordUploads), after the
+            // frames that sampled the old picture, instead of stalling the queue for every video frame.
+            DynamicTextureEntry& dynamic = found->second;
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(image.width) * image.height * 4;
+            if (dynamic.staging.empty()) dynamic.staging.resize(m_FrameBuffers.size() + 1);
+            VulkanBuffer& staging = dynamic.staging[dynamic.nextStaging];
+            if (staging.buffer == VK_NULL_HANDLE) {
+                staging.Create(m_Allocator, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
+            }
+            void* mapped = nullptr;
+            if (staging.buffer != VK_NULL_HANDLE && vmaMapMemory(m_Allocator, staging.allocation, &mapped) == VK_SUCCESS) {
+                std::memcpy(mapped, image.rgba.data(), static_cast<std::size_t>(bytes));
+                vmaFlushAllocation(m_Allocator, staging.allocation, 0, VK_WHOLE_SIZE);
+                vmaUnmapMemory(m_Allocator, staging.allocation);
+                dynamic.pendingStaging = static_cast<int>(dynamic.nextStaging);
+                dynamic.nextStaging = (dynamic.nextStaging + 1) % static_cast<uint32_t>(dynamic.staging.size());
+            }
+            dynamic.version = image.version;
         } else {
             uint32_t slot;
             if (found != m_DynamicTextures.end()) { // a new size: retire the old texture, as atlases do
+                vkQueueWaitIdle(m_Device->graphicsQueue);  // its staging buffers may still be copying; size changes are rare
+                DestroyDynamicStaging(found->second);
                 slot = found->second.slot;
                 if (m_Textures[slot].valid && m_Textures[slot].texture.image != VK_NULL_HANDLE) RetireSlotTexture(slot);
                 m_Textures[slot].texture = VulkanTexture{};

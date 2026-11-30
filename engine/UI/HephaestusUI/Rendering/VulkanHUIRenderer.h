@@ -78,6 +78,10 @@ public:
      */
     void RecordDraw(VkCommandBuffer cmd, uint32_t imageIndex);
 
+    /** Copy dynamic images (video frames) changed by PrepareFrame into their textures. Call outside any render
+     *  pass, before RecordDraw, in the same frame's command buffer. */
+    void RecordUploads(VkCommandBuffer cmd);
+
     /**
      * Show a GPU image the caller owns, such as a render target, wherever the UI asks for `imageId`. It must be in
      * SHADER_READ_ONLY_OPTIMAL layout whenever the UI draws, and outlive its use here (RemoveExternalImage first).
@@ -194,7 +198,13 @@ private:
     struct DynamicTextureEntry {
         uint32_t slot = 0;
         uint64_t version = 0;
+        // New frames of a same-size image are staged here and copied by RecordUploads; one buffer more than there
+        // are swapchain images, so a buffer is never refilled while a frame in flight still copies from it.
+        std::vector<VulkanBuffer> staging;
+        uint32_t nextStaging = 0;
+        int pendingStaging = -1;
     };
+    void DestroyDynamicStaging(DynamicTextureEntry& entry);
     std::unordered_map<std::string, DynamicTextureEntry> m_DynamicTextures;
     std::unordered_map<std::string, uint32_t> m_TextureLookup;
     std::unordered_map<std::string, uint32_t> m_ExternalImages; // imageId -> slot

@@ -1059,6 +1059,9 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     
     const bool timed = imageIndex < kMaxTimedImages;
     if (timed) m_gpuTimer.Begin(cmd, imageIndex);
+    if (m_uiOverlay && m_uiCommandsSubmitted) {
+        m_uiOverlay->RecordUploads(cmd);
+    }
 
     // Record ID pass for entity picking (editor only)
     if (config.isEditorMode && m_idPicker.initialized) {
