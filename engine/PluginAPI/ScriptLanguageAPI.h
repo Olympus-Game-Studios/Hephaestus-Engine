@@ -571,6 +571,10 @@ typedef struct HPScriptHostAPI {
        skip or next scene loads). HP_TIMELINE_CINEMATIC_ACTIVE ignores `entity` and returns 1 while a cinematic
        holds the screen. Returns 1, or 0 without a timeline. */
     int32_t (*timelineControl)(void* host, HPEntityId entity, uint32_t action, float seconds);
+    /* Appended; check structSize. Opens the engine's graphics settings screen (visual quality, resolution and
+       upscaler) over the game; the player closes it with Close, Escape or a pad's B. Does nothing where the host
+       has no such screen (the editor). */
+    void (*graphicsOpenSettings)(void* host);
 } HPScriptHostAPI;
 
 typedef enum HPTimelineAction {

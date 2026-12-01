@@ -1069,7 +1069,10 @@ void SequencerPanel::ShowAddTrackMenu()
             return;
         }
         bool ok = false;
-        const QString title = kind == MotionKind::FollowPath ? tr("Follow which path?") : kind == MotionKind::LookAt ? tr("Look at what?") : tr("Orbit what?");
+        const QString title = kind == MotionKind::FollowPath ? tr("Follow which path?")
+                            : kind == MotionKind::LookAt   ? tr("Look at what?")
+                            : kind == MotionKind::Chase    ? tr("Chase what?")
+                                                           : tr("Orbit what?");
         const QString chosen = QInputDialog::getItem(this, title, title, names, 0, false, &ok);
         if (!ok) return;
         const entt::entity target = handles[static_cast<size_t>(names.indexOf(chosen))];
@@ -1091,6 +1094,16 @@ void SequencerPanel::ShowAddTrackMenu()
             } else if (kind == MotionKind::Orbit) {
                 t.curves[0].SetKey(time, 0.0f, CurveInterpolation::Linear);
                 t.curves[0].SetKey(time + 10.0, 360.0f, CurveInterpolation::Linear);
+            } else if (kind == MotionKind::Chase) {
+                // Behind and above, scaled to the target: a classic chase shot to adjust in the track's settings.
+                float size = 20.0f; // an object without a mesh of its own (a ship made of parts): a ship-sized guess
+                auto& registry = scene->GetRegistry();
+                if (const auto* mesh = registry.try_get<MeshRendererComponent>(target); mesh && registry.all_of<TransformComponent>(target)) {
+                    const AABB box = mesh->GetWorldBounds(registry.get<TransformComponent>(target));
+                    size = std::max(1.0f, vlen(vsub(box.max, box.min)));
+                }
+                t.motion.offset = {-1.2f * size, 0.35f * size, 0.0f};
+                t.motion.lookAhead = 0.25f * size;
             }
             a.tracks.push_back(t);
             a.duration = std::max(a.duration, AnimationEdit::LastKeyTime(a));
@@ -1101,6 +1114,7 @@ void SequencerPanel::ShowAddTrackMenu()
     motion->addAction(tr("Follow Path..."), this, [addMotion]() { addMotion(MotionKind::FollowPath); });
     motion->addAction(tr("Look At..."), this, [addMotion]() { addMotion(MotionKind::LookAt); });
     motion->addAction(tr("Orbit..."), this, [addMotion]() { addMotion(MotionKind::Orbit); });
+    motion->addAction(tr("Chase..."), this, [addMotion]() { addMotion(MotionKind::Chase); });
     if (entity.HasComponent<CameraComponent>()) {
         motion->addSeparator();
         motion->addAction(tr("Camera Shake"), this, [this, scene]() {

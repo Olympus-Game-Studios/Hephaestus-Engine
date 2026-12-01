@@ -53,6 +53,7 @@ std::optional<EditorIcon> EditorIconFor(const entt::registry& registry, entt::en
         switch (light->type) {
             case LightType::Directional: return EditorIcon::DirectionalLight;
             case LightType::Spot: return EditorIcon::SpotLight;
+            case LightType::Area: return EditorIcon::SpotLight; // a face that lights one side, like a spot
             default: return EditorIcon::PointLight;
         }
     }

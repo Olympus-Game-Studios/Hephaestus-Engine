@@ -47,6 +47,14 @@
 #include "PostEffects.h"
 #include "GpuFrameTimer.h"
 #include "../Assets/MeshAsset.h"
+#include "../Assets/DerivedDataCache.h"
+#include "../Assets/DetailBake.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include "../Scene/Components.h"
 #include "../Core/EditorDebugDraw.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
@@ -78,7 +86,9 @@ enum class ProjectionMode {
 enum class ViewShadingMode {
     Lit = 0,
     Unlit = 1,
-    Wireframe = 2
+    Wireframe = 2,
+    Levels = 3,   ///< each mesh coloured by the version drawn (original grey, simpler ones green to red; blue tint = surface detail)
+    LightCost = 4 ///< each pixel coloured by how many point and spot lights reach it (blue few, red many)
 };
 
 /**
@@ -165,7 +175,8 @@ struct FrameStats {
     int pointLights = 0;         // in the lighting UBO this frame
     int spotLights = 0;
     int lightsDropped = 0;       // enabled point and spot lights past the light grid's 1,024
-    int localShadowTiles = 0;    // point/spot shadow atlas tiles rendered
+    int localShadowTiles = 0;    // point/spot shadow atlas tiles in use
+    int localShadowTilesCached = 0; // of those, reused from an earlier frame (nothing in their light's reach changed)
     float cpuWaitMs = 0.0f;      // blocked on frame fences and image acquire before recording
     float cpuRenderMs = 0.0f;    // recording and submitting after the wait
     float cpuPresentMs = 0.0f;   // inside vkQueuePresentKHR, which can block under FIFO (vsync)
@@ -320,6 +331,21 @@ public:
     bool HasPendingScreenshots() const { return m_screenshotCapturing || !ScreenshotRequests::Instance().Empty(); }
     size_t AddStaticMesh(const std::string& name, const MeshData& data,
                          const std::filesystem::path& sourcePath, bool imported);
+    /// Uploads `data` again into an existing static mesh's slot (its Optimise settings changed); the old buffers are
+    /// released after the frames in flight.
+    void ReplaceStaticMesh(size_t handle, const MeshData& data);
+    /// Where static meshes' automatic levels are cached (derived data) and relative model paths resolve: the project
+    /// in the editor (writable), the package in a game (read only; a build prepares every model's levels).
+    void SetDerivedDataRoot(const std::filesystem::path& root, bool writable);
+    /// Editor: static meshes appear at once with their original geometry, and their levels and surface detail are
+    /// prepared on a worker thread and swapped in when ready, so the artist can keep working. Replacing or
+    /// invalidating a mesh cancels its pending preparation.
+    void SetBackgroundMeshPreparation(bool enabled) { m_backgroundMeshes = enabled; }
+    /// Meshes whose levels are still being prepared (editor status), and whether one of them is.
+    size_t PendingMeshPreparations() const;
+    bool IsMeshPreparing(size_t handle) const;
+    /// Stops the preparation queued for a mesh (it keeps what it has).
+    void CancelMeshPreparation(size_t handle);
 
     /**
      * @brief Upload a skinned mesh (rest-pose bone UBO, eval/palette joint indices).
@@ -763,7 +789,7 @@ private:
 
     // Per-frame stats (written during RenderFrame, read via GetLastFrameStats)
     FrameStats m_lastFrameStats;
-    struct { int point = 0, spot = 0, dropped = 0; } m_frameLights;  // updateLightingUBO's counts for the stats
+    struct { int point = 0, spot = 0, area = 0, emissive = 0, dropped = 0; } m_frameLights;  // updateLightingUBO's counts for the stats
     // Adaptive Lighting: every point and spot light of the frame, and a world-space grid over their reach whose
     // cells list the lights touching them (built on the CPU each frame; triangle.frag reads it).
     static constexpr uint32_t kMaxGridLights = 1024;
@@ -801,6 +827,18 @@ private:
     static constexpr int kMaxShadowedPointLights = 4;  // six tiles each
     static constexpr int kMaxShadowedSpotLights = 8;
     ShadowMap m_localShadow;  // shares m_directionalShadow's render pass, pipelines and sampler
+    // Shadow caching: a tile is drawn again only when its light moved or something casting into it changed.
+    VkRenderPass m_localShadowLoadPass = VK_NULL_HANDLE; // as the shadow pass, but keeping the atlas's other tiles
+    struct CachedShadowTile {
+        bool valid = false;
+        Mat4 viewProj{};
+        uint64_t casters = 0;
+    };
+    std::array<CachedShadowTile, 32> m_cachedShadowTiles{};
+    uint32_t m_shadowTilesDrawn = 0;   // this frame (statistics)
+    uint32_t m_shadowTilesCached = 0;
+    uint64_t localShadowSignature(Scene* scene, const FrameRenderConfig& config, const Vec3& center, float radius,
+                                  bool& animated);
     struct LocalShadowJob {
         Mat4 viewProj;
         Vec3 lightPos;
@@ -879,8 +917,51 @@ private:
     // Automatic decimation (MeshLod): each drawn entity mesh's level, kept for hysteresis; the largest error in
     // drawn pixels a level may show (0 draws the original everywhere).
     std::unordered_map<uint32_t, uint32_t> m_lodLevels;
-    float m_lodPixelError = 1.0f;
+    float m_lodPixelError = 0.5f; // Mesh Detail "Fine"
     const MeshLodLevel* drawnLod(uint32_t key, const MeshGPU& mesh, const Mat4& model, bool remember);
+    DerivedDataCache m_derivedData;
+    std::unordered_set<uint32_t> m_shadowedLights; // lights given shadow tiles last frame (they keep them unless clearly outranked)
+    std::filesystem::path m_derivedRoot;
+    bool m_derivedDataWritable = false;
+    // A static mesh made ready on the CPU: its geometry (with its own second UV set when surface detail needed
+    // one), the indices of the original and its levels, and what surface detail decided. Thread safe.
+    struct PreparedStaticMesh {
+        MeshData data;
+        std::vector<uint32_t> indices;
+        std::vector<MeshLodLevel> lods;
+        bool lodsFromCache = false;
+        bool hasDetail = false;
+        SurfaceDetailFiles detail;
+        SurfaceDetailChoice choice;
+    };
+    static PreparedStaticMesh PrepareStaticMesh(const std::string& name, const MeshData& input, const std::filesystem::path& model,
+                                                bool file, DerivedDataCache* cache, bool writable,
+                                                const std::atomic<bool>* cancelled = nullptr);
+    MeshGPU uploadStaticMesh(const std::string& name, PreparedStaticMesh& prepared, const std::filesystem::path& sourcePath,
+                             bool imported);
+    std::filesystem::path modelPath(const std::filesystem::path& sourcePath, bool& file) const;
+    // Background preparation (SetBackgroundMeshPreparation).
+    struct MeshJob {
+        size_t handle = 0;
+        uint64_t token = 0;
+        std::string name;
+        MeshData input;
+        std::filesystem::path model;
+        bool file = false;
+        std::shared_ptr<std::atomic<bool>> cancelled;
+    };
+    bool m_backgroundMeshes = false;
+    mutable std::mutex m_meshJobMutex;
+    std::condition_variable m_meshJobWake;
+    std::deque<MeshJob> m_meshJobs;
+    std::vector<std::pair<MeshJob, PreparedStaticMesh>> m_meshJobResults;
+    std::unordered_map<size_t, std::pair<uint64_t, std::shared_ptr<std::atomic<bool>>>> m_meshJobTokens; // main thread
+    uint64_t m_nextMeshJobToken = 1;
+    std::thread m_meshJobThread;
+    bool m_meshJobStop = false;
+    void queueMeshPreparation(size_t handle, const std::string& name, const MeshData& input, const std::filesystem::path& sourcePath);
+    void pollMeshPreparations();
+    void stopMeshPreparations();
     std::unordered_map<uint32_t, Mat4> m_lastModels;  // each drawn entity's model matrix last frame
     std::unordered_map<uint32_t, Mat4> m_thisModels;
     VkExtent2D m_internalExtent{};  // what the scene is drawn at this frame (at most the swapchain's extent)

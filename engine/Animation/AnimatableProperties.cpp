@@ -2,6 +2,7 @@
 
 #include "../Scene/Components.h"
 #include "../Scene/Entity.h"
+#include "../Scene/Scene.h" // Entity's template members are defined here; GCC needs them in this file
 
 #include <algorithm>
 #include <cmath>
@@ -195,6 +196,7 @@ AnimatablePropertyRegistry::AnimatablePropertyRegistry()
     Register(Range(Float<M>("Material", "ao", "Ambient Occlusion", &M::ao), 0.0f, 1.0f));
     Register(Float<M>("Material", "specular", "Specular", &M::specular));
     Register(Float<M>("Material", "reflectionStrength", "Reflection Strength", &M::reflectionStrength));
+    Register(Float<M>("Material", "emissiveLight", "Lights Surroundings", &M::emissiveLight));
 
     using P = ParticleEmitterComponent;
     Register(Float<P>("ParticleEmitter", "rate", "Emission Rate", &P::rate, "/s"));

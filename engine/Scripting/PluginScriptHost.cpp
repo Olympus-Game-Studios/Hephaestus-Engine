@@ -1058,6 +1058,9 @@ struct PluginScriptHost::HostApi {
             }
         };
         api.lightSetPoint = &LightSetPoint;
+        api.graphicsOpenSettings = [](void* host) {
+            if (auto& open = static_cast<PluginScriptHost*>(host)->m_OpenGraphicsSettings) open();
+        };
         api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
             const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
             if (!x || !y || scale <= 0.0f) return 0;

@@ -14,6 +14,7 @@ layout(location = 3) in vec2 fragTexCoord;
 layout(location = 4) in vec4 fragLightSpacePos;
 layout(location = 5) flat in vec3 fragObjectPos;
 layout(location = 6) in vec2 fragLightmapUV;
+layout(location = 7) flat in mat3 fragNormalMatrix;
 
 layout(location = 0) out vec4 outColor;
 
@@ -21,8 +22,9 @@ layout(std140, set = 0, binding = 0) uniform UBO {
     mat4 view;
     mat4 proj;
     vec3 viewPos;
-    float shadingMode; // 0 = Lit, 1 = Unlit (Wireframe uses polygon mode)
+    float shadingMode; // 0 = Lit, 1 = Unlit, 2 = Levels view, 3 = Light cost view (Wireframe uses polygon mode)
     float time;        // seconds since the renderer started, for material graphs
+    float mipBias;     // material textures: log2(drawn / output size) while upscaling, so they keep output-size detail
 } ubo;
 
 // One texture layer of a layered material (engine/Scene/MaterialLayers.h, EngineFrameRenderer.cpp MaterialUBO::Layer).
@@ -76,6 +78,9 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     uvec4 graphTextureSlots[4]; // offset 144: texture slots a compiled material graph samples
     uvec4 layerInfo;            // offset 208: x layer count
     MaterialLayerData layers[4]; // offset 224
+    layout(offset = 896) uvec4 detailInfo; // surface detail (EngineFrameRenderer MaterialUBO::detail): x normals slot
+                                           // (0 = none), z draw with the map's normals, w the Levels view's
+                                           // version (low byte) and surface detail (0x100)
 } material;
 
 layout(set = 0, binding = 3) uniform sampler2D materialTextures[MAX_TEXTURE_SLOTS];
@@ -94,7 +99,9 @@ struct GridLight {
     vec4 directionInner;  // spot: xyz direction, w inner cone (full aperture)
     vec4 attenuation;     // xyz constant/linear/quadratic, w outer cone (spot)
     vec4 shadow;          // as pointShadowParams / spotShadowParams
-    vec4 kind;            // x = 0 point, 1 spot; y = 1 when it adds onto baked light
+    vec4 kind;            // x = 0 point, 1 spot, 2 area; y = 1 when it adds onto baked light; z = 1 smooth falloff
+                          // to its range (a glowing material's light)
+                          // area: directionInner = facing (xyz) + half height, attenuation = right axis + half width
 };
 layout(std430, set = 0, binding = 9) readonly buffer GridLights {
     GridLight gridLights[];
@@ -178,7 +185,7 @@ vec4 sampleLayer(MaterialLayerData layer) {
     uint frameCount = max(layer.config.z, 1u);
     uint frame = layer.constant.w > 0.0 ? uint(floor(ubo.time * layer.constant.w)) % frameCount : 0u;
     uint slot = frame < 4u ? layer.frames[0][frame] : layer.frames[1][frame - 4u];
-    return texture(materialTextures[slot % MAX_TEXTURE_SLOTS], uv);
+    return texture(materialTextures[slot % MAX_TEXTURE_SLOTS], uv, ubo.mipBias);
 }
 
 // The layers drawn over each other in order, as multipass blending would leave them. A layer whose alpha test
@@ -683,8 +690,33 @@ vec3 multiplyColor(vec3 color, float opacity) {
 
 void main() {
     vec3 N = normalize(fragNormal);
+    // Surface detail: a simpler version draws with the original's normals, baked over the second UV set.
+    if (material.detailInfo.x != 0u && material.detailInfo.z != 0u) {
+        vec4 detail = texture(materialTextures[material.detailInfo.x % MAX_TEXTURE_SLOTS], fragLightmapUV);
+        if (detail.a > 0.5) N = normalize(fragNormalMatrix * (detail.xyz * 2.0 - 1.0));
+    }
     vec3 V = normalize(ubo.viewPos - fragWorldPos);
 
+    // Light cost view: how many point and spot lights each pixel evaluates (0 dark blue, 4 green, 8 yellow, 16+ red).
+    if (ubo.shadingMode > 2.5) {
+        const float count = float(lightGridCell().y);
+        const float t = clamp(count / 16.0, 0.0, 1.0);
+        vec3 heat = t < 0.25 ? mix(vec3(0.05, 0.05, 0.3), vec3(0.1, 0.4, 1.0), t / 0.25)
+                  : t < 0.5  ? mix(vec3(0.1, 0.4, 1.0), vec3(0.2, 0.85, 0.3), (t - 0.25) / 0.25)
+                  : t < 0.75 ? mix(vec3(0.2, 0.85, 0.3), vec3(1.0, 0.9, 0.2), (t - 0.5) / 0.25)
+                             : mix(vec3(1.0, 0.9, 0.2), vec3(1.0, 0.15, 0.1), (t - 0.75) / 0.25);
+        outColor = vec4(heat * (0.5 + 0.5 * abs(dot(N, V))), 1.0);
+        return;
+    }
+    // Levels view: which version each mesh draws, so an artist sees where the simpler ones take over.
+    if (ubo.shadingMode > 1.5) {
+        const vec3 palette[5] = vec3[5](vec3(0.55), vec3(0.25, 0.75, 0.3), vec3(0.85, 0.8, 0.2), vec3(0.95, 0.5, 0.15),
+                                        vec3(0.9, 0.2, 0.2));
+        vec3 tint = palette[min(material.detailInfo.w & 0xFFu, 4u)];
+        if ((material.detailInfo.w & 0x100u) != 0u) tint = mix(tint, vec3(0.3, 0.5, 1.0), 0.35);
+        outColor = vec4(tint * (0.35 + 0.65 * abs(dot(N, V))), 1.0);
+        return;
+    }
     Surface surface = evaluateSurfaceCoverage(N);
     vec3 albedo = surface.albedo;
     float opacity = clamp(surface.opacity, 0.0, 1.0);
@@ -799,7 +831,8 @@ void main() {
         L = L / distance; // Normalize
         vec3 H = normalize(V + L);
         
-        float atten = gridLight.kind.y > 0.5 ? dynamicFalloff(distance, range) : calculateAttenuation(distance, attenuation);
+        float atten = gridLight.kind.y > 0.5 || gridLight.kind.z > 0.5 ? dynamicFalloff(distance, range)
+                                                                         : calculateAttenuation(distance, attenuation);
         vec3 radiance = lightColor * intensity * atten * pointShadowWith(gridLight.shadow, lightPos);
         
         // Cook-Torrance BRDF
@@ -819,10 +852,50 @@ void main() {
         Lo += (kD * albedo / PI + specular) * radiance * NdotL;
     }
     
+    // ── Area lights: a glowing rectangle ─────────────────────
+    // Representative points: diffuse from the panel's point nearest the surface, specular from the point nearest the
+    // reflected view ray, so a panel lights softly and shows as a shape in glossy surfaces.
+    for (uint k = 0u; k < gridCell.y; ++k) {
+        GridLight gridLight = gridLights[gridCells[gridCell.x + k]];
+        if (gridLight.kind.x < 1.5) continue;
+        vec3 center = gridLight.positionRange.xyz;
+        vec3 facing = gridLight.directionInner.xyz;
+        vec3 right = gridLight.attenuation.xyz;
+        vec3 up = cross(facing, right);
+        float halfW = gridLight.attenuation.w;
+        float halfH = gridLight.directionInner.w;
+        float range = gridLight.positionRange.w - sqrt(halfW * halfW + halfH * halfH);
+        vec3 offset = fragWorldPos - center;
+        if (dot(offset, facing) <= 0.0) continue;  // behind the panel
+        vec3 nearest = center + right * clamp(dot(offset, right), -halfW, halfW) + up * clamp(dot(offset, up), -halfH, halfH);
+        vec3 toNearest = nearest - fragWorldPos;
+        float distance = length(toNearest);
+        if (distance > range) continue;
+        vec3 Ld = toNearest / max(distance, 1e-4);
+        vec3 R = reflect(-V, N);
+        vec3 glint = nearest;
+        float along = dot(R, facing);
+        if (along < -1e-4) {
+            vec3 hit = fragWorldPos + R * (dot(center - fragWorldPos, facing) / along) - center;
+            glint = center + right * clamp(dot(hit, right), -halfW, halfW) + up * clamp(dot(hit, up), -halfH, halfH);
+        }
+        vec3 Ls = normalize(glint - fragWorldPos);
+        float emission = max(dot(facing, -Ld), 0.0);  // a panel is brightest straight on
+        vec3 radiance = gridLight.colorIntensity.rgb * gridLight.colorIntensity.w * dynamicFalloff(distance, range) *
+                        emission * spotShadowWith(gridLight.shadow, center);
+        vec3 H = normalize(V + Ls);
+        float NdotLs = max(dot(N, Ls), 0.0);
+        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+        vec3 specular = DistributionGGX(N, H, roughness) * GeometrySmith(N, V, Ls, roughness) * F /
+                        (4.0 * max(dot(N, V), 0.0) * NdotLs + 0.0001);
+        vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+        Lo += (kD * albedo / PI * max(dot(N, Ld), 0.0) + specular * NdotLs) * radiance;
+    }
+
     // ── Spot Lights ──────────────────────────────────────────
     for (uint k = 0u; k < gridCell.y; ++k) {
         GridLight gridLight = gridLights[gridCells[gridCell.x + k]];
-        if (gridLight.kind.x < 0.5) continue;
+        if (gridLight.kind.x < 0.5 || gridLight.kind.x > 1.5) continue;
         vec3 lightPos = gridLight.positionRange.xyz;
         float range = gridLight.positionRange.w;
         vec3 lightDir = gridLight.directionInner.xyz;

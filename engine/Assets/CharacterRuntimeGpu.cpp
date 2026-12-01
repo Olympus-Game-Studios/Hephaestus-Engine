@@ -66,6 +66,14 @@ std::vector<MeshData::Submesh> ToSubmeshes(const SkinnedMeshPart& part, int slot
 
 } // namespace
 
+std::vector<SkinnedVertex> CharacterRuntime::GpuVertices(const SkinnedMeshPart& part) {
+    return ToSkinnedVertices(part);
+}
+
+std::vector<MeshData::Submesh> CharacterRuntime::GpuSubmeshes(const SkinnedMeshPart& part, int slotBase) {
+    return ToSubmeshes(part, slotBase);
+}
+
 void CharacterRuntime::InvalidateGpuMeshes(EngineFrameRenderer* renderer,
                                            const std::string& portableCharacterPath) {
     if (!renderer || portableCharacterPath.empty()) {

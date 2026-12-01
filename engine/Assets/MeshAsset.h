@@ -49,6 +49,13 @@ struct MeshGPU {
     uint32_t indexCount = 0;
     std::vector<MeshData::Submesh> submeshes;
     std::vector<MeshLodLevel> lods;  // coarser levels, finest first (automatic decimation)
+    bool lodsFromCache = false;      // read from derived data rather than built when the mesh loaded
+    int previewLod = -1;             // editor comparison: always draw this level (0 = original); -1 chooses by distance
+    std::string detailNormals;       // surface detail maps (DetailBake.h PrepareSurfaceDetail); empty without
+    uint32_t detailResolution = 0;   // what the surface detail decision measured and chose (editor statistics)
+    float detailShadingShare = 0.0f;
+    uint64_t detailMapBytes = 0;
+    std::string detailReason;
     AABB bounds{};
     bool imported = false;
     bool skinned = false;

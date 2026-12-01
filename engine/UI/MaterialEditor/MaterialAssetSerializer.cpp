@@ -106,6 +106,7 @@ bool LoadMaterialAssetCompat(const std::filesystem::path& path,
     if (root.contains("ao") && root["ao"].is_number()) outMaterial.ao = root["ao"].get<float>();
     if (root.contains("emissive")) ParseVec3(root["emissive"], outMaterial.emissive);
     if (root.contains("emissiveStrength") && root["emissiveStrength"].is_number()) outMaterial.emissiveStrength = root["emissiveStrength"].get<float>();
+    if (root.contains("emissiveLight") && root["emissiveLight"].is_number()) outMaterial.emissiveLight = root["emissiveLight"].get<float>();
     if (root.contains("reflectionStrength") && root["reflectionStrength"].is_number()) outMaterial.reflectionStrength = root["reflectionStrength"].get<float>();
     if (root.contains("specular") && root["specular"].is_number()) outMaterial.specular = root["specular"].get<float>();
     if (root.contains("opacity") && root["opacity"].is_number()) outMaterial.opacity = root["opacity"].get<float>();
@@ -339,6 +340,11 @@ bool SaveMaterialAssetCompat(const std::filesystem::path& path,
     root["ao"] = material.ao;
     root["emissive"] = { material.emissive.x, material.emissive.y, material.emissive.z };
     root["emissiveStrength"] = material.emissiveStrength;
+    if (material.emissiveLight > 0.0f) {
+        root["emissiveLight"] = material.emissiveLight;
+    } else {
+        root.erase("emissiveLight");
+    }
     root["specular"] = material.specular;
     root["opacity"] = material.opacity;
     root["opacityMask"] = material.opacityMask;

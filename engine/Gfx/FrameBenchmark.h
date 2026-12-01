@@ -41,6 +41,8 @@ public:
     float GameDelta(float wallDelta) const { return m_options.fixedStep > 0.0f ? m_options.fixedStep : wallDelta; }
     // After RenderFrame. Returns false once the run's game time is used up.
     bool Record(const FrameStats& stats, float gameDelta);
+    // Real-time cinematic playback: a frame in a cinematic, its audio drift (seconds) and whether its camera cut.
+    void NoteCinematic(double audioDrift, bool cut);
     // Writes the summary to the log and beside the CSV (<csv>.summary.txt); returns it as text.
     std::string Finish(const std::string& description);
 
@@ -54,6 +56,10 @@ private:
     double m_gpuTotal = 0.0, m_cpuRender = 0.0, m_cpuWait = 0.0, m_cpuPresent = 0.0;
     double m_triangles = 0.0, m_trianglesSaved = 0.0, m_drawCalls = 0.0;
     size_t m_gpuSamples = 0;
+    size_t m_cinematicFrames = 0, m_cinematicCuts = 0;
+    double m_maxAudioDrift = 0.0;
+    bool m_pendingCut = false;
+    std::vector<double> m_cutIntervals; // frame interval at each cut (a cut must not stall)
 };
 
 } // namespace Hephaestus

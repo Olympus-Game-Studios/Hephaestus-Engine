@@ -22,21 +22,27 @@
 #include "../../Assets/AssetManager.h"
 #include "../../Assets/AssetPathPolicy.h"
 #include "../../Assets/AssetTypes.h"
+#include "../../Assets/MeshSettings.h"
+#include "../../Assets/ModelImporter.h"
+#include "../../Gfx/EngineFrameRenderer.h"
 #include "../../Core/EditorContext.h"
 #include "../../Scene/Scene.h"
 #include "../../Scene/Components.h"
 
 #include <QComboBox>
+#include <QSignalBlocker>
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHeaderView>
+#include <QLocale>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QStyle>
 #include <QWidget>
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <unordered_set>
@@ -195,6 +201,71 @@ void MeshRendererInspector::buildUI()
     m_materialTable->setStyleSheet("QTableWidget::item:hover { background: rgba(120, 170, 255, 45); }");
     mainLayout->addWidget(m_materialTable);
 
+    // ── Optimise: the model's automatic levels ─────────────────────────
+    m_optimiseBox = new QWidget();
+    auto* optimiseLayout = new QVBoxLayout(m_optimiseBox);
+    optimiseLayout->setContentsMargins(0, 0, 0, 0);
+    auto* optimiseLabel = new QLabel(tr("Optimise"));
+    optimiseLabel->setStyleSheet("font-weight: bold; margin-top: 6px;");
+    optimiseLabel->setToolTip(tr("Settings of the model file, so they apply wherever it is used. Saved beside it (.hpmesh)."));
+    optimiseLayout->addWidget(optimiseLabel);
+    auto* optimiseForm = new QFormLayout();
+    optimiseForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_lodEnabled = new QCheckBox(tr("Simpler versions far away"));
+    m_lodEnabled->setToolTip(tr("Draws versions with fewer triangles where the difference is too small to see. "
+                                "They are made once and kept; builds include them, so players never wait for them."));
+    optimiseForm->addRow(QString(), m_lodEnabled);
+    m_lodReduction = new QComboBox();
+    m_lodReduction->addItem(tr("70% of the triangles"), 0.7);
+    m_lodReduction->addItem(tr("50% of the triangles"), 0.5);
+    m_lodReduction->addItem(tr("35% of the triangles"), 0.35);
+    m_lodReduction->addItem(tr("25% of the triangles"), 0.25);
+    m_lodReduction->setToolTip(tr("What each simpler version keeps of the one before it."));
+    optimiseForm->addRow(tr("Each version keeps:"), m_lodReduction);
+    m_lodLevels = new QSpinBox();
+    m_lodLevels->setRange(1, 8);
+    m_lodLevels->setToolTip(tr("At most this many simpler versions."));
+    optimiseForm->addRow(tr("Versions:"), m_lodLevels);
+    m_lodTolerance = new QComboBox();
+    m_lodTolerance->addItem(tr("Strict (keeps the silhouette)"), 0.01);
+    m_lodTolerance->addItem(tr("Normal"), 0.05);
+    m_lodTolerance->addItem(tr("Loose (fewest triangles)"), 0.1);
+    m_lodTolerance->setToolTip(tr("How far a simpler version may move from the original surface, as a share of the "
+                                  "model's size. Versions stop where they would move further."));
+    optimiseForm->addRow(tr("Shape:"), m_lodTolerance);
+    m_lodDetail = new QComboBox();
+    m_lodDetail->addItem(tr("Automatic"), static_cast<int>(MeshLodSettings::SurfaceDetail::Automatic));
+    m_lodDetail->addItem(tr("Always"), static_cast<int>(MeshLodSettings::SurfaceDetail::On));
+    m_lodDetail->addItem(tr("Never"), static_cast<int>(MeshLodSettings::SurfaceDetail::Off));
+    m_lodDetail->setToolTip(tr("Bakes the original's shading (normals and ambient occlusion) into maps the simpler "
+                               "versions draw with, so they can drop more triangles and still look like the original. "
+                               "Automatic measures the model and bakes only where it pays off. Made once and kept; "
+                               "builds include them. Your materials are not changed."));
+    optimiseForm->addRow(tr("Surface detail:"), m_lodDetail);
+    m_lodDetailSize = new QComboBox();
+    m_lodDetailSize->addItem(tr("Automatic"), 0);
+    m_lodDetailSize->addItem(tr("512 x 512"), 512);
+    m_lodDetailSize->addItem(tr("1024 x 1024"), 1024);
+    m_lodDetailSize->addItem(tr("2048 x 2048"), 2048);
+    m_lodDetailSize->setToolTip(tr("Size of the detail maps: larger keeps finer detail and uses more memory."));
+    optimiseForm->addRow(tr("Detail maps:"), m_lodDetailSize);
+    m_lodProtectBox = new QWidget();
+    auto* protectLayout = new QVBoxLayout(m_lodProtectBox);
+    protectLayout->setContentsMargins(0, 0, 0, 0);
+    protectLayout->setSpacing(2);
+    m_lodProtectBox->setToolTip(tr("Parts with these materials keep every triangle in every simpler version, such as a "
+                                   "face, a logo or a cockpit; the rest simplifies around them."));
+    optimiseForm->addRow(tr("Keep full detail:"), m_lodProtectBox);
+    m_lodPreview = new QComboBox();
+    m_lodPreview->setToolTip(tr("Show one version everywhere in the viewport to compare it with the original "
+                                "(not saved). Wireframe shading shows the triangles."));
+    optimiseForm->addRow(tr("Show:"), m_lodPreview);
+    optimiseLayout->addLayout(optimiseForm);
+    m_lodSummary = new QLabel();
+    m_lodSummary->setWordWrap(true);
+    optimiseLayout->addWidget(m_lodSummary);
+    mainLayout->addWidget(m_optimiseBox);
+
     // ── Buttons ─────────────────────────────────────────────────────────
     auto* btnRow = new QHBoxLayout();
     m_addColliderBtn = new QPushButton(tr("Add Mesh Collider"));
@@ -250,6 +321,20 @@ void MeshRendererInspector::connectSignals()
             mr.meshAssetPath = path.toStdString();
         });
         EndEdit();
+    });
+
+    connect(m_lodEnabled, &QCheckBox::toggled, this, [this](bool) { applyOptimise(); });
+    connect(m_lodReduction, &QComboBox::currentIndexChanged, this, [this](int) { applyOptimise(); });
+    connect(m_lodLevels, &QSpinBox::editingFinished, this, [this]() { applyOptimise(); });
+    connect(m_lodTolerance, &QComboBox::currentIndexChanged, this, [this](int) { applyOptimise(); });
+    connect(m_lodDetail, &QComboBox::currentIndexChanged, this, [this](int) { applyOptimise(); });
+    connect(m_lodDetailSize, &QComboBox::currentIndexChanged, this, [this](int) { applyOptimise(); });
+    connect(m_lodPreview, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (m_updating || !m_renderer) return;
+        VisitTargets<MeshRendererComponent>([&](const MeshRendererComponent& mr, entt::entity) {
+            if (MeshGPU* mesh = m_renderer->GetMesh(mr.meshHandle)) mesh->previewLod = index - 1; // 0 = Automatic
+        });
+        refreshOptimise();
     });
 
     // Add Mesh Collider
@@ -377,6 +462,194 @@ void MeshRendererInspector::Refresh()
     blockAllSignals(false);
     m_updating = false;
     rebuildMaterialSlots();
+    refreshOptimise();
+}
+
+void MeshRendererInspector::SetFrameRenderer(EngineFrameRenderer* renderer)
+{
+    m_renderer = renderer;
+    refreshOptimise();
+}
+
+std::filesystem::path MeshRendererInspector::optimiseModel()
+{
+    std::string portable;
+    VisitTargets<MeshRendererComponent>(
+        [&](const MeshRendererComponent& mr, entt::entity) {
+            if (portable.empty()) portable = mr.meshAssetPath;
+        });
+    if (portable.empty() || portable.rfind("builtin://", 0) == 0) return {};
+    const std::filesystem::path projectRoot(AssetManager::GetInstance().GetProjectRoot());
+    std::filesystem::path model = projectRoot.empty() ? std::filesystem::path(portable)
+                                                       : AssetPathPolicy::ResolvePortableKey(projectRoot, portable);
+    std::error_code ec;
+    return !model.empty() && std::filesystem::is_regular_file(model, ec) ? model : std::filesystem::path();
+}
+
+void MeshRendererInspector::refreshOptimise()
+{
+    if (!m_optimiseBox) return;
+    const MeshGPU* mesh = nullptr;
+    if (m_renderer) {
+        VisitTargets<MeshRendererComponent>([&](const MeshRendererComponent& mr, entt::entity) {
+            if (!mesh) mesh = m_renderer->GetMesh(mr.meshHandle);
+        });
+    }
+    const std::filesystem::path model = optimiseModel();
+    // Skinned models deform every frame and keep their full geometry; builtins have no file to keep settings in.
+    const bool shown = mesh && !mesh->skinned && !model.empty();
+    m_optimiseBox->setVisible(shown);
+    if (!shown) return;
+
+    const bool wasUpdating = m_updating;
+    m_updating = true;
+    for (QWidget* w : std::initializer_list<QWidget*>{m_lodEnabled, m_lodReduction, m_lodLevels, m_lodTolerance, m_lodPreview,
+                                                      m_lodDetail, m_lodDetailSize}) {
+        w->blockSignals(true);
+    }
+    if (m_optimiseLoaded != model) {
+        m_optimiseLoaded = model;
+        const MeshLodSettings settings = MeshSettings::LoadLodSettings(model);
+        m_lodEnabled->setChecked(settings.enabled);
+        const auto nearest = [](QComboBox* box, float value) {
+            int best = 0;
+            for (int i = 1; i < box->count(); ++i) {
+                if (std::fabs(box->itemData(i).toFloat() - value) < std::fabs(box->itemData(best).toFloat() - value)) best = i;
+            }
+            box->setCurrentIndex(best);
+        };
+        nearest(m_lodReduction, settings.reduction);
+        nearest(m_lodTolerance, settings.maxRelativeError);
+        m_lodLevels->setValue(static_cast<int>(settings.maxLevels));
+        m_lodDetail->setCurrentIndex(m_lodDetail->findData(static_cast<int>(settings.detail)));
+        nearest(m_lodDetailSize, static_cast<float>(settings.detailResolution));
+    }
+    const bool on = m_lodEnabled->isChecked();
+    m_lodReduction->setEnabled(on);
+    m_lodLevels->setEnabled(on);
+    m_lodTolerance->setEnabled(on);
+    m_lodDetail->setEnabled(on);
+    m_lodDetailSize->setEnabled(on && m_lodDetail->currentIndex() != 2);
+
+    // One box per material slot, named after its material where the slot has one.
+    const size_t slotCount = std::max<size_t>(1, mesh->submeshes.size()); // not 'slots': a Qt keyword
+    if (m_lodProtect.size() != slotCount) {
+        for (QCheckBox* box : m_lodProtect) delete box;
+        m_lodProtect.clear();
+        for (size_t i = 0; i < slotCount; ++i) {
+            const int slot = mesh->submeshes.empty() ? 0 : mesh->submeshes[i].materialSlot;
+            auto* box = new QCheckBox(tr("Slot %1").arg(slot), m_lodProtectBox);
+            box->setProperty("slot", slot);
+            m_lodProtectBox->layout()->addWidget(box);
+            connect(box, &QCheckBox::toggled, this, [this](bool) { applyOptimise(); });
+            m_lodProtect.push_back(box);
+        }
+    }
+    {
+        const MeshLodSettings saved = MeshSettings::LoadLodSettings(model);
+        for (QCheckBox* box : m_lodProtect) {
+            QSignalBlocker block(box);
+            const int slot = box->property("slot").toInt();
+            box->setChecked(std::find(saved.protectedSlots.begin(), saved.protectedSlots.end(), slot) != saved.protectedSlots.end());
+            box->setEnabled(on);
+        }
+    }
+    m_lodPreview->clear();
+    m_lodPreview->addItem(tr("By distance (as in the game)"));
+    m_lodPreview->addItem(tr("Original"));
+    for (size_t i = 0; i < mesh->lods.size(); ++i) m_lodPreview->addItem(tr("Simpler version %1").arg(i + 1));
+    m_lodPreview->setCurrentIndex(std::clamp(mesh->previewLod + 1, 0, m_lodPreview->count() - 1));
+    m_lodPreview->setEnabled(!mesh->lods.empty());
+
+    const auto count = [](uint32_t indices) { return QLocale().toString(indices / 3); };
+    const float size = std::max({mesh->bounds.max.x - mesh->bounds.min.x, mesh->bounds.max.y - mesh->bounds.min.y,
+                                 mesh->bounds.max.z - mesh->bounds.min.z, 1e-6f});
+    // Memory: what the original's geometry, the extra indices of its versions and its maps take on the GPU.
+    const qint64 geometryBytes = static_cast<qint64>(mesh->vertexCount) * sizeof(Vertex) + static_cast<qint64>(mesh->indexCount) * 4;
+    qint64 levelBytes = 0;
+    for (const MeshLodLevel& lod : mesh->lods) levelBytes += static_cast<qint64>(lod.indexCount) * 4;
+    QString summary = tr("Original: %1 triangles, %2 (versions add %3)")
+                          .arg(count(mesh->indexCount))
+                          .arg(QLocale().formattedDataSize(geometryBytes))
+                          .arg(QLocale().formattedDataSize(levelBytes));
+    if (!on) {
+        summary += tr(". Simpler versions are off.");
+    } else if (mesh->indexCount / 3 < MeshLodSettings{}.minTriangles) {
+        summary += tr(". Under %1 triangles, so it needs no simpler versions.").arg(MeshLodSettings{}.minTriangles);
+    } else if (mesh->lods.empty()) {
+        summary += tr(". No simpler version stays within the shape limit; try a looser one.");
+    } else {
+        for (size_t i = 0; i < mesh->lods.size(); ++i) {
+            const MeshLodLevel& lod = mesh->lods[i];
+            summary += tr("\nVersion %1: %2 triangles (%3%), moves up to %4% of its size")
+                           .arg(i + 1)
+                           .arg(count(lod.indexCount))
+                           .arg(100.0 * lod.indexCount / std::max(1u, mesh->indexCount), 0, 'f', 0)
+                           .arg(100.0 * lod.error / size, 0, 'f', 2);
+        }
+        if (!mesh->detailNormals.empty()) {
+            summary += tr("\nSurface detail: %1 x %1 maps (%2), as %3.")
+                           .arg(mesh->detailResolution)
+                           .arg(QLocale().formattedDataSize(static_cast<qint64>(mesh->detailMapBytes)))
+                           .arg(QString::fromStdString(mesh->detailReason));
+        } else if (!mesh->detailReason.empty()) {
+            summary += tr("\nNo surface detail: %1.").arg(QString::fromStdString(mesh->detailReason));
+        }
+        if (mesh->detailShadingShare > 0.0f) {
+            summary += tr(" Shading error is %1x the shape error.").arg(mesh->detailShadingShare, 0, 'f', 1);
+        }
+        summary += mesh->lodsFromCache ? tr("\nKept from the project's cache.") : tr("\nMade now and kept in the project's cache.");
+    }
+    if (m_renderer) {
+        bool preparing = false;
+        VisitTargets<MeshRendererComponent>([&](const MeshRendererComponent& mr, entt::entity) {
+            preparing = preparing || m_renderer->IsMeshPreparing(mr.meshHandle);
+        });
+        if (preparing) summary += tr("\nPreparing in the background; the viewport shows the original until it is ready.");
+    }
+    m_lodSummary->setText(summary);
+    for (QWidget* w : std::initializer_list<QWidget*>{m_lodEnabled, m_lodReduction, m_lodLevels, m_lodTolerance, m_lodPreview,
+                                                      m_lodDetail, m_lodDetailSize}) {
+        w->blockSignals(false);
+    }
+    m_updating = wasUpdating;
+}
+
+void MeshRendererInspector::applyOptimise()
+{
+    if (m_updating || !m_renderer) return;
+    const std::filesystem::path model = optimiseModel();
+    if (model.empty()) return;
+    MeshLodSettings settings = MeshSettings::LoadLodSettings(model);
+    settings.enabled = m_lodEnabled->isChecked();
+    settings.reduction = m_lodReduction->currentData().toFloat();
+    settings.maxLevels = static_cast<uint32_t>(m_lodLevels->value());
+    settings.maxRelativeError = m_lodTolerance->currentData().toFloat();
+    settings.detail = static_cast<MeshLodSettings::SurfaceDetail>(m_lodDetail->currentData().toInt());
+    settings.protectedSlots.clear();
+    for (QCheckBox* box : m_lodProtect) {
+        if (box->isChecked()) settings.protectedSlots.push_back(box->property("slot").toInt());
+    }
+    std::sort(settings.protectedSlots.begin(), settings.protectedSlots.end());
+    settings.detailResolution = m_lodDetailSize->currentData().toUInt();
+    if (settings == MeshSettings::LoadLodSettings(model)) return;
+    std::string error;
+    if (!MeshSettings::SaveLodSettings(model, settings, error)) {
+        QMessageBox::warning(this, tr("Optimise"), QString::fromStdString(error));
+        return;
+    }
+    // Every mesh slot made from this model gets its levels again (from the cache when these settings were used before).
+    MeshData data;
+    if (!ModelImporter::LoadModel(model, data, error)) {
+        QMessageBox::warning(this, tr("Optimise"), QString::fromStdString(error));
+        return;
+    }
+    std::vector<size_t> handles;
+    VisitTargets<MeshRendererComponent>([&](const MeshRendererComponent& mr, entt::entity) {
+        if (std::find(handles.begin(), handles.end(), mr.meshHandle) == handles.end()) handles.push_back(mr.meshHandle);
+    });
+    for (size_t handle : handles) m_renderer->ReplaceStaticMesh(handle, data);
+    refreshOptimise();
 }
 
 // ---------------------------------------------------------------------------

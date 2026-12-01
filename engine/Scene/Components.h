@@ -695,6 +695,9 @@ struct MaterialComponent {
     float ao;           // Ambient occlusion (0-1)
     Vec3 emissive;      // Self-illumination color
     float emissiveStrength; // Multiplier for emissive
+    // How much the glow lights its surroundings (0 = it only glows). The renderer places a soft light at each mesh
+    // using the material, sized from the mesh, so glowing panels and screens light the room in every quality tier.
+    float emissiveLight = 0.0f;
     float reflectionStrength; // Per-material environment reflection multiplier
     float specular;     // Dielectric specular reflectance scale
     float opacity;      // Surface opacity (1 = opaque)
@@ -779,7 +782,8 @@ struct MaterialComponent {
 enum class LightType {
     Directional,  // Sunlight, infinite distance
     Point,        // Omni-directional point source
-    Spot          // Cone-shaped light
+    Spot,         // Cone-shaped light
+    Area          // A glowing rectangle (a light panel, a window): soft light from its whole face, along its -Z
 };
 
 /**
@@ -816,6 +820,13 @@ struct LightComponent {
     float sunAngularDiameter; // Directional only: apparent sun size in degrees; sets how fast shadows soften with distance
     bool rayTracedShadows;   // Trace this light's shadow with ray queries on GPUs that support them
     bool addsToBakedLight = false; // Point only, runtime only: also brightens lightmapped and layered surfaces (id Tech 3 dynamic lights)
+    // Which lights get the limited shadow slots: Automatic ranks by how much the light adds to the view; High and Low
+    // weight that, Always keeps a shadow whenever it reaches the view.
+    enum class ShadowPriority : int { Low = -1, Automatic = 0, High = 1, Always = 2 };
+    ShadowPriority shadowPriority = ShadowPriority::Automatic;
+    // Area lights: the rectangle's size in metres (along the light's X and Y).
+    float areaWidth = 1.0f;
+    float areaHeight = 1.0f;
 
     LightComponent()
         : type(LightType::Point)

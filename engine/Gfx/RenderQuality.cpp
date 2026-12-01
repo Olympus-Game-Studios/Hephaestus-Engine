@@ -3,6 +3,7 @@
 #include <cctype>
 #include <fstream>
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace Hephaestus {
@@ -43,6 +44,9 @@ RenderQualityProfile ResolveRenderQuality(RenderQuality requested, bool rayTraci
     profile.lighting = wantsRayTracing && !rayTracingAvailable ? RenderQuality::Medium : requested;
     profile.softSunShadows = requested != RenderQuality::Low;
     profile.localShadows = requested != RenderQuality::Low;
+    // Medium (the Deck's tier) halves the shadow budget; Low has none.
+    profile.shadowedPointLights = requested == RenderQuality::Low ? 0 : requested == RenderQuality::Medium ? 2 : 4;
+    profile.shadowedSpotLights = requested == RenderQuality::Low ? 0 : requested == RenderQuality::Medium ? 4 : 8;
     return profile;
 }
 
@@ -118,8 +122,8 @@ float UpscaleRenderScale(UpscaleMode mode) {
     }
 }
 
-UpscaleSettings ReadUpscaleSettings(const std::filesystem::path& file) {
-    UpscaleSettings settings;
+UpscaleSettings ReadUpscaleSettings(const std::filesystem::path& file, UpscaleSettings defaults) {
+    UpscaleSettings settings = defaults;
     std::ifstream in(file);
     std::string line;
     while (std::getline(in, line)) {
@@ -138,8 +142,16 @@ UpscaleSettings ReadUpscaleSettings(const std::filesystem::path& file) {
                 settings.targetFps = std::clamp(std::stof(value), 20.0f, 360.0f);
             } catch (...) {
             }
+        } else if (key == "dynamic_min" || key == "dynamic_max") {
+            try {
+                // Percent of each side; kept in 33..100 and min <= max.
+                const float share = std::clamp(std::stof(value) / 100.0f, 0.33f, 1.0f);
+                (key == "dynamic_min" ? settings.dynamicMin : settings.dynamicMax) = share;
+            } catch (...) {
+            }
         }
     }
+    settings.dynamicMin = std::min(settings.dynamicMin, settings.dynamicMax);
     return settings;
 }
 
@@ -148,7 +160,9 @@ bool WriteGraphicsSettings(const std::filesystem::path& file, RenderQuality qual
     if (file.has_parent_path()) std::filesystem::create_directories(file.parent_path(), ec);
     std::ofstream out(file, std::ios::trunc);
     out << "[Graphics]\nquality = " << RenderQualityName(quality) << "\nupscaling = " << UpscaleModeName(upscale.mode)
-        << "\nupscaler = " << UpscalerName(upscale.upscaler) << "\ntarget_fps = " << upscale.targetFps << "\n";
+        << "\nupscaler = " << UpscalerName(upscale.upscaler) << "\ntarget_fps = " << upscale.targetFps
+        << "\ndynamic_min = " << std::lround(upscale.dynamicMin * 100.0f) << "\ndynamic_max = " << std::lround(upscale.dynamicMax * 100.0f)
+        << "\n";
     return static_cast<bool>(out);
 }
 

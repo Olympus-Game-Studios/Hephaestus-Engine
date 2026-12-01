@@ -17,6 +17,10 @@ struct RenderQualityProfile {
     bool rayTracing = false;           // ray-traced GI, reflections and per-light ray-traced shadows
     bool softSunShadows = true;        // PCSS from the sun's angular size
     bool localShadows = true;          // shadow maps for point and spot lights
+    // Shadow-map budget for point and spot lights (a point light takes six 512 tiles, a spot one; the atlas holds 32).
+    // The most important lights in view get them (EngineFrameRenderer LightImportance).
+    int shadowedPointLights = 4;
+    int shadowedSpotLights = 8;
 };
 
 const char* RenderQualityName(RenderQuality quality);
@@ -51,13 +55,16 @@ struct UpscaleSettings {
     UpscaleMode mode = UpscaleMode::Native;
     Upscaler upscaler = Upscaler::Engine;
     float targetFps = 60.0f; ///< what Dynamic holds
+    float dynamicMin = 0.5f; ///< Dynamic's smallest share of each side drawn
+    float dynamicMax = 1.0f; ///< and its largest
 };
 
 // A player's saved tier: an ini file with "quality = <name>" (the packaged game's graphics.ini).
 std::optional<RenderQuality> ReadRenderQualityFile(const std::filesystem::path& file);
 bool WriteRenderQualityFile(const std::filesystem::path& file, RenderQuality quality);
-// The same file's "upscaling = <mode>" and "target_fps = <n>"; defaults when absent.
-UpscaleSettings ReadUpscaleSettings(const std::filesystem::path& file);
+// The same file's "upscaling = <mode>", "upscaler = <name>" and "target_fps = <n>"; `defaults` for keys absent
+// (the project's own, from game.ini, under a player's saved choices).
+UpscaleSettings ReadUpscaleSettings(const std::filesystem::path& file, UpscaleSettings defaults = {});
 // Writes every setting (quality, upscaling, target frame rate).
 bool WriteGraphicsSettings(const std::filesystem::path& file, RenderQuality quality, const UpscaleSettings& upscale);
 

@@ -105,6 +105,7 @@
 // Runtime UI
 #include "../Animation/Timeline.h"
 #include "../UI/HephaestusUI/CinematicOverlay.h"
+#include "../UI/HephaestusUI/GraphicsSettingsMenu.h"
 #include "../UI/HephaestusUI/UIContext.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
 #include "../UI/HephaestusUI/UISystem.h"
@@ -114,6 +115,10 @@
 #include "../Assets/MeshAsset.h"
 #include "../Plugins/PluginContent.h"
 #include "../Assets/ModelImporter.h"
+#include "../Assets/MeshLod.h"
+#include "../Assets/MeshSettings.h"
+#include "../Assets/DerivedDataCache.h"
+#include "../Assets/DetailBake.h"
 #include "../Assets/SkeletalModelImporter.h"
 #include "../Gfx/BuiltinMeshes.h"
 #include "../Assets/CharacterRuntime.h"
@@ -170,6 +175,7 @@ struct GameConfig {
     std::string inputProfile = "assets/input/Default.hpinput";
     bool physicsEnabled = true;
     std::string renderQuality;  // project default from game.ini; a player's saved choice wins
+    std::string meshDetail;     // game.ini mesh_detail (Project Settings > Rendering > Mesh Detail)
     std::string upscaling;      // --upscaling: this run only (benchmarks), over the player's saved choice
     std::string upscaler;       // --upscaler: Engine, FSR1 or FSR3, this run only
     float lodError = -1.0f;     // --lod-error: automatic decimation's pixel error this run (0 = original geometry)
@@ -179,6 +185,8 @@ struct GameConfig {
     float exportFps = 30.0f;    // --export-fps
     int exportSupersample = 1;  // --export-supersample: draw this many times larger and filter down
     std::string capturePath;
+    bool cookMeshLods = false;  // --cook-mesh-lods [<shared cache>]: prepare every model's automatic levels, then quit
+    std::string cookSharedCache;
     Hephaestus::FrameBenchmark::Options benchmark;  // csvPath set by --benchmark
 #if HEPHAESTUS_RUNTIME_AUTOMATION
     bool automationEnabled = false;
@@ -372,6 +380,9 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
         } else if (arg == "--capture" && i + 2 < argc) {
             config.captureAt = std::stof(argv[++i]);
             config.capturePath = argv[++i];
+        } else if (arg == "--cook-mesh-lods") {
+            config.cookMeshLods = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') config.cookSharedCache = argv[++i];
         } else if (arg == "--title" || arg == "-t") {
             if (i + 1 < argc) {
                 config.windowTitle = argv[++i];
@@ -397,6 +408,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             std::cout << "  --export <dir>         Offline export: every frame as <dir>/frame_00000.png at --export-fps (default 30)\n";
             std::cout << "                         for --benchmark-seconds of game time; --export-supersample <n> draws n times\n";
             std::cout << "                         larger and filters each frame down to --width\n";
+            std::cout << "  --cook-mesh-lods [<dir>]  Build step: prepare every packaged model's automatic levels and quit;\n";
+            std::cout << "                         <dir> is a project whose derived-data cache is reused and filled\n";
             std::cout << "  --help                 Show this help message\n";
             return false;
         }
@@ -484,6 +497,8 @@ static void LoadConfigFile(GameConfig& config) {
             config.physicsEnabled = (value == "true" || value == "1");
         } else if (key == "quality") {
             config.renderQuality = value;
+        } else if (key == "mesh_detail") {
+            config.meshDetail = value;
         }
 #if HEPHAESTUS_RUNTIME_AUTOMATION
         else if (key == "enabled" && value == "true" || key == "enabled" && value == "1") {
@@ -500,6 +515,126 @@ static void LoadConfigFile(GameConfig& config) {
 // ──────────────────────────────────────────────────────────────────────────────
 // Main Entry Point
 // ──────────────────────────────────────────────────────────────────────────────
+
+// The build's cook step: every model in the package gets its automatic levels (MeshLod) in the package's derived
+// data, so players never build them. Levels already in the project's cache are reused, and new ones go back there.
+static int CookMeshLods(const fs::path& contentRoot, const fs::path& sharedProject)
+{
+    DerivedDataCache package;
+    std::error_code ec;
+    fs::remove_all(contentRoot / ".hephaestus" / "ddc" / "meshlod", ec); // no levels of models that left the project
+    fs::remove_all(contentRoot / ".hephaestus" / "ddc" / "detail", ec);
+    package.SetRoot(contentRoot);
+    DerivedDataCache shared;
+    if (!sharedProject.empty()) shared.SetRoot(sharedProject);
+    struct Model { std::string name; fs::path file; };
+    std::vector<Model> models = {{"builtin://cube", {}}, {"builtin://plane", {}}, {"builtin://sphere", {}}};
+    for (auto it = fs::recursive_directory_iterator(contentRoot, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (it->is_directory(ec) && (name == ".hephaestus" || name == "shaders")) {
+            it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file(ec) && ModelImporter::IsSupportedExtension(it->path())) {
+            models.push_back({fs::relative(it->path(), contentRoot, ec).generic_string(), it->path()});
+        }
+    }
+    int prepared = 0, reused = 0, failed = 0, detailed = 0;
+    // Surface detail goes through the project's cache when there is one, then into the package.
+    DerivedDataCache& detailCache = shared.HasRoot() ? shared : package;
+    const fs::path detailRoot = detailCache.GetPathForKey("detail").parent_path();
+    for (const Model& model : models) {
+        MeshData data;
+        std::string error;
+        const bool loaded = model.file.empty() ? Hephaestus::BuildBuiltinMesh(model.name, data)
+                                               : ModelImporter::LoadModel(model.file, data, error);
+        if (!loaded || data.vertices.empty() || data.indices.empty()) {
+            // Animation-only files (clips for characters) have no mesh to prepare: not a failure.
+            if (!model.file.empty() && error.find("no mesh") == std::string::npos) {
+                std::cout << "[Cook] " << model.name << ": could not load (" << error << ")\n";
+                ++failed;
+            }
+            continue;
+        }
+        Hephaestus::MeshLodSettings settings =
+            model.file.empty() ? Hephaestus::MeshLodSettings{} : Hephaestus::MeshSettings::LoadLodSettings(model.file);
+        Hephaestus::SurfaceDetailFiles detail;
+        std::string detailError;
+        const bool measure = !model.file.empty(); // builtin meshes are drawn as built
+        const bool baked = measure && Hephaestus::PrepareSurfaceDetail(data, settings, &detailCache, true, detail, detailError);
+        // The package gets the decision (so the game knows), and the unwrap and maps when it baked.
+        if (&detailCache != &package) {
+            for (const fs::path& from : {detail.choice, detail.unwrap, detail.normals}) {
+                if (from.empty() || !fs::exists(from, ec)) continue;
+                const fs::path to = package.GetPathForKey(from.lexically_relative(detailRoot).generic_string());
+                fs::create_directories(to.parent_path(), ec);
+                fs::copy_file(from, to, fs::copy_options::overwrite_existing, ec);
+                if (ec) {
+                    std::cout << "[Cook] " << model.name << ": could not copy its surface detail (" << ec.message() << ")\n";
+                    return 1;
+                }
+            }
+        }
+        if (baked) {
+            ++detailed;
+            std::cout << "[Cook] " << model.name << ": surface detail at " << settings.detailResolution << "\n";
+        } else if (!detailError.empty()) {
+            std::cout << "[Cook] " << model.name << ": no surface detail (" << detailError << ")\n";
+        }
+        std::vector<uint32_t> indices = data.indices;
+        Hephaestus::MeshLodSource source = Hephaestus::MeshLodSource::None;
+        const auto lods = Hephaestus::GetMeshLods(data, indices, settings, shared.HasRoot() ? &shared : nullptr, true, &source);
+        if (source == Hephaestus::MeshLodSource::None) continue; // too small, or levels turned off
+        if (!package.Store(Hephaestus::MeshLodCacheKey(data, settings), Hephaestus::EncodeMeshLods(lods, indices, data.indices.size()))) {
+            std::cout << "[Cook] " << model.name << ": could not write its levels\n";
+            return 1;
+        }
+        ++prepared;
+        reused += source == Hephaestus::MeshLodSource::Cache;
+        std::cout << "[Cook] " << model.name << ": " << data.indices.size() / 3 << " triangles, " << lods.size() << " levels"
+                  << (source == Hephaestus::MeshLodSource::Cache ? " (cached)" : "") << "\n";
+    }
+    // Characters: their skinned parts get levels too, from the same vertices UploadVisual gives the renderer.
+    for (auto it = fs::recursive_directory_iterator(contentRoot, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (!it->is_regular_file(ec) || it->path().extension() != ".hpcharacter") continue;
+        const std::string portable = fs::relative(it->path(), contentRoot, ec).generic_string();
+        Hephaestus::CharacterRuntimeData character;
+        std::string error;
+        if (!Hephaestus::CharacterRuntime::Load(contentRoot, portable, character, error)) {
+            std::cout << "[Cook] " << portable << ": could not load (" << error << ")\n";
+            ++failed;
+            continue;
+        }
+        int slotBase = 0;
+        for (const Hephaestus::SkinnedMeshPart& part : character.imported.meshes) {
+            const auto vertices = Hephaestus::CharacterRuntime::GpuVertices(part);
+            const auto submeshes = Hephaestus::CharacterRuntime::GpuSubmeshes(part, slotBase);
+            slotBase += static_cast<int>(part.submeshes.empty() ? 1 : part.submeshes.size());
+            if (vertices.empty() || part.indices.empty()) continue;
+            const MeshData input = Hephaestus::SkinnedLodInput(vertices, part.indices, submeshes);
+            Hephaestus::MeshLodSettings settings;
+            settings.skinned = true;
+            std::vector<uint32_t> indices = input.indices;
+            Hephaestus::MeshLodSource source = Hephaestus::MeshLodSource::None;
+            const auto lods = Hephaestus::GetMeshLods(input, indices, settings, shared.HasRoot() ? &shared : nullptr, true, &source);
+            if (source == Hephaestus::MeshLodSource::None) continue;
+            if (!package.Store(Hephaestus::MeshLodCacheKey(input, settings), Hephaestus::EncodeMeshLods(lods, indices, input.indices.size()))) {
+                std::cout << "[Cook] " << portable << ": could not write its levels\n";
+                return 1;
+            }
+            ++prepared;
+            reused += source == Hephaestus::MeshLodSource::Cache;
+            std::cout << "[Cook] " << portable << " (skinned): " << input.indices.size() / 3 << " triangles, " << lods.size()
+                      << " levels\n";
+        }
+    }
+    std::cout << "[Cook] Automatic levels for " << prepared << " models (" << reused << " from the project's cache, "
+              << prepared - reused << " built), surface detail for " << detailed << "; " << failed
+              << " models could not be loaded\n";
+    return 0;
+}
 
 int main(int argc, char* argv[]) {
 #if HEPHAESTUS_RUNTIME_AUTOMATION
@@ -563,6 +698,11 @@ int main(int argc, char* argv[]) {
     if (!ParseCommandLine(argc, argv, g_Config)) {
         Bootstrap::Shutdown();
         return 0; // --help was shown
+    }
+    if (g_Config.cookMeshLods) {
+        const int status = CookMeshLods(g_RuntimeRoot, g_Config.cookSharedCache);
+        Bootstrap::Shutdown();
+        return status;
     }
 
     // Auto-discover scene if not specified
@@ -744,10 +884,15 @@ int main(int argc, char* argv[]) {
         if (quality) {
             frameRenderer.SetRenderQuality(*quality);
         }
-        Hephaestus::UpscaleSettings upscale = Hephaestus::ReadUpscaleSettings(UserGraphicsSettingsPath());
+        // The project's defaults (game.ini [Graphics]) under the player's saved choices.
+        Hephaestus::UpscaleSettings upscale = Hephaestus::ReadUpscaleSettings(
+            UserGraphicsSettingsPath(), Hephaestus::ReadUpscaleSettings(g_RuntimeRoot / "game.ini"));
         if (const auto mode = Hephaestus::ParseUpscaleMode(g_Config.upscaling); mode && !g_Config.upscaling.empty()) upscale.mode = *mode;
         if (const auto upscaler = Hephaestus::ParseUpscaler(g_Config.upscaler)) upscale.upscaler = *upscaler;
         frameRenderer.SetUpscaling(upscale);
+        if (const float pixels = Hephaestus::MeshDetailPixels(g_Config.meshDetail); pixels >= 0.0f) {
+            frameRenderer.SetMeshLodPixelError(pixels);
+        }
         if (g_Config.lodError >= 0.0f) frameRenderer.SetMeshLodPixelError(g_Config.lodError);
         if (g_Config.noBatching) frameRenderer.SetInstanceBatching(false);
         HP_LOG(Info, std::string("Upscaling: ") + Hephaestus::UpscaleModeName(frameRenderer.GetUpscaling().mode) + " with " +
@@ -1025,6 +1170,8 @@ int main(int argc, char* argv[]) {
     cppScripts.AwakeScripts();
 
     // ── Generate Builtin Primitive Meshes ─────────────────────────
+    // Automatic levels come prepared from the build (--cook-mesh-lods) in the package's derived data.
+    frameRenderer.SetDerivedDataRoot(g_RuntimeRoot, false);
     Hephaestus::AddBuiltinMeshes(frameRenderer);
     HP_LOG(Info, "Generated builtin primitive meshes");
 
@@ -1416,6 +1563,87 @@ int main(int argc, char* argv[]) {
 
     auto lastTime = std::chrono::high_resolution_clock::now();
     std::array<bool, 3> uiMousePressed = {false, false, false};
+
+    // The engine's graphics settings screen: opened by a "GraphicsSettings" input action when the project maps
+    // one, by Lua Graphics.openSettings() or by a game module (graphicsOpenSettings).
+    HUI::GraphicsSettingsMenu graphicsMenu;
+    HUI::CursorMode cursorBeforeMenu = HUI::CursorMode::Game;
+    std::array<bool, 7> menuKeysDown{};
+    const auto saveGraphicsSettings = [&frameRenderer] {
+        if (!Hephaestus::WriteGraphicsSettings(UserGraphicsSettingsPath(), frameRenderer.GetRenderQuality(),
+                                               frameRenderer.GetUpscaling())) {
+            HP_LOG(Warning, "Could not save graphics settings to " + UserGraphicsSettingsPath().string());
+        }
+    };
+    const auto openGraphicsMenu = [&] {
+        using Hephaestus::Upscaler;
+        using Hephaestus::UpscaleMode;
+        std::vector<HUI::GraphicsSettingsRow> rows;
+        rows.push_back({"Visual quality", {"Low", "Medium", "High", "Ultra"}, static_cast<int>(frameRenderer.GetRenderQuality()),
+                        [&](int i) {
+                            frameRenderer.SetRenderQuality(static_cast<Hephaestus::RenderQuality>(i));
+                            saveGraphicsSettings();
+                        }});
+        rows.push_back({"Resolution",
+                        {"Native", "Native + anti-aliasing", "Quality (67%)", "Balanced (58%)", "Performance (50%)", "Dynamic"},
+                        static_cast<int>(frameRenderer.GetUpscaling().mode), [&](int i) {
+                            Hephaestus::UpscaleSettings s = frameRenderer.GetUpscaling();
+                            s.mode = static_cast<UpscaleMode>(i);
+                            frameRenderer.SetUpscaling(s);
+                            saveGraphicsSettings();
+                        }});
+        // Only upscalers that can run here are offered.
+        std::vector<Upscaler> upscalers;
+        std::vector<std::string> names;
+        for (Upscaler u : {Upscaler::Engine, Upscaler::Fsr1, Upscaler::Fsr3}) {
+            if (!frameRenderer.UpscalerAvailable(u)) continue;
+            upscalers.push_back(u);
+            names.push_back(u == Upscaler::Engine ? "Hephaestus" : u == Upscaler::Fsr1 ? "AMD FSR 1" : "AMD FSR 3.1");
+        }
+        const auto current = std::find(upscalers.begin(), upscalers.end(), frameRenderer.GetUpscaling().upscaler);
+        rows.push_back({"Upscaler", names, current == upscalers.end() ? 0 : static_cast<int>(current - upscalers.begin()),
+                        [&frameRenderer, saveGraphicsSettings, upscalers](int i) {
+                            Hephaestus::UpscaleSettings s = frameRenderer.GetUpscaling();
+                            s.upscaler = upscalers[static_cast<size_t>(i)];
+                            frameRenderer.SetUpscaling(s);
+                            saveGraphicsSettings();
+                        }});
+        static const int kRates[] = {30, 40, 60, 90, 120, 144};
+        int rate = 2;
+        for (int i = 0; i < 6; ++i) {
+            if (static_cast<int>(frameRenderer.GetUpscaling().targetFps + 0.5f) == kRates[i]) rate = i;
+        }
+        rows.push_back({"Dynamic target", {"30 fps", "40 fps", "60 fps", "90 fps", "120 fps", "144 fps"}, rate, [&](int i) {
+                            Hephaestus::UpscaleSettings s = frameRenderer.GetUpscaling();
+                            s.targetFps = static_cast<float>(kRates[i]);
+                            frameRenderer.SetUpscaling(s);
+                            saveGraphicsSettings();
+                        }});
+        static const int kShares[] = {33, 50, 58, 67, 75, 85};
+        int share = 1;
+        for (int i = 0; i < 6; ++i) {
+            if (std::lround(frameRenderer.GetUpscaling().dynamicMin * 100.0f) == kShares[i]) share = i;
+        }
+        rows.push_back({"Dynamic minimum", {"33%", "50%", "58%", "67%", "75%", "85%"}, share, [&](int i) {
+                            Hephaestus::UpscaleSettings s = frameRenderer.GetUpscaling();
+                            s.dynamicMin = std::min(static_cast<float>(kShares[i]) / 100.0f, s.dynamicMax);
+                            frameRenderer.SetUpscaling(s);
+                            saveGraphicsSettings();
+                        }});
+        cursorBeforeMenu = uiSystem.GetCursorMode();
+        graphicsMenu.Open(uiSystem, uiContext.GetLayoutSize(), std::move(rows));
+        HP_LOG(Info, "Graphics settings opened");
+        uiSystem.SetCursorMode(HUI::CursorMode::UI);
+    };
+    const auto closeGraphicsMenu = [&] {
+        graphicsMenu.Close(uiSystem);
+        uiSystem.SetCursorMode(cursorBeforeMenu);
+    };
+    bool graphicsMenuRequested = false;
+#if HEPHAESTUS_GAME_SCRIPTING
+    luaEngine.SetOpenGraphicsSettingsCallback([&graphicsMenuRequested] { graphicsMenuRequested = true; });
+    pluginScripts.SetOpenGraphicsSettingsCallback([&graphicsMenuRequested] { graphicsMenuRequested = true; });
+#endif
     double lastCursorX = 0.0;
     double lastCursorY = 0.0;
     bool hasLastCursorPosition = false;
@@ -1549,6 +1777,8 @@ int main(int argc, char* argv[]) {
         step.scene = &scene;
         step.audio = &audioEngine;
         step.input = &inputSystem;
+        step.menuOpen = graphicsMenu.IsOpen();
+        step.fixedStep = !g_Config.benchmark.csvPath.empty() && g_Config.benchmark.fixedStep > 0.0f;
         step.physics = physicsFailed || !g_Config.physicsEnabled ? nullptr : &physicsSystem;
         step.cppScripts = &cppScripts;
         step.onPhysicsError = reportPhysicsError;
@@ -1660,6 +1890,32 @@ int main(int argc, char* argv[]) {
             uiMousePressed[static_cast<size_t>(i)] = pressed;
         }
 
+        // The graphics settings screen: its action toggles it; arrows, Enter and Escape (or a pad's d-pad, A and B)
+        // move through it while it is open.
+        {
+            constexpr int kKeys[7] = {GLFW_KEY_UP, GLFW_KEY_DOWN, GLFW_KEY_LEFT, GLFW_KEY_RIGHT, GLFW_KEY_ENTER, GLFW_KEY_ESCAPE, 0};
+            constexpr int kPad[7] = {GLFW_GAMEPAD_BUTTON_DPAD_UP, GLFW_GAMEPAD_BUTTON_DPAD_DOWN, GLFW_GAMEPAD_BUTTON_DPAD_LEFT,
+                                     GLFW_GAMEPAD_BUTTON_DPAD_RIGHT, GLFW_GAMEPAD_BUTTON_A, GLFW_GAMEPAD_BUTTON_B, -1};
+            std::array<bool, 7> pressed{};
+            for (size_t k = 0; k < 6; ++k) {
+                const bool down = inputSystem.IsKeyDownRaw(kKeys[k]) || inputSystem.IsGamepadButtonDownRaw(kPad[k]);
+                pressed[k] = down && !menuKeysDown[k];
+                menuKeysDown[k] = down;
+            }
+            const bool toggle = graphicsMenuRequested ||
+                                (inputSystem.HasAction("GraphicsSettings") && inputSystem.IsActionPressed("GraphicsSettings"));
+            graphicsMenuRequested = false;
+            // A scene change clears the UI screens, the menu's too.
+            if (graphicsMenu.IsOpen() && !uiSystem.FindScreenByName("EngineGraphicsSettings")) closeGraphicsMenu();
+            if (graphicsMenu.IsOpen()) {
+                const bool close = toggle || pressed[5] ||
+                                   graphicsMenu.Navigate(pressed[1] - pressed[0], pressed[3] - pressed[2], pressed[4]);
+                if (close) closeGraphicsMenu();
+            } else if (toggle) {
+                openGraphicsMenu();
+            }
+        }
+
         bool realtimeSimulation = true;
 #if HEPHAESTUS_RUNTIME_AUTOMATION
         realtimeSimulation = !packagedAutomation || packagedAutomation->IsRealtime();
@@ -1692,6 +1948,16 @@ int main(int argc, char* argv[]) {
 
         const bool rendered = frameRenderer.RenderFrame(&scene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
         physicsSystem.RestoreSimulationPoses(scene);
+        if (rendered && benchmark.Active()) {
+            // Cinematic playback figures: the music's lead over the picture's own clock, and camera cuts.
+            static entt::entity lastCinematicCamera = entt::null;
+            if (const Hephaestus::CinematicState* cinematic = Hephaestus::GetCinematicState(scene)) {
+                const Hephaestus::CinematicCameraOverride* view = Hephaestus::GetCinematicCamera(scene);
+                const entt::entity camera = view ? view->camera : entt::null;
+                benchmark.NoteCinematic(cinematic->audioDrift, camera != lastCinematicCamera && lastCinematicCamera != entt::null);
+                lastCinematicCamera = camera;
+            }
+        }
         if (rendered && benchmark.Active() && !exportWaiting && !benchmarkDone && !benchmark.Record(frameRenderer.GetLastFrameStats(), deltaTime)) {
             benchmarkDone = true;
         }

@@ -72,3 +72,23 @@ Drag a mesh, prefab or sound from the Content Browser into the viewport. You'll 
 - **Esc** to cancel.
 
 To give an object a material, select it and drag the material onto one of the material slots in its Mesh Renderer card in the Inspector. With something selected you can also right click an asset and use **Replace Selected Mesh** or **Replace Selected With Prefab**.
+
+## Simpler versions of big models
+
+Detailed models get simpler versions with fewer triangles, and the engine draws them where the difference is too small to see. You don't have to do anything: they are made the first time the editor loads a model and kept in the project (in `.hephaestus/ddc`, which you don't commit), and **Build** makes any that are missing and puts them in the package, so players never wait for them.
+
+To change them for one model, select something that uses it and open the **Optimise** section of its Mesh Renderer card. The settings belong to the model file, so they apply everywhere it is used, and are saved beside it in its `.hpmesh`:
+
+- **Simpler versions far away** turns them off for a model that must always look exactly as made.
+- **Each version keeps** is how much of the one before each version keeps, and **Versions** how many there may be.
+- **Shape** is how far a version may move from the original surface. Strict keeps silhouettes and thin parts; Loose saves the most triangles.
+- **Surface detail** bakes the original's shading (its normals) into a map that the simpler versions draw with, so they keep its look with fewer triangles. **Automatic** (the default) measures each model and bakes only where shading is what holds its simpler versions back and the map adds less than half the model's memory; the card says what it decided and why. **Always** and **Never** override it, and **Detail maps** sets the size (Automatic picks 512 to 2048 from the model's density). Your materials are not changed.
+- **Show** draws one version everywhere in the viewport so you can compare it with the original (Wireframe shading shows the triangles). It isn't saved.
+
+**Keep full detail** lists the model's material slots: a ticked slot keeps every triangle in every version (a face, a logo, a cockpit) and the rest simplifies around it.
+
+While versions or surface detail are being prepared the editor keeps working; the viewport shows the original until they are ready and the status bar counts the models still in progress. To see which version each model draws, pick **Simpler Versions** in the viewport's shading menu (grey is the original, green to red the simpler ones, a blue tint means surface detail). To compare, turn on **Compare With Original** in the quality menu, or press **\\**: every model shows its original geometry and Play shows native resolution until you press it again.
+
+Under them the card lists each version's triangles and how far it moves, the memory the model and its versions use, and what surface detail decided and why. Small models (under 512 triangles) and animated characters keep their full geometry.
+
+How readily the game switches to a simpler version is **Project Settings → Rendering → Mesh Detail**: Fine (the default) only where it changes less than half a pixel, Balanced one pixel, Fast two, and Original never. The editor's viewport and Play use the same setting.

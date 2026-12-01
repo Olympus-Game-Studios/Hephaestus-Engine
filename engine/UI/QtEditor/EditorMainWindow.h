@@ -53,6 +53,7 @@
 #include "../../ToolsCommon/EngineSettingsManager.h"
 #include "../../ToolsCommon/ProjectSettingsManager.h"
 #include "../../UI/InspectorSelectionModel.h"
+#include "../../Gfx/RenderQuality.h"
 
 class EditorAssetPipeline;
 
@@ -489,6 +490,10 @@ private:
     QList<QAction*> m_qualityActions;  // Low, Medium, High, Ultra
     void applyViewportQuality(int quality);
     void applyProjectDefaultQuality();
+    void refreshUpscaleMenu();
+    std::pair<float, UpscaleSettings> m_compareSaved{0.5f, {}}; // what Compare With Original restores
+    QVector<QAction*> m_upscaleModeActions;
+    QVector<QAction*> m_upscalerActions;
     QAction* m_viewModeLitAction = nullptr;
     QAction* m_viewModeUnlitAction = nullptr;
     QAction* m_viewModeWireframeAction = nullptr;

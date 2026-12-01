@@ -1,12 +1,19 @@
 #include "DetailBake.h"
 
+#include "DerivedDataCache.h"
 #include "../Gfx/BakeBvh.h"
 
 #include <xatlas.h>
 
+#define STB_IMAGE_WRITE_STATIC
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "../../extern/glfw/deps/stb_image_write.h"
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <thread>
 
 namespace Hephaestus {
@@ -99,59 +106,152 @@ bool HasUniqueUvs(const MeshData& mesh) {
     return covered > 0 && c.overlaps <= covered / 100;  // shared edges land on a few texel centres
 }
 
-bool GenerateUniqueUvs(MeshData& mesh, uint32_t resolution, std::string& error) {
-    xatlas::Atlas* atlas = xatlas::Create();
-    xatlas::MeshDecl decl;
-    decl.vertexPositionData = mesh.vertices.data();
-    decl.vertexPositionStride = sizeof(Vertex);
-    decl.vertexNormalData = &mesh.vertices[0].normal[0];
-    decl.vertexNormalStride = sizeof(Vertex);
-    decl.vertexCount = static_cast<uint32_t>(mesh.vertices.size());
-    decl.indexData = mesh.indices.data();
-    decl.indexCount = static_cast<uint32_t>(mesh.indices.size());
-    decl.indexFormat = xatlas::IndexFormat::UInt32;
+bool GenerateUniqueUvs(MeshData& mesh, uint32_t resolution, std::string& error, std::vector<uint32_t>* sourceVertex,
+                       UnwrapTimings* timings, uint32_t chunkTriangles) {
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    auto stage = Clock::now();
+    const uint32_t faceCount = static_cast<uint32_t>(mesh.indices.size() / 3);
+    if (faceCount == 0) {
+        error = "the mesh has no triangles";
+        return false;
+    }
     // Charts never cross a material boundary, so each level's material parts keep their own texels.
-    std::vector<uint32_t> faceMaterials(mesh.indices.size() / 3, 0);
+    std::vector<uint32_t> faceMaterials(faceCount, 0);
     for (const MeshData::Submesh& part : mesh.submeshes) {
-        for (uint32_t f = part.indexOffset / 3; f < (part.indexOffset + part.indexCount) / 3 && f < faceMaterials.size(); ++f) {
+        for (uint32_t f = part.indexOffset / 3; f < (part.indexOffset + part.indexCount) / 3 && f < faceCount; ++f) {
             faceMaterials[f] = static_cast<uint32_t>(part.materialSlot);
         }
     }
-    decl.faceMaterialData = faceMaterials.data();
-    if (xatlas::AddMesh(atlas, decl) != xatlas::AddMeshError::Success) {
-        error = "xatlas could not read the mesh";
-        xatlas::Destroy(atlas);
-        return false;
+    // Cutting a dense mesh into charts is the slow part, and it grows faster than the mesh (50 s for a 395k-triangle
+    // ship hull as one piece). Large meshes are cut into slabs along their longest side, each charted on its own and
+    // in parallel; charts then never cross a slab edge, which costs a few more seams.
+    std::vector<uint32_t> faceChunk(faceCount, 0);
+    uint32_t chunkCount = 1;
+    if (chunkTriangles > 0 && faceCount > chunkTriangles) {
+        chunkCount = (faceCount + chunkTriangles - 1) / chunkTriangles;
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
+        for (const Vertex& v : mesh.vertices) {
+            for (int a = 0; a < 3; ++a) lo[a] = std::min(lo[a], v.pos[a]), hi[a] = std::max(hi[a], v.pos[a]);
+        }
+        int axis = 0;
+        for (int a = 1; a < 3; ++a) {
+            if (hi[a] - lo[a] > hi[axis] - lo[axis]) axis = a;
+        }
+        std::vector<std::pair<float, uint32_t>> order(faceCount);
+        for (uint32_t f = 0; f < faceCount; ++f) {
+            float c = 0.0f;
+            for (int k = 0; k < 3; ++k) c += mesh.vertices[mesh.indices[f * 3 + k]].pos[axis];
+            order[f] = {c, f};
+        }
+        std::sort(order.begin(), order.end());
+        for (uint32_t i = 0; i < faceCount; ++i) faceChunk[order[i].second] = static_cast<uint32_t>(uint64_t(i) * chunkCount / faceCount);
     }
+    struct Chunk {
+        std::vector<uint32_t> vertices;  // original vertex of each chunk vertex
+        std::vector<uint32_t> indices;   // into `vertices`
+        std::vector<uint32_t> faces;     // original face of each chunk face
+        std::vector<uint32_t> materials;
+        std::vector<Vertex> data;
+    };
+    std::vector<Chunk> chunks(chunkCount);
+    std::vector<uint32_t> local(mesh.vertices.size(), ~0u);
+    for (uint32_t c = 0; c < chunkCount; ++c) {
+        Chunk& chunk = chunks[c];
+        for (uint32_t f = 0; f < faceCount; ++f) {
+            if (faceChunk[f] != c) continue;
+            chunk.faces.push_back(f);
+            chunk.materials.push_back(faceMaterials[f]);
+            for (int k = 0; k < 3; ++k) {
+                const uint32_t v = mesh.indices[f * 3 + k];
+                if (local[v] == ~0u) {
+                    local[v] = static_cast<uint32_t>(chunk.vertices.size());
+                    chunk.vertices.push_back(v);
+                    chunk.data.push_back(mesh.vertices[v]);
+                }
+                chunk.indices.push_back(local[v]);
+            }
+        }
+        for (uint32_t v : chunk.vertices) local[v] = ~0u;
+    }
+    xatlas::Atlas* atlas = xatlas::Create();
+    for (Chunk& chunk : chunks) {
+        xatlas::MeshDecl decl;
+        decl.vertexPositionData = chunk.data.data();
+        decl.vertexPositionStride = sizeof(Vertex);
+        decl.vertexNormalData = &chunk.data[0].normal[0];
+        decl.vertexNormalStride = sizeof(Vertex);
+        decl.vertexCount = static_cast<uint32_t>(chunk.data.size());
+        decl.indexData = chunk.indices.data();
+        decl.indexCount = static_cast<uint32_t>(chunk.indices.size());
+        decl.indexFormat = xatlas::IndexFormat::UInt32;
+        decl.faceMaterialData = chunk.materials.data();
+        if (xatlas::AddMesh(atlas, decl, chunkCount) != xatlas::AddMeshError::Success) {
+            error = "xatlas could not read the mesh";
+            xatlas::Destroy(atlas);
+            return false;
+        }
+    }
+    xatlas::AddMeshJoin(atlas);
+    if (timings) timings->addMesh = since(stage);
+    stage = Clock::now();
+    xatlas::ComputeCharts(atlas, xatlas::ChartOptions());
+    if (timings) {
+        timings->charts = since(stage);
+        timings->chunks = chunkCount;
+    }
+    stage = Clock::now();
     xatlas::PackOptions pack;
     pack.resolution = resolution;
     pack.padding = 2;
     pack.bilinear = true;
-    xatlas::Generate(atlas, xatlas::ChartOptions(), pack);
-    if (atlas->meshCount != 1 || atlas->width == 0 || atlas->height == 0 || atlas->atlasCount > 1 ||
-        atlas->meshes[0].indexCount != mesh.indices.size()) {
+    xatlas::PackCharts(atlas, pack);
+    if (timings) timings->pack = since(stage);
+    stage = Clock::now();
+    bool fits = atlas->meshCount == chunkCount && atlas->width != 0 && atlas->height != 0 && atlas->atlasCount <= 1;
+    for (uint32_t c = 0; fits && c < chunkCount; ++c) fits = atlas->meshes[c].indexCount == chunks[c].indices.size();
+    if (!fits) {
         error = "xatlas could not fit the charts into one map";
         xatlas::Destroy(atlas);
         return false;
     }
-    const xatlas::Mesh& out = atlas->meshes[0];
-    std::vector<Vertex> vertices(out.vertexCount);
-    for (uint32_t i = 0; i < out.vertexCount; ++i) {
-        vertices[i] = mesh.vertices[out.vertexArray[i].xref];
-        vertices[i].lightmapUV[0] = out.vertexArray[i].uv[0] / static_cast<float>(atlas->width);
-        vertices[i].lightmapUV[1] = out.vertexArray[i].uv[1] / static_cast<float>(atlas->height);
+    // Chunk outputs back into one mesh, every triangle in its original place so submesh ranges stay valid.
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> source;
+    std::vector<uint32_t> indices(mesh.indices.size());
+    for (uint32_t c = 0; c < chunkCount; ++c) {
+        const xatlas::Mesh& out = atlas->meshes[c];
+        const uint32_t base = static_cast<uint32_t>(vertices.size());
+        for (uint32_t i = 0; i < out.vertexCount; ++i) {
+            const uint32_t original = chunks[c].vertices[out.vertexArray[i].xref];
+            Vertex v = mesh.vertices[original];
+            v.lightmapUV[0] = out.vertexArray[i].uv[0] / static_cast<float>(atlas->width);
+            v.lightmapUV[1] = out.vertexArray[i].uv[1] / static_cast<float>(atlas->height);
+            vertices.push_back(v);
+            source.push_back(original);
+        }
+        for (size_t j = 0; j < chunks[c].faces.size(); ++j) {
+            for (int k = 0; k < 3; ++k) indices[chunks[c].faces[j] * 3 + k] = base + out.indexArray[j * 3 + k];
+        }
     }
-    mesh.vertices = std::move(vertices);
-    mesh.indices.assign(out.indexArray, out.indexArray + out.indexCount);
     xatlas::Destroy(atlas);
+    mesh.vertices = std::move(vertices);
+    mesh.indices = std::move(indices);
+    if (sourceVertex) *sourceVertex = std::move(source);
+    if (timings) timings->output = since(stage);
     return true;
 }
 
 DetailMaps BakeDetailMaps(const MeshData& mesh, const DetailBakeSettings& settings) {
     DetailMaps maps;
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+    auto stage = Clock::now();
     const uint32_t res = std::max(4u, settings.resolution);
     maps.resolution = res;
     const Coverage cover = Rasterize(mesh, res);
+    maps.rasterMs = since(stage);
+    stage = Clock::now();
     const size_t texels = cover.triangle.size();
     std::vector<Vec3> normals(texels);
     std::vector<float> open(texels, 1.0f);
@@ -205,6 +305,8 @@ DetailMaps BakeDetailMaps(const MeshData& mesh, const DetailBakeSettings& settin
     for (uint32_t k = 1; k < threads; ++k) pool.emplace_back(work);
     work();
     for (std::thread& t : pool) t.join();
+    maps.traceMs = since(stage);  // includes building the BVH
+    stage = Clock::now();
 
     // Grow the charts outwards so bilinear filtering and mip levels at their edges read surface values.
     std::vector<uint8_t> covered(texels, 0);
@@ -239,6 +341,7 @@ DetailMaps BakeDetailMaps(const MeshData& mesh, const DetailBakeSettings& settin
         }
         alive.swap(grown);
     }
+    maps.dilateMs = since(stage);
 
     maps.normals.assign(texels * 4, 0);
     if (settings.aoRays) maps.occlusion.assign(texels, 255);
@@ -276,6 +379,191 @@ Vec3 SampleDetailNormal(const DetailMaps& maps, float u, float v) {
         }
     }
     return weight > 0.0f ? vnorm(sum) : Vec3();
+}
+
+namespace {
+
+constexpr uint32_t kUnwrapMagic = 0x57554448; // "HDUW"
+
+// The cached unwrap: for each new vertex the original it copies and its second UV, then the new indices.
+std::vector<uint8_t> EncodeUnwrap(const MeshData& mesh, const std::vector<uint32_t>& source) {
+    std::vector<uint8_t> out(16 + mesh.vertices.size() * 12 + mesh.indices.size() * 4);
+    const uint32_t head[4] = {kUnwrapMagic, 1, static_cast<uint32_t>(mesh.vertices.size()), static_cast<uint32_t>(mesh.indices.size())};
+    std::memcpy(out.data(), head, 16);
+    uint8_t* at = out.data() + 16;
+    for (size_t i = 0; i < mesh.vertices.size(); ++i, at += 12) {
+        std::memcpy(at, &source[i], 4);
+        std::memcpy(at + 4, mesh.vertices[i].lightmapUV, 8);
+    }
+    std::memcpy(at, mesh.indices.data(), mesh.indices.size() * 4);
+    return out;
+}
+
+bool ApplyUnwrap(const std::vector<uint8_t>& bytes, MeshData& mesh) {
+    uint32_t head[4] = {};
+    if (bytes.size() < 16) return false;
+    std::memcpy(head, bytes.data(), 16);
+    const uint64_t count = head[2], indexCount = head[3];
+    if (head[0] != kUnwrapMagic || head[1] != 1 || indexCount != mesh.indices.size() ||
+        bytes.size() != 16 + count * 12 + indexCount * 4) {
+        return false;
+    }
+    std::vector<Vertex> vertices(count);
+    const uint8_t* at = bytes.data() + 16;
+    for (uint64_t i = 0; i < count; ++i, at += 12) {
+        uint32_t from = 0;
+        std::memcpy(&from, at, 4);
+        if (from >= mesh.vertices.size()) return false;
+        vertices[i] = mesh.vertices[from];
+        std::memcpy(vertices[i].lightmapUV, at + 4, 8);
+    }
+    std::vector<uint32_t> indices(indexCount);
+    std::memcpy(indices.data(), at, indexCount * 4);
+    if (std::any_of(indices.begin(), indices.end(), [&](uint32_t i) { return i >= count; })) return false;
+    mesh.vertices = std::move(vertices);
+    mesh.indices = std::move(indices);
+    return true;
+}
+
+} // namespace
+
+SurfaceDetailChoice ChooseSurfaceDetail(const MeshData& mesh, const MeshLodSettings& settings) {
+    SurfaceDetailChoice choice;
+    const uint64_t triangles = mesh.indices.size() / 3;
+    choice.geometryBytes = mesh.vertices.size() * sizeof(Vertex) + mesh.indices.size() * sizeof(uint32_t);
+    // About eight texels per triangle, so each keeps its own normal; 512 to 2048 a side.
+    uint32_t resolution = settings.detailResolution;
+    if (resolution == 0) {
+        resolution = 512;
+        while (resolution < 2048 && static_cast<uint64_t>(resolution) * resolution < triangles * 8) resolution *= 2;
+    }
+    choice.resolution = resolution;
+    choice.mapBytes = static_cast<uint64_t>(resolution) * resolution * 4 * 4 / 3; // RGBA8, with mips
+    if (!settings.enabled || settings.detail == MeshLodSettings::SurfaceDetail::Off) {
+        choice.reason = "off";
+        return choice;
+    }
+    if (settings.detail == MeshLodSettings::SurfaceDetail::On) {
+        choice.bake = true;
+        choice.reason = "on";
+        return choice;
+    }
+    if (triangles < std::max<uint64_t>(settings.minTriangles, 2048)) {
+        choice.reason = "too few triangles to gain from it";
+        return choice;
+    }
+    MeshLodSettings shading = settings, shape = settings;
+    shading.bakeDetail = false;
+    shape.bakeDetail = true;
+    std::vector<uint32_t> a = mesh.indices, b = mesh.indices;
+    const auto withShading = BuildMeshLods(mesh, a, shading);
+    const auto shapeOnly = BuildMeshLods(mesh, b, shape);
+    std::vector<float> ratios;
+    for (size_t k = 0; k < std::min(withShading.size(), shapeOnly.size()); ++k) {
+        ratios.push_back(withShading[k].error / std::max(shapeOnly[k].error, 1e-9f));
+    }
+    if (ratios.empty()) {
+        choice.reason = "no simpler version";
+        return choice;
+    }
+    std::nth_element(ratios.begin(), ratios.begin() + ratios.size() / 2, ratios.end());
+    choice.shadingShare = ratios[ratios.size() / 2];
+    // A level is drawn once its error covers less than the pixel threshold, so when shading doubles that error,
+    // maps that carry the shading let each level be drawn from half the distance: fewer triangles for the same look.
+    // The original stays in memory (closest view, ray tracing), so the maps are extra: worth it only while they add
+    // less than half the model's geometry memory.
+    if (choice.shadingShare < 2.0f) {
+        choice.reason = "the simpler versions already keep its shading";
+    } else if (choice.mapBytes * 2 > choice.geometryBytes) {
+        choice.reason = "the maps would add more than half the model's memory";
+    } else {
+        choice.bake = true;
+        choice.reason = "shading limits its simpler versions";
+    }
+    return choice;
+}
+
+bool PrepareSurfaceDetail(MeshData& mesh, MeshLodSettings& settings, DerivedDataCache* cache, bool store,
+                          SurfaceDetailFiles& out, std::string& error, SurfaceDetailChoice* choiceOut) {
+    out = {};
+    settings.bakeDetail = false;
+    if (!settings.enabled || settings.detail == MeshLodSettings::SurfaceDetail::Off || mesh.vertices.empty() ||
+        mesh.indices.size() / 3 < settings.minTriangles) {
+        return false;
+    }
+    if (!cache || !cache->HasRoot()) {
+        error = "no derived-data cache";
+        return false;
+    }
+    // Keyed by the geometry and the detail settings only, so changing how levels simplify keeps the maps.
+    MeshLodSettings keyed;
+    keyed.detail = settings.detail;
+    keyed.detailResolution = settings.detailResolution;
+    std::string base = MeshLodCacheKey(mesh, keyed);
+    base.replace(0, base.find('/'), "detail");
+    // The decision is derived data too: measuring builds two sets of levels.
+    SurfaceDetailChoice choice;
+    std::vector<uint8_t> bytes;
+    out.choice = cache->GetPathForKey(base + ".choice");
+    if (cache->Load(base + ".choice", bytes) && bytes.size() >= 4 * 4) {
+        uint32_t v[4];
+        std::memcpy(v, bytes.data(), sizeof v);
+        choice.bake = v[0] != 0;
+        choice.resolution = v[1];
+        std::memcpy(&choice.shadingShare, &v[2], 4);
+        choice.reason.assign(bytes.begin() + 16, bytes.end());
+        choice.geometryBytes = mesh.vertices.size() * sizeof(Vertex) + mesh.indices.size() * sizeof(uint32_t);
+        choice.mapBytes = static_cast<uint64_t>(choice.resolution) * choice.resolution * 4 * 4 / 3;
+    } else if (store) {
+        choice = ChooseSurfaceDetail(mesh, settings);
+        uint32_t v[4] = {choice.bake ? 1u : 0u, choice.resolution, 0, 0};
+        std::memcpy(&v[2], &choice.shadingShare, 4);
+        bytes.assign(reinterpret_cast<const uint8_t*>(v), reinterpret_cast<const uint8_t*>(v) + sizeof v);
+        bytes.insert(bytes.end(), choice.reason.begin(), choice.reason.end());
+        cache->Store(base + ".choice", bytes);
+    } else {
+        error = "it was not measured when the game was built";
+        return false;
+    }
+    if (choiceOut) *choiceOut = choice;
+    if (!choice.bake) return false;
+    base += "_" + std::to_string(choice.resolution);
+    if (!HasUniqueUvs(mesh)) {
+        out.unwrap = cache->GetPathForKey(base + ".uv");
+        if (!(cache->Load(base + ".uv", bytes) && ApplyUnwrap(bytes, mesh))) {
+            if (!store) {
+                error = "its second UV set was not prepared";
+                return false;
+            }
+            std::vector<uint32_t> source;
+            if (!GenerateUniqueUvs(mesh, choice.resolution, error, &source)) return false;
+            cache->Store(base + ".uv", EncodeUnwrap(mesh, source));
+        }
+    }
+    out.normals = cache->GetPathForKey(base + "_n.png");
+    std::error_code ec;
+    if (std::filesystem::exists(out.normals, ec)) {
+        out.fromCache = true;
+    } else if (!store) {
+        error = "its maps were not prepared";
+        return false;
+    } else {
+        // Normals only: the original is drawn without per-pixel occlusion (only the probes' lighting), so baked
+        // occlusion would make the simpler versions darker than the original they stand in for.
+        DetailBakeSettings bake;
+        bake.resolution = choice.resolution;
+        bake.aoRays = 0;
+        const DetailMaps maps = BakeDetailMaps(mesh, bake);
+        std::filesystem::create_directories(out.normals.parent_path(), ec);
+        const int size = static_cast<int>(maps.resolution);
+        if (!stbi_write_png(out.normals.string().c_str(), size, size, 4, maps.normals.data(), size * 4)) {
+            error = "could not write " + out.normals.parent_path().string();
+            return false;
+        }
+    }
+    settings.bakeDetail = true;
+    settings.detailResolution = choice.resolution;
+    return true;
 }
 
 } // namespace Hephaestus

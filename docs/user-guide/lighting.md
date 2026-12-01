@@ -15,6 +15,9 @@ Add a light from **Create** (right click in the viewport) or add a **Light** com
 - **Directional**: the sun. Its light comes from one direction everywhere, so only rotation matters, not position. One is usually all you need.
 - **Point**: a bare bulb, shining in every direction up to its **Range**.
 - **Spot**: a torch or stage light, a cone set by **Inner Cone** and **Outer Cone**.
+- **Area**: a glowing rectangle, such as a light panel, a ceiling strip or a window. Set its **Width** and **Height**; it lights the side its front (the light's -Z) faces, with soft light from the whole face and a highlight shaped like the panel in glossy surfaces.
+
+A material can light its surroundings too: raise **Lights Surroundings** on a glowing material (Glow Colour and Glow Strength set) and every object using it lights the area around it, reaching about four times its size. 0 means it only glows. Use it for screens, consoles and light strips instead of placing a light at each one.
 
 Every light has **Color**, **Intensity** and **Enabled**.
 
@@ -29,7 +32,11 @@ The **Shadows** group on a light controls how it casts them. **Cast Shadows** is
 - **Distance**, **Max Distance** and **Auto-Fit** control how far from the camera the sun's shadows reach. Shorter distances give sharper shadows close up.
 - **Bias** and **Normal Bias** (in metres) fix two classic shadow problems. Raise them a touch if you see speckly "shadow acne" on lit surfaces; lower them if shadows look detached from the objects casting them.
 
-There's a limit on how many point and spot lights cast shadows in one frame: **4 point lights and 8 spot lights**. Any beyond that still light the scene, just without shadows, so keep shadow casting for the lights that matter and switch it off on small fill lights.
+Only so many lights cast shadow-map shadows at once: at High and Ultra **4 point lights and 8 spot or area lights**, at Medium half that, at Low none. Which ones get them is decided every frame by how much each light adds to what the camera sees (its brightness, and how much of the view its reach covers; a light whose reach is out of view gets none), and a light keeps its shadow until another is clearly more important, so shadows do not flicker as you move. **Priority** on a light changes that: **High** and **Low** lean the choice, **Always** keeps its shadow whenever it reaches the view. Lights beyond the budget still light the scene, just without shadows.
+
+A shadow is redrawn only when its light or something in its reach moves or animates; otherwise the last one is reused, so many still shadow-casting lights cost little.
+
+To see where lights pile up, pick **Light Cost** in the viewport's shading menu: surfaces show blue where few lights reach them, green and yellow as more do, and red at 16 or more. Shorten ranges where it runs red.
 
 ### Ray traced shadows
 

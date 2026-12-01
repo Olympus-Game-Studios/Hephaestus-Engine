@@ -26,6 +26,7 @@
 #include <set>
 
 class Scene;
+class AudioEngine;
 
 namespace Hephaestus {
 class EditorContext;
@@ -83,6 +84,9 @@ public:
     // ── Time and playback ──
     double Time() const { return m_time; }
     void SetTime(double time);
+    /// Lets the editor preview the sequence's audio: a short snippet under the playhead while scrubbing, and the
+    /// audio sections in time while previewing (Play itself plays them through the runtime).
+    std::function<AudioEngine*()> audio;
     double Duration() const;
     double FrameRate() const { return m_asset.frameRate > 0.0 ? m_asset.frameRate : 30.0; }
     double SnapTime(double time) const;
@@ -139,6 +143,15 @@ public:
     /// The editor selection's world position at each frame of the sequence and whether a key is there; empty when
     /// it is not moved by the sequence (or the trail is off).
     void MotionTrail(std::vector<Vec3>& positions, std::vector<bool>& keyed);
+    /// Dragging a position key's dot on the trail in the viewport moves that key: BeginTrailDrag takes the key dot
+    /// within `radius` pixels of (x, y) (`viewProj` maps world to clip space, screen y down), DragTrailKey moves it
+    /// on the plane facing the first ray, EndTrailDrag writes it as one undo step (false puts it back).
+    bool BeginTrailDrag(const Mat4& viewProj, float x, float y, float width, float height, const Vec3& rayDirection,
+                        float radius = 12.0f);
+    void DragTrailKey(const Vec3& rayOrigin, const Vec3& rayDirection);
+    void EndTrailDrag(bool commit);
+    bool TrailDragging() const { return m_trailDrag.active; }
+    Vec3 TrailDragPosition() const { return m_trailDrag.current; } ///< where the dragged dot is now
 
     // ── Baking ──
     bool BakeTrackModifiers(uint32_t track);
@@ -184,6 +197,10 @@ private:
     AnimationAsset m_compiled; ///< everything the timeline plays, when it is more than m_asset
     const AnimationAsset* m_previewAsset = &m_compiled; ///< what previews: m_asset itself, or m_compiled
     AnimationPreview m_preview;
+    std::vector<uint32_t> m_audioVoices;   // sounds the editor preview started
+    double m_audioTime = -1.0;             // where preview playback last started its sections
+    void PlayAudioAt(double time, double previousTime, double snippetSeconds);
+    void StopPreviewAudio();
 
     double m_time = 0.0;
     bool m_playing = false;
@@ -226,6 +243,18 @@ private:
     QTimer m_recordTimer;
     QTimer m_trailTimer;
     bool m_showTrail = true;
+    struct TrailKey {
+        double time = 0.0;
+        Vec3 world;
+    };
+    std::vector<TrailKey> m_trailKeys; ///< the selection's position keys on the last trail drawn
+    std::vector<Vec3> m_trailPositions; ///< the last trail drawn (kept while a key is dragged)
+    std::vector<bool> m_trailKeyed;
+    struct {
+        bool active = false;
+        double time = 0.0;
+        Vec3 start, normal, current;
+    } m_trailDrag;
     /// Values seen after the last preview or key, to notice edits for Auto Key.
     std::map<std::pair<entt::entity, const AnimatableProperty*>, AnimValue> m_seen;
     std::set<const AnimatableProperty*> m_pendingKeys; ///< changed, keyed once the change settles

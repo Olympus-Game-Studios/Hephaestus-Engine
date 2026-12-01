@@ -90,6 +90,8 @@ endforeach()
 set(LIGHTUSD_PRODUCTION_BUILD ON CACHE BOOL "" FORCE)
 set(LIGHTUSD_NO_STB_IMAGE_IMPLEMENTATION OFF CACHE BOOL "" FORCE)
 set(LIGHTUSD_NO_STB_IMAGE_WRITE_IMPLEMENTATION OFF CACHE BOOL "" FORCE)
+# Third-party warnings must not fail our build (GCC 13 flags unused stb functions in its image writer).
+set(LIGHTUSD_NO_WERROR ON CACHE BOOL "" FORCE)
 add_subdirectory(extern/tinyusdz EXCLUDE_FROM_ALL)
 # Its stb_image is already file-local; keep its stb_image_write file-local too, so it never clashes with the engine's.
 target_compile_definitions(lightusd_static PRIVATE STB_IMAGE_WRITE_STATIC)
@@ -491,6 +493,7 @@ add_library(HephaestusRuntime STATIC
     engine/UI/HephaestusUI/UISystem.cpp
     engine/UI/HephaestusUI/UIText.cpp
     engine/UI/HephaestusUI/CinematicOverlay.cpp
+    engine/UI/HephaestusUI/GraphicsSettingsMenu.cpp
     engine/UI/HephaestusUI/UITheme.cpp
     engine/UI/HephaestusUI/UIVerticalBox.cpp
     engine/UI/HephaestusUI/Rendering/HUIGeometryBuilder.cpp
@@ -562,6 +565,9 @@ add_library(HephaestusEditorCore STATIC
     engine/UI/MaterialEditor/TextureDiscovery.cpp
 )
 target_link_libraries(HephaestusEditorCore PUBLIC HephaestusRuntime)
+# Automation drives editor services (materials, animation editing, character import), so it links what it calls;
+# GNU ld needs the order right where MSVC does not.
+target_link_libraries(HephaestusAutomationCore PUBLIC HephaestusEditorCore)
 target_link_libraries(HephaestusEditorCore PRIVATE lightusd_static)
 # Material graphs compile to SPIR-V in the editor only; packaged games load the result (CompiledMaterialShader).
 set(HEPHAESTUS_GLSLANG_EXTRA_FOUND TRUE)
@@ -584,6 +590,18 @@ if(TARGET Vulkan::glslang AND TARGET Vulkan::SPIRV-Tools AND HEPHAESTUS_GLSLANG_
     target_compile_definitions(HephaestusEditorCore PRIVATE HEPHAESTUS_MATERIAL_SHADER_COMPILER=1)
     message(STATUS "Material graph shader compiler: glslang from the Vulkan SDK")
 else()
+    # Linux distributions ship glslang with its own CMake package (and without the Vulkan SDK's OGLCompiler).
+    find_package(glslang CONFIG QUIET)
+    find_package(SPIRV-Tools-opt CONFIG QUIET)
+endif()
+if(NOT (TARGET Vulkan::glslang AND TARGET Vulkan::SPIRV-Tools AND HEPHAESTUS_GLSLANG_EXTRA_FOUND) AND TARGET glslang::glslang AND TARGET glslang::SPIRV)
+    target_link_libraries(HephaestusEditorCore PRIVATE glslang::glslang glslang::SPIRV glslang::glslang-default-resource-limits)
+    if(TARGET SPIRV-Tools-opt)
+        target_link_libraries(HephaestusEditorCore PRIVATE SPIRV-Tools-opt)
+    endif()
+    target_compile_definitions(HephaestusEditorCore PRIVATE HEPHAESTUS_MATERIAL_SHADER_COMPILER=1)
+    message(STATUS "Material graph shader compiler: glslang from its CMake package")
+elseif(NOT (TARGET Vulkan::glslang AND TARGET Vulkan::SPIRV-Tools AND HEPHAESTUS_GLSLANG_EXTRA_FOUND))
     message(WARNING "glslang not found in the Vulkan SDK; material graphs with per-pixel nodes cannot be compiled")
 endif()
 target_include_directories(HephaestusEditorCore PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/extern/tinyusdz/src")
@@ -609,6 +627,14 @@ target_link_libraries(HephaestusBuildCli PRIVATE HephaestusBuildCore)
 target_include_directories(HephaestusBuildCli PRIVATE engine extern "${CMAKE_BINARY_DIR}/generated")
 set_target_properties(HephaestusBuildCli PROPERTIES
     OUTPUT_NAME "HephaestusBuild"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/tools"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/Release/tools"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/tools"
+)
+
+# Picture comparison for automated rendering checks (engine/Tools/ImageCompare.cpp).
+add_executable(ImageCompare engine/Tools/ImageCompare.cpp)
+set_target_properties(ImageCompare PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/tools"
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/Release/tools"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/tools"

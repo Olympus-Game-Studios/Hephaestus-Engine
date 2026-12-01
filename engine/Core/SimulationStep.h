@@ -20,6 +20,8 @@ struct SimulationStepContext {
     Scene* scene = nullptr;
     AudioEngine* audio = nullptr;
     InputSystem* input = nullptr; ///< a cinematic that holds input suppresses it, and its skip controls are read here
+    bool menuOpen = false;        ///< an engine menu over the game (graphics settings) holds gameplay input
+    bool fixedStep = false;       ///< game time advances a set step per frame (benchmark, capture, export), not in real time
     Physics::JoltPhysicsSystem* physics = nullptr;
     LuaScriptEngine* lua = nullptr;
     PluginScriptHost* pluginScripts = nullptr;

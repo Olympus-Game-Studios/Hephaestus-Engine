@@ -20,10 +20,59 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/wait.h>
 #endif
 
 namespace Hephaestus::Build {
 namespace {
+
+// Runs the staged game with `arguments`, its output going to `log`, and waits. Returns its exit status, or -1 when it
+// could not start.
+int RunStagedGame(const std::filesystem::path& executable, const std::vector<std::string>& arguments,
+                  const std::filesystem::path& log) {
+#ifdef _WIN32
+    std::wstring command = L"\"" + executable.wstring() + L"\"";
+    for (const std::string& argument : arguments) {
+        command += L" \"" + std::filesystem::path(argument).wstring() + L"\"";
+    }
+    SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE output = CreateFileW(log.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = output;
+    startup.hStdError = output;
+    PROCESS_INFORMATION process{};
+    const BOOL started = CreateProcessW(executable.wstring().c_str(), command.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW, nullptr, executable.parent_path().wstring().c_str(), &startup,
+                                        &process);
+    if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
+    if (!started) return -1;
+    DWORD status = 0;
+    if (WaitForSingleObject(process.hProcess, 30 * 60 * 1000) == WAIT_TIMEOUT) { // a stuck game must not hold the build
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, INFINITE);
+        status = static_cast<DWORD>(-1);
+    } else {
+        GetExitCodeProcess(process.hProcess, &status);
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(status);
+#else
+    const auto quote = [](const std::string& text) {
+        std::string quoted = "'";
+        for (const char c : text) quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+        return quoted + "'";
+    };
+    std::string command = quote(executable.string());
+    for (const std::string& argument : arguments) command += " " + quote(argument);
+    command += " > " + quote(log.string()) + " 2>&1";
+    const int status = std::system(command.c_str());
+    return status == -1 ? -1 : WEXITSTATUS(status);
+#endif
+}
 
 bool Cancelled(const BuildRequest& request) {
     return request.isCancelled && request.isCancelled();
@@ -680,7 +729,10 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         << "\nwindow_height = " << request.window.height << "\nfullscreen = "
         << (request.window.fullscreen ? "true" : "false") << "\nvsync = "
         << (request.window.vsync ? "true" : "false") << "\n"
-        << "\n[Graphics]\nquality = " << request.renderQuality << "\n";
+        << "\n[Graphics]\nquality = " << request.renderQuality << "\nupscaling = " << request.upscaling
+        << "\nupscaler = " << request.upscaler << "\ntarget_fps = " << request.targetFps
+        << "\ndynamic_min = " << request.dynamicMin << "\ndynamic_max = " << request.dynamicMax
+        << "\nmesh_detail = " << request.meshDetail << "\n";
     if (request.enableRuntimeAutomation &&
         request.configuration == BuildConfiguration::Development) {
         ini << "\n[Automation]\nenabled = true\nport = 0\n";
@@ -716,6 +768,23 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
     } else if (!WriteText(content / "ThirdPartyNotices.txt", notices, result)) {
         return fail();
     }
+    // Automatic levels (MeshLod) for every model, made now by the staged game itself so they match what it loads;
+    // players' computers never build them. The project's derived-data cache is reused and filled.
+    if (request.onProgress) {
+        request.onProgress(0.0F, "Preparing automatic mesh levels");
+    }
+#ifdef __APPLE__
+    const auto cookExecutable = launchPath(staging, product) / "Contents" / "MacOS" / product;
+#else
+    const auto cookExecutable = staging / (product + kExecutableSuffix);
+#endif
+    const auto cookLog = request.outputRoot / (product + "_mesh_levels.log");
+    if (request.prepareMeshLevels && RunStagedGame(cookExecutable,{"--cook-mesh-lods", request.projectRoot.string()}, cookLog) != 0) {
+        Problem(result, ProblemSeverity::Error, "PACKAGE_MESH_LEVELS_FAILED",
+                "Could not prepare automatic mesh levels", "See " + cookLog.generic_string());
+        return fail();
+    }
+
     if (product != request.productName) {
         Problem(result, ProblemSeverity::Warning, "PACKAGE_PRODUCT_NAME_SANITIZED",
                 "The product name was adjusted for a Windows filename",

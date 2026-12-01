@@ -106,6 +106,9 @@ struct CinematicState {
     std::vector<ActiveTitle> titles;
     std::string requestScene; ///< the host loads it and clears this
     bool skipHeld = false;    ///< a skip control was down last frame (skips on press, not hold)
+    /// Playback measurement: how far the picture's own clock was from the master sound this frame before it followed
+    /// it (seconds; 0 without a master sound). Real-time benchmarks report its largest value.
+    double audioDrift = 0.0;
 };
 
 CinematicState* GetCinematicState(Scene& scene);
@@ -156,8 +159,9 @@ void NotifyTriggerEntered(Scene& scene, Entity trigger);
 
 /// Play-mode tick: starts playOnStart timelines, advances playing ones, applies transforms, and fires the clip,
 /// event and effect keys passed this frame (a loop fires the keys on both sides of the wrap). With `audio`, audio
-/// tracks play, and a master sound drives the clock. Fills the scene's CinematicState.
-void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngine* audio = nullptr);
+/// tracks play, and a master sound drives the clock unless `audioLeads` is false (a fixed-step run, whose game time
+/// is not the sound's real time). Fills the scene's CinematicState.
+void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngine* audio = nullptr, bool audioLeads = true);
 
 /// Stops every timeline's sounds and gives back the view (leaving Play).
 void ReleaseAll(Scene& scene, AudioEngine* audio);

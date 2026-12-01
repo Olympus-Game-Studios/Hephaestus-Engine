@@ -7,6 +7,7 @@
 #include "../Assets/MeshLod.h"
 #include "LightGrid.h"
 #include "../Assets/MeshSettings.h"
+#include "../Assets/DetailBake.h"
 #include "VulkanDevice.h"
 #include "VulkanSwapchain.h"
 #include "VulkanPipeline.h"
@@ -46,7 +47,8 @@ struct alignas(16) UniformBufferObject {
     Vec3 viewPos;
     float shadingMode; // 0 = Lit, 1 = Unlit
     float time;        // seconds since the renderer started (material graph Time)
-    float timePadding[3];
+    float mipBias;     // material textures: log2(drawn / output size) while upscaling
+    float timePadding[2];
 };
 
 struct alignas(16) MaterialUBO {
@@ -99,10 +101,12 @@ struct alignas(16) MaterialUBO {
     } layers[kMaxMaterialLayers];
     float deformWave[4];   // shaders/triangle.vert: base, amplitude, phase, frequency (metres)
     float deformParams[4]; // x wave function, y spread (per metre)
+    uint32_t detail[4];    // shaders/triangle.frag detailInfo: x normals slot (0 = none), z use normals
 };
 static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144);
 static_assert(offsetof(MaterialUBO, layers) == 224 && sizeof(MaterialUBO::Layer) == 160);
 static_assert(offsetof(MaterialUBO, deformWave) == 864); // shaders/triangle.vert reads it at this offset
+static_assert(offsetof(MaterialUBO, detail) == 896);     // shaders/triangle.frag detailInfo
 
 constexpr VkDeviceSize kBoneUboSize = 128 * sizeof(Mat4);
 constexpr float kLightIconHalfExtent = 0.045f; // fraction of the viewport half-height
@@ -507,6 +511,10 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
             vkDestroyRenderPass(m_device->device, m_directionalShadow.renderPass, nullptr);
             m_directionalShadow.renderPass = VK_NULL_HANDLE;
         }
+        if (m_localShadowLoadPass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(m_device->device, m_localShadowLoadPass, nullptr);
+            m_localShadowLoadPass = VK_NULL_HANDLE;
+        }
         if (m_directionalShadow.sampler != VK_NULL_HANDLE) {
             vkDestroySampler(m_device->device, m_directionalShadow.sampler, nullptr);
             m_directionalShadow.sampler = VK_NULL_HANDLE;
@@ -813,6 +821,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     const auto frameStart = std::chrono::steady_clock::now();
     m_pacedFrameSeconds = 0.0;
     if (!m_initialized) return false;
+    pollMeshPreparations();
     if (m_deviceLost) {
         return false;
     }
@@ -1014,7 +1023,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
             if (gpuMs > 0.0f) {
                 if (gpuMs > budgetMs) m_dynamicScale -= 0.04f;
                 else if (gpuMs < budgetMs * 0.75f) m_dynamicScale += 0.02f;
-                m_dynamicScale = std::clamp(m_dynamicScale, 0.5f, 1.0f);
+                m_dynamicScale = std::clamp(m_dynamicScale, m_upscale.dynamicMin, m_upscale.dynamicMax);
             }
         }
         const float settingScale = CurrentRenderScale();
@@ -1220,6 +1229,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     m_lastFrameStats.spotLights = m_frameLights.spot;
     m_lastFrameStats.lightsDropped = m_frameLights.dropped;
     m_lastFrameStats.localShadowTiles = static_cast<int>(m_localShadowJobs.size());
+    m_lastFrameStats.localShadowTilesCached = static_cast<int>(m_shadowTilesCached);
     if (m_lastFrameStats.gpu.valid && m_renderedFrameCount % 300 == 0) {
         const GpuFrameTimes& t = m_lastFrameStats.gpu;
         std::cout << "[GpuTime] total " << t.totalMs << " ms: sun shadows " << t.shadowMs << ", ray tracing + GI grids "
@@ -1346,6 +1356,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
 
 void EngineFrameRenderer::Shutdown()
 {
+    stopMeshPreparations();
     if (!m_initialized) return;
     
     if (m_device && m_device->device) {
@@ -1377,6 +1388,34 @@ size_t EngineFrameRenderer::AddMesh(MeshGPU mesh)
     return handle;
 }
 
+// How much a light adds to what the view sees: directional lights first; a local light by its brightness times how
+// much of the view its reach covers (all of it when the camera is inside, about its angular size squared from
+// outside, nothing when its reach is wholly out of view), weighted by the artist's shadow priority.
+static float LightImportance(const LightComponent& light, const Vec3& lightPos, const Vec3& viewPos, const Vec3& viewForward,
+                             float halfFov)
+{
+    if (light.type == LightType::Directional) return 1e30f;
+    const float range = std::max(light.range, 0.01f);
+    const Vec3 toLight = vsub(lightPos, viewPos);
+    const float distance = vlen(toLight);
+    float coverage = 1.0f;
+    if (distance > range) {
+        const float angle = std::acos(std::clamp(vdot(vscale(toLight, 1.0f / distance), viewForward), -1.0f, 1.0f));
+        const float radius = std::asin(std::min(range / distance, 1.0f));
+        if (angle - radius > halfFov) return 0.0f; // lights nothing the view can see
+        coverage = std::min(1.0f, (range / distance) * (range / distance));
+    }
+    const float brightness = std::max(light.intensity, 0.0f) * std::max({light.color.x, light.color.y, light.color.z, 0.0f});
+    float importance = brightness * coverage + (light.castShadows ? 1e-6f : 0.0f);
+    switch (light.shadowPriority) {
+        case LightComponent::ShadowPriority::Low: importance *= 0.25f; break;
+        case LightComponent::ShadowPriority::High: importance *= 4.0f; break;
+        case LightComponent::ShadowPriority::Always: importance += 1e20f; break;
+        default: break;
+    }
+    return importance;
+}
+
 static AABB VertexBounds(const std::vector<Vertex>& vertices)
 {
     AABB box(Vec3(vertices[0].pos[0], vertices[0].pos[1], vertices[0].pos[2]),
@@ -1394,6 +1433,197 @@ size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshDat
     if (!m_device || data.vertices.empty() || data.indices.empty()) {
         return MeshRendererComponent::InvalidMesh;
     }
+    bool file = false;
+    const std::filesystem::path model = modelPath(sourcePath, file);
+    if (m_backgroundMeshes && file && m_derivedDataWritable) {
+        // The original at once; its levels and detail follow from the worker.
+        PreparedStaticMesh quick;
+        quick.data = data;
+        quick.indices = data.indices;
+        const size_t handle = AddMesh(uploadStaticMesh(name, quick, sourcePath, imported));
+        queueMeshPreparation(handle, name, data, sourcePath);
+        return handle;
+    }
+    PreparedStaticMesh prepared = PrepareStaticMesh(name, data, model, file, &m_derivedData, m_derivedDataWritable);
+    return AddMesh(uploadStaticMesh(name, prepared, sourcePath, imported));
+}
+
+void EngineFrameRenderer::ReplaceStaticMesh(size_t handle, const MeshData& data)
+{
+    if (!m_device || handle >= m_meshLibrary.size() || data.vertices.empty() || data.indices.empty()) return;
+    MeshGPU& slot = m_meshLibrary[handle];
+    if (slot.skinned) return;
+    bool file = false;
+    const std::filesystem::path model = modelPath(slot.sourcePath, file);
+    if (m_backgroundMeshes && file && m_derivedDataWritable) {
+        queueMeshPreparation(handle, slot.name, data, slot.sourcePath); // the current geometry stays until it is ready
+        return;
+    }
+    PreparedStaticMesh prepared = PrepareStaticMesh(slot.name, data, model, file, &m_derivedData, m_derivedDataWritable);
+    MeshGPU fresh = uploadStaticMesh(slot.name, prepared, slot.sourcePath, slot.imported);
+    fresh.sourceKey = slot.sourceKey;
+    fresh.previewLod = slot.previewLod;
+    m_probeGI.ForgetMesh(slot.vertexBuffer.buffer);
+    retireMesh(std::move(slot));
+    m_meshLibrary[handle] = std::move(fresh);
+}
+
+void EngineFrameRenderer::SetDerivedDataRoot(const std::filesystem::path& root, bool writable)
+{
+    m_derivedRoot = root;
+    m_derivedDataWritable = writable;
+    m_derivedData.SetRoot(root);
+}
+
+std::filesystem::path EngineFrameRenderer::modelPath(const std::filesystem::path& sourcePath, bool& file) const
+{
+    file = !sourcePath.empty() && sourcePath.generic_string().rfind("builtin://", 0) != 0;
+    std::filesystem::path model = sourcePath;
+    if (model.is_relative() && !m_derivedRoot.empty()) model = m_derivedRoot / model;
+    return model;
+}
+
+EngineFrameRenderer::PreparedStaticMesh EngineFrameRenderer::PrepareStaticMesh(
+    const std::string& name, const MeshData& input, const std::filesystem::path& model, bool file, DerivedDataCache* cache,
+    bool writable, const std::atomic<bool>* cancelled)
+{
+    PreparedStaticMesh out;
+    const auto stop = [&] { return cancelled && cancelled->load(); };
+    // The model's Optimise settings (.hpmesh): its automatic levels and whether they keep its surface detail.
+    MeshLodSettings settings = file ? MeshSettings::LoadLodSettings(model) : MeshLodSettings{};
+    // Surface detail (automatic unless the model says otherwise) may give the mesh its own second UV set (derived
+    // data, the same every time); it is uploaded so.
+    if (file && settings.enabled && settings.detail != MeshLodSettings::SurfaceDetail::Off &&
+        input.indices.size() / 3 >= settings.minTriangles) {
+        out.data = input;
+        std::string error;
+        out.hasDetail = PrepareSurfaceDetail(out.data, settings, cache, writable, out.detail, error, &out.choice);
+        if (!out.hasDetail && !error.empty()) std::cout << "[SurfaceDetail] " << name << ": " << error << "; drawn without it\n";
+        if (!out.hasDetail) out.data = input;
+    } else {
+        out.data = input;
+    }
+    if (stop()) return out;
+    // Coarser levels follow the original's indices in the same buffer (the original stays at offset 0). They come
+    // from derived data when it has them for this geometry and the model's Optimise settings.
+    out.indices = out.data.indices;
+    const auto lodStart = std::chrono::steady_clock::now();
+    MeshLodSource source = MeshLodSource::None;
+    out.lods = GetMeshLods(out.data, out.indices, settings, cache, writable, &source);
+    out.lodsFromCache = source == MeshLodSource::Cache;
+    if (!out.lods.empty()) {
+        std::cout << "[MeshLod] " << name << ": " << out.data.indices.size() / 3 << " triangles, levels";
+        for (const MeshLodLevel& lod : out.lods) std::cout << ' ' << lod.indexCount / 3;
+        std::cout << (out.lodsFromCache ? " (cached, " : " (built, ")
+                  << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - lodStart).count() << " ms)\n";
+    }
+    if (source == MeshLodSource::Built && cache && cache->HasRoot() && !writable) {
+        std::cout << "[MeshLod] " << name << ": levels were not prepared when the game was built; built them now\n";
+    }
+    return out;
+}
+
+void EngineFrameRenderer::queueMeshPreparation(size_t handle, const std::string& name, const MeshData& input,
+                                               const std::filesystem::path& sourcePath)
+{
+    CancelMeshPreparation(handle);
+    MeshJob job;
+    job.handle = handle;
+    job.token = m_nextMeshJobToken++;
+    job.name = name;
+    job.input = input;
+    job.model = modelPath(sourcePath, job.file);
+    job.cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_meshJobTokens[handle] = {job.token, job.cancelled};
+    std::lock_guard<std::mutex> lock(m_meshJobMutex);
+    m_meshJobs.push_back(std::move(job));
+    if (!m_meshJobThread.joinable()) {
+        // One worker: jobs share the derived-data cache's files, and the editor keeps its other cores.
+        m_meshJobThread = std::thread([this] {
+            for (;;) {
+                MeshJob next;
+                {
+                    std::unique_lock<std::mutex> wait(m_meshJobMutex);
+                    m_meshJobWake.wait(wait, [this] { return m_meshJobStop || !m_meshJobs.empty(); });
+                    if (m_meshJobStop) return;
+                    next = std::move(m_meshJobs.front());
+                    m_meshJobs.pop_front();
+                }
+                if (next.cancelled->load()) continue;
+                PreparedStaticMesh prepared =
+                    PrepareStaticMesh(next.name, next.input, next.model, next.file, &m_derivedData, true, next.cancelled.get());
+                if (next.cancelled->load()) continue;
+                std::lock_guard<std::mutex> done(m_meshJobMutex);
+                m_meshJobResults.emplace_back(std::move(next), std::move(prepared));
+            }
+        });
+    }
+    m_meshJobWake.notify_one();
+}
+
+void EngineFrameRenderer::CancelMeshPreparation(size_t handle)
+{
+    const auto it = m_meshJobTokens.find(handle);
+    if (it == m_meshJobTokens.end()) return;
+    it->second.second->store(true);
+    m_meshJobTokens.erase(it);
+}
+
+size_t EngineFrameRenderer::PendingMeshPreparations() const
+{
+    return m_meshJobTokens.size();
+}
+
+bool EngineFrameRenderer::IsMeshPreparing(size_t handle) const
+{
+    return m_meshJobTokens.count(handle) != 0;
+}
+
+void EngineFrameRenderer::pollMeshPreparations()
+{
+    std::vector<std::pair<MeshJob, PreparedStaticMesh>> results;
+    {
+        std::lock_guard<std::mutex> lock(m_meshJobMutex);
+        if (m_meshJobResults.empty()) return;
+        results.swap(m_meshJobResults);
+    }
+    for (auto& [job, prepared] : results) {
+        const auto it = m_meshJobTokens.find(job.handle);
+        if (it == m_meshJobTokens.end() || it->second.first != job.token || job.handle >= m_meshLibrary.size()) continue;
+        m_meshJobTokens.erase(it);
+        MeshGPU& slot = m_meshLibrary[job.handle];
+        if (!slot.vertexBuffer.buffer) continue; // invalidated meanwhile
+        MeshGPU fresh = uploadStaticMesh(slot.name, prepared, slot.sourcePath, slot.imported);
+        fresh.sourceKey = slot.sourceKey;
+        fresh.previewLod = slot.previewLod;
+        m_probeGI.ForgetMesh(slot.vertexBuffer.buffer);
+        retireMesh(std::move(slot));
+        m_meshLibrary[job.handle] = std::move(fresh);
+    }
+}
+
+void EngineFrameRenderer::stopMeshPreparations()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_meshJobMutex);
+        m_meshJobStop = true;
+        for (MeshJob& job : m_meshJobs) job.cancelled->store(true);
+        m_meshJobs.clear();
+    }
+    for (auto& [handle, token] : m_meshJobTokens) token.second->store(true);
+    m_meshJobTokens.clear();
+    m_meshJobWake.notify_all();
+    if (m_meshJobThread.joinable()) m_meshJobThread.join();
+}
+
+MeshGPU EngineFrameRenderer::uploadStaticMesh(const std::string& name, PreparedStaticMesh& prepared,
+                                              const std::filesystem::path& sourcePath, bool imported)
+{
+    const MeshData& data = prepared.data;
+    std::vector<uint32_t>& indices = prepared.indices;
+    const bool hasDetail = prepared.hasDetail;
+    const SurfaceDetailFiles& detail = prepared.detail;
+    const SurfaceDetailChoice& choice = prepared.choice;
 
     VmaAllocator allocator = m_device->allocator;
     VkDevice device = m_device->device;
@@ -1407,23 +1637,15 @@ size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshDat
     mesh.submeshes = data.submeshes;
     mesh.bounds = VertexBounds(data.vertices);  // culling relies on it, whoever built the MeshData
     mesh.imported = imported;
-    // Coarser levels follow the original's indices in the same buffer (the original stays at offset 0).
-    std::vector<uint32_t> indices = data.indices;
-    {
-        MeshData bounded;
-        bounded.vertices = data.vertices;
-        bounded.indices = data.indices;
-        bounded.submeshes = data.submeshes;
-        bounded.bounds = mesh.bounds;
-        const auto lodStart = std::chrono::steady_clock::now();
-        mesh.lods = BuildMeshLods(bounded, indices);
-        if (!mesh.lods.empty()) {
-            std::cout << "[MeshLod] " << name << ": " << data.indices.size() / 3 << " triangles, levels";
-            for (const MeshLodLevel& lod : mesh.lods) std::cout << ' ' << lod.indexCount / 3;
-            std::cout << " (" << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - lodStart).count()
-                      << " ms)\n";
-        }
+    if (hasDetail) {
+        mesh.detailNormals = detail.normals.string();
     }
+    mesh.detailResolution = choice.resolution;
+    mesh.detailShadingShare = choice.shadingShare;
+    mesh.detailMapBytes = hasDetail ? choice.mapBytes : 0;
+    mesh.detailReason = choice.reason;
+    mesh.lods = prepared.lods;
+    mesh.lodsFromCache = prepared.lodsFromCache;
     if (m_editorOverlays) {
         mesh.cpuPositions.reserve(data.vertices.size());
         for (const Vertex& v : data.vertices) {
@@ -1486,7 +1708,7 @@ size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshDat
     stagingVB.Destroy(allocator);
     stagingIB.Destroy(allocator);
 
-    return AddMesh(std::move(mesh));
+    return mesh;
 }
 
 void EngineFrameRenderer::retireMesh(MeshGPU&& mesh)
@@ -1581,6 +1803,22 @@ size_t EngineFrameRenderer::AddSkinnedMesh(const std::string& name,
     mesh.bounds = bounds;
     mesh.imported = imported;
     mesh.skinned = true;
+    // Characters get levels too (AG1.1), simplified where they stay rigid; joints keep their geometry. Derived data
+    // like static meshes' (the build's cook prepares them for every character).
+    std::vector<uint32_t> allIndices = indices;
+    if (imported && sourcePath.generic_string().rfind("builtin://", 0) != 0) {
+        MeshLodSettings settings;
+        settings.skinned = true;
+        MeshLodSource source = MeshLodSource::None;
+        mesh.lods = GetMeshLods(SkinnedLodInput(vertices, indices, submeshes), allIndices, settings, &m_derivedData,
+                                m_derivedDataWritable, &source);
+        mesh.lodsFromCache = source == MeshLodSource::Cache;
+        if (!mesh.lods.empty()) {
+            std::cout << "[MeshLod] " << name << " (skinned): " << indices.size() / 3 << " triangles, levels";
+            for (const MeshLodLevel& lod : mesh.lods) std::cout << ' ' << lod.indexCount / 3;
+            std::cout << (mesh.lodsFromCache ? " (cached)\n" : " (built)\n");
+        }
+    }
     mesh.boneCount = static_cast<uint32_t>(
         std::min(bonePalette.size(), static_cast<size_t>(128)));
 
@@ -1599,11 +1837,11 @@ size_t EngineFrameRenderer::AddSkinnedMesh(const std::string& name,
         vmaUnmapMemory(m_device->allocator, mesh.vertexBuffer.allocation);
     }
 
-    const VkDeviceSize ibSize = sizeof(uint32_t) * indices.size();
+    const VkDeviceSize ibSize = sizeof(uint32_t) * allIndices.size();
     mesh.indexBuffer.Create(m_device->allocator, ibSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | rayTracingUsage,
                             VMA_MEMORY_USAGE_CPU_TO_GPU);
     if (vmaMapMemory(m_device->allocator, mesh.indexBuffer.allocation, &mapped) == VK_SUCCESS) {
-        std::memcpy(mapped, indices.data(), static_cast<size_t>(ibSize));
+        std::memcpy(mapped, allIndices.data(), static_cast<size_t>(ibSize));
         vmaFlushAllocation(m_device->allocator, mesh.indexBuffer.allocation, 0, VK_WHOLE_SIZE);
         vmaUnmapMemory(m_device->allocator, mesh.indexBuffer.allocation);
     }
@@ -1663,6 +1901,7 @@ void EngineFrameRenderer::InvalidateMesh(const std::string& sourceKey)
         return;
     }
     const size_t handle = it->second;
+    CancelMeshPreparation(handle);
     for (auto lookup = m_meshLibraryLookup.begin(); lookup != m_meshLibraryLookup.end();) {
         if (lookup->second == handle) {
             lookup = m_meshLibraryLookup.erase(lookup);
@@ -1763,7 +2002,7 @@ void EngineFrameRenderer::releaseCharacterBonePalette(CharacterBoneGpu& gpu)
 void EngineFrameRenderer::SetUpscaling(const UpscaleSettings& settings)
 {
     m_upscale = settings;
-    m_dynamicScale = 1.0f;
+    m_dynamicScale = m_upscale.dynamicMax;
     m_resetHistoryNextFrame = true;
 }
 
@@ -1784,6 +2023,10 @@ void EngineFrameRenderer::uploadInstances(uint32_t slot, uint32_t first, uint32_
 
 const MeshLodLevel* EngineFrameRenderer::drawnLod(uint32_t key, const MeshGPU& mesh, const Mat4& model, bool remember)
 {
+    if (mesh.previewLod >= 0) {
+        return mesh.previewLod == 0 || mesh.lods.empty() ? nullptr
+                                                          : &mesh.lods[std::min<size_t>(mesh.previewLod, mesh.lods.size()) - 1];
+    }
     if (mesh.lods.empty() || m_lodPixelError <= 0.0f) return nullptr;
     // Pixels per mesh unit at the mesh's nearest point: projection scale over distance, times the object's scale.
     const Vec3 lo = mesh.bounds.min, hi = mesh.bounds.max;
@@ -1819,7 +2062,8 @@ std::string EngineFrameRenderer::UpscalerInUse() const
 
 float EngineFrameRenderer::CurrentRenderScale() const
 {
-    return m_upscale.mode == UpscaleMode::Dynamic ? m_dynamicScale : UpscaleRenderScale(m_upscale.mode);
+    return m_upscale.mode == UpscaleMode::Dynamic ? std::clamp(m_dynamicScale, m_upscale.dynamicMin, m_upscale.dynamicMax)
+                                                  : UpscaleRenderScale(m_upscale.mode);
 }
 
 VkDescriptorSet EngineFrameRenderer::previousSkinnedBoneSet(entt::entity entity)
@@ -3479,6 +3723,18 @@ bool EngineFrameRenderer::createShadowResources()
     renderPassInfo.dependencyCount = 2;
     renderPassInfo.pDependencies = dependencies;
     
+    // The local shadow atlas also has a pass that keeps its contents, so tiles whose lights did not change are reused.
+    {
+        VkAttachmentDescription keep = depthAttachment;
+        keep.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        keep.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkRenderPassCreateInfo keepInfo = renderPassInfo;
+        keepInfo.pAttachments = &keep;
+        if (m_localShadowLoadPass == VK_NULL_HANDLE &&
+            vkCreateRenderPass(device, &keepInfo, nullptr, &m_localShadowLoadPass) != VK_SUCCESS) {
+            m_localShadowLoadPass = VK_NULL_HANDLE;
+        }
+    }
     if (vkCreateRenderPass(device, &renderPassInfo, nullptr, &m_directionalShadow.renderPass) != VK_SUCCESS) {
         std::cerr << "[ShadowMap] Failed to create render pass\n";
         return false;
@@ -4027,8 +4283,14 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderCamer
     m_cameraDepth = Vec4(camera.nearPlane, camera.farPlane,
                          camera.projectionMode == ProjectionMode::Orthographic ? 0.0f : 1.0f, 0.0f);
     // Wireframe still uses Lit/Unlit shading branch; polygon mode is selected per draw.
-    ubo.shadingMode = (config.shadingMode == ViewShadingMode::Unlit) ? 1.0f : 0.0f;
+    ubo.shadingMode = config.shadingMode == ViewShadingMode::Unlit       ? 1.0f
+                      : config.shadingMode == ViewShadingMode::Levels    ? 2.0f
+                      : config.shadingMode == ViewShadingMode::LightCost ? 3.0f
+                                                                         : 0.0f;
     ubo.time = std::chrono::duration<float>(std::chrono::steady_clock::now() - m_startTime).count();
+    // Upscaling draws fewer pixels; a matching negative bias keeps textures as sharp as at the output size.
+    const float drawnShare = m_swapchain->extent.width ? static_cast<float>(m_internalExtent.width) / static_cast<float>(m_swapchain->extent.width) : 1.0f;
+    ubo.mipBias = !m_recordingCameraView && drawnShare > 0.0f && drawnShare < 0.999f ? std::log2(drawnShare) : 0.0f;
     
     void* mapped = nullptr;
     vmaMapMemory(m_device->allocator, m_uniformBuffers[imageIndex].allocation, &mapped);
@@ -4114,8 +4376,34 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
         int pointLightIndex = 0;
         int spotLightIndex = 0;
         std::vector<LightGridLight> gridLights;
-        
+        // Lights are visited by importance to this view, so shadow tiles and the 16 UBO slots of each kind go to the
+        // lights that matter most here, not to whichever were added to the scene first.
+        const Vec3 viewPos(camera.positionX, camera.positionY, camera.positionZ);
+        constexpr float kDegrees = 3.14159265f / 180.0f;
+        const float yaw = camera.yawDeg * kDegrees, pitch = camera.pitchDeg * kDegrees;
+        const Vec3 viewForward(std::cos(pitch) * std::cos(yaw), std::sin(pitch), std::cos(pitch) * std::sin(yaw));
+        // Half the diagonal field of view, so lights in the corners of a wide view still count.
+        const float aspect = static_cast<float>(std::max(m_swapchain->extent.width, 1u)) /
+                             static_cast<float>(std::max(m_swapchain->extent.height, 1u));
+        const float halfFovY = (camera.fovDeg > 0.1f ? camera.fovDeg : 60.0f) * 0.5f * kDegrees;
+        const float halfFov = camera.projectionMode == ProjectionMode::Orthographic
+                                  ? 3.14159265f // an orthographic view: no cone to test against
+                                  : std::atan(std::tan(halfFovY) * std::sqrt(1.0f + aspect * aspect));
+        std::vector<std::pair<float, entt::entity>> ordered;
         for (auto entityHandle : lightView) {
+            const auto& light = lightView.get<LightComponent>(entityHandle);
+            if (!light.enabled) continue;
+            Vec3 pos(0.0f, 0.0f, 0.0f);
+            if (const auto* transform = scene->GetRegistry().try_get<TransformComponent>(entityHandle)) pos = transform->position;
+            // A light that had a shadow keeps it until another is clearly more important, so shadows do not pop
+            // on and off as the camera moves between two similar lights.
+            const float held = m_shadowedLights.count(static_cast<uint32_t>(entityHandle)) ? 1.5f : 1.0f;
+            ordered.emplace_back(LightImportance(light, pos, viewPos, viewForward, halfFov) * held, entityHandle);
+        }
+        std::stable_sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::unordered_set<uint32_t> shadowedNow;
+
+        for (const auto& [importance, entityHandle] : ordered) {
             Entity entity(entityHandle, scene);
             auto& light = entity.GetComponent<LightComponent>();
             
@@ -4124,6 +4412,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
 
             Vec3 lightPos{0.0f, 0.0f, 0.0f};
             Vec3 lightDir{0.0f, -1.0f, 0.0f};
+            Vec3 lightRight{1.0f, 0.0f, 0.0f};
             
             if (entity.HasComponent<TransformComponent>()) {
                 auto& transform = entity.GetComponent<TransformComponent>();
@@ -4131,12 +4420,13 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                 
                 // Match runtime semantics: directional and spot lights point
                 // along transformed local -Z.
-                if (light.type == LightType::Directional || light.type == LightType::Spot) {
+                if (light.type == LightType::Directional || light.type == LightType::Spot || light.type == LightType::Area) {
                     Mat4 rotation = Mat4::RotationZ(transform.rotation.z);
                     rotation = Mat4::Multiply(Mat4::RotationY(transform.rotation.y), rotation);
                     rotation = Mat4::Multiply(Mat4::RotationX(transform.rotation.x), rotation);
                     lightDir = Mat4::TransformDirection(rotation, Vec3(0, 0, -1));
                     lightDir = vnorm(lightDir);
+                    lightRight = vnorm(Mat4::TransformDirection(rotation, Vec3(1, 0, 0)));
                 }
             }
             
@@ -4212,8 +4502,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                 if (light.castShadows && canTrace && light.rayTracedShadows) {
                     lightUBO.pointShadowParams[pointLightIndex] = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
                     m_traceShadows = true;
-                } else if (light.castShadows && quality.localShadows && m_localShadow.IsValid() &&
-                           shadowedPoints < kMaxShadowedPointLights) {
+                } else if (light.castShadows && quality.localShadows && m_localShadow.IsValid() && importance > 0.0f &&
+                           shadowedPoints < std::min(kMaxShadowedPointLights, quality.shadowedPointLights)) {
                     const float base = static_cast<float>(nextShadowTile);
                     const Vec3 faces[6] = {Vec3(1, 0, 0), Vec3(-1, 0, 0), Vec3(0, 1, 0),
                                            Vec3(0, -1, 0), Vec3(0, 0, 1), Vec3(0, 0, -1)};
@@ -4223,6 +4513,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     }
                     lightUBO.pointShadowParams[pointLightIndex] = Vec4(base, light.shadowStrength, light.range, 1.0f);
                     ++shadowedPoints;
+                    shadowedNow.insert(static_cast<uint32_t>(entityHandle));
                 }
                 ++pointLightIndex;
             } else if (light.type == LightType::Spot && spotLightIndex < 16) {
@@ -4235,8 +4526,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                 if (light.castShadows && canTrace && light.rayTracedShadows) {
                     lightUBO.spotShadowParams[spotLightIndex] = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
                     m_traceShadows = true;
-                } else if (light.castShadows && quality.localShadows && m_localShadow.IsValid() &&
-                           shadowedSpots < kMaxShadowedSpotLights) {
+                } else if (light.castShadows && quality.localShadows && m_localShadow.IsValid() && importance > 0.0f &&
+                           shadowedSpots < std::min(kMaxShadowedSpotLights, quality.shadowedSpotLights)) {
                     // outerConeAngle is the full aperture; pad it so filtering at the cone edge stays in the tile.
                     const float fovY = std::min(light.outerConeAngle + 0.1f, 2.8f);
                     const Vec3 up = std::fabs(lightDir.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
@@ -4245,6 +4536,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     lightUBO.spotShadowParams[spotLightIndex] =
                         Vec4(tile, light.shadowStrength, light.range, std::tan(fovY * 0.5f));
                     ++shadowedSpots;
+                    shadowedNow.insert(static_cast<uint32_t>(entityHandle));
                 }
                 ++spotLightIndex;
             }
@@ -4273,11 +4565,85 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                 } else {
                     ++m_frameLights.dropped;  // past the grid's light budget
                 }
+            } else if (light.type == LightType::Area) {
+                // Area lights live only in the grid (the probes see the 16 points and spots). Their shadow is a spot
+                // shadow from the panel's centre over the half-space it lights, from the spot budget.
+                LightGridLight g{};
+                // The grid bins by a sphere round the centre: its reach plus the panel's half diagonal.
+                const float halfDiagonal = 0.5f * std::sqrt(light.areaWidth * light.areaWidth + light.areaHeight * light.areaHeight);
+                g.positionRange = Vec4(lightPos.x, lightPos.y, lightPos.z, light.range + halfDiagonal);
+                g.colorIntensity = Vec4(light.color.x, light.color.y, light.color.z, light.intensity);
+                g.directionInner = Vec4(lightDir.x, lightDir.y, lightDir.z, std::max(light.areaHeight, 0.01f) * 0.5f);
+                g.attenuation = Vec4(lightRight.x, lightRight.y, lightRight.z, std::max(light.areaWidth, 0.01f) * 0.5f);
+                g.shadow = Vec4(-1.0f, 0.0f, 0.0f, 0.0f);
+                if (light.castShadows && canTrace && light.rayTracedShadows) {
+                    g.shadow = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
+                    m_traceShadows = true;
+                } else if (light.castShadows && quality.localShadows && m_localShadow.IsValid() && importance > 0.0f &&
+                           shadowedSpots < std::min(kMaxShadowedSpotLights, quality.shadowedSpotLights) &&
+                           nextShadowTile < kLocalShadowColumns * kLocalShadowRows) {
+                    constexpr float kAreaShadowFov = 2.8f;
+                    const Vec3 up = std::fabs(lightDir.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
+                    const float tile = static_cast<float>(nextShadowTile);
+                    addShadowTile(lightPos, lightDir, up, kAreaShadowFov, light.range);
+                    g.shadow = Vec4(tile, light.shadowStrength, light.range, std::tan(kAreaShadowFov * 0.5f));
+                    ++shadowedSpots;
+                    shadowedNow.insert(static_cast<uint32_t>(entityHandle));
+                }
+                g.kind = Vec4(2.0f, 0.0f, 0.0f, 0.0f);
+                if (gridLights.size() < kMaxGridLights) {
+                    gridLights.push_back(g);
+                    ++m_frameLights.area;
+                } else {
+                    ++m_frameLights.dropped;
+                }
+            }
+        }
+
+        // Glowing materials that light their surroundings (MaterialComponent::emissiveLight): a soft light at each mesh
+        // using one, coloured by the glow and reaching about four times the mesh's size. No shadow: the glow is spread
+        // over the mesh, so its light is soft anyway.
+        auto glowing = scene->GetEntitiesWith<MeshRendererComponent>();
+        for (auto entityHandle : glowing) {
+            const auto& renderer = glowing.get<MeshRendererComponent>(entityHandle);
+            if (!renderer.visible || !renderer.HasValidMesh() || renderer.meshHandle >= m_meshLibrary.size()) continue;
+            Entity owner(entityHandle, scene);
+            const MaterialComponent* glow = nullptr;
+            for (int slot = 0; slot < std::max(1, renderer.submeshCount) && !glow; ++slot) {
+                const MaterialComponent* m = resolveMaterialForSlot(owner, renderer, slot);
+                if (m && m->emissiveLight > 0.0f && m->emissiveStrength > 0.0f &&
+                    std::max({m->emissive.x, m->emissive.y, m->emissive.z}) > 0.0f) {
+                    glow = m;
+                }
+            }
+            if (!glow) continue;
+            const MeshGPU& mesh = m_meshLibrary[renderer.meshHandle];
+            const Mat4 model = CharacterAwareModelMatrix(scene, owner, renderer);
+            const Vec3 lo = mesh.bounds.min, hi = mesh.bounds.max;
+            const Vec3 local((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
+            const float* mm = model.m;
+            const Vec3 center(mm[0] * local.x + mm[4] * local.y + mm[8] * local.z + mm[12],
+                              mm[1] * local.x + mm[5] * local.y + mm[9] * local.z + mm[13],
+                              mm[2] * local.x + mm[6] * local.y + mm[10] * local.z + mm[14]);
+            const float scale = std::max({vlen(Vec3(mm[0], mm[1], mm[2])), vlen(Vec3(mm[4], mm[5], mm[6])),
+                                          vlen(Vec3(mm[8], mm[9], mm[10]))});
+            const float radius = std::max(0.5f * vlen(vsub(hi, lo)) * scale, 0.05f);
+            LightGridLight g{};
+            g.positionRange = Vec4(center.x, center.y, center.z, std::max(radius * 4.0f, 0.5f));
+            g.colorIntensity = Vec4(glow->emissive.x, glow->emissive.y, glow->emissive.z, glow->emissiveStrength * glow->emissiveLight);
+            g.shadow = Vec4(-1.0f, 0.0f, 0.0f, 0.0f);
+            g.kind = Vec4(0.0f, 0.0f, 1.0f, 0.0f); // a point light with a smooth falloff to its range
+            if (gridLights.size() < kMaxGridLights) {
+                gridLights.push_back(g);
+                ++m_frameLights.emissive;
+            } else {
+                ++m_frameLights.dropped;
             }
         }
 
         lightUBO.pointLightCount = pointLightIndex;
         lightUBO.spotLightCount = spotLightIndex;
+        if (!m_recordingCameraView) m_shadowedLights = std::move(shadowedNow);
         buildLightGrid(imageIndex, gridLights, lightUBO.lightGridMin, lightUBO.lightGridCells);
     }
     
@@ -4499,12 +4865,12 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
                                      m_skinned.shadowPipeline != VK_NULL_HANDLE;
 
                 // Shadows use the level the camera draws, so shadows match what casts them.
-                const MeshLodLevel* lod = mesh.skinned ? nullptr
-                    : drawnLod(static_cast<uint32_t>(entity) * 16u + static_cast<uint32_t>(handle & 15u), mesh, model, false);
+                const MeshLodLevel* lod =
+                    drawnLod(static_cast<uint32_t>(entity) * 16u + static_cast<uint32_t>(handle & 15u), mesh, model, false);
                 const std::vector<MeshData::Submesh>& casterSubmeshes = lod ? lod->submeshes : mesh.submeshes;
                 ranges.clear();
                 if (skinned || casterSubmeshes.empty()) {
-                    ranges.push_back({0, mesh.indexCount, surface});
+                    ranges.push_back({lod ? lod->indexOffset : 0, lod ? lod->indexCount : mesh.indexCount, surface});
                 } else {
                     bool allOpaque = true;
                     for (const auto& submesh : casterSubmeshes) {
@@ -4640,6 +5006,7 @@ bool EngineFrameRenderer::createLocalShadowResources()
     }
     // Frames without shadowed point/spot lights never render the atlas but still bind it.
     transitionShadowMapForSampling(m_localShadow.image);
+    m_cachedShadowTiles = {}; // a new atlas holds nothing yet
     return true;
 }
 
@@ -4676,26 +5043,94 @@ void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t im
                                                 const FrameRenderConfig& config)
 {
     if (!scene) return;
+    // Which tiles need drawing: a tile is kept from an earlier frame while it shows the same light from the same place
+    // and nothing casting into its light's reach moved, changed level or animates.
+    std::vector<const LocalShadowJob*> redraw;
+    for (const LocalShadowJob& job : m_localShadowJobs) {
+        bool animated = false;
+        const uint64_t casters = localShadowSignature(scene, config, job.lightPos, job.range, animated);
+        CachedShadowTile& cached = m_cachedShadowTiles[job.tile % m_cachedShadowTiles.size()];
+        const bool same = cached.valid && !animated && cached.casters == casters &&
+                          std::memcmp(cached.viewProj.m, job.viewProj.m, sizeof(job.viewProj.m)) == 0;
+        if (same && m_localShadowLoadPass != VK_NULL_HANDLE) continue;
+        cached = {!animated, job.viewProj, casters};
+        redraw.push_back(&job);
+    }
+    m_shadowTilesDrawn = static_cast<uint32_t>(redraw.size());
+    m_shadowTilesCached = static_cast<uint32_t>(m_localShadowJobs.size() - redraw.size());
+    if (redraw.empty()) return;
     VkClearValue clear{};
     clear.depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    begin.renderPass = m_directionalShadow.renderPass;
+    const bool keep = m_localShadowLoadPass != VK_NULL_HANDLE;
+    begin.renderPass = keep ? m_localShadowLoadPass : m_directionalShadow.renderPass;
     begin.framebuffer = m_localShadow.framebuffer;
     begin.renderArea.extent = {kLocalShadowTile * kLocalShadowColumns, kLocalShadowTile * kLocalShadowRows};
     begin.clearValueCount = 1;
     begin.pClearValues = &clear;
     vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-    for (const LocalShadowJob& job : m_localShadowJobs) {
-        const uint32_t x = (job.tile % kLocalShadowColumns) * kLocalShadowTile;
-        const uint32_t y = (job.tile / kLocalShadowColumns) * kLocalShadowTile;
+    for (const LocalShadowJob* job : redraw) {
+        const uint32_t x = (job->tile % kLocalShadowColumns) * kLocalShadowTile;
+        const uint32_t y = (job->tile / kLocalShadowColumns) * kLocalShadowTile;
         const VkViewport viewport{static_cast<float>(x), static_cast<float>(y), static_cast<float>(kLocalShadowTile),
                                   static_cast<float>(kLocalShadowTile), 0.0f, 1.0f};
         const VkRect2D scissor{{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {kLocalShadowTile, kLocalShadowTile}};
+        if (keep) {
+            // The kept atlas still holds this tile's old picture.
+            VkClearAttachment depth{VK_IMAGE_ASPECT_DEPTH_BIT, 0, clear};
+            VkClearRect rect{scissor, 0, 1};
+            vkCmdClearAttachments(cmd, 1, &depth, 1, &rect);
+        }
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
-        drawShadowCasters(cmd, imageIndex, scene, config, job.viewProj, &job.lightPos, job.range);
+        drawShadowCasters(cmd, imageIndex, scene, config, job->viewProj, &job->lightPos, job->range);
     }
     vkCmdEndRenderPass(cmd);
+}
+
+uint64_t EngineFrameRenderer::localShadowSignature(Scene* scene, const FrameRenderConfig& config, const Vec3& center,
+                                                   float radius, bool& animated)
+{
+    // Mirrors drawShadowCasters' choice of casters for a light's reach.
+    uint64_t hash = 1469598103934665603ull;
+    const auto add = [&](const void* data, size_t size) {
+        const auto* bytes = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
+    };
+    auto& registry = scene->GetRegistry();
+    auto meshView = registry.view<TransformComponent, MeshRendererComponent>();
+    for (auto entity : meshView) {
+        const auto& meshComp = meshView.get<MeshRendererComponent>(entity);
+        if (!IsEditorEntityVisible(static_cast<uint32_t>(entity), config)) continue;
+        if (!meshComp.HasValidMesh() || !meshComp.visible) continue;
+        if (config.isPlaying && meshComp.hideInGame) continue;
+        if (meshComp.viewModel || !meshComp.castShadows || !meshComp.renderTarget.empty()) continue;
+        Entity owner(entity, scene);
+        for (size_t handle : MeshHandlesForDraw(meshComp)) {
+            if (handle >= m_meshLibrary.size()) continue;
+            const MeshGPU& mesh = m_meshLibrary[handle];
+            if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
+            const Mat4 model = CharacterAwareModelMatrix(scene, owner, meshComp);
+            const Vec3 lo = mesh.bounds.min, hi = mesh.bounds.max;
+            const Vec3 local((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
+            const float* m = model.m;
+            const Vec3 c(m[0] * local.x + m[4] * local.y + m[8] * local.z + m[12],
+                         m[1] * local.x + m[5] * local.y + m[9] * local.z + m[13],
+                         m[2] * local.x + m[6] * local.y + m[10] * local.z + m[14]);
+            const float scale = std::max({vlen(Vec3(m[0], m[1], m[2])), vlen(Vec3(m[4], m[5], m[6])), vlen(Vec3(m[8], m[9], m[10]))});
+            if (vlen(vsub(c, center)) > radius + 0.5f * vlen(vsub(hi, lo)) * scale) continue;
+            animated |= mesh.skinned; // posed every frame
+            const MeshLodLevel* lod =
+                drawnLod(static_cast<uint32_t>(entity) * 16u + static_cast<uint32_t>(handle & 15u), mesh, model, false);
+            const uint32_t id = static_cast<uint32_t>(entity), level = lod ? lod->indexOffset : 0u;
+            add(&id, sizeof id);
+            add(&handle, sizeof handle);
+            add(&mesh.vertexBuffer.buffer, sizeof(VkBuffer)); // a replaced mesh (new levels) has new buffers
+            add(&level, sizeof level);
+            add(model.m, sizeof(model.m));
+        }
+    }
+    return hash;
 }
 
 // ============================================================================
@@ -4803,6 +5238,7 @@ const MaterialComponent* EngineFrameRenderer::loadMaterialFromPath(const std::st
             loadedMaterial.emissive.z = j["emissive"][2].get<float>();
         }
         if (j.contains("emissiveStrength")) loadedMaterial.emissiveStrength = j["emissiveStrength"].get<float>();
+        if (j.contains("emissiveLight") && j["emissiveLight"].is_number()) loadedMaterial.emissiveLight = j["emissiveLight"].get<float>();
         if (j.contains("reflectionStrength")) loadedMaterial.reflectionStrength = j["reflectionStrength"].get<float>();
         if (j.contains("specular")) loadedMaterial.specular = j["specular"].get<float>();
         if (j.contains("opacity")) loadedMaterial.opacity = j["opacity"].get<float>();
@@ -5897,11 +6333,31 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
 
         // Each material is uploaded once a frame and every draw that uses it shares its slot, so the frame's limit
         // is on distinct materials, not on draws.
-        std::unordered_map<const MaterialComponent*, uint32_t> frameMaterialSlots;
+        // A mesh with surface detail (DetailBake.h) gets its own copy of each material, carrying its maps; on its
+        // simpler versions the map's normals replace the vertices'.
+        struct MaterialKey {
+            const MaterialComponent* material;
+            const MeshGPU* detailMesh;
+            bool detailNormals;
+            uint32_t level; // the Levels view mode's colour (version drawn, surface detail); 0 otherwise
+            bool operator==(const MaterialKey&) const = default;
+        };
+        struct MaterialKeyHash {
+            size_t operator()(const MaterialKey& k) const {
+                return std::hash<const void*>()(k.material) ^ (std::hash<const void*>()(k.detailMesh) << 1) ^
+                       static_cast<size_t>(k.detailNormals) ^ (static_cast<size_t>(k.level) << 8);
+            }
+        };
+        const bool levelsView = config.shadingMode == ViewShadingMode::Levels;
+        uint32_t drawLevel = 0; // version drawn (0 = original) | 0x100 when the mesh has surface detail
+        std::unordered_map<MaterialKey, uint32_t, MaterialKeyHash> frameMaterialSlots;
+        const MeshGPU* drawDetailMesh = nullptr; // the mesh being drawn when it has surface detail
+        bool drawDetailNormals = false;         // and it is drawn at a simpler version
         auto materialSlotFor = [&](const MaterialComponent* material, const char* entityName, int submeshIdx,
                                    int submeshMatSlot) -> uint32_t {
             uint32_t slot = 0; // slot 0 is the default material, the fallback when the frame runs out of slots
-            if (const auto cached = frameMaterialSlots.find(material); cached != frameMaterialSlots.end()) {
+            const MaterialKey key{material, drawDetailMesh, drawDetailMesh && drawDetailNormals, levelsView ? drawLevel : 0u};
+            if (const auto cached = frameMaterialSlots.find(key); cached != frameMaterialSlots.end()) {
 
                 slot = cached->second;
             } else if (matSlotNext >= kMaxMaterialsPerFrame) {
@@ -5913,9 +6369,15 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
             } else {
                 MaterialUBO matUBO = {};
                 buildMaterialUBO(material, matUBO);
+                if (key.detailMesh) {
+                    matUBO.detail[0] = ensureMaterialTextureSlot(key.detailMesh->detailNormals, true);
+                    matUBO.detail[2] = key.detailNormals ? 1u : 0u;
+                    if (matUBO.detail[0] == m_defaultMaterialTextureSlot) matUBO.detail[0] = 0; // not loaded: no detail
+                }
+                matUBO.detail[3] = key.level;
                 slot = matSlotNext++;
                 std::memcpy(matMappedBase + static_cast<VkDeviceSize>(slot) * m_materialStride, &matUBO, sizeof(matUBO));
-                frameMaterialSlots.emplace(material, slot);
+                frameMaterialSlots.emplace(key, slot);
 
                 // Debug logging for first 10 draws when scene changes
                 if (!m_materialDebugLogged && m_materialDebugDrawCount < 10) {
@@ -6082,6 +6544,9 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     savedTriangles += (mesh.indexCount - lod->indexCount) / 3;
                 }
                 const std::vector<MeshData::Submesh>& drawnSubmeshes = lod ? lod->submeshes : mesh.submeshes;
+                drawDetailMesh = mesh.detailNormals.empty() ? nullptr : &mesh;
+                drawDetailNormals = lod != nullptr;
+                drawLevel = (lod ? static_cast<uint32_t>(lod - mesh.lods.data()) + 1u : 0u) | (drawDetailMesh ? 0x100u : 0u);
                 const bool wantWireframe = (config.shadingMode == ViewShadingMode::Wireframe);
                 VkDescriptorSet boneSet = resolveSkinnedBoneSet(entityHandle, character, mesh);
                 const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
@@ -6270,6 +6735,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     currentIndexBuffer = mesh.indexBuffer.buffer;
                 }
                 vkCmdPushConstants(cmd, currentDrawLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), model.m);
+                drawDetailMesh = nullptr;
+                drawLevel = 0;
                 drawWithMaterial(&cameraMaterial, 0, mesh.indexCount, "camera", 0, 0);
             }
         }
@@ -6322,6 +6789,19 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     draw.distance = vlen(vsub(particle.position, m_frameCameraPos));
                     draw.name = "particle";
                     translucentDraws.push_back(draw);
+                    // Particles keep no previous position, so the upscalers treat their pixels as reactive (lean on
+                    // the current frame) instead of reprojecting them by depth.
+                    if (m_motionVectorsReady && !m_recordingCameraView) {
+                        MotionDraw reactive;
+                        reactive.vertexBuffer = plane.vertexBuffer.buffer;
+                        reactive.indexBuffer = plane.indexBuffer.buffer;
+                        reactive.indexCount = plane.indexCount;
+                        reactive.drawn = Mat4::Multiply(m_jitteredViewProj, draw.model);
+                        reactive.current = reactive.previous = Mat4::Multiply(m_viewProj, draw.model);
+                        reactive.reactive = true;
+                        reactive.viewport = kWorldLayer;
+                        m_motionDraws.push_back(reactive);
+                    }
                     ++particleDraws;
                 }
             }
@@ -6366,6 +6846,16 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 boundDepthLayer = draw.depthLayer;
             }
             vkCmdPushConstants(cmd, currentDrawLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), draw.model.m);
+            // Simpler versions' ranges follow the original's in the index buffer.
+            drawDetailMesh = draw.mesh->detailNormals.empty() ? nullptr : draw.mesh;
+            drawDetailNormals = draw.indexOffset >= draw.mesh->indexCount;
+            drawLevel = drawDetailMesh ? 0x100u : 0u;
+            for (size_t l = 0; l < draw.mesh->lods.size(); ++l) {
+                const MeshLodLevel& range = draw.mesh->lods[l];
+                if (draw.indexOffset >= range.indexOffset && draw.indexOffset < range.indexOffset + range.indexCount) {
+                    drawLevel |= static_cast<uint32_t>(l + 1);
+                }
+            }
             drawWithMaterial(draw.material, draw.indexOffset, draw.indexCount, draw.name, draw.submesh, draw.slot);
         }
 
@@ -7205,6 +7695,10 @@ void EngineFrameRenderer::destroyAllResources()
     if (m_directionalShadow.renderPass != VK_NULL_HANDLE) {
         vkDestroyRenderPass(m_device->device, m_directionalShadow.renderPass, nullptr);
         m_directionalShadow.renderPass = VK_NULL_HANDLE;
+    }
+    if (m_localShadowLoadPass != VK_NULL_HANDLE) {
+        vkDestroyRenderPass(m_device->device, m_localShadowLoadPass, nullptr);
+        m_localShadowLoadPass = VK_NULL_HANDLE;
     }
     if (m_directionalShadow.sampler != VK_NULL_HANDLE) {
         vkDestroySampler(m_device->device, m_directionalShadow.sampler, nullptr);

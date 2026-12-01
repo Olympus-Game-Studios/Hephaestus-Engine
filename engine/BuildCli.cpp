@@ -58,6 +58,28 @@ void LoadProjectMetadata(Hephaestus::Build::BuildRequest& request) {
     }
 }
 
+// The editor's Project Settings > Rendering defaults the package's game.ini starts from.
+void LoadProjectRenderingSettings(Hephaestus::Build::BuildRequest& request) {
+    std::ifstream stream(request.projectRoot / ".hephaestus" / "project_settings.json");
+    if (!stream) {
+        return;
+    }
+    try {
+        nlohmann::json root;
+        stream >> root;
+        const nlohmann::json rendering = root.value("rendering", nlohmann::json::object());
+        request.renderQuality = rendering.value("quality", request.renderQuality);
+        request.upscaling = rendering.value("upscaling", request.upscaling);
+        request.upscaler = rendering.value("upscaler", request.upscaler);
+        request.targetFps = rendering.value("targetFps", request.targetFps);
+        request.dynamicMin = rendering.value("dynamicMin", request.dynamicMin);
+        request.dynamicMax = rendering.value("dynamicMax", request.dynamicMax);
+        request.meshDetail = rendering.value("meshDetail", request.meshDetail);
+    } catch (const nlohmann::json::exception&) {
+        // A broken settings file leaves the defaults; the editor reports it when the project opens.
+    }
+}
+
 const char* Severity(Hephaestus::Build::ProblemSeverity severity) {
     using Hephaestus::Build::ProblemSeverity;
     switch (severity) {
@@ -137,6 +159,7 @@ int main(int argc, char** argv) {
         request.outputRoot = request.projectRoot / "Builds";
     }
     LoadProjectMetadata(request);
+    LoadProjectRenderingSettings(request);
     request.onLog = [](const std::string& message) { std::cout << message << '\n'; };
 
     BuildService service;

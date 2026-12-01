@@ -1,5 +1,6 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
+#include "../../Audio/AudioEngine.h"
 #include "SequencerDocument.h"
 
 #include "EditorUndoCommand.h"
@@ -253,6 +254,9 @@ void SequencerDocument::Open(entt::entity owner)
         Sync();
         return;
     }
+    // Closing what is already closed changes nothing. The panel closes on every selection without a timeline, and
+    // `opened` makes the Inspector rebuild, which selects again: announcing it here rebuilt the Inspector endlessly.
+    if (owner == entt::null && m_owner == entt::null && m_ownerId == 0 && scene == m_scene) return;
     EndPreview();
     m_keys.clear();
     m_tracks.clear();
@@ -767,8 +771,16 @@ void SequencerDocument::ScheduleTrail()
 
 void SequencerDocument::MotionTrail(std::vector<Vec3>& positions, std::vector<bool>& keyed)
 {
+    if (m_trailDrag.active) {
+        positions = m_trailPositions; // unchanged until the dragged key is written
+        keyed = m_trailKeyed;
+        return;
+    }
     positions.clear();
     keyed.clear();
+    m_trailKeys.clear();
+    m_trailPositions.clear();
+    m_trailKeyed.clear();
     if (!m_showTrail || !IsOpen() || m_recording || (m_isPlaying && m_isPlaying()) || !m_scene->GetRegistry().valid(m_editorSelection)) return;
     const std::optional<uint32_t> slot = SlotOf(m_editorSelection, false);
     if (!slot) return;
@@ -806,8 +818,93 @@ void SequencerDocument::MotionTrail(std::vector<Vec3>& positions, std::vector<bo
             }
         }
     }
+    // Position keys can be dragged on the trail: where the selection is at each one.
+    if (const AnimationTrack* track = TrackFor(m_editorSelection, "Transform.position"); track && !track->locked) {
+        std::set<double> times;
+        for (int lane : AnimationEdit::Lanes(*track)) {
+            for (double k : AnimationEdit::LaneTimes(*track, lane)) times.insert(k);
+        }
+        for (double k : times) {
+            SequencePlayer::Apply(*m_scene, owner, only, k, rest, false);
+            const Mat4 world = m_scene->GetWorldTransform(selection);
+            m_trailKeys.push_back({k, Vec3(world.m[12], world.m[13], world.m[14])});
+        }
+    }
+    m_trailPositions = positions;
+    m_trailKeyed = keyed;
     ClearCinematicCamera(*m_scene, m_owner);
     ApplyPreview(); // back to the playhead
+}
+
+bool SequencerDocument::BeginTrailDrag(const Mat4& viewProj, float x, float y, float width, float height,
+                                       const Vec3& rayDirection, float radius)
+{
+    if (!m_showTrail || !IsOpen() || m_recording || (m_isPlaying && m_isPlaying())) return false;
+    const float* m = viewProj.m;
+    float best = radius * radius;
+    const TrailKey* picked = nullptr;
+    for (const TrailKey& k : m_trailKeys) {
+        const Vec3& p = k.world;
+        const float w = m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15];
+        if (w <= 1e-5f) continue; // behind the camera
+        const float sx = ((m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12]) / w + 1.0f) * 0.5f * width;
+        const float sy = ((m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13]) / w + 1.0f) * 0.5f * height;
+        const float d = (sx - x) * (sx - x) + (sy - y) * (sy - y);
+        if (d <= best) {
+            best = d;
+            picked = &k;
+        }
+    }
+    if (!picked) return false;
+    m_trailDrag.active = true;
+    m_trailDrag.time = picked->time;
+    m_trailDrag.start = m_trailDrag.current = picked->world;
+    m_trailDrag.normal = vnorm(rayDirection);
+    return true;
+}
+
+void SequencerDocument::DragTrailKey(const Vec3& rayOrigin, const Vec3& rayDirection)
+{
+    if (!m_trailDrag.active) return;
+    const float facing = vdot(rayDirection, m_trailDrag.normal);
+    if (std::fabs(facing) < 1e-4f) return; // the ray runs along the plane
+    const float t = vdot(vsub(m_trailDrag.start, rayOrigin), m_trailDrag.normal) / facing;
+    if (t <= 0.0f) return;
+    m_trailDrag.current = vadd(rayOrigin, vscale(rayDirection, t));
+    emit trailChanged();
+}
+
+void SequencerDocument::EndTrailDrag(bool commit)
+{
+    if (!m_trailDrag.active) return;
+    m_trailDrag.active = false;
+    Vec3 delta = vsub(m_trailDrag.current, m_trailDrag.start);
+    uint32_t index = 0;
+    if (!commit || vlen(delta) < 1e-5f || !TrackFor(m_editorSelection, "Transform.position", &index)) {
+        emit trailChanged();
+        return;
+    }
+    Entity selection(m_editorSelection, m_scene);
+    if (Entity parent = m_scene->GetParent(selection)) {
+        // shortcut: the parent's transform now, not at the key's time; only an animated parent would differ.
+        const Mat4 toLocal = Mat4::Invert(m_scene->GetWorldTransform(parent));
+        delta = vsub(Mat4::TransformPoint(toLocal, delta), Mat4::TransformPoint(toLocal, Vec3(0.0f, 0.0f, 0.0f)));
+    }
+    const double time = m_trailDrag.time;
+    Edit(tr("Move key on trail"), [&](AnimationAsset& asset) {
+        AnimationTrack& track = asset.tracks[index];
+        const float offset[3] = {delta.x, delta.y, delta.z};
+        bool moved = false;
+        for (int c = 0; c < 3; ++c) {
+            for (const CurveKey& k : track.curves[c].keys) {
+                if (std::fabs(k.time - time) > kSameTime) continue;
+                track.curves[c].SetKey(k.time, k.value + offset[c], k.interpolation); // keeps the key's interpolation
+                moved = true;
+                break;
+            }
+        }
+        return moved;
+    });
 }
 
 // ── Time and playback ───────────────────────────────────────────────────────
@@ -842,9 +939,55 @@ void SequencerDocument::SetTime(double time)
 {
     time = std::max(0.0, time);
     if (std::fabs(time - m_time) < 1e-9 && m_preview.Active()) return;
+    const double previous = m_time;
     m_time = time;
     ApplyPreview();
+    // Scrubbing: a short snippet of what plays here; previewing: sections starting between frames.
+    if (m_playing) {
+        PlayAudioAt(m_time, previous, 0.0);
+    } else {
+        StopPreviewAudio();
+        PlayAudioAt(m_time, -1.0, 0.12);
+    }
     emit timeChanged(m_time);
+}
+
+void SequencerDocument::PlayAudioAt(double time, double previousTime, double snippetSeconds)
+{
+    AudioEngine* engine = audio ? audio() : nullptr;
+    if (!engine || !IsOpen() || (m_isPlaying && m_isPlaying())) return;
+    for (const AnimationTrack& track : m_previewAsset->tracks) {
+        if (track.kind != AnimationTrackKind::Audio || track.muted) continue;
+        for (const AudioSection& section : track.audio) {
+            if (section.muted || section.sound.empty()) continue;
+            // previousTime < 0: everything under the playhead now; else only sections that began since.
+            const bool under = time >= section.time && time < section.End();
+            const bool began = previousTime >= 0.0 && previousTime < section.time && time >= section.time;
+            if (!(previousTime < 0.0 ? under : began)) continue;
+            AudioEngine::PlayParams params;
+            params.volume = section.volume;
+            params.startOffset = static_cast<float>(section.trimIn + (time - section.time));
+            params.bus = section.bus;
+            const AudioEngine::SoundHandle voice = engine->Play(section.sound, params);
+            if (voice == AudioEngine::InvalidHandle) continue;
+            m_audioVoices.push_back(voice);
+            if (snippetSeconds > 0.0) {
+                QTimer::singleShot(static_cast<int>(snippetSeconds * 1000.0), this, [this, voice]() {
+                    if (AudioEngine* e = audio ? audio() : nullptr) e->Stop(voice, 0.03f);
+                    m_audioVoices.erase(std::remove(m_audioVoices.begin(), m_audioVoices.end(), voice), m_audioVoices.end());
+                });
+            }
+        }
+    }
+}
+
+void SequencerDocument::StopPreviewAudio()
+{
+    AudioEngine* engine = audio ? audio() : nullptr;
+    for (uint32_t voice : m_audioVoices) {
+        if (engine) engine->Stop(voice, 0.03f);
+    }
+    m_audioVoices.clear();
 }
 
 void SequencerDocument::SetPlaying(bool playing)
@@ -859,7 +1002,10 @@ void SequencerDocument::SetPlaying(bool playing)
         }
         m_clock.restart();
         m_playTimer.start();
+        StopPreviewAudio();
+        PlayAudioAt(m_time, -1.0, 0.0);
     } else {
+        StopPreviewAudio();
         m_playTimer.stop();
     }
     emit stateChanged();

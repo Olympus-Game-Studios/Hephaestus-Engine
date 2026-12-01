@@ -117,6 +117,7 @@ int main(int argc, char** argv) {
     request.engineVersion = "2026.9.0";
     request.startupScene = "assets/scenes/Main.hpscene";
     request.physicsEnabled = false;
+    request.prepareMeshLevels = false; // the player here is a stand-in file
     std::vector<std::string> stages;
     request.onProgress = [&](float, const std::string& stage) {
         stages.push_back(stage);

@@ -657,7 +657,25 @@ private slots:
         m_doc->MotionTrail(trail, keyed);
         QVERIFY(trail.size() > 10);
         QVERIFY(std::count(keyed.begin(), keyed.end(), true) >= 2);
+        // Dragging the last key's dot on the trail moves that key (identity view: screen = world x, y plus one).
         std::string undoError;
+        {
+            const float lastX = track->curves[0].keys.back().value;
+            const size_t keyCount = track->curves[1].keys.size();
+            QVERIFY(!m_doc->BeginTrailDrag(Mat4::Identity(), lastX + 1.5f, 1.0f, 2.0f, 2.0f, Vec3(0.0f, 0.0f, 1.0f), 0.1f)); // missed
+            QVERIFY(m_doc->BeginTrailDrag(Mat4::Identity(), lastX + 1.0f, 1.0f, 2.0f, 2.0f, Vec3(0.0f, 0.0f, 1.0f), 0.1f));
+            m_doc->DragTrailKey(Vec3(lastX, 2.0f, -5.0f), Vec3(0.0f, 0.0f, 1.0f));
+            QVERIFY(std::fabs(m_doc->TrailDragPosition().y - 2.0f) < 1e-4f);
+            m_doc->EndTrailDrag(true);
+            const AnimationTrack* moved = TrackOf(m_doc->Asset(), "Transform.position");
+            QVERIFY(moved && moved->curves[1].keys.size() == keyCount);
+            QVERIFY(std::fabs(moved->curves[1].keys.back().value - 2.0f) < 1e-4f);
+            QVERIFY(std::fabs(moved->curves[0].keys.back().value - lastX) < 1e-4f);
+            QVERIFY(EditorUndoManager::Undo(&m_ctx, undoError)); // one step
+            m_doc->Sync();
+            QVERIFY(std::fabs(TrackOf(m_doc->Asset(), "Transform.position")->curves[1].keys.back().value) < 1e-3f);
+            m_doc->MotionTrail(trail, keyed);
+        }
         QVERIFY(EditorUndoManager::Undo(&m_ctx, undoError)); // the take is one step
         m_doc->Sync();
         QVERIFY(!TrackOf(m_doc->Asset(), "Transform.position"));

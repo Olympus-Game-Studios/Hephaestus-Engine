@@ -1164,7 +1164,7 @@ void RegisterAnimationAutomation(AutomationService& service)
                 t.kind = AnimationTrackKind::Motion;
                 t.slot = arguments.value("slot", 0u);
                 const std::string kind = arguments["kind"].get<std::string>();
-                t.motion.kind = kind == "lookAt" ? MotionKind::LookAt : kind == "orbit" ? MotionKind::Orbit : MotionKind::FollowPath;
+                t.motion.kind = kind == "lookAt" ? MotionKind::LookAt : kind == "orbit" ? MotionKind::Orbit : kind == "chase" ? MotionKind::Chase : MotionKind::FollowPath;
                 asset.tracks.push_back(t);
                 track = static_cast<uint32_t>(asset.tracks.size() - 1);
             } else {

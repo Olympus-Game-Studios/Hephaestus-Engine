@@ -52,11 +52,18 @@ struct BuildRequest {
     std::string startupScene;
     std::string inputProfile = "assets/input/Default.hpinput";
     std::string renderQuality = "High";  // default visual quality tier; players can change it in game
+    std::string upscaling = "Native";    // default resolution mode (UpscaleMode name), likewise
+    std::string upscaler = "Engine";     // default upscaler (Upscaler name), likewise
+    std::string targetFps = "60";        // what Dynamic resolution holds
+    std::string dynamicMin = "50";       // Dynamic's range, percent of each side
+    std::string dynamicMax = "100";
+    std::string meshDetail = "Fine";     // how far simpler mesh versions may stray on screen (MeshDetailPixels)
     WindowSettings window;
     BuildConfiguration configuration = BuildConfiguration::Development;
     BuildAction action = BuildAction::Package;
     bool validateFirst = true;
     bool createZip = false;
+    bool prepareMeshLevels = true;  // run the staged game's --cook-mesh-lods (off only for tests with a stand-in player)
     bool reportUnusedAssets = false;
     bool incremental = true;
     bool clean = false;

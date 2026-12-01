@@ -76,6 +76,7 @@ std::string LightTypeToString(LightType type) {
     switch (type) {
         case LightType::Directional: return "Directional";
         case LightType::Spot: return "Spot";
+        case LightType::Area: return "Area";
         default: return "Point";
     }
 }

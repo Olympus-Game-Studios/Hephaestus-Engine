@@ -1,5 +1,6 @@
 #include "Gfx/RenderQuality.h"
 
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -16,6 +17,14 @@ bool Check(bool condition, const char* message) {
 }
 
 } // namespace
+
+static bool ShadowBudgets() {
+    bool pass = true;
+    pass &= Check(ResolveRenderQuality(RenderQuality::Low, true).shadowedPointLights == 0, "Low has no local shadow maps");
+    pass &= Check(ResolveRenderQuality(RenderQuality::Medium, false).shadowedSpotLights == 4, "Medium halves the shadow budget");
+    pass &= Check(ResolveRenderQuality(RenderQuality::Ultra, true).shadowedPointLights == 4, "High and Ultra keep the full budget");
+    return pass;
+}
 
 int main() {
     bool pass = true;
@@ -41,6 +50,7 @@ int main() {
     pass &= Check(!medium.rayTracing && medium.softSunShadows && medium.localShadows,
                   "Medium uses baked GI and shadow maps even on a ray-tracing GPU");
     const RenderQualityProfile low = ResolveRenderQuality(RenderQuality::Low, true);
+    pass &= ShadowBudgets();
     pass &= Check(!low.rayTracing && !low.softSunShadows && !low.localShadows,
                   "Low drops soft sun shadows and point and spot shadows");
 
@@ -59,13 +69,23 @@ int main() {
                       "only the quality key counts, whatever the spacing and case");
         // Upscaling settings sit in the same file; saving the tier keeps them, and they keep the tier.
         pass &= Check(ReadUpscaleSettings(file).mode == UpscaleMode::Native, "no upscaling saved reads as Native");
+        UpscaleSettings project;
+        project.mode = UpscaleMode::Quality;
+        project.upscaler = Upscaler::Fsr3;
+        pass &= Check(ReadUpscaleSettings(file, project).mode == UpscaleMode::Quality &&
+                          ReadUpscaleSettings(file, project).upscaler == Upscaler::Fsr3,
+                      "keys a player has not saved keep the project's defaults");
         UpscaleSettings upscale;
         upscale.mode = UpscaleMode::Balanced;
         upscale.targetFps = 90.0f;
         upscale.upscaler = Upscaler::Fsr1;
+        upscale.dynamicMin = 0.67f;
+        upscale.dynamicMax = 0.9f;
         pass &= Check(WriteGraphicsSettings(file, RenderQuality::High, upscale), "graphics settings save");
         pass &= Check(WriteRenderQualityFile(file, RenderQuality::Medium), "the tier saves on its own");
         const UpscaleSettings read = ReadUpscaleSettings(file);
+        pass &= Check(std::fabs(read.dynamicMin - 0.67f) < 0.006f && std::fabs(read.dynamicMax - 0.9f) < 0.006f,
+                      "dynamic resolution limits save as percentages");
         pass &= Check(read.mode == UpscaleMode::Balanced && read.targetFps == 90.0f && read.upscaler == Upscaler::Fsr1 &&
                           ReadRenderQualityFile(file) == RenderQuality::Medium,
                       "changing the tier keeps the upscaling settings");

@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "MeshLod.h"
+
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -22,5 +24,10 @@ std::vector<std::string> LoadDefaultMaterials(const std::filesystem::path& model
 
 bool SaveDefaultMaterials(const std::filesystem::path& model, const std::vector<std::string>& materials,
                           std::string& outError);
+
+/// The model's Optimise settings (automatic levels); defaults when it has none.
+MeshLodSettings LoadLodSettings(const std::filesystem::path& model);
+/// Saves them, keeping the rest of the file; defaults remove the section.
+bool SaveLodSettings(const std::filesystem::path& model, const MeshLodSettings& settings, std::string& outError);
 
 } // namespace Hephaestus::MeshSettings

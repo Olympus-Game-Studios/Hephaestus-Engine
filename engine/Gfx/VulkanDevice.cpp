@@ -216,6 +216,11 @@ void VulkanDevice::pickPhysicalDevice() {
   }
 
   physicalDevice = devices[0];
+  // HEPHAESTUS_GPU=<index> runs on another GPU of the machine (testing capability detection and fallbacks).
+  if (const char* pick = std::getenv("HEPHAESTUS_GPU"); pick && pick[0] >= '0' && pick[0] <= '9') {
+    const uint32_t index = static_cast<uint32_t>(std::atoi(pick));
+    if (index < count) physicalDevice = devices[index];
+  }
   VkPhysicalDeviceProperties selected{};
   vkGetPhysicalDeviceProperties(physicalDevice, &selected);
   std::cout << "[VulkanDevice] Selected GPU: " << selected.deviceName << "\n";

@@ -376,6 +376,28 @@ bool TestLookAtAndOrbit()
     SequencePlayer::Apply(scene, director, seq, 1.0, rest, false);
     const Vec3 quarter = vsub(camera.GetComponent<TransformComponent>().position, Vec3(10, 0, 10));
     ok &= Check(Near(quarter.x, 0.0, 1e-3) && Near(quarter.z, 8.0, 1e-3), "a quarter of the way round at a quarter of the time");
+
+    // Chase rig: rides behind and above the target in its own frame, so it follows the target's turns.
+    AnimationTrack chase;
+    chase.kind = AnimationTrackKind::Motion;
+    chase.motion.kind = MotionKind::Chase;
+    chase.motion.target = 1;
+    chase.motion.offset = {-10.0f, 3.0f, 0.0f};
+    seq.tracks = {chase};
+    target.GetComponent<TransformComponent>().rotation = Vec3(0.0f, 0.0f, 0.0f);
+    SequencePlayer::Apply(scene, director, seq, 0.0, rest, false);
+    Vec3 behind = vsub(camera.GetComponent<TransformComponent>().position, Vec3(10, 0, 10));
+    ok &= Check(Near(behind.x, -10.0, 1e-3) && Near(behind.y, 3.0, 1e-3) && Near(behind.z, 0.0, 1e-3),
+                "a chase camera sits at its offset in the target's frame");
+    target.GetComponent<TransformComponent>().rotation = Vec3(0.0f, 1.5707963f, 0.0f); // the target turns 90 degrees
+    SequencePlayer::Apply(scene, director, seq, 0.0, rest, false);
+    behind = vsub(camera.GetComponent<TransformComponent>().position, Vec3(10, 0, 10));
+    ok &= Check(Near(vlen(Vec3(behind.x, 0.0f, behind.z)), 10.0, 1e-3) && Near(behind.y, 3.0, 1e-3) && std::fabs(behind.x) < 1e-3f,
+                "and swings round with the target's turn");
+    TryMakeCameraView(scene, camera, view);
+    const Vec3 aim(std::cos(view.yawRadians) * std::cos(view.pitchRadians), std::sin(view.pitchRadians),
+                   std::sin(view.yawRadians) * std::cos(view.pitchRadians));
+    ok &= Check(vdot(aim, vnorm(vscale(behind, -1.0f))) > 0.999f, "while looking at it");
     return ok;
 }
 

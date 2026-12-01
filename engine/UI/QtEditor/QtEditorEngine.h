@@ -245,6 +245,11 @@ public:
         m_motionTrailLines = std::move(lines);
         m_motionTrailPoints = std::move(points);
     }
+    /// Lets the editor take a left-button drag in the viewport when the gizmo does not (the motion trail's key dots):
+    /// phase 0 press (true takes the drag), 1 move, 2 release; swapchain pixels, the view-projection and the pointer ray.
+    std::function<bool(int phase, float x, float y, float width, float height, const Mat4& viewProj, const Vec3& rayOrigin,
+                       const Vec3& rayDirection)>
+        viewportDrag;
     /// Evaluate construction shapes now, so automation sees up-to-date geometry and collision.
     void UpdateConstruction();
 
@@ -505,6 +510,7 @@ private:
 
     // Gizmo interaction state
     bool m_gizmoDragging = false;
+    bool m_viewportDragOwned = false; // viewportDrag took the left-button drag
     int m_gizmoActiveAxis = -1;
     /** Per-entity world matrices at gizmo drag start (multi-select). */
     std::vector<std::pair<entt::entity, Mat4>> m_gizmoDragEntityWorldStart;

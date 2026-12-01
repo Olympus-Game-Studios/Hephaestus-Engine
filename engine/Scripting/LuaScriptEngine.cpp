@@ -1722,6 +1722,8 @@ void LuaScriptEngine::RegisterGraphicsBindings() {
     lua_setfield(m_State, -2, "setUpscaling");
     lua_pushcfunction(m_State, Lua_Graphics_getUpscaling);
     lua_setfield(m_State, -2, "getUpscaling");
+    lua_pushcfunction(m_State, Lua_Graphics_openSettings);
+    lua_setfield(m_State, -2, "openSettings");
     lua_setglobal(m_State, "Graphics");
 #endif
 }
@@ -1853,6 +1855,19 @@ int LuaScriptEngine::Lua_Graphics_setUpscaling(lua_State* L) {
         engine->m_GraphicsQualityChangedCallback(Hephaestus::RenderQualityName(engine->m_FrameRenderer->GetRenderQuality()));
     }
     lua_pushboolean(L, 1);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_openSettings(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const bool open = engine && engine->m_OpenGraphicsSettingsCallback;
+    if (open) engine->m_OpenGraphicsSettingsCallback();
+    lua_pushboolean(L, open ? 1 : 0);
     return 1;
 #else
     (void)L;

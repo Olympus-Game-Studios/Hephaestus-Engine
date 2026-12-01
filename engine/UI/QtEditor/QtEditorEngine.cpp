@@ -593,7 +593,11 @@ bool QtEditorEngine::createSwapchain()
             throw std::runtime_error("Failed to initialize frame renderer");
         }
         m_frameRenderer->GetGizmo()->SetSizeMultiplier(m_gizmoSize);
-        
+        // Static meshes' automatic levels are cached in the project (derived data) as they load, prepared on a worker
+        // so opening a scene or changing a model's Optimise settings never stops the editor.
+        if (!m_projectRoot.empty()) m_frameRenderer->SetDerivedDataRoot(m_projectRoot, true);
+        m_frameRenderer->SetBackgroundMeshPreparation(true);
+
         // Create a default scene only if one wasn't already loaded
         // (e.g. project startup may load a configured default scene first).
         if (!m_editorContext.HasActiveScene()) {
@@ -814,6 +818,20 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
         outY = y * scaleY;
     };
 
+    auto callViewportDrag = [&](int phase) -> bool {
+        Mat4 viewMatrix;
+        Mat4 projMatrix;
+        Vec3 camPos;
+        if (!viewportDrag || !buildViewProj(viewMatrix, projMatrix, camPos)) return false;
+        float px = event.x;
+        float py = event.y;
+        toPixelCoords(event.x, event.y, px, py);
+        const Ray ray = buildRayFromScreen(px, py, viewMatrix, projMatrix);
+        return viewportDrag(phase, px, py, static_cast<float>(m_swapchain->extent.width),
+                            static_cast<float>(m_swapchain->extent.height), Mat4::Multiply(projMatrix, viewMatrix), ray.origin,
+                            ray.direction);
+    };
+
     auto toUIPoint = [&](float x, float y) -> ::Hephaestus::HephaestusUI::UIVec2 {
         float px = x;
         float py = y;
@@ -1027,6 +1045,15 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                     }
                 }
             }
+            if (!m_gizmoDragging && !m_inputState.altDown && m_playModeManager.IsEditor() &&
+                m_editorContext.HasActiveScene() && callViewportDrag(0)) {
+                m_viewportDragOwned = true;
+                m_pickPressValid = false;
+                m_lastMouseX = event.x;
+                m_lastMouseY = event.y;
+                m_hasLastMousePos = true;
+                break;
+            }
         }
         
         // Notify camera controller (suppressed when Lua UI has cursor unlocked)
@@ -1058,6 +1085,12 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
 
             if (m_gizmoDragging) {
                 endGizmoDrag();
+                break;
+            }
+            if (m_viewportDragOwned) {
+                m_viewportDragOwned = false;
+                if (viewportDrag) viewportDrag(2, 0.0f, 0.0f, 0.0f, 0.0f, Mat4(), Vec3(), Vec3());
+                m_pickPressValid = false;
                 break;
             }
             if (m_constructionOwnsClick && m_editorContext.HasActiveScene()) {
@@ -1180,6 +1213,12 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                 const float rdx = event.x - m_rmbPressX;
                 const float rdy = event.y - m_rmbPressY;
                 if (rdx * rdx + rdy * rdy > 16.0f) m_rmbMoved = true;
+            }
+            if (m_viewportDragOwned) {
+                callViewportDrag(1);
+                m_lastMouseX = event.x;
+                m_lastMouseY = event.y;
+                break;
             }
 
             if (constructionAvailable() && !m_inputState.rmbDown) {
@@ -2483,6 +2522,12 @@ void QtEditorEngine::renderFrame()
                 ? Hephaestus::ViewShadingMode::Wireframe
                 : Hephaestus::ViewShadingMode::Lit;
             break;
+        case 3:
+            m_renderConfig.shadingMode = Hephaestus::ViewShadingMode::Levels;
+            break;
+        case 4:
+            m_renderConfig.shadingMode = Hephaestus::ViewShadingMode::LightCost;
+            break;
         default:
             m_renderConfig.shadingMode = Hephaestus::ViewShadingMode::Lit;
             break;
@@ -2846,6 +2891,7 @@ void QtEditorEngine::SetProjectRoot(const std::string& projectRoot)
     std::cout << "[QtEditorEngine] Asset root set to: " << m_assetRoot << "\n";
 
     loadProjectInputMap();
+    if (m_frameRenderer) m_frameRenderer->SetDerivedDataRoot(m_projectRoot, true);
     PrefabOverrideSystem::SetProjectRoot(std::filesystem::path(m_projectRoot));
     Hephaestus::AnimationLibrary::SetProjectRoot(std::filesystem::path(m_projectRoot));
 

@@ -301,6 +301,8 @@ public:
     void SetGraphicsQualityChangedCallback(GraphicsQualityChangedCallback cb) {
         m_GraphicsQualityChangedCallback = std::move(cb);
     }
+    // Graphics.openSettings(): the packaged game opens its graphics settings screen.
+    void SetOpenGraphicsSettingsCallback(std::function<void()> cb) { m_OpenGraphicsSettingsCallback = std::move(cb); }
 
     // Requests a scene change at the next safe point: the given scene (a project path), or the current one when
     // the path is empty. Returns false when the host refuses.
@@ -442,6 +444,8 @@ private:
     std::unordered_set<std::string> m_MissingInputNames;
     QuitRequestCallback m_QuitRequestCallback;
     GraphicsQualityChangedCallback m_GraphicsQualityChangedCallback;
+    std::function<void()> m_OpenGraphicsSettingsCallback;
+    static int Lua_Graphics_openSettings(lua_State* L);
     SceneReloadCallback m_SceneReloadCallback;
     AudioEngine* m_AudioEngine = nullptr;
     bool m_Development = false;

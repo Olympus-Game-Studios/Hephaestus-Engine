@@ -372,7 +372,7 @@ void ReleaseAll(Scene& scene, AudioEngine* audio)
     scene.GetRegistry().ctx().erase<CinematicState>();
 }
 
-void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngine* audio)
+void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngine* audio, bool audioLeads)
 {
     CinematicState next;
     if (const CinematicState* previous = GetCinematicState(scene)) {
@@ -438,7 +438,8 @@ void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngi
         timeline.fireStartKeys = false;
         float to = timeline.time + dt * timeline.speed;
         double clock = 0.0;
-        if (audio && timeline.speed == 1.0f && MasterClock(asset, timeline, *audio, clock)) {
+        if (audio && audioLeads && timeline.speed == 1.0f && MasterClock(asset, timeline, *audio, clock)) {
+            next.audioDrift = clock - to; // where the music is against where the picture's own clock would be
             to = static_cast<float>(std::max<double>(clock, timeline.time)); // the music leads; never back (keys would fire twice)
         }
         bool finished = false;

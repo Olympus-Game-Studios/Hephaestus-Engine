@@ -58,6 +58,9 @@ private:
     NumericPropertyEditor* m_shadowStrength = nullptr;
     NumericPropertyEditor* m_sunSize = nullptr;
     BoolPropertyEditor* m_rayTracedShadows = nullptr;
+    EnumPropertyEditor* m_shadowPriority = nullptr;
+    NumericPropertyEditor* m_areaWidth = nullptr;
+    NumericPropertyEditor* m_areaHeight = nullptr;
     QWidget* m_shadowManualGroup = nullptr;
     NumericPropertyEditor* m_shadowDistance = nullptr;
     NumericPropertyEditor* m_shadowExtent = nullptr;
