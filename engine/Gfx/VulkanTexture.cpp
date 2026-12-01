@@ -11,8 +11,27 @@
 #include <cmath>
 #include <algorithm>
 
+static TextureUploadBatch* s_uploadBatch = nullptr;
+
+void SetTextureUploadBatch(TextureUploadBatch* batch)
+{
+    s_uploadBatch = batch;
+}
+
+// A staging buffer whose copy may not have run yet: the batch frees it later, else it is freed now.
+static void ReleaseStaging(VulkanBuffer& staging, VmaAllocator allocator)
+{
+    if (s_uploadBatch) {
+        s_uploadBatch->staging.push_back(staging);
+        staging = {};
+        return;
+    }
+    staging.Destroy(allocator);
+}
+
 static VkCommandBuffer BeginSingleTimeCommands(VkDevice device, VkCommandPool commandPool)
 {
+    if (s_uploadBatch) return s_uploadBatch->cmd;
     VkCommandBufferAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -32,6 +51,7 @@ static VkCommandBuffer BeginSingleTimeCommands(VkDevice device, VkCommandPool co
 
 static void EndSingleTimeCommands(VkDevice device, VkCommandPool commandPool, VkQueue graphicsQueue, VkCommandBuffer commandBuffer)
 {
+    if (s_uploadBatch && commandBuffer == s_uploadBatch->cmd) return; // submitted with the batch
     vkEndCommandBuffer(commandBuffer);
 
     VkSubmitInfo submitInfo{};
@@ -196,7 +216,7 @@ bool VulkanTexture::LoadFromDecoded(VmaAllocator allocator, VkDevice device, VkP
     // Copy buffer to image
     CopyBufferToImage(device, commandPool, graphicsQueue, stagingBuffer.buffer, width, height);
 
-    stagingBuffer.Destroy(allocator);
+    ReleaseStaging(stagingBuffer, allocator);
 
     // Generate mipmaps or transition to shader read
     if (generateMipmaps) {
@@ -232,7 +252,15 @@ bool VulkanTexture::LoadHDRFromFile(
     if (!Hephaestus::LoadHdrImageRgba(filepath, source, texWidth, texHeight)) {
         return false;
     }
-    const float* pixels = source.data();
+    return LoadHDRFromPixels(allocator, device, physicalDevice, commandPool, graphicsQueue, source.data(), texWidth,
+                             texHeight, outPixels, generateMipmaps);
+}
+
+bool VulkanTexture::LoadHDRFromPixels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                                      VkCommandPool commandPool, VkQueue graphicsQueue, const float* pixels, int texWidth,
+                                      int texHeight, std::vector<float>* outPixels, bool generateMipmaps)
+{
+    if (!pixels || texWidth <= 0 || texHeight <= 0) return false;
 
     width = static_cast<uint32_t>(texWidth);
     height = static_cast<uint32_t>(texHeight);
@@ -341,7 +369,7 @@ bool VulkanTexture::LoadHDRFromFile(
         EndSingleTimeCommands(device, commandPool, graphicsQueue, commandBuffer);
     }
 
-    stagingBuffer.Destroy(allocator);
+    ReleaseStaging(stagingBuffer, allocator);
 
     // Transition to shader read
     TransitionImageLayout(device, commandPool, graphicsQueue,

@@ -5,6 +5,8 @@
 
 #include "EngineFrameRenderer.h"
 #include "../Assets/MeshLod.h"
+#include "../Assets/ModelImporter.h"
+#include "HdrImage.h"
 #include "LightGrid.h"
 #include "../Assets/MeshSettings.h"
 #include "../Assets/DetailBake.h"
@@ -1103,6 +1105,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
                 for (size_t meshHandle : MeshHandlesForDraw(renderer)) {
                     if (meshHandle >= m_meshLibrary.size()) continue;
                     MeshGPU& mesh = m_meshLibrary[meshHandle];
+                    if (!mesh.vertexBuffer.buffer || mesh.indexCount == 0) continue; // still loading
                     ProbeTraceInstance instance;
                     if (mesh.skinned) {
                         // Same palette the skinned draw uses: the character's live pose, else the mesh's rest pose.
@@ -1297,6 +1300,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     submitInfo.signalSemaphoreCount = 1;
     submitInfo.pSignalSemaphores = &m_renderFinishedSemaphores[imageIndex];
     
+    submitUploadBatch(); // recorded this frame; the frame's draws use them
     VkResult submitResult = vkQueueSubmit(m_device->graphicsQueue, 1, &submitInfo, m_inFlightFences[m_currentFrame]);
     if (submitResult != VK_SUCCESS) {
         if (m_capture.requested) {
@@ -1525,42 +1529,151 @@ EngineFrameRenderer::PreparedStaticMesh EngineFrameRenderer::PrepareStaticMesh(
     return out;
 }
 
+BackgroundJobs& EngineFrameRenderer::jobs()
+{
+    if (!m_jobs) m_jobs = std::make_unique<BackgroundJobs>();
+    return *m_jobs;
+}
+
 void EngineFrameRenderer::queueMeshPreparation(size_t handle, const std::string& name, const MeshData& input,
                                                const std::filesystem::path& sourcePath)
 {
     CancelMeshPreparation(handle);
-    MeshJob job;
-    job.handle = handle;
-    job.token = m_nextMeshJobToken++;
-    job.name = name;
-    job.input = input;
-    job.model = modelPath(sourcePath, job.file);
-    job.cancelled = std::make_shared<std::atomic<bool>>(false);
-    m_meshJobTokens[handle] = {job.token, job.cancelled};
-    std::lock_guard<std::mutex> lock(m_meshJobMutex);
-    m_meshJobs.push_back(std::move(job));
-    if (!m_meshJobThread.joinable()) {
-        // One worker: jobs share the derived-data cache's files, and the editor keeps its other cores.
-        m_meshJobThread = std::thread([this] {
-            for (;;) {
-                MeshJob next;
-                {
-                    std::unique_lock<std::mutex> wait(m_meshJobMutex);
-                    m_meshJobWake.wait(wait, [this] { return m_meshJobStop || !m_meshJobs.empty(); });
-                    if (m_meshJobStop) return;
-                    next = std::move(m_meshJobs.front());
-                    m_meshJobs.pop_front();
-                }
-                if (next.cancelled->load()) continue;
-                PreparedStaticMesh prepared =
-                    PrepareStaticMesh(next.name, next.input, next.model, next.file, &m_derivedData, true, next.cancelled.get());
-                if (next.cancelled->load()) continue;
-                std::lock_guard<std::mutex> done(m_meshJobMutex);
-                m_meshJobResults.emplace_back(std::move(next), std::move(prepared));
+    bool file = false;
+    const std::filesystem::path model = modelPath(sourcePath, file);
+    auto result = std::make_shared<PreparedMeshResult>();
+    result->handle = handle;
+    result->token = m_nextMeshJobToken++;
+    DerivedDataCache* cache = &m_derivedData;
+    BackgroundJobs::Token token = jobs().Submit(
+        0,
+        [result, name, input, model, file, cache](const std::atomic<bool>& cancelled) {
+            result->prepared = PrepareStaticMesh(name, input, model, file, cache, true, &cancelled);
+        },
+        [this, result] { m_meshUploads.push_back(std::move(*result)); });
+    m_meshJobTokens[handle] = {result->token, token};
+}
+
+size_t EngineFrameRenderer::RequestStaticMesh(const std::string& key, const std::filesystem::path& file)
+{
+    const size_t existing = GetMeshHandle(key);
+    if (existing != SIZE_MAX) return existing;
+    if (!m_device || key.empty()) return MeshRendererComponent::InvalidMesh;
+    // An empty slot (not drawn) now; its geometry when a worker has imported and prepared it.
+    MeshGPU placeholder{};
+    placeholder.name = key;
+    placeholder.sourcePath = key;
+    placeholder.sourceKey = key;
+    const size_t handle = AddMesh(std::move(placeholder));
+    AddMeshAlias(file.lexically_normal().generic_string(), handle);
+    bool isFile = false;
+    const std::filesystem::path model = modelPath(key, isFile);
+    auto result = std::make_shared<PreparedMeshResult>();
+    result->handle = handle;
+    result->token = m_nextMeshJobToken++;
+    result->fresh = true;
+    auto ok = std::make_shared<std::string>();
+    DerivedDataCache* cache = &m_derivedData;
+    const bool writable = m_derivedDataWritable;
+    BackgroundJobs::Token token = jobs().Submit(
+        2,
+        [result, ok, key, file, model, isFile, cache, writable](const std::atomic<bool>& cancelled) {
+            MeshData data;
+            std::string error;
+            if (!ModelImporter::LoadModel(file, data, error) || data.vertices.empty() || data.indices.empty()) {
+                *ok = error.empty() ? std::string("no geometry") : error;
+                return;
             }
+            result->prepared = PrepareStaticMesh(key, data, model, isFile, cache, writable, &cancelled);
+        },
+        [this, result, ok, key] {
+            if (!ok->empty()) {
+                std::cerr << "[EngineFrameRenderer] Could not load mesh " << key << ": " << *ok << "\n";
+                m_meshJobTokens.erase(result->handle);
+                return;
+            }
+            m_meshUploads.push_back(std::move(*result));
         });
+    m_meshJobTokens[handle] = {result->token, token};
+    return handle;
+}
+
+void EngineFrameRenderer::PumpResources(Scene* scene, const FrameRenderConfig& config)
+{
+    if (!m_initialized) return;
+    pollMeshPreparations();
+    prepareEnvironment(scene, config, UINT32_MAX); // no frame's descriptors are touched
+    submitUploadBatch();
+}
+
+void EngineFrameRenderer::beginUploadBatch()
+{
+    retireUploadBatches(false);
+    if (m_uploadBatch.cmd || !m_device) return;
+    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = m_device->commandPool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(m_device->device, &alloc, &m_uploadBatch.cmd) != VK_SUCCESS) {
+        m_uploadBatch.cmd = VK_NULL_HANDLE;
+        return;
     }
-    m_meshJobWake.notify_one();
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(m_uploadBatch.cmd, &begin);
+    SetTextureUploadBatch(&m_uploadBatch);
+}
+
+void EngineFrameRenderer::submitUploadBatch()
+{
+    if (!m_uploadBatch.cmd) return;
+    SetTextureUploadBatch(nullptr);
+    // Everything later on this queue (the frame) sees the copies.
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    vkCmdPipelineBarrier(m_uploadBatch.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
+                         nullptr, 0, nullptr);
+    vkEndCommandBuffer(m_uploadBatch.cmd);
+    SubmittedUploads submitted;
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(m_device->device, &fenceInfo, nullptr, &submitted.fence);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &m_uploadBatch.cmd;
+    vkQueueSubmit(m_device->graphicsQueue, 1, &submit, submitted.fence);
+    submitted.cmd = m_uploadBatch.cmd;
+    submitted.staging = std::move(m_uploadBatch.staging);
+    m_uploadBatch = {};
+    m_submittedUploads.push_back(std::move(submitted));
+}
+
+void EngineFrameRenderer::retireUploadBatches(bool wait)
+{
+    for (auto it = m_submittedUploads.begin(); it != m_submittedUploads.end();) {
+        if (wait) vkWaitForFences(m_device->device, 1, &it->fence, VK_TRUE, UINT64_MAX);
+        if (vkGetFenceStatus(m_device->device, it->fence) != VK_SUCCESS) {
+            ++it;
+            continue;
+        }
+        for (VulkanBuffer& staging : it->staging) staging.Destroy(m_device->allocator);
+        vkFreeCommandBuffers(m_device->device, m_device->commandPool, 1, &it->cmd);
+        vkDestroyFence(m_device->device, it->fence, nullptr);
+        it = m_submittedUploads.erase(it);
+    }
+}
+
+std::vector<size_t> EngineFrameRenderer::TakeLoadedMeshes()
+{
+    std::vector<size_t> loaded;
+    loaded.swap(m_loadedMeshes);
+    return loaded;
+}
+
+size_t EngineFrameRenderer::PendingResources() const
+{
+    return m_meshJobTokens.size() + m_textureDecodes.size() + m_decodedTextures.size() + (m_skyDecode ? 1 : 0) +
+           (m_preparedSky ? 1 : 0);
 }
 
 void EngineFrameRenderer::CancelMeshPreparation(size_t handle)
@@ -1583,39 +1696,61 @@ bool EngineFrameRenderer::IsMeshPreparing(size_t handle) const
 
 void EngineFrameRenderer::pollMeshPreparations()
 {
-    std::vector<std::pair<MeshJob, PreparedStaticMesh>> results;
-    {
-        std::lock_guard<std::mutex> lock(m_meshJobMutex);
-        if (m_meshJobResults.empty()) return;
-        results.swap(m_meshJobResults);
-    }
-    for (auto& [job, prepared] : results) {
-        const auto it = m_meshJobTokens.find(job.handle);
-        if (it == m_meshJobTokens.end() || it->second.first != job.token || job.handle >= m_meshLibrary.size()) continue;
+    m_uploadSpentMs = 0.0;
+    if (!m_jobs) return;
+    m_jobs->Poll();
+    const auto start = std::chrono::steady_clock::now();
+    auto spend = [&] { m_uploadSpentMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
+    if (m_asyncResources && (!m_meshUploads.empty() || !m_decodedTextures.empty())) beginUploadBatch();
+    while (!m_meshUploads.empty() && uploadBudgetLeft()) {
+        PreparedMeshResult result = std::move(m_meshUploads.front());
+        m_meshUploads.pop_front();
+        const auto it = m_meshJobTokens.find(result.handle);
+        if (it == m_meshJobTokens.end() || it->second.first != result.token || result.handle >= m_meshLibrary.size()) continue;
         m_meshJobTokens.erase(it);
-        MeshGPU& slot = m_meshLibrary[job.handle];
-        if (!slot.vertexBuffer.buffer) continue; // invalidated meanwhile
-        MeshGPU fresh = uploadStaticMesh(slot.name, prepared, slot.sourcePath, slot.imported);
+        MeshGPU& slot = m_meshLibrary[result.handle];
+        if (!result.fresh && !slot.vertexBuffer.buffer) continue; // invalidated meanwhile
+        if (result.prepared.data.vertices.empty()) continue;      // cancelled before it was prepared
+        MeshGPU fresh = uploadStaticMesh(slot.name, result.prepared, slot.sourcePath, slot.imported);
         fresh.sourceKey = slot.sourceKey;
         fresh.previewLod = slot.previewLod;
-        m_probeGI.ForgetMesh(slot.vertexBuffer.buffer);
+        if (slot.vertexBuffer.buffer) m_probeGI.ForgetMesh(slot.vertexBuffer.buffer);
         retireMesh(std::move(slot));
-        m_meshLibrary[job.handle] = std::move(fresh);
+        m_meshLibrary[result.handle] = std::move(fresh);
+        if (result.fresh) m_loadedMeshes.push_back(result.handle);
+        spend();
     }
+    // Textures decoded ahead of use (a scene coming up) upload here too, so they are ready when it is.
+    for (auto it = m_decodedTextures.begin(); it != m_decodedTextures.end() && uploadBudgetLeft();) {
+        if (m_materialTextureLookup.count(it->first)) {
+            it = m_decodedTextures.erase(it);
+            continue;
+        }
+        const std::string key = it->first;
+        DecodedTexture decoded = std::move(it->second);
+        it = m_decodedTextures.erase(it);
+        commitTexture(key, decoded.file, decoded.linear, &decoded.image, kNoMaterialTextureSlot);
+        spend();
+    }
+    // Submitted now, before anything this frame builds from them (ray tracing builds its structures from meshes
+    // with its own submissions).
+    submitUploadBatch();
 }
 
 void EngineFrameRenderer::stopMeshPreparations()
 {
-    {
-        std::lock_guard<std::mutex> lock(m_meshJobMutex);
-        m_meshJobStop = true;
-        for (MeshJob& job : m_meshJobs) job.cancelled->store(true);
-        m_meshJobs.clear();
+    if (m_device && m_device->device) {
+        submitUploadBatch();
+        retireUploadBatches(true);
     }
     for (auto& [handle, token] : m_meshJobTokens) token.second->store(true);
     m_meshJobTokens.clear();
-    m_meshJobWake.notify_all();
-    if (m_meshJobThread.joinable()) m_meshJobThread.join();
+    m_jobs.reset(); // cancels what has not started and waits for running work
+    m_meshUploads.clear();
+    m_textureDecodes.clear();
+    m_decodedTextures.clear();
+    m_skyDecode.reset();
+    m_preparedSky.reset();
 }
 
 MeshGPU EngineFrameRenderer::uploadStaticMesh(const std::string& name, PreparedStaticMesh& prepared,
@@ -1682,6 +1817,18 @@ MeshGPU EngineFrameRenderer::uploadStaticMesh(const std::string& name, PreparedS
     vmaMapMemory(allocator, stagingIB.allocation, &mapped);
     std::memcpy(mapped, indices.data(), static_cast<size_t>(ibSize));
     vmaUnmapMemory(allocator, stagingIB.allocation);
+
+    if (m_uploadBatch.cmd) {
+        // Part of the frame's upload batch: copied before the frame runs, the staging freed when the copies are done.
+        VkBufferCopy region{};
+        region.size = vbSize;
+        vkCmdCopyBuffer(m_uploadBatch.cmd, stagingVB.buffer, mesh.vertexBuffer.buffer, 1, &region);
+        region.size = ibSize;
+        vkCmdCopyBuffer(m_uploadBatch.cmd, stagingIB.buffer, mesh.indexBuffer.buffer, 1, &region);
+        m_uploadBatch.staging.push_back(stagingVB);
+        m_uploadBatch.staging.push_back(stagingIB);
+        return mesh;
+    }
 
     VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cmdAlloc.commandPool = m_device->commandPool;
@@ -5395,6 +5542,7 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
         }
     }
 
+    if (m_failedTextures.count(key)) return m_defaultMaterialTextureSlot;
     const fs::path resolvedPath = resolveTexturePath(rawPath);
     if (resolvedPath.empty()) {
         static int texFailCount = 0;
@@ -5402,25 +5550,74 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
             std::cerr << "[EngineFrameRenderer] Texture not found: " << rawPath << "\n";
             texFailCount++;
         }
+        m_failedTextures.insert(key);
         return m_defaultMaterialTextureSlot;
     }
+    const auto decoded = m_decodedTextures.find(key);
+    if (m_asyncResources) {
+        // Decoded on a worker; uploaded when this frame has budget left. Until then the material's colour shows.
+        if (decoded == m_decodedTextures.end()) {
+            requestTextureDecode(key, resolvedPath.string(), linear);
+            return m_defaultMaterialTextureSlot;
+        }
+        // Decoded: uploaded at the start of a frame (pollMeshPreparations), before that frame's descriptors are
+        // written, never while a frame is being recorded (its descriptor set would not have the new texture).
+        return m_defaultMaterialTextureSlot;
+    }
+    // Decoded already when warmFrameTextures decoded this frame's new textures together, else decoded here.
+    const uint32_t slot = commitTexture(key, resolvedPath, linear,
+                                        decoded != m_decodedTextures.end() ? &decoded->second.image : nullptr, reuse);
+    if (decoded != m_decodedTextures.end()) m_decodedTextures.erase(decoded);
+    return slot;
+}
 
-    // Load texture (decoded already when warmFrameTextures decoded this frame's new textures together)
+void EngineFrameRenderer::requestTextureDecode(const std::string& key, const std::string& file, bool linear)
+{
+    if (m_textureDecodes.count(key)) return;
+    auto out = std::make_shared<DecodedTexture>();
+    out->file = file;
+    out->linear = linear;
+    auto ok = std::make_shared<bool>(false);
+    const uint32_t maxDimension = m_maxMaterialTextureSize;
+    m_textureDecodes[key] = jobs().Submit(
+        1, [out, ok, maxDimension](const std::atomic<bool>&) { *ok = VulkanTexture::DecodeFile(out->file, maxDimension, out->image); },
+        [this, out, ok, key] {
+            m_textureDecodes.erase(key);
+            if (!*ok) {
+                std::cerr << "[EngineFrameRenderer] Failed to load texture: " << out->file << "\n";
+                m_failedTextures.insert(key);
+                return;
+            }
+            m_decodedTextures[key] = std::move(*out);
+        });
+}
+
+uint32_t EngineFrameRenderer::commitTexture(const std::string& key, const std::filesystem::path& resolvedPath, bool linear,
+                                            const DecodedImage* decoded, uint32_t reuse)
+{
+    if (reuse == kNoMaterialTextureSlot && m_materialTextureSlots.size() >= kMaxMaterialTextureSlots) {
+        std::vector<uint64_t> lastUsed;
+        lastUsed.reserve(m_materialTextureSlots.size());
+        for (const auto& slot : m_materialTextureSlots) lastUsed.push_back(slot.lastUsedFrame);
+        reuse = PickIdleMaterialTextureSlot(lastUsed, m_defaultMaterialTextureSlot, m_frameSerial, MAX_FRAMES_IN_FLIGHT);
+        if (reuse == kNoMaterialTextureSlot) return m_defaultMaterialTextureSlot;
+    }
     MaterialTextureSlot newSlot;
     try {
-        const auto decoded = m_predecoded.find(resolvedPath.string());
-        const bool loaded = decoded != m_predecoded.end() && decoded->second.width > 0
+        const bool loaded = decoded && decoded->width > 0
             ? newSlot.texture.LoadFromDecoded(m_device->allocator, m_device->device, m_device->physicalDevice,
-                                              m_device->commandPool, m_device->graphicsQueue, decoded->second, true, !linear)
+                                              m_device->commandPool, m_device->graphicsQueue, *decoded, true, !linear)
             : newSlot.texture.LoadFromFile(m_device->allocator, m_device->device, m_device->physicalDevice,
                                            m_device->commandPool, m_device->graphicsQueue, resolvedPath.string(), true,
                                            !linear, m_maxMaterialTextureSize);
         if (!loaded) {
             std::cerr << "[EngineFrameRenderer] Failed to load texture: " << resolvedPath << "\n";
+            m_failedTextures.insert(key);
             return m_defaultMaterialTextureSlot;
         }
     } catch (const std::exception& e) {
         std::cerr << "[EngineFrameRenderer] Exception loading texture '" << resolvedPath << "': " << e.what() << "\n";
+        m_failedTextures.insert(key);
         return m_defaultMaterialTextureSlot;
     }
 
@@ -5622,28 +5819,33 @@ void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfi
     }
     // The textures loading for the first time are decoded on every core together (a scene's first frame decoded
     // them one by one: 1.7 s for the EF Voyager); each is then uploaded as it is first used.
-    std::vector<std::string> files;
-    for (const MaterialComponent* material : materials) {
-        ForEachMaterialTexture(*material, [&](const std::string& path, bool linear) {
-            if (m_materialTextureLookup.count(textureKey(path, linear))) return;
-            const std::string file = resolveTexturePath(path).string();
-            if (!file.empty() && m_predecoded.emplace(file, DecodedImage{}).second) files.push_back(file);
-        });
+    std::vector<std::string> keys;
+    if (!m_asyncResources) {
+        for (const MaterialComponent* material : materials) {
+            ForEachMaterialTexture(*material, [&](const std::string& path, bool linear) {
+                const std::string key = textureKey(path, linear);
+                if (m_materialTextureLookup.count(key) || m_decodedTextures.count(key)) return;
+                const std::string file = resolveTexturePath(path).string();
+                if (file.empty()) return;
+                m_decodedTextures[key] = DecodedTexture{file, linear, {}};
+                keys.push_back(key);
+            });
+        }
     }
-    if (files.size() > 1) {
+    if (keys.size() > 1) {
         std::atomic<size_t> next{0};
-        std::vector<DecodedImage*> targets;
-        for (const std::string& file : files) targets.push_back(&m_predecoded[file]); // stable while decoding
+        std::vector<DecodedTexture*> targets;
+        for (const std::string& key : keys) targets.push_back(&m_decodedTextures[key]); // stable while decoding
         auto work = [&]() {
-            for (size_t i; (i = next++) < files.size();) VulkanTexture::DecodeFile(files[i], m_maxMaterialTextureSize, *targets[i]);
+            for (size_t i; (i = next++) < keys.size();) VulkanTexture::DecodeFile(targets[i]->file, m_maxMaterialTextureSize, targets[i]->image);
         };
-        std::vector<std::thread> workers(std::min<size_t>(files.size(), std::max(1u, std::thread::hardware_concurrency())) - 1);
+        std::vector<std::thread> workers(std::min<size_t>(keys.size(), std::max(1u, std::thread::hardware_concurrency())) - 1);
         for (auto& worker : workers) worker = std::thread(work);
         work();
         for (auto& worker : workers) worker.join();
     }
     for (const MaterialComponent* material : materials) warmMaterialTextures(material);
-    m_predecoded.clear();
+    if (!m_asyncResources) m_decodedTextures.clear();
     flushPendingTextureDescriptorUpdates(imageIndex); // called before recording: this frame's set is not bound yet
 }
 
@@ -5693,60 +5895,22 @@ void EngineFrameRenderer::prepareEnvironment(Scene* scene, const FrameRenderConf
         (config.renderSkybox && m_skybox.initialized && scene) ? findEnvironment(scene) : nullptr;
     if (envComp && envComp->type == EnvironmentComponent::BackgroundType::HDRI &&
         !envComp->hdriPath.empty()) {
-        if (envComp->hdriPath != m_lastSkyboxPath) {
-            // Resolve the HDRI path
-            namespace fs = std::filesystem;
-            std::string resolvedPath;
-            
-            // Try multiple resolve strategies
-            auto tryResolve = [](const std::string& candidate) -> bool {
-                return std::filesystem::exists(candidate);
-            };
-            
-            std::vector<std::string> candidates;
-            
-            // If path is already absolute
-            if (fs::path(envComp->hdriPath).is_absolute()) {
-                candidates.push_back(envComp->hdriPath);
-            }
-            
-            // Strategy 1: relative to known project root (set by editor)
-            if (!m_projectRoot.empty()) {
-                fs::path pr(m_projectRoot);
-                candidates.push_back((pr / envComp->hdriPath).string());
-                candidates.push_back((pr / "assets" / envComp->hdriPath).string());
-            }
-            
-            // Strategy 2: relative to working directory
-            candidates.push_back(envComp->hdriPath);
-            candidates.push_back("assets/" + envComp->hdriPath);
-            candidates.push_back("../assets/" + envComp->hdriPath);
-            
-            // Strategy 3: walk up from CWD looking for .heproject (fallback)
-            {
-                fs::path cwd = fs::current_path();
-                fs::path search = cwd;
-                for (int i = 0; i < 10 && !search.empty(); ++i) {
-                    std::error_code ec;
-                    for (const auto& entry : fs::directory_iterator(search, fs::directory_options::skip_permission_denied, ec)) {
-                        if (entry.path().extension() == ".heproject") {
-                            candidates.push_back((search / envComp->hdriPath).string());
-                            candidates.push_back((search / "assets" / envComp->hdriPath).string());
-                            break;
-                        }
-                    }
-                    auto parent = search.parent_path();
-                    if (parent == search) break;
-                    search = parent;
+        if (envComp->hdriPath != m_lastSkyboxPath && m_asyncResources) {
+            // Decoded on a worker (requestSky); the previous sky stays until this one is uploaded.
+            if (m_preparedSky && m_skyRequested == envComp->hdriPath) {
+                const std::shared_ptr<PreparedSky> sky = std::move(m_preparedSky);
+                vkDeviceWaitIdle(m_device->device);
+                if (sky->ok) {
+                    m_skybox.LoadHDRIPixels(sky->path, sky->pixels.data(), sky->width, sky->height, sky->sh, m_device->allocator,
+                                            m_device->physicalDevice, m_device->commandPool, m_device->graphicsQueue,
+                                            m_device->device);
                 }
+                m_lastSkyboxPath = envComp->hdriPath; // a sky that failed is not tried every frame
+            } else if (m_skyRequested != envComp->hdriPath) {
+                requestSky(envComp->hdriPath);
             }
-            
-            for (const auto& candidate : candidates) {
-                if (tryResolve(candidate)) {
-                    resolvedPath = candidate;
-                    break;
-                }
-            }
+        } else if (envComp->hdriPath != m_lastSkyboxPath) {
+            const std::string resolvedPath = resolveHdriPath(envComp->hdriPath);
             
             if (!resolvedPath.empty()) {
                 static bool pathLogPrinted = false;
@@ -5770,6 +5934,100 @@ void EngineFrameRenderer::prepareEnvironment(Scene* scene, const FrameRenderConf
         }
     }
     updateEnvironmentReflectionDescriptor(imageIndex);
+}
+
+std::string EngineFrameRenderer::resolveHdriPath(const std::string& hdriPath) const
+{
+    namespace fs = std::filesystem;
+    std::vector<std::string> candidates;
+    if (fs::path(hdriPath).is_absolute()) candidates.push_back(hdriPath);
+    // Relative to the project root (set by the editor and the game), then to the working directory.
+    if (!m_projectRoot.empty()) {
+        fs::path pr(m_projectRoot);
+        candidates.push_back((pr / hdriPath).string());
+        candidates.push_back((pr / "assets" / hdriPath).string());
+    }
+    candidates.push_back(hdriPath);
+    candidates.push_back("assets/" + hdriPath);
+    candidates.push_back("../assets/" + hdriPath);
+    // Fallback: walk up from the working directory looking for a .heproject.
+    fs::path search = fs::current_path();
+    for (int i = 0; i < 10 && !search.empty(); ++i) {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(search, fs::directory_options::skip_permission_denied, ec)) {
+            if (entry.path().extension() == ".heproject") {
+                candidates.push_back((search / hdriPath).string());
+                candidates.push_back((search / "assets" / hdriPath).string());
+                break;
+            }
+        }
+        auto parent = search.parent_path();
+        if (parent == search) break;
+        search = parent;
+    }
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (fs::exists(candidate, ec)) return candidate;
+    }
+    return {};
+}
+
+void EngineFrameRenderer::requestSky(const std::string& hdriPath)
+{
+    if (m_skyDecode) m_skyDecode->store(true); // another sky was asked for meanwhile
+    m_preparedSky.reset();
+    m_skyRequested = hdriPath;
+    const std::string resolved = resolveHdriPath(hdriPath);
+    auto sky = std::make_shared<PreparedSky>();
+    sky->path = resolved;
+    if (resolved.empty()) {
+        std::cerr << "[Skybox] Could not resolve HDRI path: " << hdriPath << "\n";
+        m_preparedSky = sky; // not ok: the scene goes on without it
+        m_skyDecode.reset();
+        return;
+    }
+    m_skyDecode = jobs().Submit(
+        3,
+        [sky](const std::atomic<bool>& cancelled) {
+            if (!Hephaestus::LoadHdrImageRgba(sky->path, sky->pixels, sky->width, sky->height) || cancelled) return;
+            sky->sh = ProjectEquirectIrradianceSH(sky->pixels.data(), static_cast<uint32_t>(sky->width),
+                                                  static_cast<uint32_t>(sky->height));
+            sky->ok = true;
+        },
+        [this, sky, hdriPath] {
+            if (m_skyRequested != hdriPath) return;
+            m_skyDecode.reset();
+            if (!sky->ok) std::cerr << "[Skybox] Failed to load HDRI: " << sky->path << "\n";
+            m_preparedSky = sky;
+        });
+}
+
+size_t EngineFrameRenderer::PrepareSceneResources(Scene& scene, const FrameRenderConfig& config, size_t from, double budgetMs)
+{
+    const auto start = std::chrono::steady_clock::now();
+    auto view = scene.GetRegistry().view<MeshRendererComponent>();
+    size_t index = 0;
+    for (entt::entity handle : view) {
+        if (index++ < from) continue;
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budgetMs) {
+            return index - 1; // this entity next time
+        }
+        auto& renderer = view.get<MeshRendererComponent>(handle);
+        if (config.isPlaying && renderer.hideInGame) continue;
+        Entity entity(handle, &scene);
+        const int slots = std::max(1, std::max(renderer.submeshCount, static_cast<int>(renderer.appliedMaterialPaths.size())));
+        for (int slot = 0; slot < slots; ++slot) {
+            if (const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, slot)) {
+                ForEachMaterialTexture(*material, [&](const std::string& path, bool linear) { ensureMaterialTextureSlot(path, linear); });
+            }
+        }
+    }
+    if (EnvironmentComponent* env = findEnvironment(&scene);
+        env && env->type == EnvironmentComponent::BackgroundType::HDRI && !env->hdriPath.empty() &&
+        env->hdriPath != m_lastSkyboxPath && env->hdriPath != m_skyRequested && m_asyncResources) {
+        requestSky(env->hdriPath);
+    }
+    return SIZE_MAX;
 }
 
 const MaterialComponent* EngineFrameRenderer::resolveMaterialForSlot(Entity& entity,
@@ -7821,6 +8079,26 @@ bool EngineFrameRenderer::Skybox::LoadHDRI(const std::string& path, VmaAllocator
     hasHDRI = true;
     loadedHDRIPath = path;
     std::cout << "[Skybox] Loaded HDRI: " << path << " (" << environmentTexture.width << "x" << environmentTexture.height << ")\n";
+    return true;
+}
+
+bool EngineFrameRenderer::Skybox::LoadHDRIPixels(const std::string& path, const float* pixels, int width, int height,
+                                                  const IrradianceSH& sh, VmaAllocator allocator, VkPhysicalDevice physDevice,
+                                                  VkCommandPool cmdPool, VkQueue queue, VkDevice device)
+{
+    if (path == loadedHDRIPath && hasHDRI) return true;
+    environmentTexture.Destroy(allocator, device);
+    if (!environmentTexture.LoadHDRFromPixels(allocator, device, physDevice, cmdPool, queue, pixels, width, height, nullptr, true)) {
+        environmentTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
+        irradianceSH = {};
+        hasHDRI = false;
+        loadedHDRIPath.clear();
+        return false;
+    }
+    irradianceSH = sh;
+    hasHDRI = true;
+    loadedHDRIPath = path;
+    std::cout << "[Skybox] Loaded HDRI: " << path << " (" << width << "x" << height << ")\n";
     return true;
 }
 

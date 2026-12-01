@@ -398,6 +398,7 @@ add_library(HephaestusRuntime STATIC
     engine/Core/AppPaths.cpp
     engine/Core/IniFile.cpp
     engine/Core/SimulationStep.cpp
+    engine/Core/BackgroundJobs.cpp
     engine/Gfx/VulkanDevice.cpp
     engine/Gfx/VulkanSwapchain.cpp
     engine/Gfx/VulkanPipeline.cpp
@@ -2338,6 +2339,11 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(MotionTests PRIVATE HephaestusRuntime)
     target_include_directories(MotionTests PRIVATE engine extern extern/entt/single_include)
     add_test(NAME Motion COMMAND MotionTests)
+
+    add_executable(BackgroundJobsTests engine/Tests/BackgroundJobsTests.cpp)
+    target_link_libraries(BackgroundJobsTests PRIVATE HephaestusRuntime)
+    target_include_directories(BackgroundJobsTests PRIVATE engine)
+    add_test(NAME BackgroundJobs COMMAND BackgroundJobsTests)
 
     add_executable(CinematicTests engine/Tests/CinematicTests.cpp)
     target_link_libraries(CinematicTests PRIVATE HephaestusRuntime)

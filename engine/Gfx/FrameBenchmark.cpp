@@ -93,6 +93,7 @@ void FrameBenchmark::NoteCinematic(double audioDrift, bool cut)
     if (!m_active) return;
     ++m_cinematicFrames;
     m_maxAudioDrift = std::max(m_maxAudioDrift, std::fabs(audioDrift));
+    m_audioDrifts.push_back(std::fabs(audioDrift));
     if (cut) {
         ++m_cinematicCuts;
         m_pendingCut = true;
@@ -123,7 +124,11 @@ std::string FrameBenchmark::Finish(const std::string& description)
     if (m_cinematicFrames > 0) {
         // Real-time playback test: does the picture keep to the music, and do cuts land without a stall?
         const double worstCut = m_cutIntervals.empty() ? 0.0 : *std::max_element(m_cutIntervals.begin(), m_cutIntervals.end());
-        out << "  cinematic: " << m_cinematicFrames << " frames, largest audio drift " << m_maxAudioDrift * 1000.0 << " ms, "
+        std::vector<double> drifts = m_audioDrifts;
+        std::sort(drifts.begin(), drifts.end());
+        const double p95 = drifts.empty() ? 0.0 : drifts[std::min(drifts.size() - 1, drifts.size() * 95 / 100)];
+        out << "  cinematic: " << m_cinematicFrames << " frames, audio drift p95 " << p95 * 1000.0 << " ms, largest "
+            << m_maxAudioDrift * 1000.0 << " ms, "
             << m_cinematicCuts << " camera cuts, slowest frame at a cut " << worstCut << " ms\n";
     }
     out << "  rows: " << m_options.csvPath.string() << "\n";

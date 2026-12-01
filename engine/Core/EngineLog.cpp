@@ -218,6 +218,34 @@ LONG WINAPI UnhandledExceptionFilter(EXCEPTION_POINTERS* info)
         oss << " (" << std::filesystem::path(moduleName).filename().string() << "+0x"
             << (reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module)) << ")";
     }
+#if defined(_M_X64)
+    // The calls that led there, each as module+offset (look them up in that build's .pdb).
+    if (info && info->ContextRecord) {
+        CONTEXT context = *info->ContextRecord;
+        for (int frame = 0; frame < 32 && context.Rip; ++frame) {
+            HMODULE frameModule = nullptr;
+            char frameName[MAX_PATH] = {};
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCSTR>(context.Rip), &frameModule) &&
+                GetModuleFileNameA(frameModule, frameName, MAX_PATH)) {
+                oss << "\n    at " << std::filesystem::path(frameName).filename().string() << "+0x"
+                    << (context.Rip - reinterpret_cast<DWORD64>(frameModule));
+            } else {
+                oss << "\n    at 0x" << context.Rip;
+            }
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+            if (!function) { // a leaf function: its return address is on top of the stack
+                context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);
+                context.Rsp += 8;
+                continue;
+            }
+            void* handlerData = nullptr;
+            DWORD64 establisher = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData, &establisher, nullptr);
+        }
+    }
+#endif
     EngineLog::Fatal(oss.str());
     EngineLog::Shutdown();
 

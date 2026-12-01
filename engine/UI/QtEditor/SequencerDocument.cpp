@@ -1110,8 +1110,10 @@ void SequencerDocument::SetEditorSelection(entt::entity entity)
     m_editorSelection = entity;
     m_seen.clear();
     m_pendingKeys.clear();
-    if (m_scene) m_seenGeneration = m_scene->GetContentGeneration();
-    if (m_scene && m_scene->GetRegistry().valid(entity)) {
+    // The scene the document opened may be gone (another scene opened, or Play ended): only the current one is read.
+    const bool current = m_scene && GetScene() == m_scene;
+    if (current) m_seenGeneration = m_scene->GetContentGeneration();
+    if (current && m_scene->GetRegistry().valid(entity)) {
         Entity e(entity, m_scene);
         for (const AnimatableProperty* p : AnimatablePropertyRegistry::Instance().All()) {
             AnimValue v{};

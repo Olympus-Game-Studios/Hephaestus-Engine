@@ -1,5 +1,9 @@
 #include "DerivedDataCache.h"
 
+#include <functional>
+#include <string>
+#include <thread>
+
 #include <fstream>
 
 void DerivedDataCache::SetRoot(const std::filesystem::path& projectRoot) {
@@ -26,7 +30,7 @@ bool DerivedDataCache::Store(const std::string& key, const std::vector<uint8_t>&
 
     std::filesystem::path target = GetPathForKey(key);
     std::filesystem::path tmp = target;
-    tmp += ".tmp";
+    tmp += "." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".tmp"; // one per writer
 
     std::error_code ec;
     std::filesystem::create_directories(target.parent_path(), ec);

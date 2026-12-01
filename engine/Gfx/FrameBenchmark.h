@@ -58,6 +58,7 @@ private:
     size_t m_gpuSamples = 0;
     size_t m_cinematicFrames = 0, m_cinematicCuts = 0;
     double m_maxAudioDrift = 0.0;
+    std::vector<double> m_audioDrifts; // every cinematic frame's, for the 95th percentile
     bool m_pendingCut = false;
     std::vector<double> m_cutIntervals; // frame interval at each cut (a cut must not stall)
 };

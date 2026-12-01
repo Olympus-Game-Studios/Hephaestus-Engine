@@ -408,6 +408,7 @@ void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngi
             next.blockInput = next.blockInput || timeline.blockInput;
             next.skippable = next.skippable || timeline.skippable;
             next.letterbox = std::max(next.letterbox, asset.letterbox);
+            if (!asset.nextScene.empty()) next.upcomingScene = asset.nextScene;
             SequencePlayer::CollectTitles(asset, at, next.titles);
             SequencePlayer::CollectUpcomingTitles(asset, at, 8.0, next.warmTitles);
         };

@@ -19,6 +19,15 @@ struct DecodedImage {
     uint32_t sourceWidth = 0, sourceHeight = 0; ///< the file's size before the cap
 };
 
+/// Upload batching: while a batch is set, texture uploads are recorded into its command buffer instead of each being
+/// submitted and waited for (which stalls the frame in flight), and their staging buffers are handed to it to free
+/// once its work has completed. The frame renderer sets one around a frame's uploads (render thread only).
+struct TextureUploadBatch {
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    std::vector<struct VulkanBuffer> staging;
+};
+void SetTextureUploadBatch(TextureUploadBatch* batch);
+
 /**
  * VulkanTexture - Manages a Vulkan texture (image + view + sampler)
  * Supports loading from PNG/JPG files using stb_image
@@ -65,6 +74,10 @@ public:
         const std::string& filepath,
         std::vector<float>* outPixels = nullptr,
         bool generateMipmaps = false);
+    /// LoadHDRFromFile's upload, from RGBA float pixels decoded elsewhere (a worker thread).
+    bool LoadHDRFromPixels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice, VkCommandPool commandPool,
+                           VkQueue graphicsQueue, const float* pixels, int width, int height,
+                           std::vector<float>* outPixels = nullptr, bool generateMipmaps = false);
 
     // Create 1x1 solid color texture
     bool CreateSolidColor(

@@ -53,6 +53,10 @@ Your game writes its log and crash dumps to `%LOCALAPPDATA%\MyGame\` rather than
 
 Prefer the command line? `tools\HephaestusBuild.exe` in the Hephaestus install folder does the same packaging without opening the editor, which is useful for automated builds. Run it with `--help` to see its options.
 
+## Loading
+
+A packaged game loads models, textures and skies on background threads and uploads them a little each frame, so loading never freezes the picture. When a scene starts it waits behind a black screen (or, on a scene change, the last picture) until what it shows is loaded and its scripts have started; then its game time, timelines and music begin. A cinematic's next scene is prepared while the cinematic plays.
+
 ## Platforms
 
 Packaging from the Windows editor makes **Windows 64 bit** games. The macOS editor packages a Mac `.app`, but as mentioned in [Installing Hephaestus](installing.md), macOS is newer, less tested and has no sound yet. Linux, consoles and mobile aren't supported.

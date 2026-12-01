@@ -49,6 +49,7 @@
 #include "../Assets/MeshAsset.h"
 #include "../Assets/DerivedDataCache.h"
 #include "../Assets/DetailBake.h"
+#include "../Core/BackgroundJobs.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -346,6 +347,30 @@ public:
     bool IsMeshPreparing(size_t handle) const;
     /// Stops the preparation queued for a mesh (it keeps what it has).
     void CancelMeshPreparation(size_t handle);
+
+    /// Asynchronous resources (games): models are imported, textures decoded and skies decoded on worker threads
+    /// and uploaded within a per-frame budget, so loading never stalls a frame. Until then a mesh is not drawn, a
+    /// texture shows its material's colour and the previous sky stays. The game holds a scene's simulation (and so
+    /// its cinematic clock) until PendingResources() reaches 0, and prepares a cinematic's next scene while it plays.
+    void SetAsyncResources(bool enabled) { m_asyncResources = enabled; }
+    bool AsyncResources() const { return m_asyncResources; }
+    /// Milliseconds of uploads per frame (a scene being prepared behind a black frame may take more).
+    void SetUploadBudgetMs(double ms) { m_uploadBudgetMs = ms; }
+    /// A model file's static mesh, loading in the background: its handle at once (drawn once ready), or the handle
+    /// `key` already has. `file` is the model on disk; `key` is how scenes name it (and where its derived data is).
+    size_t RequestStaticMesh(const std::string& key, const std::filesystem::path& file);
+    /// Starts preparing what `scene` will draw: its materials' textures and its sky (its meshes are requested by the
+    /// host, which resolves their files). Used for the scene being loaded and for one coming up next.
+    /// With a budget it stops after about budgetMs and returns where to go on from (rom next time); SIZE_MAX when
+    /// it has done the whole scene. A scene prepared ahead can so be spread over frames.
+    size_t PrepareSceneResources(Scene& scene, const FrameRenderConfig& config, size_t from = 0, double budgetMs = 1.0e30);
+    /// Resources requested and not ready yet (meshes, textures, the sky); ones that failed are not counted.
+    size_t PendingResources() const;
+    /// Meshes that finished loading since the last call (their submesh counts are known now).
+    std::vector<size_t> TakeLoadedMeshes();
+    /// Applies finished background work without drawing (a scene change holding the last picture on screen):
+    /// uploads within the budget, and the scene's sky once it is decoded.
+    void PumpResources(Scene* scene, const FrameRenderConfig& config);
 
     /**
      * @brief Upload a skinned mesh (rest-pose bone UBO, eval/palette joint indices).
@@ -782,7 +807,6 @@ private:
     void warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
     void warmMaterialTextures(const MaterialComponent* material);
     std::unordered_set<const MaterialComponent*> m_warmedMaterials; // cleared now and then: pointers can be reused
-    std::unordered_map<std::string, DecodedImage> m_predecoded; // a frame's new textures, decoded on every core
     std::string textureKey(const std::string& rawPath, bool linear) const;
     std::filesystem::path resolveTexturePath(const std::string& rawPath) const;
     uint32_t m_warmFrames = 0;
@@ -943,28 +967,62 @@ private:
     MeshGPU uploadStaticMesh(const std::string& name, PreparedStaticMesh& prepared, const std::filesystem::path& sourcePath,
                              bool imported);
     std::filesystem::path modelPath(const std::filesystem::path& sourcePath, bool& file) const;
-    // Background preparation (SetBackgroundMeshPreparation).
-    struct MeshJob {
+    // Background preparation: the editor's mesh optimisation (SetBackgroundMeshPreparation) and asynchronous
+    // resources (SetAsyncResources) share one pool of workers; results are applied on the render thread.
+    std::unique_ptr<BackgroundJobs> m_jobs; // stopped in Shutdown, before the device goes
+    BackgroundJobs& jobs();
+    struct PreparedMeshResult {
         size_t handle = 0;
         uint64_t token = 0;
-        std::string name;
-        MeshData input;
-        std::filesystem::path model;
-        bool file = false;
-        std::shared_ptr<std::atomic<bool>> cancelled;
+        bool fresh = false; // a requested mesh's first geometry (else a replacement for what it shows)
+        PreparedStaticMesh prepared;
     };
     bool m_backgroundMeshes = false;
-    mutable std::mutex m_meshJobMutex;
-    std::condition_variable m_meshJobWake;
-    std::deque<MeshJob> m_meshJobs;
-    std::vector<std::pair<MeshJob, PreparedStaticMesh>> m_meshJobResults;
-    std::unordered_map<size_t, std::pair<uint64_t, std::shared_ptr<std::atomic<bool>>>> m_meshJobTokens; // main thread
+    std::deque<PreparedMeshResult> m_meshUploads; // prepared, waiting for their upload
+    std::unordered_map<size_t, std::pair<uint64_t, BackgroundJobs::Token>> m_meshJobTokens; // main thread
     uint64_t m_nextMeshJobToken = 1;
-    std::thread m_meshJobThread;
-    bool m_meshJobStop = false;
+    std::vector<size_t> m_loadedMeshes;
     void queueMeshPreparation(size_t handle, const std::string& name, const MeshData& input, const std::filesystem::path& sourcePath);
-    void pollMeshPreparations();
+    void pollMeshPreparations(); // applies finished background work: uploads within the frame's budget
     void stopMeshPreparations();
+    bool m_asyncResources = false;
+    double m_uploadBudgetMs = 4.0;
+    double m_uploadSpentMs = 0.0; // this frame's uploads
+    bool uploadBudgetLeft() const { return m_uploadSpentMs < m_uploadBudgetMs; }
+    struct DecodedTexture {
+        std::string file;
+        bool linear = false;
+        DecodedImage image;
+    };
+    std::unordered_map<std::string, BackgroundJobs::Token> m_textureDecodes; // texture key -> decoding
+    std::unordered_map<std::string, DecodedTexture> m_decodedTextures;      // texture key -> waiting for upload
+    std::unordered_set<std::string> m_failedTextures;
+    void requestTextureDecode(const std::string& key, const std::string& file, bool linear);
+    uint32_t commitTexture(const std::string& key, const std::filesystem::path& file, bool linear, const DecodedImage* decoded,
+                           uint32_t reuse);
+    struct PreparedSky {
+        std::string path; // resolved file
+        std::vector<float> pixels;
+        int width = 0, height = 0;
+        IrradianceSH sh{};
+        bool ok = false;
+    };
+    std::string m_skyRequested;                 // the environment's hdriPath being decoded or decoded
+    BackgroundJobs::Token m_skyDecode;
+    std::shared_ptr<PreparedSky> m_preparedSky; // decoded, waiting for its upload
+    std::string resolveHdriPath(const std::string& hdriPath) const;
+    void requestSky(const std::string& hdriPath);
+    // Uploads recorded into one command buffer and submitted before the frame (no waiting on the GPU per upload).
+    TextureUploadBatch m_uploadBatch;
+    struct SubmittedUploads {
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        std::vector<VulkanBuffer> staging;
+    };
+    std::vector<SubmittedUploads> m_submittedUploads;
+    void beginUploadBatch();
+    void submitUploadBatch();
+    void retireUploadBatches(bool wait);
     std::unordered_map<uint32_t, Mat4> m_lastModels;  // each drawn entity's model matrix last frame
     std::unordered_map<uint32_t, Mat4> m_thisModels;
     VkExtent2D m_internalExtent{};  // what the scene is drawn at this frame (at most the swapchain's extent)
@@ -1070,6 +1128,10 @@ private:
         bool LoadHDRI(const std::string& path, VmaAllocator allocator,
                       VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue,
                       VkDevice device);
+        /// LoadHDRI from pixels and irradiance a worker prepared.
+        bool LoadHDRIPixels(const std::string& path, const float* pixels, int width, int height, const IrradianceSH& sh,
+                            VmaAllocator allocator, VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue,
+                            VkDevice device);
         void UpdateDescriptorSet(uint32_t imageIndex, VkBuffer cameraUBO, VkDevice device);
         void Draw(VkCommandBuffer cmd, uint32_t imageIndex, const SkyboxPushConstants& pc);
         void Cleanup(VmaAllocator allocator, VkDevice device);
