@@ -208,6 +208,16 @@ LONG WINAPI UnhandledExceptionFilter(EXCEPTION_POINTERS* info)
     std::ostringstream oss;
     oss << "Unhandled SEH exception 0x" << std::hex << code
         << " at 0x" << reinterpret_cast<uintptr_t>(address);
+    // The module and offset, so a crash can be found in that build's .pdb whatever the load address was.
+    HMODULE module = nullptr;
+    char moduleName[MAX_PATH] = {};
+    if (address &&
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCSTR>(address), &module) &&
+        GetModuleFileNameA(module, moduleName, MAX_PATH)) {
+        oss << " (" << std::filesystem::path(moduleName).filename().string() << "+0x"
+            << (reinterpret_cast<uintptr_t>(address) - reinterpret_cast<uintptr_t>(module)) << ")";
+    }
     EngineLog::Fatal(oss.str());
     EngineLog::Shutdown();
 

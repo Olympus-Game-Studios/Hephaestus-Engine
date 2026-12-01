@@ -73,6 +73,18 @@ int main() {
         ok &= Near(EvaluateIrradianceSH(sh, 0, -1, 0)[0], 0.0f, 0.1f * kPi, "upper sky barely lights a down-facing normal");
     }
     {
+        // A large map (reduced before projecting) gives what a small one does.
+        const auto small = Equirect(256, 128, true, 1.0f, 1.0f, 1.0f);
+        const auto large = Equirect(4096, 2048, true, 1.0f, 1.0f, 1.0f);
+        const auto a = ProjectEquirectIrradianceSH(small.data(), 256, 128);
+        const auto b = ProjectEquirectIrradianceSH(large.data(), 4096, 2048);
+        const float dirs[][3] = {{0, 1, 0}, {1, 0, 0}, {0, -1, 0}, {0.577f, 0.577f, 0.577f}};
+        for (const auto& d : dirs) {
+            ok &= Near(EvaluateIrradianceSH(b, d[0], d[1], d[2])[0], EvaluateIrradianceSH(a, d[0], d[1], d[2])[0], 0.02f * kPi,
+                       "a large sky reduced before projecting matches a small one");
+        }
+    }
+    {
         const auto sh = ProjectEquirectIrradianceSH(nullptr, 0, 0);
         ok &= Near(EvaluateIrradianceSH(sh, 0, 1, 0)[0], 0.0f, 0.0f, "no pixels give zero irradiance");
     }

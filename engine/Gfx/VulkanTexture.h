@@ -12,6 +12,13 @@ void CappedTextureExtent(uint32_t width, uint32_t height, uint32_t maxDimension,
 bool DownscaleRgba8ToFit(const unsigned char* pixels, uint32_t width, uint32_t height, uint32_t maxDimension,
                          std::vector<unsigned char>& out, uint32_t& outWidth, uint32_t& outHeight);
 
+/// A file's pixels as RGBA8, already reduced to a size cap: decoded on any thread, uploaded on the render thread.
+struct DecodedImage {
+    std::vector<unsigned char> pixels;
+    uint32_t width = 0, height = 0;
+    uint32_t sourceWidth = 0, sourceHeight = 0; ///< the file's size before the cap
+};
+
 /**
  * VulkanTexture - Manages a Vulkan texture (image + view + sampler)
  * Supports loading from PNG/JPG files using stb_image
@@ -42,6 +49,11 @@ public:
         bool generateMipmaps = false,
         bool srgb = true, ///< false for data textures (normal, roughness, metallic, AO)
         uint32_t maxDimension = 0); ///< halves the image until neither side exceeds this; 0 keeps its size
+
+    /// LoadFromFile's two halves: decoding (thread-safe, no Vulkan) and the upload.
+    static bool DecodeFile(const std::string& filepath, uint32_t maxDimension, DecodedImage& out);
+    bool LoadFromDecoded(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice, VkCommandPool commandPool,
+                         VkQueue graphicsQueue, const DecodedImage& decoded, bool generateMipmaps, bool srgb);
 
     // Create HDR texture from file (HDRI, EXR)
     bool LoadHDRFromFile(

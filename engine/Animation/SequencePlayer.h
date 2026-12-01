@@ -76,6 +76,9 @@ const AnimationSection* ActiveShot(const AnimationAsset& asset, double time, con
 
 /// Titles and subtitles (from audio sections that have one) on screen at `time`, the playing shot's included.
 void CollectTitles(const AnimationAsset& asset, double time, std::vector<ActiveTitle>& out);
+/// Titles that start within `window` seconds after `time`, at opacity 0: drawn invisibly so their fonts are ready
+/// before they fade in (a new font size is built when first drawn, a visible stall in a playing cinematic).
+void CollectUpcomingTitles(const AnimationAsset& asset, double time, double window, std::vector<ActiveTitle>& out);
 
 /// The style template's defaults: where it sits, how big it is.
 ActiveTitle TitleTemplate(TitleStyle style);

@@ -782,6 +782,9 @@ private:
     void warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
     void warmMaterialTextures(const MaterialComponent* material);
     std::unordered_set<const MaterialComponent*> m_warmedMaterials; // cleared now and then: pointers can be reused
+    std::unordered_map<std::string, DecodedImage> m_predecoded; // a frame's new textures, decoded on every core
+    std::string textureKey(const std::string& rawPath, bool linear) const;
+    std::filesystem::path resolveTexturePath(const std::string& rawPath) const;
     uint32_t m_warmFrames = 0;
     void prepareEnvironment(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
     void updateTextureSlotInDescriptors(uint32_t slotIndex, uint32_t imageIndex);

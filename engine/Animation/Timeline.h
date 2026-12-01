@@ -104,6 +104,7 @@ struct CinematicState {
     bool skippable = false;
     float letterbox = 0.0f;
     std::vector<ActiveTitle> titles;
+    std::vector<ActiveTitle> warmTitles; ///< titles coming up, drawn invisibly so their fonts are ready in time
     std::string requestScene; ///< the host loads it and clears this
     bool skipHeld = false;    ///< a skip control was down last frame (skips on press, not hold)
     /// Playback measurement: how far the picture's own clock was from the master sound this frame before it followed

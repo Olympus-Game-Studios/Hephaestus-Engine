@@ -92,6 +92,22 @@ bool DownscaleRgba8ToFit(const unsigned char* pixels, uint32_t width, uint32_t h
     return true;
 }
 
+bool VulkanTexture::DecodeFile(const std::string& filepath, uint32_t maxDimension, DecodedImage& out)
+{
+    int texWidth = 0, texHeight = 0, texChannels = 0;
+    stbi_uc* pixels = stbi_load(filepath.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
+    if (!pixels) {
+        return false;
+    }
+    out.sourceWidth = out.width = static_cast<uint32_t>(texWidth);
+    out.sourceHeight = out.height = static_cast<uint32_t>(texHeight);
+    if (!DownscaleRgba8ToFit(pixels, out.width, out.height, maxDimension, out.pixels, out.width, out.height)) {
+        out.pixels.assign(pixels, pixels + static_cast<size_t>(out.width) * out.height * 4);
+    }
+    stbi_image_free(pixels);
+    return true;
+}
+
 bool VulkanTexture::LoadFromFile(
     VmaAllocator allocator,
     VkDevice device,
@@ -103,25 +119,25 @@ bool VulkanTexture::LoadFromFile(
     bool srgb,
     uint32_t maxDimension)
 {
+    DecodedImage decoded;
+    return DecodeFile(filepath, maxDimension, decoded) &&
+           LoadFromDecoded(allocator, device, physicalDevice, commandPool, graphicsQueue, decoded, generateMipmaps, srgb);
+}
+
+bool VulkanTexture::LoadFromDecoded(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                                    VkCommandPool commandPool, VkQueue graphicsQueue, const DecodedImage& decoded,
+                                    bool generateMipmaps, bool srgb)
+{
     const VkFormat format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    // Load image using stb_image
-    int texWidth, texHeight, texChannels;
-    stbi_uc* pixels = stbi_load(filepath.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
-    
-    if (!pixels) {
+    if (decoded.pixels.size() < static_cast<size_t>(decoded.width) * decoded.height * 4 || decoded.width == 0) {
         return false;
     }
+    width = decoded.width;
+    height = decoded.height;
+    sourceWidth = decoded.sourceWidth;
+    sourceHeight = decoded.sourceHeight;
+    const unsigned char* source = decoded.pixels.data();
 
-    width = static_cast<uint32_t>(texWidth);
-    height = static_cast<uint32_t>(texHeight);
-    sourceWidth = width;
-    sourceHeight = height;
-    std::vector<unsigned char> halved;
-    const stbi_uc* source = pixels;
-    if (DownscaleRgba8ToFit(pixels, width, height, maxDimension, halved, width, height)) {
-        source = halved.data();
-    }
-    
     // Calculate mip levels
     if (generateMipmaps) {
         mipLevels = static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1;
@@ -145,10 +161,6 @@ bool VulkanTexture::LoadFromFile(
     vmaMapMemory(allocator, stagingBuffer.allocation, &data);
     memcpy(data, source, static_cast<size_t>(imageSize));
     vmaUnmapMemory(allocator, stagingBuffer.allocation);
-
-    stbi_image_free(pixels);
-    halved.clear();
-    halved.shrink_to_fit();
 
     // Create image
     VkImageCreateInfo imageInfo{};
@@ -269,7 +281,11 @@ bool VulkanTexture::LoadHDRFromFile(
         }
     }
 
-    VkDeviceSize imageSize = levels.size() * sizeof(float);
+    // Half floats: plenty for a sky, and half the memory (an 8k sky's mip chain was 683 MB as 32-bit floats).
+    std::vector<uint16_t> halves(levels.size());
+    for (size_t i = 0; i < levels.size(); ++i) halves[i] = Hephaestus::FloatToHalf(levels[i]);
+    for (VkBufferImageCopy& region : regions) region.bufferOffset = region.bufferOffset / sizeof(float) * sizeof(uint16_t);
+    VkDeviceSize imageSize = halves.size() * sizeof(uint16_t);
 
     // Create staging buffer
     VulkanBuffer stagingBuffer;
@@ -283,7 +299,7 @@ bool VulkanTexture::LoadHDRFromFile(
     // Copy pixel data to staging buffer
     void* data;
     vmaMapMemory(allocator, stagingBuffer.allocation, &data);
-    memcpy(data, levels.data(), static_cast<size_t>(imageSize));
+    memcpy(data, halves.data(), static_cast<size_t>(imageSize));
     vmaUnmapMemory(allocator, stagingBuffer.allocation);
 
     if (outPixels) {
@@ -299,7 +315,7 @@ bool VulkanTexture::LoadHDRFromFile(
     imageInfo.extent.depth = 1;
     imageInfo.mipLevels = mipLevels;
     imageInfo.arrayLayers = 1;
-    imageInfo.format = VK_FORMAT_R32G32B32A32_SFLOAT; // Float format for HDR
+    imageInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT; // half floats for HDR
     imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -332,7 +348,7 @@ bool VulkanTexture::LoadHDRFromFile(
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     // Create image view
-    CreateImageView(device, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
+    CreateImageView(device, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
 
     // Create sampler
     CreateSampler(device, physicalDevice);

@@ -3224,14 +3224,7 @@ void EditorMainWindow::setupDockWidgets()
             if (doc->TrailDragging()) points.push_back({doc->TrailDragPosition(), Vec3(1.0f, 0.95f, 0.3f), 0.4f});
             m_engine->SetMotionTrail(std::move(lines), std::move(points));
         });
-        // Key dots on the trail can be dragged in the viewport to reshape the path (position keys).
-        m_engine->viewportDrag = [doc](int phase, float x, float y, float width, float height, const Mat4& viewProj,
-                                       const Vec3& rayOrigin, const Vec3& rayDirection) {
-            if (phase == 0) return doc->BeginTrailDrag(viewProj, x, y, width, height, rayDirection);
-            if (phase == 1) doc->DragTrailKey(rayOrigin, rayDirection);
-            else doc->EndTrailDrag(true);
-            return true;
-        };
+
     }
     m_sequencerPanel->chooseAssetFile = [this](const QString& title, const QString& filter, bool save) -> QString {
         if (!m_projectContext) return {};
@@ -3922,7 +3915,16 @@ bool EditorMainWindow::initializeEngine()
 {
     EngineLog::Info("initializeEngine: creating QtEditorEngine");
     m_engine = std::make_unique<QtEditorEngine>(this);
-    m_engine->SetBeforePlayCallback([this]() {
+    if (SequencerDocument* doc = m_sequencerPanel ? m_sequencerPanel->Document() : nullptr) {
+        // Key dots on the motion trail can be dragged in the viewport to reshape the path (position keys).
+        m_engine->viewportDrag = [doc](int phase, float x, float y, float width, float height, const Mat4& viewProj,
+                                       const Vec3& rayOrigin, const Vec3& rayDirection) {
+            if (phase == 0) return doc->BeginTrailDrag(viewProj, x, y, width, height, rayDirection);
+            if (phase == 1) doc->DragTrailKey(rayOrigin, rayDirection);
+            else doc->EndTrailDrag(true);
+            return true;
+        };
+    }    m_engine->SetBeforePlayCallback([this]() {
         if (m_timelinePanel) m_timelinePanel->EndPreview();
         if (m_sequencerPanel) m_sequencerPanel->EndPreview();
     });

@@ -13,12 +13,35 @@
 #define TINYEXR_USE_MINIZ 0
 #define TINYEXR_USE_STB_ZLIB 0
 #define TINYEXR_USE_NANOZLIB 1
-#define TINYEXR_USE_THREAD 0
+#define TINYEXR_USE_THREAD 1 // decodes an EXR's blocks on every core (std::thread): an 8k sky was 1.6 s on one
 #define TINYEXR_USE_OPENMP 0
 #define TINYEXR_IMPLEMENTATION
 #include "../../extern/tinyusdz/src/external/tinyexr.h"
 
 namespace Hephaestus {
+
+uint16_t FloatToHalf(float value) {
+    uint32_t f = 0;
+    std::memcpy(&f, &value, sizeof(f));
+    const uint32_t sign = (f >> 16) & 0x8000u;
+    const uint32_t magnitude = f & 0x7FFFFFFFu;
+    if (magnitude >= 0x7F800000u) return static_cast<uint16_t>(sign | (magnitude > 0x7F800000u ? 0x7E00u : 0x7C00u)); // NaN, inf
+    if (magnitude >= 0x477FF000u) return static_cast<uint16_t>(sign | 0x7BFFu); // would round past 65504
+    if (magnitude < 0x38800000u) { // a half subnormal, or zero
+        if (magnitude < 0x33000000u) return static_cast<uint16_t>(sign);
+        const uint32_t exponent = magnitude >> 23;
+        const uint32_t mantissa = (magnitude & 0x7FFFFFu) | 0x800000u;
+        const uint32_t shift = 126u - exponent;
+        uint32_t h = mantissa >> shift;
+        const uint32_t rest = mantissa & ((1u << shift) - 1u), halfway = 1u << (shift - 1u);
+        if (rest > halfway || (rest == halfway && (h & 1u))) ++h;
+        return static_cast<uint16_t>(sign | h);
+    }
+    uint32_t h = (magnitude - 0x38000000u) >> 13; // exponent bias 127 to 15
+    const uint32_t rest = magnitude & 0x1FFFu;
+    if (rest > 0x1000u || (rest == 0x1000u && (h & 1u))) ++h;
+    return static_cast<uint16_t>(sign | h);
+}
 
 bool IsHdrImageExtension(std::string extension) {
     std::transform(extension.begin(), extension.end(), extension.begin(),

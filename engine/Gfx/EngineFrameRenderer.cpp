@@ -33,6 +33,8 @@
 #include <deque>
 #include <filesystem>
 #include <optional>
+#include <atomic>
+#include <thread>
 #include <cassert>
 
 namespace Hephaestus {
@@ -5367,8 +5369,7 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
     if (rawPath.empty()) return m_defaultMaterialTextureSlot;
 
     namespace fs = std::filesystem;
-    fs::path normalizedInput = fs::path(rawPath).lexically_normal();
-    std::string key = normalizedInput.generic_string() + (linear ? "|linear" : "");
+    const std::string key = textureKey(rawPath, linear);
 
     // Check if already loaded
     auto existingIt = m_materialTextureLookup.find(key);
@@ -5394,29 +5395,7 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
         }
     }
 
-    // Resolve path relative to project root
-    std::vector<fs::path> candidates;
-    candidates.push_back(normalizedInput);
-    if (!m_projectRoot.empty()) {
-        fs::path pr(m_projectRoot);
-        candidates.push_back((pr / normalizedInput).lexically_normal());
-        // Strip leading "assets/" if present and try under assets root
-        std::string normalizedKey = normalizedInput.generic_string();
-        bool startsWithAssets = (normalizedKey.rfind("assets/", 0) == 0 || normalizedKey.rfind("assets\\", 0) == 0);
-        if (!startsWithAssets) {
-            candidates.push_back((pr / "assets" / normalizedInput).lexically_normal());
-        }
-    }
-
-    fs::path resolvedPath;
-    for (const auto& candidate : candidates) {
-        std::error_code ec;
-        if (fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec)) {
-            resolvedPath = candidate;
-            break;
-        }
-    }
-
+    const fs::path resolvedPath = resolveTexturePath(rawPath);
     if (resolvedPath.empty()) {
         static int texFailCount = 0;
         if (texFailCount < 10) {
@@ -5426,13 +5405,17 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
         return m_defaultMaterialTextureSlot;
     }
 
-    // Load texture
+    // Load texture (decoded already when warmFrameTextures decoded this frame's new textures together)
     MaterialTextureSlot newSlot;
     try {
-        if (!newSlot.texture.LoadFromFile(m_device->allocator, m_device->device,
-                                           m_device->physicalDevice, m_device->commandPool,
-                                           m_device->graphicsQueue, resolvedPath.string(), true, !linear,
-                                           m_maxMaterialTextureSize)) {
+        const auto decoded = m_predecoded.find(resolvedPath.string());
+        const bool loaded = decoded != m_predecoded.end() && decoded->second.width > 0
+            ? newSlot.texture.LoadFromDecoded(m_device->allocator, m_device->device, m_device->physicalDevice,
+                                              m_device->commandPool, m_device->graphicsQueue, decoded->second, true, !linear)
+            : newSlot.texture.LoadFromFile(m_device->allocator, m_device->device, m_device->physicalDevice,
+                                           m_device->commandPool, m_device->graphicsQueue, resolvedPath.string(), true,
+                                           !linear, m_maxMaterialTextureSize);
+        if (!loaded) {
             std::cerr << "[EngineFrameRenderer] Failed to load texture: " << resolvedPath << "\n";
             return m_defaultMaterialTextureSlot;
         }
@@ -5471,6 +5454,34 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
 
     std::cout << "[EngineFrameRenderer] Loaded material texture [" << slotIndex << "]: " << resolvedPath << "\n";
     return slotIndex;
+}
+
+std::string EngineFrameRenderer::textureKey(const std::string& rawPath, bool linear) const
+{
+    return std::filesystem::path(rawPath).lexically_normal().generic_string() + (linear ? "|linear" : "");
+}
+
+std::filesystem::path EngineFrameRenderer::resolveTexturePath(const std::string& rawPath) const
+{
+    namespace fs = std::filesystem;
+    const fs::path normalizedInput = fs::path(rawPath).lexically_normal();
+    std::vector<fs::path> candidates;
+    candidates.push_back(normalizedInput);
+    if (!m_projectRoot.empty()) {
+        fs::path pr(m_projectRoot);
+        candidates.push_back((pr / normalizedInput).lexically_normal());
+        // Strip leading "assets/" if present and try under assets root
+        std::string normalizedKey = normalizedInput.generic_string();
+        bool startsWithAssets = (normalizedKey.rfind("assets/", 0) == 0 || normalizedKey.rfind("assets\\", 0) == 0);
+        if (!startsWithAssets) {
+            candidates.push_back((pr / "assets" / normalizedInput).lexically_normal());
+        }
+    }
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec)) return candidate;
+    }
+    return {};
 }
 
 void EngineFrameRenderer::SetMaxMaterialTextureSize(uint32_t pixels)
@@ -5569,36 +5580,70 @@ void EngineFrameRenderer::updateTextureSlotInDescriptors(uint32_t slotIndex, uin
     vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
 }
 
+namespace {
+// Every texture a material samples, with whether it is data (linear) rather than colour.
+template <typename Fn>
+void ForEachMaterialTexture(const MaterialComponent& mat, Fn&& fn)
+{
+    if (mat.useAlbedoTexture && !mat.albedoTexturePath.empty()) fn(mat.albedoTexturePath, false);
+    if (mat.useNormalTexture && !mat.normalTexturePath.empty()) fn(mat.normalTexturePath, true);
+    if (mat.useRoughnessTexture && !mat.roughnessTexturePath.empty()) fn(mat.roughnessTexturePath, true);
+    if (mat.useMetallicTexture && !mat.metallicTexturePath.empty()) fn(mat.metallicTexturePath, true);
+    if (mat.useAoTexture && !mat.aoTexturePath.empty()) fn(mat.aoTexturePath, true);
+    if (mat.useLightmap && !mat.lightmapTexturePath.empty()) fn(mat.lightmapTexturePath, false);
+    for (size_t i = 0; i < std::min(mat.layers.size(), kMaxMaterialLayers); ++i) {
+        const MaterialLayer& layer = mat.layers[i];
+        for (size_t f = 0; f < std::min(layer.frames.size(), MaterialLayer::kMaxFrames); ++f) fn(layer.frames[f], false);
+    }
+}
+} // namespace
+
 void EngineFrameRenderer::warmMaterialTextures(const MaterialComponent* material)
 {
     if (!material || !m_warmedMaterials.insert(material).second) return;
-    const MaterialComponent& mat = *material;
-    if (mat.useAlbedoTexture && !mat.albedoTexturePath.empty()) ensureMaterialTextureSlot(mat.albedoTexturePath);
-    if (mat.useNormalTexture && !mat.normalTexturePath.empty()) ensureMaterialTextureSlot(mat.normalTexturePath, true);
-    if (mat.useRoughnessTexture && !mat.roughnessTexturePath.empty()) ensureMaterialTextureSlot(mat.roughnessTexturePath, true);
-    if (mat.useMetallicTexture && !mat.metallicTexturePath.empty()) ensureMaterialTextureSlot(mat.metallicTexturePath, true);
-    if (mat.useAoTexture && !mat.aoTexturePath.empty()) ensureMaterialTextureSlot(mat.aoTexturePath, true);
-    if (mat.useLightmap && !mat.lightmapTexturePath.empty()) ensureMaterialTextureSlot(mat.lightmapTexturePath);
-    for (size_t i = 0; i < std::min(mat.layers.size(), kMaxMaterialLayers); ++i) {
-        const MaterialLayer& layer = mat.layers[i];
-        for (size_t f = 0; f < std::min(layer.frames.size(), MaterialLayer::kMaxFrames); ++f) {
-            ensureMaterialTextureSlot(layer.frames[f]);
-        }
-    }
+    ForEachMaterialTexture(*material, [&](const std::string& path, bool linear) { ensureMaterialTextureSlot(path, linear); });
 }
 
 void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex)
 {
     if (!scene) return;
     if (++m_warmFrames % 600 == 0) m_warmedMaterials.clear();
+    std::vector<const MaterialComponent*> materials;
     auto view = scene->GetRegistry().view<MeshRendererComponent>();
     for (entt::entity handle : view) {
         auto& renderer = view.get<MeshRendererComponent>(handle);
         if (!renderer.HasValidMesh() || (config.isPlaying && renderer.hideInGame)) continue;
         Entity entity(handle, scene);
         const int slots = std::max(1, std::max(renderer.submeshCount, static_cast<int>(renderer.appliedMaterialPaths.size())));
-        for (int slot = 0; slot < slots; ++slot) warmMaterialTextures(resolveMaterialForSlot(entity, renderer, slot));
+        for (int slot = 0; slot < slots; ++slot) {
+            const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, slot);
+            if (material && !m_warmedMaterials.count(material)) materials.push_back(material);
+        }
     }
+    // The textures loading for the first time are decoded on every core together (a scene's first frame decoded
+    // them one by one: 1.7 s for the EF Voyager); each is then uploaded as it is first used.
+    std::vector<std::string> files;
+    for (const MaterialComponent* material : materials) {
+        ForEachMaterialTexture(*material, [&](const std::string& path, bool linear) {
+            if (m_materialTextureLookup.count(textureKey(path, linear))) return;
+            const std::string file = resolveTexturePath(path).string();
+            if (!file.empty() && m_predecoded.emplace(file, DecodedImage{}).second) files.push_back(file);
+        });
+    }
+    if (files.size() > 1) {
+        std::atomic<size_t> next{0};
+        std::vector<DecodedImage*> targets;
+        for (const std::string& file : files) targets.push_back(&m_predecoded[file]); // stable while decoding
+        auto work = [&]() {
+            for (size_t i; (i = next++) < files.size();) VulkanTexture::DecodeFile(files[i], m_maxMaterialTextureSize, *targets[i]);
+        };
+        std::vector<std::thread> workers(std::min<size_t>(files.size(), std::max(1u, std::thread::hardware_concurrency())) - 1);
+        for (auto& worker : workers) worker = std::thread(work);
+        work();
+        for (auto& worker : workers) worker.join();
+    }
+    for (const MaterialComponent* material : materials) warmMaterialTextures(material);
+    m_predecoded.clear();
     flushPendingTextureDescriptorUpdates(imageIndex); // called before recording: this frame's set is not bound yet
 }
 

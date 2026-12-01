@@ -2302,15 +2302,18 @@ void QtEditorEngine::onTick()
     }
 
     // ── Camera update ──────────────────────────────────────────────────────
+    // A playing cinematic owns the view in Play, as in the packaged game, whoever drives the camera otherwise.
+    const bool cinematicView = isPlayOrPause && m_editorContext.HasActiveScene() &&
+                               Hephaestus::GetCinematicCamera(*m_editorContext.GetActiveScene());
     // Only update editor camera when NOT in RuntimeScript mode
-    if (!isPlayOrPause || m_playModeManager.GetCameraMode() == Hephaestus::CameraMode::EditorFly) {
+    if (!isPlayOrPause || (m_playModeManager.GetCameraMode() == Hephaestus::CameraMode::EditorFly && !cinematicView)) {
         m_cameraController.Update(m_inputState, dt);
         m_cameraController.BuildRenderCamera(m_camera);
     }
 
     // If a script is driving the camera, follow the active CameraComponent after LateUpdate.
     // Editor fly control stays in place until Camera.setActive(true).
-    if (isPlayOrPause && m_playModeManager.GetCameraMode() == Hephaestus::CameraMode::RuntimeScript) {
+    if (isPlayOrPause && (cinematicView || m_playModeManager.GetCameraMode() == Hephaestus::CameraMode::RuntimeScript)) {
         m_playModeManager.SyncRuntimeCameraFromActiveComponent();
         m_playModeManager.ApplyRuntimeCameraToRender(m_camera);
     }

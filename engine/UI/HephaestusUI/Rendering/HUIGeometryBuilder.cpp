@@ -367,7 +367,6 @@ void HUIGeometryBuilder::EmitImage(const UIRect& rect, const std::string& imageI
 
 void HUIGeometryBuilder::EmitText(const UIDrawTextCommand& command, IFontAtlasProvider& fonts) {
     if (command.text.empty()) return;
-    if (command.opacity <= 0.0f) return;
     if (command.rect.width <= 0.0f || command.rect.height <= 0.0f) return;
 
     UIFontKey key;
@@ -386,6 +385,8 @@ void HUIGeometryBuilder::EmitText(const UIDrawTextCommand& command, IFontAtlasPr
     if (!layout.ok || layout.lines.empty()) {
         return;
     }
+    // Invisible text (a title before it fades in) still keeps its font and glyphs ready, so it shows without a stall.
+    if (command.opacity <= 0.0f) return;
 
     const float totalHeight = layout.lineHeight * static_cast<float>(layout.lines.size());
     float startBaselineY = command.rect.y + (command.rect.height - totalHeight) * 0.5f + layout.ascent;
