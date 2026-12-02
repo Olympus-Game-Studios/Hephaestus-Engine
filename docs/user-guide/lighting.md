@@ -55,6 +55,8 @@ With an HDRI, the sky also lights your scene: surfaces facing up get the sky's c
 
 Your HDRI file is never changed. From it the engine makes, for the visual quality in use, a visible sky, a smaller reflection map (blurrier versions of it for rougher surfaces) and the sky's lighting, and keeps them so it does not make them again while the file and quality stay the same (in the project's derived data in the editor; with the player's saved data in a game). The sky is 1024 pixels wide on Low, 2048 on Medium, 4096 on High and 8192 on Ultra (never wider than your file), using about 4, 16, 65 and 261 MB of graphics memory for an 8k HDRI. A sky full of fine detail, such as small stars, looks softer on Low and Medium.
 
+In the editor, and in games packaged from the editor, skies are also compressed for the GPU, which makes them about an eighth of the size. Each quality then gets a sharper sky for less memory: 2048 pixels wide on Low, 4096 on Medium and 8192 on High and Ultra. For an 8k HDRI that uses about 2, 8, 32 and 33 MB, and Low's stars are noticeably crisper. The editor compresses a sky in the background the first time it's used and shows the uncompressed one until it's ready. Packaging prepares every quality's sky, adding about 75 MB to the package for each 8k HDRI. Graphics cards that can't read compressed skies get the uncompressed sizes instead.
+
 **Render Distance** lets you skip drawing objects beyond a certain distance from the camera, which helps in big open scenes.
 
 ### Post Processing

@@ -152,6 +152,7 @@ bool VulkanTexture::LoadFromDecoded(VmaAllocator allocator, VkDevice device, VkP
     if (decoded.pixels.size() < static_cast<size_t>(decoded.width) * decoded.height * 4 || decoded.width == 0) {
         return false;
     }
+    this->format = srgb ? Hephaestus::TextureFormat::Rgba8Srgb : Hephaestus::TextureFormat::Rgba8Unorm;
     width = decoded.width;
     height = decoded.height;
     sourceWidth = decoded.sourceWidth;
@@ -323,26 +324,91 @@ bool VulkanTexture::LoadHalfLevels(VmaAllocator allocator, VkDevice device, VkPh
                                    VkCommandPool commandPool, VkQueue graphicsQueue, const uint16_t* halves, size_t count,
                                    uint32_t levelWidth0, uint32_t levelHeight0, uint32_t levels)
 {
+    return LoadLevels(allocator, device, physicalDevice, commandPool, graphicsQueue, Hephaestus::TextureFormat::Rgba16Float,
+                      reinterpret_cast<const uint8_t*>(halves), count * sizeof(uint16_t), levelWidth0, levelHeight0, levels);
+}
+
+static VkFormat VulkanFormat(Hephaestus::TextureFormat format)
+{
+    using F = Hephaestus::TextureFormat;
+    switch (format) {
+    case F::Rgba8Srgb: return VK_FORMAT_R8G8B8A8_SRGB;
+    case F::Rgba8Unorm: return VK_FORMAT_R8G8B8A8_UNORM;
+    case F::Rgba16Float: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case F::Bc4Unorm: return VK_FORMAT_BC4_UNORM_BLOCK;
+    case F::Bc5Unorm: return VK_FORMAT_BC5_UNORM_BLOCK;
+    case F::Bc6hUfloat: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+    case F::Bc7Srgb: return VK_FORMAT_BC7_SRGB_BLOCK;
+    case F::Bc7Unorm: return VK_FORMAT_BC7_UNORM_BLOCK;
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+bool VulkanTexture::CanSample(VkPhysicalDevice physicalDevice, Hephaestus::TextureFormat format)
+{
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(physicalDevice, VulkanFormat(format), &properties);
+    const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    return (properties.optimalTilingFeatures & needed) == needed;
+}
+
+bool VulkanTexture::LoadPrepared(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                                 VkCommandPool commandPool, VkQueue graphicsQueue, const Hephaestus::PreparedTexture& texture,
+                                 uint32_t maxDimension)
+{
+    if (!CanSample(physicalDevice, texture.format)) {
+        // No block-compressed sampling: the same levels uncompressed, HDR as RGBA16F.
+        const Hephaestus::PreparedTexture plain = Hephaestus::DecompressPreparedTexture(texture);
+        return plain.format != texture.format &&
+               LoadPrepared(allocator, device, physicalDevice, commandPool, graphicsQueue, plain, maxDimension);
+    }
+    // The size cap skips the largest levels rather than shrinking anything.
+    uint32_t w = texture.width, h = texture.height, levels = texture.levels;
+    size_t offset = 0;
+    while (maxDimension > 0 && std::max(w, h) > maxDimension && levels > 1) {
+        offset += Hephaestus::TextureLevelBytes(texture.format, w, h);
+        w = std::max(1u, w / 2);
+        h = std::max(1u, h / 2);
+        --levels;
+    }
+    if (offset > texture.data.size()) return false;
+    sourceWidth = texture.sourceWidth;
+    sourceHeight = texture.sourceHeight;
+    // A grey mask kept in one channel reads as grey in every channel, as its source did.
+    const VkComponentMapping swizzle = texture.format == Hephaestus::TextureFormat::Bc4Unorm
+        ? VkComponentMapping{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE}
+        : VkComponentMapping{};
+    return LoadLevels(allocator, device, physicalDevice, commandPool, graphicsQueue, texture.format,
+                      texture.data.data() + offset, texture.data.size() - offset, w, h, levels, swizzle);
+}
+
+bool VulkanTexture::LoadLevels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                               VkCommandPool commandPool, VkQueue graphicsQueue, Hephaestus::TextureFormat textureFormat,
+                               const uint8_t* bytes, size_t count, uint32_t levelWidth0, uint32_t levelHeight0,
+                               uint32_t levels, VkComponentMapping swizzle)
+{
     // Every level one after another, each half the size of the one before (at least 1x1).
     std::vector<VkBufferImageCopy> regions;
     size_t offset = 0;
     for (uint32_t level = 0, w = levelWidth0, h = levelHeight0; level < levels; ++level) {
         VkBufferImageCopy region{};
-        region.bufferOffset = static_cast<VkDeviceSize>(offset * sizeof(uint16_t));
+        region.bufferOffset = static_cast<VkDeviceSize>(offset);
         region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         region.imageSubresource.mipLevel = level;
         region.imageSubresource.layerCount = 1;
         region.imageExtent = {w, h, 1};
         regions.push_back(region);
-        offset += static_cast<size_t>(w) * h * 4;
+        offset += Hephaestus::TextureLevelBytes(textureFormat, w, h);
         w = std::max(1u, w / 2);
         h = std::max(1u, h / 2);
     }
-    if (!halves || levels == 0 || offset > count) return false;
+    if (!bytes || levels == 0 || offset > count) return false;
+    const VkFormat format = VulkanFormat(textureFormat);
+    this->format = textureFormat;
     width = levelWidth0;
     height = levelHeight0;
     mipLevels = levels;
-    VkDeviceSize imageSize = offset * sizeof(uint16_t);
+    VkDeviceSize imageSize = offset;
 
     // Create staging buffer
     VulkanBuffer stagingBuffer;
@@ -356,10 +422,9 @@ bool VulkanTexture::LoadHalfLevels(VmaAllocator allocator, VkDevice device, VkPh
     // Copy pixel data to staging buffer
     void* data;
     vmaMapMemory(allocator, stagingBuffer.allocation, &data);
-    memcpy(data, halves, static_cast<size_t>(imageSize));
+    memcpy(data, bytes, static_cast<size_t>(imageSize));
     vmaUnmapMemory(allocator, stagingBuffer.allocation);
 
-    // Create image with float format
     VkImageCreateInfo imageInfo{};
     imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     imageInfo.imageType = VK_IMAGE_TYPE_2D;
@@ -368,7 +433,7 @@ bool VulkanTexture::LoadHalfLevels(VmaAllocator allocator, VkDevice device, VkPh
     imageInfo.extent.depth = 1;
     imageInfo.mipLevels = mipLevels;
     imageInfo.arrayLayers = 1;
-    imageInfo.format = VK_FORMAT_R16G16B16A16_SFLOAT; // half floats for HDR
+    imageInfo.format = format;
     imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -384,7 +449,7 @@ bool VulkanTexture::LoadHalfLevels(VmaAllocator allocator, VkDevice device, VkPh
     }
 
     // Transition image layout for transfer
-    TransitionImageLayout(device, commandPool, graphicsQueue, 
+    TransitionImageLayout(device, commandPool, graphicsQueue,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
     {
@@ -400,12 +465,8 @@ bool VulkanTexture::LoadHalfLevels(VmaAllocator allocator, VkDevice device, VkPh
     TransitionImageLayout(device, commandPool, graphicsQueue,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    // Create image view
-    CreateImageView(device, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
-
-    // Create sampler
+    CreateImageView(device, format, VK_IMAGE_ASPECT_COLOR_BIT, swizzle);
     CreateSampler(device, physicalDevice);
-
     return true;
 }
 
@@ -542,11 +603,12 @@ bool VulkanTexture::Create(
     return true;
 }
 
-bool VulkanTexture::CreateImageView(VkDevice device, VkFormat format, VkImageAspectFlags aspectFlags)
+bool VulkanTexture::CreateImageView(VkDevice device, VkFormat format, VkImageAspectFlags aspectFlags, VkComponentMapping swizzle)
 {
     VkImageViewCreateInfo viewInfo{};
     viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     viewInfo.image = image;
+    viewInfo.components = swizzle;
     viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
     viewInfo.format = format;
     viewInfo.subresourceRange.aspectMask = aspectFlags;

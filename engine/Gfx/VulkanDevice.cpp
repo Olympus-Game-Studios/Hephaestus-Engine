@@ -287,6 +287,8 @@ void VulkanDevice::createLogicalDevice() {
   // 16-bit shader arithmetic where the GPU has it: AMD's FSR 3.1 runtime picks its fp16 shaders from what the
   // device reports, so the device must also enable them.
   features.shaderInt16 = supportedFeatures.shaderInt16;
+  // Block-compressed textures where the GPU samples them; prepared textures fall back to uncompressed otherwise.
+  features.textureCompressionBC = supportedFeatures.textureCompressionBC;
   // Optional hardware ray queries for probe GI: needs Vulkan 1.2 buffer device addresses plus the KHR extensions.
   VkPhysicalDeviceProperties deviceProps{};
   vkGetPhysicalDeviceProperties(physicalDevice, &deviceProps);

@@ -72,6 +72,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstring>
+#include "../../Assets/TextureBuild.h"
 #include <string>
 #include <unordered_map>
 
@@ -597,6 +598,9 @@ bool QtEditorEngine::createSwapchain()
         // so opening a scene or changing a model's Optimise settings never stops the editor.
         if (!m_projectRoot.empty()) m_frameRenderer->SetDerivedDataRoot(m_projectRoot, true);
         m_frameRenderer->SetBackgroundMeshPreparation(true);
+        // Textures are compressed for the GPU in the background (derived data), as a built game has them.
+        m_frameRenderer->SetTexturePreparer(&Hephaestus::PrepareTexture);
+        m_frameRenderer->SetEnvironmentCompressor(&Hephaestus::CompressEnvironmentResources);
 
         // Create a default scene only if one wasn't already loaded
         // (e.g. project startup may load a configured default scene first).

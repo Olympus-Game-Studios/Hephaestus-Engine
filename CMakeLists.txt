@@ -93,6 +93,8 @@ set(LIGHTUSD_NO_STB_IMAGE_WRITE_IMPLEMENTATION OFF CACHE BOOL "" FORCE)
 # Third-party warnings must not fail our build (GCC 13 flags unused stb functions in its image writer).
 set(LIGHTUSD_NO_WERROR ON CACHE BOOL "" FORCE)
 add_subdirectory(extern/tinyusdz EXCLUDE_FROM_ALL)
+# Texture block compression (editor and asset building only): AMD Compressonator CMP_Core, vendored in part.
+add_subdirectory(extern/compressonator EXCLUDE_FROM_ALL)
 # Its stb_image is already file-local; keep its stb_image_write file-local too, so it never clashes with the engine's.
 target_compile_definitions(lightusd_static PRIVATE STB_IMAGE_WRITE_STATIC)
 
@@ -455,6 +457,7 @@ add_library(HephaestusRuntime STATIC
     engine/Scene/ParticleSimulation.cpp
     engine/Navigation/NavMesh.cpp
     engine/Assets/DerivedDataCache.cpp
+    engine/Assets/TextureFormat.cpp
     engine/Assets/MeshLod.cpp
     engine/Assets/DetailBake.cpp
     engine/Analysis/LevelChecks.cpp
@@ -516,6 +519,8 @@ target_include_directories(HephaestusRuntime PUBLIC
 target_link_libraries(HephaestusRuntime PUBLIC
     HephaestusInputCore HephaestusPluginCore Vulkan::Vulkan glfw Jolt ufbx RecastDetour meshoptimizer xatlas
 )
+# Its block decoders only: a GPU without block-compressed sampling gets prepared textures decompressed (TextureFormat).
+target_link_libraries(HephaestusRuntime PRIVATE CMP_Core)
 if(LUA_FOUND)
     if(TARGET Lua::Lua)
         target_link_libraries(HephaestusRuntime PUBLIC Lua::Lua)
@@ -536,6 +541,11 @@ if(APPLE)
 elseif(UNIX)
     target_link_libraries(HephaestusRuntime PUBLIC ${CMAKE_DL_LIBS} m pthread)
 endif()
+
+# Texture preparation (mips and block compression with CMP_Core): the editor and the asset cook, never the game.
+add_library(HephaestusTextureBuild STATIC engine/Assets/TextureBuild.cpp)
+target_link_libraries(HephaestusTextureBuild PUBLIC HephaestusRuntime PRIVATE CMP_Core)
+target_include_directories(HephaestusTextureBuild PRIVATE engine extern)
 
 # Qt-free editor services and documents. Editor-only, but never Qt: Qt code
 # lives in engine/UI/QtEditor and is compiled into HephaestusEngine.
@@ -717,7 +727,7 @@ if (WIN32)
     set_source_files_properties(${APP_ICON_RC} PROPERTIES GENERATED TRUE)
 endif()
 
-target_link_libraries(HephaestusEngine PRIVATE HephaestusEditorCore HephaestusBuildCore HephaestusAutomationCore)
+target_link_libraries(HephaestusEngine PRIVATE HephaestusEditorCore HephaestusBuildCore HephaestusAutomationCore HephaestusTextureBuild)
 
 # Copy Lua DLL to output directory
 if(LUA_FOUND AND DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
@@ -2356,6 +2366,11 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(EnvironmentResourcesTests PRIVATE HephaestusRuntime)
     target_include_directories(EnvironmentResourcesTests PRIVATE engine)
     add_test(NAME EnvironmentResources COMMAND EnvironmentResourcesTests)
+
+    add_executable(TextureBuildTests engine/Tests/TextureBuildTests.cpp)
+    target_link_libraries(TextureBuildTests PRIVATE HephaestusTextureBuild)
+    target_include_directories(TextureBuildTests PRIVATE engine extern)
+    add_test(NAME TextureBuild COMMAND TextureBuildTests)
 
     add_executable(CinematicTests engine/Tests/CinematicTests.cpp)
     target_link_libraries(CinematicTests PRIVATE HephaestusRuntime)

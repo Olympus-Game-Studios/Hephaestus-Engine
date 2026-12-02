@@ -1729,7 +1729,7 @@ void EngineFrameRenderer::pollMeshPreparations()
         const std::string key = it->first;
         DecodedTexture decoded = std::move(it->second);
         it = m_decodedTextures.erase(it);
-        commitTexture(key, decoded.file, decoded.linear, &decoded.image, kNoMaterialTextureSlot);
+        commitTexture(key, decoded.file, decoded.usage, &decoded, kNoMaterialTextureSlot);
         spend();
     }
     // Submitted now, before anything this frame builds from them (ray tracing builds its structures from meshes
@@ -1748,6 +1748,8 @@ void EngineFrameRenderer::stopMeshPreparations()
     m_jobs.reset(); // cancels what has not started and waits for running work
     m_meshUploads.clear();
     m_textureDecodes.clear();
+    m_texturePreparations.clear();
+    m_environmentCompressions.clear();
     m_decodedTextures.clear();
     m_skyDecode.reset();
     m_preparedSky.reset();
@@ -5511,12 +5513,12 @@ void EngineFrameRenderer::destroyMaterialShaderPipelines()
     }
 }
 
-uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPath, bool linear)
+uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPath, Hephaestus::TextureUsage usage)
 {
     if (rawPath.empty()) return m_defaultMaterialTextureSlot;
 
     namespace fs = std::filesystem;
-    const std::string key = textureKey(rawPath, linear);
+    const std::string key = textureKey(rawPath, usage);
 
     // Check if already loaded
     auto existingIt = m_materialTextureLookup.find(key);
@@ -5557,7 +5559,7 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
     if (m_asyncResources) {
         // Decoded on a worker; uploaded when this frame has budget left. Until then the material's colour shows.
         if (decoded == m_decodedTextures.end()) {
-            requestTextureDecode(key, resolvedPath.string(), linear);
+            requestTextureDecode(key, resolvedPath.string(), usage);
             return m_defaultMaterialTextureSlot;
         }
         // Decoded: uploaded at the start of a frame (pollMeshPreparations), before that frame's descriptors are
@@ -5565,22 +5567,45 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
         return m_defaultMaterialTextureSlot;
     }
     // Decoded already when warmFrameTextures decoded this frame's new textures together, else decoded here.
-    const uint32_t slot = commitTexture(key, resolvedPath, linear,
-                                        decoded != m_decodedTextures.end() ? &decoded->second.image : nullptr, reuse);
+    const uint32_t slot = commitTexture(key, resolvedPath, usage,
+                                        decoded != m_decodedTextures.end() ? &decoded->second : nullptr, reuse);
     if (decoded != m_decodedTextures.end()) m_decodedTextures.erase(decoded);
     return slot;
 }
 
-void EngineFrameRenderer::requestTextureDecode(const std::string& key, const std::string& file, bool linear)
+bool EngineFrameRenderer::loadMaterialTexture(DecodedTexture& texture, uint32_t maxDimension, DerivedDataCache* cache)
+{
+    texture.prepared = {};
+    if (Hephaestus::LoadPackagedTexture(texture.file, texture.usage, texture.prepared) ||
+        Hephaestus::LoadCachedPreparedTexture(texture.file, texture.usage, cache, texture.prepared)) {
+        return true;
+    }
+    texture.prepared = {};
+    return VulkanTexture::DecodeFile(texture.file, maxDimension, texture.image);
+}
+
+bool EngineFrameRenderer::uploadMaterialTexture(VulkanTexture& texture, const DecodedTexture& decoded)
+{
+    if (decoded.prepared.levels > 0) {
+        return texture.LoadPrepared(m_device->allocator, m_device->device, m_device->physicalDevice, m_device->commandPool,
+                                    m_device->graphicsQueue, decoded.prepared, m_maxMaterialTextureSize);
+    }
+    return decoded.image.width > 0 &&
+           texture.LoadFromDecoded(m_device->allocator, m_device->device, m_device->physicalDevice, m_device->commandPool,
+                                   m_device->graphicsQueue, decoded.image, true, decoded.usage == Hephaestus::TextureUsage::Colour);
+}
+
+void EngineFrameRenderer::requestTextureDecode(const std::string& key, const std::string& file, Hephaestus::TextureUsage usage)
 {
     if (m_textureDecodes.count(key)) return;
     auto out = std::make_shared<DecodedTexture>();
     out->file = file;
-    out->linear = linear;
+    out->usage = usage;
     auto ok = std::make_shared<bool>(false);
     const uint32_t maxDimension = m_maxMaterialTextureSize;
+    DerivedDataCache* cache = m_texturePreparer ? &m_derivedData : nullptr;
     m_textureDecodes[key] = jobs().Submit(
-        1, [out, ok, maxDimension](const std::atomic<bool>&) { *ok = VulkanTexture::DecodeFile(out->file, maxDimension, out->image); },
+        1, [out, ok, maxDimension, cache](const std::atomic<bool>&) { *ok = loadMaterialTexture(*out, maxDimension, cache); },
         [this, out, ok, key] {
             m_textureDecodes.erase(key);
             if (!*ok) {
@@ -5592,8 +5617,44 @@ void EngineFrameRenderer::requestTextureDecode(const std::string& key, const std
         });
 }
 
-uint32_t EngineFrameRenderer::commitTexture(const std::string& key, const std::filesystem::path& resolvedPath, bool linear,
-                                            const DecodedImage* decoded, uint32_t reuse)
+void EngineFrameRenderer::requestTexturePreparation(const std::string& key, const std::string& file, Hephaestus::TextureUsage usage)
+{
+    if (!m_texturePreparer || m_texturePreparations.count(key)) return;
+    auto out = std::make_shared<DecodedTexture>();
+    out->file = file;
+    out->usage = usage;
+    auto error = std::make_shared<std::string>();
+    TexturePreparer prepare = m_texturePreparer;
+    DerivedDataCache* cache = &m_derivedData;
+    const bool writable = m_derivedDataWritable;
+    // Lowest priority: compressing is slow, and the decoded texture shows meanwhile.
+    m_texturePreparations[key] = jobs().Submit(
+        3,
+        [out, error, prepare, cache, writable](const std::atomic<bool>&) {
+            if (!prepare(out->file, out->usage, cache, writable, out->prepared, *error, nullptr)) out->prepared = {};
+        },
+        [this, out, error, key] {
+            const auto lookup = m_materialTextureLookup.find(key);
+            if (out->prepared.levels == 0) {
+                std::cerr << "[EngineFrameRenderer] Could not prepare texture " << out->file << ": " << *error << "\n";
+                return; // stays decoded; m_texturePreparations keeps the key so it is not tried again
+            }
+            m_texturePreparations.erase(key);
+            if (lookup == m_materialTextureLookup.end()) return; // no longer loaded: used next time it loads
+            MaterialTextureSlot& slot = m_materialTextureSlots[lookup->second];
+            VulkanTexture prepared;
+            if (!uploadMaterialTexture(prepared, *out)) return;
+            m_retiredTextures.emplace(m_nextRetiredTexture++, RetiredTexture{slot.texture, m_frameSerial});
+            slot.texture = prepared;
+            slot.prepared = true;
+            slot.descriptor.sampler = slot.texture.sampler;
+            slot.descriptor.imageView = slot.texture.imageView;
+            for (auto& pending : m_pendingTextureSlotUpdates) pending.push_back(lookup->second);
+        });
+}
+
+uint32_t EngineFrameRenderer::commitTexture(const std::string& key, const std::filesystem::path& resolvedPath,
+                                            Hephaestus::TextureUsage usage, DecodedTexture* decoded, uint32_t reuse)
 {
     if (reuse == kNoMaterialTextureSlot && m_materialTextureSlots.size() >= kMaxMaterialTextureSlots) {
         std::vector<uint64_t> lastUsed;
@@ -5603,14 +5664,15 @@ uint32_t EngineFrameRenderer::commitTexture(const std::string& key, const std::f
         if (reuse == kNoMaterialTextureSlot) return m_defaultMaterialTextureSlot;
     }
     MaterialTextureSlot newSlot;
+    DecodedTexture loaded;
+    if (!decoded || (decoded->prepared.levels == 0 && decoded->image.width == 0)) {
+        loaded.file = resolvedPath.string();
+        loaded.usage = usage;
+        loadMaterialTexture(loaded, m_maxMaterialTextureSize, m_texturePreparer ? &m_derivedData : nullptr);
+        decoded = &loaded;
+    }
     try {
-        const bool loaded = decoded && decoded->width > 0
-            ? newSlot.texture.LoadFromDecoded(m_device->allocator, m_device->device, m_device->physicalDevice,
-                                              m_device->commandPool, m_device->graphicsQueue, *decoded, true, !linear)
-            : newSlot.texture.LoadFromFile(m_device->allocator, m_device->device, m_device->physicalDevice,
-                                           m_device->commandPool, m_device->graphicsQueue, resolvedPath.string(), true,
-                                           !linear, m_maxMaterialTextureSize);
-        if (!loaded) {
+        if (!uploadMaterialTexture(newSlot.texture, *decoded)) {
             std::cerr << "[EngineFrameRenderer] Failed to load texture: " << resolvedPath << "\n";
             m_failedTextures.insert(key);
             return m_defaultMaterialTextureSlot;
@@ -5620,13 +5682,15 @@ uint32_t EngineFrameRenderer::commitTexture(const std::string& key, const std::f
         m_failedTextures.insert(key);
         return m_defaultMaterialTextureSlot;
     }
+    newSlot.prepared = decoded->prepared.levels > 0;
+    if (!newSlot.prepared) requestTexturePreparation(key, resolvedPath.string(), usage);
 
     newSlot.descriptor.sampler = newSlot.texture.sampler;
     newSlot.descriptor.imageView = newSlot.texture.imageView;
     newSlot.descriptor.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     newSlot.key = key;
     newSlot.resolvedPath = resolvedPath.string();
-    newSlot.linear = linear;
+    newSlot.usage = usage;
     newSlot.valid = true;
     newSlot.lastUsedFrame = m_frameSerial;
 
@@ -5653,9 +5717,10 @@ uint32_t EngineFrameRenderer::commitTexture(const std::string& key, const std::f
     return slotIndex;
 }
 
-std::string EngineFrameRenderer::textureKey(const std::string& rawPath, bool linear) const
+std::string EngineFrameRenderer::textureKey(const std::string& rawPath, Hephaestus::TextureUsage usage) const
 {
-    return std::filesystem::path(rawPath).lexically_normal().generic_string() + (linear ? "|linear" : "");
+    const std::string path = std::filesystem::path(rawPath).lexically_normal().generic_string();
+    return usage == Hephaestus::TextureUsage::Colour ? path : path + "|" + Hephaestus::TextureUsageName(usage);
 }
 
 std::filesystem::path EngineFrameRenderer::resolveTexturePath(const std::string& rawPath) const
@@ -5679,6 +5744,20 @@ std::filesystem::path EngineFrameRenderer::resolveTexturePath(const std::string&
         if (fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec)) return candidate;
     }
     return {};
+}
+
+std::vector<EngineFrameRenderer::MaterialTextureInfo> EngineFrameRenderer::MaterialTextureStats() const
+{
+    std::vector<MaterialTextureInfo> out;
+    for (const MaterialTextureSlot& slot : m_materialTextureSlots) {
+        if (!slot.valid || slot.resolvedPath.empty() || !slot.texture.allocation) continue;
+        VmaAllocationInfo allocation{};
+        vmaGetAllocationInfo(m_device->allocator, slot.texture.allocation, &allocation); // what the GPU holds
+        out.push_back({slot.resolvedPath, slot.usage, slot.prepared, slot.texture.format, slot.texture.sourceWidth,
+                       slot.texture.sourceHeight, slot.texture.width, slot.texture.height, slot.texture.mipLevels,
+                       static_cast<size_t>(allocation.size)});
+    }
+    return out;
 }
 
 void EngineFrameRenderer::SetMaxMaterialTextureSize(uint32_t pixels)
@@ -5708,9 +5787,11 @@ void EngineFrameRenderer::SetMaxMaterialTextureSize(uint32_t pixels)
             waited = true;
         }
         VulkanTexture resized;
-        if (!resized.LoadFromFile(m_device->allocator, m_device->device, m_device->physicalDevice,
-                                   m_device->commandPool, m_device->graphicsQueue, slot.resolvedPath, true,
-                                   !slot.linear, pixels)) {
+        DecodedTexture data;
+        data.file = slot.resolvedPath;
+        data.usage = slot.usage;
+        if (!loadMaterialTexture(data, pixels, m_texturePreparer ? &m_derivedData : nullptr) ||
+            !uploadMaterialTexture(resized, data)) {
             std::cerr << "[EngineFrameRenderer] Failed to reload texture at a new size: " << slot.resolvedPath << "\n";
             continue;
         }
@@ -5778,19 +5859,20 @@ void EngineFrameRenderer::updateTextureSlotInDescriptors(uint32_t slotIndex, uin
 }
 
 namespace {
-// Every texture a material samples, with whether it is data (linear) rather than colour.
+// Every texture a material samples, with what it is used for.
 template <typename Fn>
 void ForEachMaterialTexture(const MaterialComponent& mat, Fn&& fn)
 {
-    if (mat.useAlbedoTexture && !mat.albedoTexturePath.empty()) fn(mat.albedoTexturePath, false);
-    if (mat.useNormalTexture && !mat.normalTexturePath.empty()) fn(mat.normalTexturePath, true);
-    if (mat.useRoughnessTexture && !mat.roughnessTexturePath.empty()) fn(mat.roughnessTexturePath, true);
-    if (mat.useMetallicTexture && !mat.metallicTexturePath.empty()) fn(mat.metallicTexturePath, true);
-    if (mat.useAoTexture && !mat.aoTexturePath.empty()) fn(mat.aoTexturePath, true);
-    if (mat.useLightmap && !mat.lightmapTexturePath.empty()) fn(mat.lightmapTexturePath, false);
+    using U = Hephaestus::TextureUsage;
+    if (mat.useAlbedoTexture && !mat.albedoTexturePath.empty()) fn(mat.albedoTexturePath, U::Colour);
+    if (mat.useNormalTexture && !mat.normalTexturePath.empty()) fn(mat.normalTexturePath, U::TangentNormal);
+    if (mat.useRoughnessTexture && !mat.roughnessTexturePath.empty()) fn(mat.roughnessTexturePath, U::Mask);
+    if (mat.useMetallicTexture && !mat.metallicTexturePath.empty()) fn(mat.metallicTexturePath, U::Mask);
+    if (mat.useAoTexture && !mat.aoTexturePath.empty()) fn(mat.aoTexturePath, U::Mask);
+    if (mat.useLightmap && !mat.lightmapTexturePath.empty()) fn(mat.lightmapTexturePath, U::Colour);
     for (size_t i = 0; i < std::min(mat.layers.size(), kMaxMaterialLayers); ++i) {
         const MaterialLayer& layer = mat.layers[i];
-        for (size_t f = 0; f < std::min(layer.frames.size(), MaterialLayer::kMaxFrames); ++f) fn(layer.frames[f], false);
+        for (size_t f = 0; f < std::min(layer.frames.size(), MaterialLayer::kMaxFrames); ++f) fn(layer.frames[f], U::Colour);
     }
 }
 } // namespace
@@ -5798,7 +5880,7 @@ void ForEachMaterialTexture(const MaterialComponent& mat, Fn&& fn)
 void EngineFrameRenderer::warmMaterialTextures(const MaterialComponent* material)
 {
     if (!material || !m_warmedMaterials.insert(material).second) return;
-    ForEachMaterialTexture(*material, [&](const std::string& path, bool linear) { ensureMaterialTextureSlot(path, linear); });
+    ForEachMaterialTexture(*material, [&](const std::string& path, Hephaestus::TextureUsage usage) { ensureMaterialTextureSlot(path, usage); });
 }
 
 void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex)
@@ -5822,12 +5904,12 @@ void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfi
     std::vector<std::string> keys;
     if (!m_asyncResources) {
         for (const MaterialComponent* material : materials) {
-            ForEachMaterialTexture(*material, [&](const std::string& path, bool linear) {
-                const std::string key = textureKey(path, linear);
+            ForEachMaterialTexture(*material, [&](const std::string& path, Hephaestus::TextureUsage usage) {
+                const std::string key = textureKey(path, usage);
                 if (m_materialTextureLookup.count(key) || m_decodedTextures.count(key)) return;
                 const std::string file = resolveTexturePath(path).string();
                 if (file.empty()) return;
-                m_decodedTextures[key] = DecodedTexture{file, linear, {}};
+                m_decodedTextures[key] = DecodedTexture{file, usage, {}, {}};
                 keys.push_back(key);
             });
         }
@@ -5835,9 +5917,10 @@ void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfi
     if (keys.size() > 1) {
         std::atomic<size_t> next{0};
         std::vector<DecodedTexture*> targets;
+        DerivedDataCache* cache = m_texturePreparer ? &m_derivedData : nullptr;
         for (const std::string& key : keys) targets.push_back(&m_decodedTextures[key]); // stable while decoding
         auto work = [&]() {
-            for (size_t i; (i = next++) < keys.size();) VulkanTexture::DecodeFile(targets[i]->file, m_maxMaterialTextureSize, targets[i]->image);
+            for (size_t i; (i = next++) < keys.size();) loadMaterialTexture(*targets[i], m_maxMaterialTextureSize, cache);
         };
         std::vector<std::thread> workers(std::min<size_t>(keys.size(), std::max(1u, std::thread::hardware_concurrency())) - 1);
         for (auto& worker : workers) worker = std::thread(work);
@@ -5924,7 +6007,7 @@ void EngineFrameRenderer::prepareEnvironment(Scene* scene, const FrameRenderConf
                 std::string error;
                 DerivedDataCache* cache = m_environmentCacheSet ? &m_environmentCache : &m_derivedData;
                 const bool writable = m_environmentCacheSet || m_derivedDataWritable;
-                if (PrepareEnvironmentResources(resolvedPath, environmentSettings(), cache, writable, resources, error)) {
+                if (PrepareEnvironmentResources(resolvedPath, environmentSettings(resolvedPath), cache, writable, resources, error)) {
                     vkDeviceWaitIdle(m_device->device);
                     m_skybox.LoadEnvironment(resolvedPath, resources, m_device->allocator, m_device->physicalDevice,
                                              m_device->commandPool, m_device->graphicsQueue, m_device->device);
@@ -5980,16 +6063,42 @@ std::string EngineFrameRenderer::resolveHdriPath(const std::string& hdriPath) co
     return {};
 }
 
-EnvironmentResourceSettings EngineFrameRenderer::environmentSettings() const
+EnvironmentResourceSettings EngineFrameRenderer::environmentSettings(const std::string& resolvedHdri)
 {
     const RenderQualityProfile quality = GetRenderQualityProfile();
-    return EnvironmentResourceSettings{quality.skyWidth, quality.reflectionWidth};
+    const EnvironmentResourceSettings plain{quality.skyWidth, quality.reflectionWidth, false};
+    if (!m_device || !VulkanTexture::CanSample(m_device->physicalDevice, Hephaestus::TextureFormat::Bc6hUfloat)) return plain;
+    const EnvironmentResourceSettings compressed = CompressedEnvironmentSettings(quality.requested);
+    std::error_code ec;
+    if (std::filesystem::exists(PackagedEnvironmentPath(resolvedHdri, compressed), ec)) return compressed;
+    if (!m_environmentCompressor) return plain;
+    DerivedDataCache* cache = m_environmentCacheSet ? &m_environmentCache : &m_derivedData;
+    const std::string key = cache->HasRoot() ? EnvironmentCacheKey(resolvedHdri, compressed) : std::string();
+    if (key.empty()) return plain;
+    if (cache->Has(key)) return compressed;
+    // Compressing an 8k sky takes seconds: the uncompressed one shows until it is ready.
+    if (!m_environmentCompressions.count(key)) {
+        const bool writable = m_environmentCacheSet || m_derivedDataWritable;
+        EnvironmentCompressor compress = m_environmentCompressor;
+        auto ok = std::make_shared<bool>(false);
+        m_environmentCompressions[key] = jobs().Submit(
+            3,
+            [resolvedHdri, compressed, cache, writable, compress, ok](const std::atomic<bool>&) {
+                EnvironmentResources resources;
+                std::string error;
+                *ok = PrepareEnvironmentResources(resolvedHdri, compressed, cache, writable, resources, error, nullptr, compress);
+                if (!*ok) std::cerr << "[Skybox] Could not compress " << resolvedHdri << ": " << error << "\n";
+            },
+            [this, ok] {
+                if (*ok) m_lastSkyboxPath.clear(); // loaded again, from derived data
+            });
+    }
+    return plain;
 }
 
 std::string EngineFrameRenderer::skyIdentity(const std::string& hdriPath) const
 {
-    const EnvironmentResourceSettings settings = environmentSettings();
-    return hdriPath + "#" + std::to_string(settings.skyWidth) + "/" + std::to_string(settings.reflectionWidth);
+    return hdriPath + "#" + RenderQualityName(GetRenderQualityProfile().requested);
 }
 
 void EngineFrameRenderer::requestSky(const std::string& hdriPath)
@@ -6007,7 +6116,7 @@ void EngineFrameRenderer::requestSky(const std::string& hdriPath)
         m_skyDecode.reset();
         return;
     }
-    const EnvironmentResourceSettings settings = environmentSettings();
+    const EnvironmentResourceSettings settings = environmentSettings(resolved);
     DerivedDataCache* cache = m_environmentCacheSet ? &m_environmentCache : &m_derivedData;
     const bool writable = m_environmentCacheSet || m_derivedDataWritable;
     m_skyDecode = jobs().Submit(
@@ -6042,7 +6151,7 @@ size_t EngineFrameRenderer::PrepareSceneResources(Scene& scene, const FrameRende
         const int slots = std::max(1, std::max(renderer.submeshCount, static_cast<int>(renderer.appliedMaterialPaths.size())));
         for (int slot = 0; slot < slots; ++slot) {
             if (const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, slot)) {
-                ForEachMaterialTexture(*material, [&](const std::string& path, bool linear) { ensureMaterialTextureSlot(path, linear); });
+                ForEachMaterialTexture(*material, [&](const std::string& path, Hephaestus::TextureUsage usage) { ensureMaterialTextureSlot(path, usage); });
             }
         }
     }
@@ -6491,7 +6600,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 // Normal texture
                 uint32_t normalSlot = m_defaultMaterialTextureSlot;
                 if (mat.useNormalTexture && !mat.normalTexturePath.empty()) {
-                    normalSlot = ensureMaterialTextureSlot(mat.normalTexturePath, true);
+                    normalSlot = ensureMaterialTextureSlot(mat.normalTexturePath, Hephaestus::TextureUsage::TangentNormal);
                     matUBO.useNormalTexture = (normalSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
                 } else {
                     matUBO.useNormalTexture = 0u;
@@ -6501,7 +6610,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 // Roughness texture
                 uint32_t roughnessSlot = m_defaultMaterialTextureSlot;
                 if (mat.useRoughnessTexture && !mat.roughnessTexturePath.empty()) {
-                    roughnessSlot = ensureMaterialTextureSlot(mat.roughnessTexturePath, true);
+                    roughnessSlot = ensureMaterialTextureSlot(mat.roughnessTexturePath, Hephaestus::TextureUsage::Mask);
                     matUBO.useRoughnessTexture = (roughnessSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
                 } else {
                     matUBO.useRoughnessTexture = 0u;
@@ -6511,7 +6620,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 // Metallic texture
                 uint32_t metallicSlot = m_defaultMaterialTextureSlot;
                 if (mat.useMetallicTexture && !mat.metallicTexturePath.empty()) {
-                    metallicSlot = ensureMaterialTextureSlot(mat.metallicTexturePath, true);
+                    metallicSlot = ensureMaterialTextureSlot(mat.metallicTexturePath, Hephaestus::TextureUsage::Mask);
                     matUBO.useMetallicTexture = (metallicSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
                 } else {
                     matUBO.useMetallicTexture = 0u;
@@ -6521,7 +6630,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 // AO texture
                 uint32_t aoSlot = m_defaultMaterialTextureSlot;
                 if (mat.useAoTexture && !mat.aoTexturePath.empty()) {
-                    aoSlot = ensureMaterialTextureSlot(mat.aoTexturePath, true);
+                    aoSlot = ensureMaterialTextureSlot(mat.aoTexturePath, Hephaestus::TextureUsage::Mask);
                     matUBO.useAoTexture = (aoSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
                 } else {
                     matUBO.useAoTexture = 0u;
@@ -6540,7 +6649,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 if (const auto program = m_materialShaderPrograms.find(material); program != m_materialShaderPrograms.end()) {
                     const auto& textures = program->second->compiled.textures;
                     for (size_t i = 0; i < textures.size() && i < std::size(matUBO.graphTextureSlots); ++i) {
-                        matUBO.graphTextureSlots[i] = ensureMaterialTextureSlot(textures[i].path, textures[i].linear);
+                        matUBO.graphTextureSlots[i] = ensureMaterialTextureSlot(textures[i].path, textures[i].linear ? Hephaestus::TextureUsage::Mask : Hephaestus::TextureUsage::Colour);
                     }
                 }
                 matUBO.textureChannels = (mat.roughnessChannel & 3u) | ((mat.metallicChannel & 3u) << 2) |
@@ -6697,7 +6806,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 MaterialUBO matUBO = {};
                 buildMaterialUBO(material, matUBO);
                 if (key.detailMesh) {
-                    matUBO.detail[0] = ensureMaterialTextureSlot(key.detailMesh->detailNormals, true);
+                    matUBO.detail[0] = ensureMaterialTextureSlot(key.detailMesh->detailNormals, Hephaestus::TextureUsage::ObjectNormal);
                     matUBO.detail[2] = key.detailNormals ? 1u : 0u;
                     if (matUBO.detail[0] == m_defaultMaterialTextureSlot) matUBO.detail[0] = 0; // not loaded: no detail
                 }
@@ -6815,16 +6924,16 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                                 ensureMaterialTextureSlot(mat->albedoTexturePath);
                             }
                             if (mat->useNormalTexture && !mat->normalTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->normalTexturePath, true);
+                                ensureMaterialTextureSlot(mat->normalTexturePath, Hephaestus::TextureUsage::TangentNormal);
                             }
                             if (mat->useRoughnessTexture && !mat->roughnessTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->roughnessTexturePath, true);
+                                ensureMaterialTextureSlot(mat->roughnessTexturePath, Hephaestus::TextureUsage::Mask);
                             }
                             if (mat->useMetallicTexture && !mat->metallicTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->metallicTexturePath, true);
+                                ensureMaterialTextureSlot(mat->metallicTexturePath, Hephaestus::TextureUsage::Mask);
                             }
                             if (mat->useAoTexture && !mat->aoTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->aoTexturePath, true);
+                                ensureMaterialTextureSlot(mat->aoTexturePath, Hephaestus::TextureUsage::Mask);
                             }
                         }
                     }
@@ -8081,12 +8190,16 @@ bool EngineFrameRenderer::Skybox::LoadEnvironment(const std::string& path, const
 {
     environmentTexture.Destroy(allocator, device);
     reflectionTexture.Destroy(allocator, device);
-    const bool sky = environmentTexture.LoadHalfLevels(allocator, device, physDevice, cmdPool, queue, resources.sky.data(),
-                                                       resources.sky.size(), resources.skyWidth, resources.skyHeight, 1);
-    const bool reflection = sky && reflectionTexture.LoadHalfLevels(allocator, device, physDevice, cmdPool, queue,
-                                                                    resources.reflection.data(), resources.reflection.size(),
-                                                                    resources.reflectionWidth, resources.reflectionHeight,
-                                                                    resources.reflectionLevels);
+    const bool compressed = resources.Compressed();
+    const bool sky = compressed
+        ? environmentTexture.LoadPrepared(allocator, device, physDevice, cmdPool, queue, resources.compressedSky)
+        : environmentTexture.LoadHalfLevels(allocator, device, physDevice, cmdPool, queue, resources.sky.data(),
+                                            resources.sky.size(), resources.skyWidth, resources.skyHeight, 1);
+    const bool reflection = sky && (compressed
+        ? reflectionTexture.LoadPrepared(allocator, device, physDevice, cmdPool, queue, resources.compressedReflection)
+        : reflectionTexture.LoadHalfLevels(allocator, device, physDevice, cmdPool, queue, resources.reflection.data(),
+                                           resources.reflection.size(), resources.reflectionWidth,
+                                           resources.reflectionHeight, resources.reflectionLevels));
     if (!sky || !reflection) {
         environmentTexture.Destroy(allocator, device);
         reflectionTexture.Destroy(allocator, device);
@@ -8105,7 +8218,8 @@ bool EngineFrameRenderer::Skybox::LoadEnvironment(const std::string& path, const
     loadedHDRIPath = path;
     std::cout << "[Skybox] Loaded HDRI: " << path << " (sky " << resources.skyWidth << "x" << resources.skyHeight
               << ", reflections " << resources.reflectionWidth << "x" << resources.reflectionHeight << " with "
-              << resources.reflectionLevels << " levels, " << gpuBytes / (1024.0 * 1024.0) << " MB)\n";
+              << resources.reflectionLevels << " levels, " << (compressed ? "BC6H, " : "") << gpuBytes / (1024.0 * 1024.0)
+              << " MB)\n";
     return true;
 }
 

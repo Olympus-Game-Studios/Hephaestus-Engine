@@ -6,12 +6,13 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 
 namespace Hephaestus {
 namespace {
 
-constexpr uint32_t kFormatVersion = 1;
+constexpr uint32_t kFormatVersion = 2; // 2: compressed sky and reflections
 constexpr char kMagic[4] = {'H', 'E', 'N', 'V'};
 
 // Box-reduces RGBA floats by a whole factor so the width is at most `maxWidth` (unchanged when it already is).
@@ -101,7 +102,7 @@ std::string EnvironmentCacheKey(const std::filesystem::path& source, const Envir
     const std::string id = std::filesystem::absolute(source, ec).lexically_normal().generic_string() + "|" +
                            std::to_string(size) + "|" + std::to_string(time.time_since_epoch().count()) + "|" +
                            std::to_string(settings.skyWidth) + "|" + std::to_string(settings.reflectionWidth) + "|" +
-                           std::to_string(kFormatVersion);
+                           (settings.compressed ? "bc6h|" : "") + std::to_string(kFormatVersion);
     char hex[17];
     std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(std::hash<std::string>{}(id)));
     return std::string("environment/") + hex;
@@ -125,6 +126,11 @@ std::vector<uint8_t> EncodeEnvironmentResources(const EnvironmentResources& r)
     bytes.insert(bytes.end(), sky, sky + r.sky.size() * sizeof(uint16_t));
     const auto* refl = reinterpret_cast<const uint8_t*>(r.reflection.data());
     bytes.insert(bytes.end(), refl, refl + r.reflection.size() * sizeof(uint16_t));
+    for (const PreparedTexture* t : {&r.compressedSky, &r.compressedReflection}) {
+        const std::vector<uint8_t> blob = t->levels > 0 ? EncodePreparedTexture(*t) : std::vector<uint8_t>();
+        Put(bytes, static_cast<uint64_t>(blob.size()));
+        bytes.insert(bytes.end(), blob.begin(), blob.end());
+    }
     return bytes;
 }
 
@@ -140,8 +146,8 @@ bool DecodeEnvironmentResources(const std::vector<uint8_t>& bytes, EnvironmentRe
         !Get(bytes, at, r.irradiance) || !Get(bytes, at, skyCount) || !Get(bytes, at, reflectionCount)) {
         return false;
     }
-    if (skyCount != static_cast<uint64_t>(r.skyWidth) * r.skyHeight * 4 ||
-        at + (skyCount + reflectionCount) * sizeof(uint16_t) != bytes.size()) {
+    if ((skyCount != 0 && skyCount != static_cast<uint64_t>(r.skyWidth) * r.skyHeight * 4) ||
+        at + (skyCount + reflectionCount) * sizeof(uint16_t) > bytes.size()) {
         return false;
     }
     r.sky.resize(static_cast<size_t>(skyCount));
@@ -149,20 +155,58 @@ bool DecodeEnvironmentResources(const std::vector<uint8_t>& bytes, EnvironmentRe
     at += r.sky.size() * sizeof(uint16_t);
     r.reflection.resize(static_cast<size_t>(reflectionCount));
     std::memcpy(r.reflection.data(), bytes.data() + at, r.reflection.size() * sizeof(uint16_t));
+    at += r.reflection.size() * sizeof(uint16_t);
+    for (PreparedTexture* t : {&r.compressedSky, &r.compressedReflection}) {
+        uint64_t size = 0;
+        if (!Get(bytes, at, size) || at + size > bytes.size()) return false;
+        if (size > 0 && !DecodePreparedTexture(std::vector<uint8_t>(bytes.begin() + at, bytes.begin() + at + size), *t)) return false;
+        at += size;
+    }
+    if (at != bytes.size() || (r.sky.empty() != r.Compressed()) || (r.Compressed() != (r.compressedReflection.levels > 0))) {
+        return false;
+    }
     out = std::move(r);
     return true;
 }
 
+EnvironmentResourceSettings CompressedEnvironmentSettings(RenderQuality tier)
+{
+    const RenderQualityProfile profile = ResolveRenderQuality(tier, false);
+    return EnvironmentResourceSettings{profile.compressedSkyWidth, profile.reflectionWidth, true};
+}
+
+std::filesystem::path PackagedEnvironmentPath(const std::filesystem::path& source, const EnvironmentResourceSettings& settings)
+{
+    std::filesystem::path p = source;
+    p += "." + std::to_string(settings.skyWidth) + "_" + std::to_string(settings.reflectionWidth) +
+         (settings.compressed ? "_bc6h" : "") + ".henv";
+    return p;
+}
+
 bool PrepareEnvironmentResources(const std::filesystem::path& source, const EnvironmentResourceSettings& settings,
                                  DerivedDataCache* cache, bool writable, EnvironmentResources& out, std::string& error,
-                                 bool* fromCache)
+                                 bool* fromCache, EnvironmentCompressor compress)
 {
     if (fromCache) *fromCache = false;
+    {
+        std::ifstream packaged(PackagedEnvironmentPath(source, settings), std::ios::binary);
+        if (packaged) {
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(packaged)), std::istreambuf_iterator<char>());
+            if (DecodeEnvironmentResources(bytes, out) && out.Compressed() == settings.compressed) {
+                if (fromCache) *fromCache = true;
+                return true;
+            }
+        }
+    }
     const std::string key = cache && cache->HasRoot() ? EnvironmentCacheKey(source, settings) : std::string();
     std::vector<uint8_t> bytes;
     if (!key.empty() && cache->Load(key, bytes) && DecodeEnvironmentResources(bytes, out)) {
         if (fromCache) *fromCache = true;
         return true;
+    }
+    if (settings.compressed && !compress) {
+        error = "compressed environment resources for " + source.string() + " were not prepared";
+        return false;
     }
     std::vector<float> pixels;
     int width = 0, height = 0;
@@ -171,6 +215,7 @@ bool PrepareEnvironmentResources(const std::filesystem::path& source, const Envi
         return false;
     }
     out = BuildEnvironmentResources(pixels.data(), static_cast<uint32_t>(width), static_cast<uint32_t>(height), settings);
+    if (settings.compressed && !compress(out, error)) return false;
     if (!key.empty() && writable) cache->Store(key, EncodeEnvironmentResources(out));
     return true;
 }

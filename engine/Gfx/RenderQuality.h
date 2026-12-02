@@ -24,6 +24,8 @@ struct RenderQualityProfile {
     // Environment (EnvironmentResources): the visible sky's and the reflection map's widths, from the source HDRI.
     uint32_t skyWidth = 4096;
     uint32_t reflectionWidth = 512;
+    // The sky's width when it is BC6H (an eighth of half floats' memory), so lower tiers keep a sharper sky.
+    uint32_t compressedSkyWidth = 8192;
 };
 
 const char* RenderQualityName(RenderQuality quality);

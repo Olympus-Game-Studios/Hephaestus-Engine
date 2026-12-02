@@ -70,6 +70,11 @@ struct BuildRequest {
     bool enableRuntimeAutomation = false;
     bool physicsEnabled = true;
     std::filesystem::path applicationIcon;
+    // Prepares (block-compresses) one texture for the package: the project's source file, its use (a TextureUsage
+    // name: Colour, TangentNormal, ObjectNormal, Mask; or Environment for a sky's HDRI, prepared for every quality
+    // tier), and its copy in the package, beside which the prepared one is written. The editor gives TextureBuild's (CookPackagedTexture); without one, games decode source textures.
+    std::function<bool(const std::filesystem::path& source, const std::string& usage,
+                       const std::filesystem::path& staged, std::string& error)> prepareTexture;
     LogCallback onLog;
     ProgressCallback onProgress;
     CancellationCallback isCancelled;

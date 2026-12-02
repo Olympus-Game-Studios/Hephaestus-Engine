@@ -275,6 +275,23 @@ public:
      * already loaded are reloaded at the new size, so this waits for the GPU to go idle when anything changes.
      */
     void SetMaxMaterialTextureSize(uint32_t pixels);
+    /// Builds prepared (block-compressed) textures in the background: the editor passes Hephaestus::PrepareTexture
+    /// (TextureBuild), which the game does not link. Without one, textures without a prepared copy are decoded.
+    using TexturePreparer = bool (*)(const std::filesystem::path&, Hephaestus::TextureUsage, DerivedDataCache*, bool,
+                                     Hephaestus::PreparedTexture&, std::string&, bool*);
+    void SetTexturePreparer(TexturePreparer preparer) { m_texturePreparer = preparer; }
+    /// Compresses environments (BC6H) in the background: the editor passes TextureBuild's CompressEnvironmentResources.
+    void SetEnvironmentCompressor(EnvironmentCompressor compressor) { m_environmentCompressor = compressor; }
+    /// Each loaded material texture: its file, use, format, sizes and GPU memory (for texture statistics).
+    struct MaterialTextureInfo {
+        std::string file;
+        Hephaestus::TextureUsage usage;
+        bool prepared;
+        Hephaestus::TextureFormat format;
+        uint32_t sourceWidth, sourceHeight, width, height, levels;
+        size_t gpuBytes;
+    };
+    std::vector<MaterialTextureInfo> MaterialTextureStats() const;
 
     /// Draws a material that is not a file (the Material Editor preview's) with a compiled graph; null removes it.
     /// The component must stay at the same address while the override is set.
@@ -746,7 +763,8 @@ private:
         VkDescriptorImageInfo descriptor{};
         std::string key;
         std::string resolvedPath;
-        bool linear = false;
+        Hephaestus::TextureUsage usage = Hephaestus::TextureUsage::Colour;
+        bool prepared = false; // uploaded as the asset pipeline prepared it (else decoded from the file)
         uint64_t lastUsedFrame = 0; // the frame that last looked it up
     };
     // A texture whose slot was given to another, destroyed once every swapchain image's descriptors were rewritten
@@ -806,7 +824,8 @@ private:
     // Material system helpers
     const MaterialComponent* resolveMaterialFromPath(const std::string& materialPath);
     const MaterialComponent* loadMaterialFromPath(const std::string& materialPath);
-    uint32_t ensureMaterialTextureSlot(const std::string& rawPath, bool linear = false);
+    uint32_t ensureMaterialTextureSlot(const std::string& rawPath,
+                                       Hephaestus::TextureUsage usage = Hephaestus::TextureUsage::Colour);
     void updateEnvironmentReflectionDescriptor(uint32_t imageIndex);
     EnvironmentComponent* findEnvironment(Scene* scene);
     const MaterialComponent* resolveMaterialForSlot(Entity& entity, const MeshRendererComponent& renderer, int slot);
@@ -816,7 +835,7 @@ private:
     void warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
     void warmMaterialTextures(const MaterialComponent* material);
     std::unordered_set<const MaterialComponent*> m_warmedMaterials; // cleared now and then: pointers can be reused
-    std::string textureKey(const std::string& rawPath, bool linear) const;
+    std::string textureKey(const std::string& rawPath, Hephaestus::TextureUsage usage) const;
     std::filesystem::path resolveTexturePath(const std::string& rawPath) const;
     uint32_t m_warmFrames = 0;
     void prepareEnvironment(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
@@ -1000,15 +1019,23 @@ private:
     bool uploadBudgetLeft() const { return m_uploadSpentMs < m_uploadBudgetMs; }
     struct DecodedTexture {
         std::string file;
-        bool linear = false;
+        Hephaestus::TextureUsage usage = Hephaestus::TextureUsage::Colour;
         DecodedImage image;
+        Hephaestus::PreparedTexture prepared; // levels > 0 when there was one
     };
+    /// A material texture's data (thread safe): what the package prepared beside it, else (in the editor) what
+    /// derived data has, else the file decoded.
+    static bool loadMaterialTexture(DecodedTexture& texture, uint32_t maxDimension, DerivedDataCache* cache);
+    bool uploadMaterialTexture(VulkanTexture& texture, const DecodedTexture& decoded);
+    TexturePreparer m_texturePreparer = nullptr;
+    std::unordered_map<std::string, BackgroundJobs::Token> m_texturePreparations; // texture key -> preparing
+    void requestTexturePreparation(const std::string& key, const std::string& file, Hephaestus::TextureUsage usage);
     std::unordered_map<std::string, BackgroundJobs::Token> m_textureDecodes; // texture key -> decoding
     std::unordered_map<std::string, DecodedTexture> m_decodedTextures;      // texture key -> waiting for upload
     std::unordered_set<std::string> m_failedTextures;
-    void requestTextureDecode(const std::string& key, const std::string& file, bool linear);
-    uint32_t commitTexture(const std::string& key, const std::filesystem::path& file, bool linear, const DecodedImage* decoded,
-                           uint32_t reuse);
+    void requestTextureDecode(const std::string& key, const std::string& file, Hephaestus::TextureUsage usage);
+    uint32_t commitTexture(const std::string& key, const std::filesystem::path& file, Hephaestus::TextureUsage usage,
+                           DecodedTexture* decoded, uint32_t reuse);
     struct PreparedSky {
         std::string path; // resolved file
         EnvironmentResources resources;
@@ -1020,7 +1047,11 @@ private:
     // games (SetEnvironmentCacheRoot), as the package's own is read only.
     DerivedDataCache m_environmentCache;
     bool m_environmentCacheSet = false;
-    EnvironmentResourceSettings environmentSettings() const;
+    /// The tier's sizes, BC6H when the GPU samples it and they exist (the package carries them, or the editor's
+    /// derived data has them; else the editor compresses them in the background and the sky reloads once they are).
+    EnvironmentResourceSettings environmentSettings(const std::string& resolvedHdri);
+    EnvironmentCompressor m_environmentCompressor = nullptr;
+    std::unordered_map<std::string, BackgroundJobs::Token> m_environmentCompressions; // cache key -> compressing
     std::string skyIdentity(const std::string& hdriPath) const; // the HDRI and the settings it is derived for
     std::string m_skyRequested;                 // the environment's hdriPath being decoded or decoded
     BackgroundJobs::Token m_skyDecode;

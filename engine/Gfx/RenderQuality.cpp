@@ -52,6 +52,8 @@ RenderQualityProfile ResolveRenderQuality(RenderQuality requested, bool rayTraci
                      : requested == RenderQuality::High ? 4096 : 8192;
     profile.reflectionWidth = requested == RenderQuality::Low ? 128 : requested == RenderQuality::Medium ? 256
                             : requested == RenderQuality::High ? 512 : 1024;
+    // BC6H: Low's 2048 sky is 2 MB (its 1024 half-float sky is 4 MB), Ultra's 8192 32 MB instead of 256.
+    profile.compressedSkyWidth = requested == RenderQuality::Low ? 2048 : requested == RenderQuality::Medium ? 4096 : 8192;
     return profile;
 }
 

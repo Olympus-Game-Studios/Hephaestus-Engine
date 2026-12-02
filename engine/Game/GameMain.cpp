@@ -61,6 +61,7 @@
 #include "../Gfx/VulkanDevice.h"
 #include "../Gfx/EngineFrameRenderer.h"
 #include "../Gfx/FrameBenchmark.h"
+#include <map>
 #include "../Gfx/VulkanSwapchain.h"
 
 // Physics
@@ -2084,6 +2085,22 @@ int main(int argc, char* argv[]) {
                                       std::to_string(swap.extent.height) + ", " +
                                       Hephaestus::RenderQualityName(frameRenderer.GetRenderQuality()) + ", vsync " +
                                       (g_Config.vsync ? "on" : "off") + ", " + vkdev.DescribeCapabilities()));
+        // Material textures as the GPU holds them (allocation sizes), by format.
+        std::map<std::string, std::pair<size_t, size_t>> byFormat; // format -> count, bytes
+        size_t prepared = 0, total = 0;
+        for (const auto& texture : frameRenderer.MaterialTextureStats()) {
+            auto& entry = byFormat[Hephaestus::TextureFormatName(texture.format)];
+            ++entry.first;
+            entry.second += texture.gpuBytes;
+            total += texture.gpuBytes;
+            prepared += texture.prepared ? 1 : 0;
+        }
+        std::string line = "Material textures: " + std::to_string(total / (1024 * 1024)) + " MB on the GPU, " +
+                           std::to_string(prepared) + " prepared;";
+        for (const auto& [format, entry] : byFormat) {
+            line += " " + format + " " + std::to_string(entry.first) + " (" + std::to_string(entry.second / (1024 * 1024)) + " MB)";
+        }
+        HP_LOG(Info, line);
     }
 
     // ── Cleanup ───────────────────────────────────

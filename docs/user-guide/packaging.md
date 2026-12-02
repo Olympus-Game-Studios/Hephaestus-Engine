@@ -43,6 +43,7 @@ MyGame/
 ├── shaders/                 Compiled shaders
 ├── Plugins/                 Content from your enabled plugins
 ├── .hephaestus/ddc/         Prepared simpler versions of your models
+├── *.htex                   Your textures compressed for the GPU, beside each source
 ├── build_manifest.json      What went into this build
 └── ThirdPartyNotices.txt    Licences for the libraries the game uses
 ```
@@ -52,6 +53,29 @@ Ship the whole folder. Players run `MyGame.exe`. While packaging, the build prep
 Your game writes its log and crash dumps to `%LOCALAPPDATA%\MyGame\` rather than its own folder, so it works fine from read only places like a Steam install. If players report a crash, that's where to ask them to look.
 
 Prefer the command line? `tools\HephaestusBuild.exe` in the Hephaestus install folder does the same packaging without opening the editor, which is useful for automated builds. Run it with `--help` to see its options.
+
+### Textures
+
+Packages carry your textures compressed for the GPU, so they use a quarter or less of the graphics memory. In the Elite Force remaster's opening, material textures went from about 2 GB to 450 MB. Your original files are never changed.
+
+You don't need to do anything. The format follows how each material uses the texture:
+
+- colour textures keep their transparency;
+- normal maps keep their two directions, and the third is rebuilt when drawn;
+- roughness, metallic and occlusion masks use a single channel when they are grey;
+- HDR files stay HDR.
+
+The editor compresses each texture in the background the first time it's used and keeps the result with the project's other prepared data. That means packaging reuses it, and what you see in the viewport is what players get. Until a texture is ready, the viewport shows the uncompressed version.
+
+To change how one texture is handled, put a text file named after it with `.hptex` added (for example `hull.png.hptex`) next to it:
+
+```
+usage = Mask           # Automatic, Colour, TangentNormal, ObjectNormal, Mask or Hdr
+quality = High         # Automatic, Fast, High or Uncompressed
+maxSize = 2048         # the largest side in the package; 0 keeps the source size
+```
+
+Only builds from the editor compress textures. The command-line tool warns that it can't, and those packages load the source textures the old way.
 
 ## Loading
 

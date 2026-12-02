@@ -8,6 +8,8 @@
  */
 
 #include "SkyIrradiance.h"
+#include "../Assets/TextureFormat.h"
+#include "RenderQuality.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,7 @@ namespace Hephaestus {
 struct EnvironmentResourceSettings {
     uint32_t skyWidth = 4096;        ///< the visible sky's width (height is half); never larger than the source
     uint32_t reflectionWidth = 512;  ///< the reflection map's width; rougher surfaces sample its smaller levels
+    bool compressed = false;         ///< sky and reflections as BC6H (made in the editor and builds only)
 };
 
 struct EnvironmentResources {
@@ -30,8 +33,17 @@ struct EnvironmentResources {
     uint32_t reflectionWidth = 0, reflectionHeight = 0, reflectionLevels = 0;
     std::vector<uint16_t> reflection; ///< RGBA16F, every level one after another
     IrradianceSH irradiance{};
-    size_t GpuBytes() const { return (sky.size() + reflection.size()) * sizeof(uint16_t); }
+    /// When compressed (BC6H): the sky and the reflection levels, in place of `sky` and `reflection`.
+    PreparedTexture compressedSky, compressedReflection;
+    bool Compressed() const { return compressedSky.levels > 0; }
+    size_t GpuBytes() const
+    {
+        return (sky.size() + reflection.size()) * sizeof(uint16_t) + compressedSky.GpuBytes() + compressedReflection.GpuBytes();
+    }
 };
+
+/// Compresses resources built uncompressed (BC6H); TextureBuild's CompressEnvironmentResources.
+using EnvironmentCompressor = bool (*)(EnvironmentResources&, std::string& error);
 
 /// From source RGBA floats (bottom row first): the sky and reflection map box-reduced to the settings' widths (never
 /// enlarged), the reflection map's chain of halved levels, and the irradiance of the whole source.
@@ -43,9 +55,16 @@ std::string EnvironmentCacheKey(const std::filesystem::path& source, const Envir
 std::vector<uint8_t> EncodeEnvironmentResources(const EnvironmentResources& resources);
 bool DecodeEnvironmentResources(const std::vector<uint8_t>& bytes, EnvironmentResources& out);
 
-/// From the cache when it has this source and settings, else decoded and built (and stored when `writable`).
+/// A tier's settings when its environment is BC6H (RenderQualityProfile::compressedSkyWidth and reflectionWidth).
+EnvironmentResourceSettings CompressedEnvironmentSettings(RenderQuality tier);
+
+/// What a package carries beside an HDRI for these settings: `<hdri>.<sky>_<reflections>[_bc6h].henv`.
+std::filesystem::path PackagedEnvironmentPath(const std::filesystem::path& source, const EnvironmentResourceSettings& settings);
+
+/// From the package when it carries these settings, else from the cache, else decoded and built (and stored when
+/// `writable`). Compressed settings need `compress` to build (games cannot: they use what the package carries).
 bool PrepareEnvironmentResources(const std::filesystem::path& source, const EnvironmentResourceSettings& settings,
                                  DerivedDataCache* cache, bool writable, EnvironmentResources& out, std::string& error,
-                                 bool* fromCache = nullptr);
+                                 bool* fromCache = nullptr, EnvironmentCompressor compress = nullptr);
 
 } // namespace Hephaestus

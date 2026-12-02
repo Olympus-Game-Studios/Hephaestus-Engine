@@ -217,11 +217,19 @@
 #endif
 
 #include <QTreeWidgetItemIterator>
+#include "../../Assets/TextureBuild.h"
 
 namespace Hephaestus {
 namespace QtEditor {
 
 namespace {
+
+/// Packages carry their textures block-compressed, prepared here with the project's derived data.
+auto PackagedTexturePreparer(const std::filesystem::path& projectRoot)
+{
+    return [projectRoot](const std::filesystem::path& source, const std::string& usage, const std::filesystem::path& staged,
+                         std::string& error) { return CookPackagedTexture(source, usage, projectRoot, staged, error); };
+}
 
 /// Returns process resident memory (working set) in megabytes, or -1.0 on failure.
 double getProcessMemoryMB()
@@ -1145,6 +1153,7 @@ public:
         build.enableRuntimeAutomation = request.enableRuntimeAutomation;
         build.validateFirst = true;
         build.engineVersion = Tools::VersionInfo::EngineVersion().toStdString();
+        build.prepareTexture = PackagedTexturePreparer(build.projectRoot);
 
         {
             std::lock_guard<std::mutex> lock(m_buildMutex);
@@ -7970,6 +7979,7 @@ void EditorMainWindow::startBuild(Build::BuildAction requestedAction,
     request.version = version.toStdString();
     request.company = company.toStdString();
     request.engineVersion = Tools::VersionInfo::EngineVersion().toStdString();
+    request.prepareTexture = PackagedTexturePreparer(request.projectRoot);
     request.startupScene = selected.startScene.toStdString();
     request.inputProfile = inputProfile.toStdString();
     if (m_projectSettingsManager) {
