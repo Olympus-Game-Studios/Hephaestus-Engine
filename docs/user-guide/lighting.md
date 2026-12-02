@@ -53,6 +53,8 @@ Add one **Environment** component per scene (it lives under Lighting in Add Comp
 
 With an HDRI, the sky also lights your scene: surfaces facing up get the sky's colour and surfaces facing sideways get the horizon's. The sun in the HDRI image is left out on purpose, because your directional light provides it. **Reflection Intensity** controls how strongly shiny materials reflect the sky.
 
+Your HDRI file is never changed. From it the engine makes, for the visual quality in use, a visible sky, a smaller reflection map (blurrier versions of it for rougher surfaces) and the sky's lighting, and keeps them so it does not make them again while the file and quality stay the same (in the project's derived data in the editor; with the player's saved data in a game). The sky is 1024 pixels wide on Low, 2048 on Medium, 4096 on High and 8192 on Ultra (never wider than your file), using about 4, 16, 65 and 261 MB of graphics memory for an 8k HDRI. A sky full of fine detail, such as small stars, looks softer on Low and Medium.
+
 **Render Distance** lets you skip drawing objects beyond a certain distance from the camera, which helps in big open scenes.
 
 ### Post Processing

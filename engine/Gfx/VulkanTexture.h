@@ -74,6 +74,11 @@ public:
         const std::string& filepath,
         std::vector<float>* outPixels = nullptr,
         bool generateMipmaps = false);
+    /// An RGBA16F texture from half floats already made: `levels` levels one after another, each half the size of
+    /// the one before (environment resources prepared on a worker).
+    bool LoadHalfLevels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice, VkCommandPool commandPool,
+                        VkQueue graphicsQueue, const uint16_t* halves, size_t count, uint32_t width, uint32_t height,
+                        uint32_t levels);
     /// LoadHDRFromFile's upload, from RGBA float pixels decoded elsewhere (a worker thread).
     bool LoadHDRFromPixels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice, VkCommandPool commandPool,
                            VkQueue graphicsQueue, const float* pixels, int width, int height,

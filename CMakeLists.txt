@@ -404,6 +404,7 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/VulkanSwapchain.cpp
     engine/Gfx/VulkanPipeline.cpp
     engine/Gfx/VulkanTexture.cpp
+    engine/Gfx/EnvironmentResources.cpp
     engine/Gfx/HdrImage.cpp
     engine/Gfx/RenderTargets.cpp
     engine/Gfx/Screenshots.cpp
@@ -2350,6 +2351,11 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(BackgroundJobsTests PRIVATE HephaestusRuntime)
     target_include_directories(BackgroundJobsTests PRIVATE engine)
     add_test(NAME BackgroundJobs COMMAND BackgroundJobsTests)
+
+    add_executable(EnvironmentResourcesTests engine/Tests/EnvironmentResourcesTests.cpp)
+    target_link_libraries(EnvironmentResourcesTests PRIVATE HephaestusRuntime)
+    target_include_directories(EnvironmentResourcesTests PRIVATE engine)
+    add_test(NAME EnvironmentResources COMMAND EnvironmentResourcesTests)
 
     add_executable(CinematicTests engine/Tests/CinematicTests.cpp)
     target_link_libraries(CinematicTests PRIVATE HephaestusRuntime)

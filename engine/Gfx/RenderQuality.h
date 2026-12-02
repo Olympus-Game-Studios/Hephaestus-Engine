@@ -21,6 +21,9 @@ struct RenderQualityProfile {
     // The most important lights in view get them (EngineFrameRenderer LightImportance).
     int shadowedPointLights = 4;
     int shadowedSpotLights = 8;
+    // Environment (EnvironmentResources): the visible sky's and the reflection map's widths, from the source HDRI.
+    uint32_t skyWidth = 4096;
+    uint32_t reflectionWidth = 512;
 };
 
 const char* RenderQualityName(RenderQuality quality);

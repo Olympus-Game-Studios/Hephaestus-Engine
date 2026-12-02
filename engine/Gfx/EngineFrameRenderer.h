@@ -36,6 +36,7 @@
 #include "VulkanGizmo.h"
 #include "VulkanLightGizmo.h"
 #include "SkyIrradiance.h"
+#include "EnvironmentResources.h"
 #include "ProbeBake.h"
 #include "ProbeGI.h"
 #include "../Assets/CompiledMaterialShader.h"
@@ -371,6 +372,14 @@ public:
     /// Applies finished background work without drawing (a scene change holding the last picture on screen):
     /// uploads within the budget, and the scene's sky once it is decoded.
     void PumpResources(Scene* scene, const FrameRenderConfig& config);
+    /// Where a game keeps environment derived data (a writable folder; the package's own cache is read only).
+    void SetEnvironmentCacheRoot(const std::filesystem::path& root)
+    {
+        m_environmentCache.SetRoot(root);
+        m_environmentCacheSet = !root.empty();
+    }
+    /// GPU memory of the loaded sky, reflection map and their levels.
+    size_t EnvironmentGpuBytes() const { return m_skybox.gpuBytes; }
 
     /**
      * @brief Upload a skinned mesh (rest-pose bone UBO, eval/palette joint indices).
@@ -1002,11 +1011,17 @@ private:
                            uint32_t reuse);
     struct PreparedSky {
         std::string path; // resolved file
-        std::vector<float> pixels;
-        int width = 0, height = 0;
-        IrradianceSH sh{};
+        EnvironmentResources resources;
         bool ok = false;
+        bool fromCache = false;
+        double milliseconds = 0.0;
     };
+    // Environment derived data: the project's cache in the editor; a writable one under the player's saved data in
+    // games (SetEnvironmentCacheRoot), as the package's own is read only.
+    DerivedDataCache m_environmentCache;
+    bool m_environmentCacheSet = false;
+    EnvironmentResourceSettings environmentSettings() const;
+    std::string skyIdentity(const std::string& hdriPath) const; // the HDRI and the settings it is derived for
     std::string m_skyRequested;                 // the environment's hdriPath being decoded or decoded
     BackgroundJobs::Token m_skyDecode;
     std::shared_ptr<PreparedSky> m_preparedSky; // decoded, waiting for its upload
@@ -1101,9 +1116,12 @@ private:
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> descriptorSets;
 
-        // Environment texture (loaded HDRI or fallback)
+        // What the scene's HDRI becomes (EnvironmentResources): the visible sky, the reflection map (its levels for
+        // rougher surfaces) and diffuse irradiance. Solid white until one is loaded.
         VulkanTexture environmentTexture;
+        VulkanTexture reflectionTexture;
         IrradianceSH irradianceSH{};
+        size_t gpuBytes = 0;
 
         // Cube vertex buffer for skybox
         VkBuffer vertexBuffer = VK_NULL_HANDLE;
@@ -1125,13 +1143,8 @@ private:
                   VmaAllocator allocator, VkPhysicalDevice physDevice,
                   VkCommandPool cmdPool, VkQueue queue, uint32_t frameCount);
         void Recreate(VkDevice device, VkRenderPass renderPass, VkExtent2D extent);
-        bool LoadHDRI(const std::string& path, VmaAllocator allocator,
-                      VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue,
-                      VkDevice device);
-        /// LoadHDRI from pixels and irradiance a worker prepared.
-        bool LoadHDRIPixels(const std::string& path, const float* pixels, int width, int height, const IrradianceSH& sh,
-                            VmaAllocator allocator, VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue,
-                            VkDevice device);
+        bool LoadEnvironment(const std::string& path, const EnvironmentResources& resources, VmaAllocator allocator,
+                             VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue, VkDevice device);
         void UpdateDescriptorSet(uint32_t imageIndex, VkBuffer cameraUBO, VkDevice device);
         void Draw(VkCommandBuffer cmd, uint32_t imageIndex, const SkyboxPushConstants& pc);
         void Cleanup(VmaAllocator allocator, VkDevice device);

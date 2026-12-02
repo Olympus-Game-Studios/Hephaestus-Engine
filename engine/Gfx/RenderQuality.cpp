@@ -47,6 +47,11 @@ RenderQualityProfile ResolveRenderQuality(RenderQuality requested, bool rayTraci
     // Medium (the Deck's tier) halves the shadow budget; Low has none.
     profile.shadowedPointLights = requested == RenderQuality::Low ? 0 : requested == RenderQuality::Medium ? 2 : 4;
     profile.shadowedSpotLights = requested == RenderQuality::Low ? 0 : requested == RenderQuality::Medium ? 4 : 8;
+    // An 8k sky is 256 MB as half floats; each tier down quarters it.
+    profile.skyWidth = requested == RenderQuality::Low ? 1024 : requested == RenderQuality::Medium ? 2048
+                     : requested == RenderQuality::High ? 4096 : 8192;
+    profile.reflectionWidth = requested == RenderQuality::Low ? 128 : requested == RenderQuality::Medium ? 256
+                            : requested == RenderQuality::High ? 512 : 1024;
     return profile;
 }
 

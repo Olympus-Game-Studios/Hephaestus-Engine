@@ -179,6 +179,7 @@ struct GameConfig {
     std::string meshDetail;     // game.ini mesh_detail (Project Settings > Rendering > Mesh Detail)
     std::string upscaling;      // --upscaling: this run only (benchmarks), over the player's saved choice
     std::string upscaler;       // --upscaler: Engine, FSR1 or FSR3, this run only
+    std::string qualityOverride; // --quality: Low, Medium, High or Ultra, this run only (benchmarks)
     float lodError = -1.0f;     // --lod-error: automatic decimation's pixel error this run (0 = original geometry)
     bool noBatching = false;    // --no-batching: draw every mesh on its own (comparisons)
     float captureAt = -1.0f;    // --capture <seconds> <png>: a picture of the frame at that game time (comparisons)
@@ -366,6 +367,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             config.benchmark.fixedStep = std::stof(argv[++i]);
         } else if (arg == "--upscaling" && i + 1 < argc) {
             config.upscaling = argv[++i];
+        } else if (arg == "--quality" && i + 1 < argc) {
+            config.qualityOverride = argv[++i];
         } else if (arg == "--upscaler" && i + 1 < argc) {
             config.upscaler = argv[++i];
         } else if (arg == "--lod-error" && i + 1 < argc) {
@@ -877,8 +880,8 @@ int main(int argc, char* argv[]) {
     }
     HP_LOG(Info, "Swapchain extent: " + std::to_string(swap.extent.width) + "x" + std::to_string(swap.extent.height));
     {
-        std::optional<Hephaestus::RenderQuality> quality =
-            Hephaestus::ReadRenderQualityFile(UserGraphicsSettingsPath());
+        std::optional<Hephaestus::RenderQuality> quality = Hephaestus::ParseRenderQuality(g_Config.qualityOverride);
+        if (!quality) quality = Hephaestus::ReadRenderQualityFile(UserGraphicsSettingsPath());
         if (!quality) {
             quality = Hephaestus::ParseRenderQuality(g_Config.renderQuality);
         }
@@ -1186,6 +1189,11 @@ int main(int argc, char* argv[]) {
     // Automatic levels come prepared from the build (--cook-mesh-lods) in the package's derived data.
     frameRenderer.SetDerivedDataRoot(g_RuntimeRoot, false);
     frameRenderer.SetAsyncResources(true);
+    // Skies derived for this machine's quality tier are kept with the player's saved data (the package is read only).
+    if (const fs::path userData = Hephaestus::UserDataFor(g_Config.projectName.empty() ? std::string("HephaestusGame") : g_Config.projectName);
+        !userData.empty()) {
+        frameRenderer.SetEnvironmentCacheRoot(userData / "Saved");
+    }
     Hephaestus::AddBuiltinMeshes(frameRenderer);
     HP_LOG(Info, "Generated builtin primitive meshes");
 

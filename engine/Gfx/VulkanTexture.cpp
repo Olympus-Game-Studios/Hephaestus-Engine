@@ -312,8 +312,37 @@ bool VulkanTexture::LoadHDRFromPixels(VmaAllocator allocator, VkDevice device, V
     // Half floats: plenty for a sky, and half the memory (an 8k sky's mip chain was 683 MB as 32-bit floats).
     std::vector<uint16_t> halves(levels.size());
     for (size_t i = 0; i < levels.size(); ++i) halves[i] = Hephaestus::FloatToHalf(levels[i]);
-    for (VkBufferImageCopy& region : regions) region.bufferOffset = region.bufferOffset / sizeof(float) * sizeof(uint16_t);
-    VkDeviceSize imageSize = halves.size() * sizeof(uint16_t);
+    if (outPixels) {
+        outPixels->assign(pixels, pixels + static_cast<size_t>(width) * height * 4);
+    }
+    return LoadHalfLevels(allocator, device, physicalDevice, commandPool, graphicsQueue, halves.data(), halves.size(),
+                          width, height, mipLevels);
+}
+
+bool VulkanTexture::LoadHalfLevels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                                   VkCommandPool commandPool, VkQueue graphicsQueue, const uint16_t* halves, size_t count,
+                                   uint32_t levelWidth0, uint32_t levelHeight0, uint32_t levels)
+{
+    // Every level one after another, each half the size of the one before (at least 1x1).
+    std::vector<VkBufferImageCopy> regions;
+    size_t offset = 0;
+    for (uint32_t level = 0, w = levelWidth0, h = levelHeight0; level < levels; ++level) {
+        VkBufferImageCopy region{};
+        region.bufferOffset = static_cast<VkDeviceSize>(offset * sizeof(uint16_t));
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = level;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = {w, h, 1};
+        regions.push_back(region);
+        offset += static_cast<size_t>(w) * h * 4;
+        w = std::max(1u, w / 2);
+        h = std::max(1u, h / 2);
+    }
+    if (!halves || levels == 0 || offset > count) return false;
+    width = levelWidth0;
+    height = levelHeight0;
+    mipLevels = levels;
+    VkDeviceSize imageSize = offset * sizeof(uint16_t);
 
     // Create staging buffer
     VulkanBuffer stagingBuffer;
@@ -327,12 +356,8 @@ bool VulkanTexture::LoadHDRFromPixels(VmaAllocator allocator, VkDevice device, V
     // Copy pixel data to staging buffer
     void* data;
     vmaMapMemory(allocator, stagingBuffer.allocation, &data);
-    memcpy(data, halves.data(), static_cast<size_t>(imageSize));
+    memcpy(data, halves, static_cast<size_t>(imageSize));
     vmaUnmapMemory(allocator, stagingBuffer.allocation);
-
-    if (outPixels) {
-        outPixels->assign(pixels, pixels + static_cast<size_t>(width) * height * 4);
-    }
 
     // Create image with float format
     VkImageCreateInfo imageInfo{};

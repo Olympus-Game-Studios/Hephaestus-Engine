@@ -5735,9 +5735,9 @@ void EngineFrameRenderer::updateEnvironmentReflectionDescriptor(uint32_t imageIn
 
     VkDescriptorImageInfo imageInfo{};
     imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    if (m_skybox.hasHDRI && m_skybox.environmentTexture.imageView != VK_NULL_HANDLE) {
-        imageInfo.imageView = m_skybox.environmentTexture.imageView;
-        imageInfo.sampler = m_skybox.environmentTexture.sampler;
+    if (m_skybox.hasHDRI && m_skybox.reflectionTexture.imageView != VK_NULL_HANDLE) {
+        imageInfo.imageView = m_skybox.reflectionTexture.imageView;
+        imageInfo.sampler = m_skybox.reflectionTexture.sampler;
     } else {
         imageInfo.imageView = m_dummyTexture.imageView;
         imageInfo.sampler = m_dummyTexture.sampler;
@@ -5895,21 +5895,23 @@ void EngineFrameRenderer::prepareEnvironment(Scene* scene, const FrameRenderConf
         (config.renderSkybox && m_skybox.initialized && scene) ? findEnvironment(scene) : nullptr;
     if (envComp && envComp->type == EnvironmentComponent::BackgroundType::HDRI &&
         !envComp->hdriPath.empty()) {
-        if (envComp->hdriPath != m_lastSkyboxPath && m_asyncResources) {
-            // Decoded on a worker (requestSky); the previous sky stays until this one is uploaded.
-            if (m_preparedSky && m_skyRequested == envComp->hdriPath) {
+        const std::string wanted = skyIdentity(envComp->hdriPath); // a quality change derives the sky again
+        if (wanted != m_lastSkyboxPath && m_asyncResources) {
+            // Prepared on a worker (requestSky); the previous sky stays until this one is uploaded.
+            if (m_preparedSky && m_skyRequested == wanted) {
                 const std::shared_ptr<PreparedSky> sky = std::move(m_preparedSky);
                 vkDeviceWaitIdle(m_device->device);
                 if (sky->ok) {
-                    m_skybox.LoadHDRIPixels(sky->path, sky->pixels.data(), sky->width, sky->height, sky->sh, m_device->allocator,
-                                            m_device->physicalDevice, m_device->commandPool, m_device->graphicsQueue,
-                                            m_device->device);
+                    m_skybox.LoadEnvironment(sky->path, sky->resources, m_device->allocator, m_device->physicalDevice,
+                                             m_device->commandPool, m_device->graphicsQueue, m_device->device);
+                    std::cout << "[Skybox] Environment " << (sky->fromCache ? "from derived data" : "derived") << " in "
+                              << sky->milliseconds << " ms\n";
                 }
-                m_lastSkyboxPath = envComp->hdriPath; // a sky that failed is not tried every frame
-            } else if (m_skyRequested != envComp->hdriPath) {
+                m_lastSkyboxPath = wanted; // a sky that failed is not tried every frame
+            } else if (m_skyRequested != wanted) {
                 requestSky(envComp->hdriPath);
             }
-        } else if (envComp->hdriPath != m_lastSkyboxPath) {
+        } else if (wanted != m_lastSkyboxPath) {
             const std::string resolvedPath = resolveHdriPath(envComp->hdriPath);
             
             if (!resolvedPath.empty()) {
@@ -5918,12 +5920,18 @@ void EngineFrameRenderer::prepareEnvironment(Scene* scene, const FrameRenderConf
                     std::cout << "[Skybox] Resolved HDRI path: " << resolvedPath << "\n";
                     pathLogPrinted = true;
                 }
-                vkDeviceWaitIdle(m_device->device);
-                if (m_skybox.LoadHDRI(resolvedPath, m_device->allocator,
-                                      m_device->physicalDevice, m_device->commandPool,
-                                      m_device->graphicsQueue, m_device->device)) {
-                    m_lastSkyboxPath = envComp->hdriPath;
+                EnvironmentResources resources;
+                std::string error;
+                DerivedDataCache* cache = m_environmentCacheSet ? &m_environmentCache : &m_derivedData;
+                const bool writable = m_environmentCacheSet || m_derivedDataWritable;
+                if (PrepareEnvironmentResources(resolvedPath, environmentSettings(), cache, writable, resources, error)) {
+                    vkDeviceWaitIdle(m_device->device);
+                    m_skybox.LoadEnvironment(resolvedPath, resources, m_device->allocator, m_device->physicalDevice,
+                                             m_device->commandPool, m_device->graphicsQueue, m_device->device);
+                } else {
+                    std::cerr << "[Skybox] " << error << "\n";
                 }
+                m_lastSkyboxPath = wanted;
             } else {
                 static bool failLogPrinted = false;
                 if (!failLogPrinted) {
@@ -5972,11 +5980,24 @@ std::string EngineFrameRenderer::resolveHdriPath(const std::string& hdriPath) co
     return {};
 }
 
+EnvironmentResourceSettings EngineFrameRenderer::environmentSettings() const
+{
+    const RenderQualityProfile quality = GetRenderQualityProfile();
+    return EnvironmentResourceSettings{quality.skyWidth, quality.reflectionWidth};
+}
+
+std::string EngineFrameRenderer::skyIdentity(const std::string& hdriPath) const
+{
+    const EnvironmentResourceSettings settings = environmentSettings();
+    return hdriPath + "#" + std::to_string(settings.skyWidth) + "/" + std::to_string(settings.reflectionWidth);
+}
+
 void EngineFrameRenderer::requestSky(const std::string& hdriPath)
 {
     if (m_skyDecode) m_skyDecode->store(true); // another sky was asked for meanwhile
     m_preparedSky.reset();
-    m_skyRequested = hdriPath;
+    const std::string identity = skyIdentity(hdriPath);
+    m_skyRequested = identity;
     const std::string resolved = resolveHdriPath(hdriPath);
     auto sky = std::make_shared<PreparedSky>();
     sky->path = resolved;
@@ -5986,16 +6007,19 @@ void EngineFrameRenderer::requestSky(const std::string& hdriPath)
         m_skyDecode.reset();
         return;
     }
+    const EnvironmentResourceSettings settings = environmentSettings();
+    DerivedDataCache* cache = m_environmentCacheSet ? &m_environmentCache : &m_derivedData;
+    const bool writable = m_environmentCacheSet || m_derivedDataWritable;
     m_skyDecode = jobs().Submit(
         3,
-        [sky](const std::atomic<bool>& cancelled) {
-            if (!Hephaestus::LoadHdrImageRgba(sky->path, sky->pixels, sky->width, sky->height) || cancelled) return;
-            sky->sh = ProjectEquirectIrradianceSH(sky->pixels.data(), static_cast<uint32_t>(sky->width),
-                                                  static_cast<uint32_t>(sky->height));
-            sky->ok = true;
+        [sky, settings, cache, writable](const std::atomic<bool>&) {
+            const auto start = std::chrono::steady_clock::now();
+            std::string error;
+            sky->ok = PrepareEnvironmentResources(sky->path, settings, cache, writable, sky->resources, error, &sky->fromCache);
+            sky->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         },
-        [this, sky, hdriPath] {
-            if (m_skyRequested != hdriPath) return;
+        [this, sky, identity] {
+            if (m_skyRequested != identity) return;
             m_skyDecode.reset();
             if (!sky->ok) std::cerr << "[Skybox] Failed to load HDRI: " << sky->path << "\n";
             m_preparedSky = sky;
@@ -6024,7 +6048,7 @@ size_t EngineFrameRenderer::PrepareSceneResources(Scene& scene, const FrameRende
     }
     if (EnvironmentComponent* env = findEnvironment(&scene);
         env && env->type == EnvironmentComponent::BackgroundType::HDRI && !env->hdriPath.empty() &&
-        env->hdriPath != m_lastSkyboxPath && env->hdriPath != m_skyRequested && m_asyncResources) {
+        skyIdentity(env->hdriPath) != m_lastSkyboxPath && skyIdentity(env->hdriPath) != m_skyRequested && m_asyncResources) {
         requestSky(env->hdriPath);
     }
     return SIZE_MAX;
@@ -8051,54 +8075,37 @@ void EngineFrameRenderer::BillboardPipeline::Cleanup()
     initialized = false;
 }
 
-bool EngineFrameRenderer::Skybox::LoadHDRI(const std::string& path, VmaAllocator allocator,
-                                            VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue,
-                                            VkDevice device)
+bool EngineFrameRenderer::Skybox::LoadEnvironment(const std::string& path, const EnvironmentResources& resources,
+                                                   VmaAllocator allocator, VkPhysicalDevice physDevice, VkCommandPool cmdPool,
+                                                   VkQueue queue, VkDevice device)
 {
-    if (path == loadedHDRIPath && hasHDRI) {
-        return true; // Already loaded this exact path
-    }
-
-    // Destroy old texture
     environmentTexture.Destroy(allocator, device);
-
-    // Load new HDRI
-    std::vector<float> pixels;
-    if (!environmentTexture.LoadHDRFromFile(allocator, device, physDevice, cmdPool, queue, path, &pixels, true)) {
-        // Fallback to 1x1 white
+    reflectionTexture.Destroy(allocator, device);
+    const bool sky = environmentTexture.LoadHalfLevels(allocator, device, physDevice, cmdPool, queue, resources.sky.data(),
+                                                       resources.sky.size(), resources.skyWidth, resources.skyHeight, 1);
+    const bool reflection = sky && reflectionTexture.LoadHalfLevels(allocator, device, physDevice, cmdPool, queue,
+                                                                    resources.reflection.data(), resources.reflection.size(),
+                                                                    resources.reflectionWidth, resources.reflectionHeight,
+                                                                    resources.reflectionLevels);
+    if (!sky || !reflection) {
+        environmentTexture.Destroy(allocator, device);
+        reflectionTexture.Destroy(allocator, device);
         environmentTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
+        reflectionTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
         irradianceSH = {};
         hasHDRI = false;
+        gpuBytes = 0;
         loadedHDRIPath.clear();
-        std::cerr << "[Skybox] Failed to load HDRI: " << path << " — falling back to solid color\n";
+        std::cerr << "[Skybox] Failed to load the environment of " << path << "; falling back to a solid colour\n";
         return false;
     }
-
-    irradianceSH = ProjectEquirectIrradianceSH(pixels.data(), environmentTexture.width,
-                                               environmentTexture.height);
+    irradianceSH = resources.irradiance;
     hasHDRI = true;
+    gpuBytes = resources.GpuBytes();
     loadedHDRIPath = path;
-    std::cout << "[Skybox] Loaded HDRI: " << path << " (" << environmentTexture.width << "x" << environmentTexture.height << ")\n";
-    return true;
-}
-
-bool EngineFrameRenderer::Skybox::LoadHDRIPixels(const std::string& path, const float* pixels, int width, int height,
-                                                  const IrradianceSH& sh, VmaAllocator allocator, VkPhysicalDevice physDevice,
-                                                  VkCommandPool cmdPool, VkQueue queue, VkDevice device)
-{
-    if (path == loadedHDRIPath && hasHDRI) return true;
-    environmentTexture.Destroy(allocator, device);
-    if (!environmentTexture.LoadHDRFromPixels(allocator, device, physDevice, cmdPool, queue, pixels, width, height, nullptr, true)) {
-        environmentTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
-        irradianceSH = {};
-        hasHDRI = false;
-        loadedHDRIPath.clear();
-        return false;
-    }
-    irradianceSH = sh;
-    hasHDRI = true;
-    loadedHDRIPath = path;
-    std::cout << "[Skybox] Loaded HDRI: " << path << " (" << width << "x" << height << ")\n";
+    std::cout << "[Skybox] Loaded HDRI: " << path << " (sky " << resources.skyWidth << "x" << resources.skyHeight
+              << ", reflections " << resources.reflectionWidth << "x" << resources.reflectionHeight << " with "
+              << resources.reflectionLevels << " levels, " << gpuBytes / (1024.0 * 1024.0) << " MB)\n";
     return true;
 }
 
@@ -8186,6 +8193,7 @@ void EngineFrameRenderer::Skybox::Cleanup(VmaAllocator allocator, VkDevice devic
     }
 
     environmentTexture.Destroy(allocator, device);
+    reflectionTexture.Destroy(allocator, device);
 
     hasHDRI = false;
     initialized = false;
@@ -8487,6 +8495,7 @@ bool EngineFrameRenderer::Skybox::Init(VkDevice device, VkRenderPass renderPass,
 
     // Create a fallback 1x1 white texture
     environmentTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
+    reflectionTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
 
     initialized = true;
     std::cout << "[Skybox] Initialized in EngineFrameRenderer\n";
