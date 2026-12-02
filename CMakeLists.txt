@@ -399,6 +399,7 @@ add_library(HephaestusRuntime STATIC
     engine/Core/IniFile.cpp
     engine/Core/SimulationStep.cpp
     engine/Core/BackgroundJobs.cpp
+    engine/Scene/ScenePreparation.cpp
     engine/Gfx/VulkanDevice.cpp
     engine/Gfx/VulkanSwapchain.cpp
     engine/Gfx/VulkanPipeline.cpp
@@ -2313,6 +2314,11 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(HUIDynamicUploadTests PRIVATE HephaestusRuntime)
     target_include_directories(HUIDynamicUploadTests PRIVATE engine extern)
     add_test(NAME HUIDynamicUpload COMMAND HUIDynamicUploadTests WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
+
+    add_executable(AsyncResourcesTests engine/Tests/AsyncResourcesTests.cpp)
+    target_link_libraries(AsyncResourcesTests PRIVATE HephaestusRuntime)
+    target_include_directories(AsyncResourcesTests PRIVATE engine extern extern/entt/single_include)
+    add_test(NAME AsyncResources COMMAND AsyncResourcesTests WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
 
     add_executable(AnimationCurveTests
         engine/Tests/AnimationCurveTests.cpp

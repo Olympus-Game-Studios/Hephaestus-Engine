@@ -17,8 +17,10 @@ namespace Hephaestus {
  */
 class ArchiveFileSystem {
 public:
-    /// Indexes the archive's central directory. Nothing is read until a file is.
+    /// Indexes the archive's central directory. Nothing is read until a file is. An archive mounted before (and
+    /// cleared since) whose file has not changed is indexed from what was read then.
     bool Mount(const std::filesystem::path& archivePath, std::string& error);
+    /// Unmounts everything (what was read is kept for mounting the same archives again, as each scene of a game does).
     void Clear();
 
     std::size_t MountCount() const { return m_Archives.size(); }
@@ -39,8 +41,11 @@ private:
     struct Archive {
         std::filesystem::path path;
         uint64_t fileSize = 0;
+        std::filesystem::file_time_type modified{};
         std::vector<Entry> entries;
     };
+    void Add(Archive archive);
+    std::unordered_map<std::string, Archive> m_Read; // archives cleared since, by path, to mount again cheaply
     struct Location {
         std::size_t archive = 0;
         std::size_t entry = 0;

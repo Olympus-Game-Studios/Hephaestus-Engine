@@ -86,6 +86,7 @@
 #include "../Scene/ActiveCameraSync.h"
 #include "../Scene/Scene.h"
 #include "../Scene/SceneSerializer.h"
+#include "../Scene/ScenePreparation.h"
 #include "../Scene/PrefabOverrideSystem.h"
 #include "../Animation/AnimationLibrary.h"
 #include "../Scene/Transform.h"
@@ -1049,9 +1050,9 @@ int main(int argc, char* argv[]) {
     int scenePreparingFrames = 0;
     auto scenePreparingSince = std::chrono::steady_clock::now();
     std::string preloadedScene; // a cinematic's next scene, prepared while it plays
-    std::string preparedScenePath; // that scene's file once it was read without error
+    Hephaestus::ScenePreparation scenePreparation; // scenes read ahead, activated without reading them again
     bool holdPicture = false;      // a scene change keeps the last picture on screen while the new scene prepares
-    std::shared_ptr<Scene> upcomingPrepared; // the next scene, its materials being prepared a little each frame
+    fs::path upcomingPrepared; // the scene read ahead whose materials are being prepared a little each frame
     size_t upcomingNext = 0;
     bool sceneWarmup = false;   // the scene's first frame: scripts and game modules start, timelines wait
     bool sceneWarmedUp = false;
@@ -1678,12 +1679,14 @@ int main(int argc, char* argv[]) {
             }
             pendingScenePath.clear();
         }
-        Scene staged;
+        // A scene read ahead (a cinematic's next scene) is activated as it is; any other is read now. Either way it
+        // is read into a separate scene first, so a file that fails leaves the running scene untouched.
+        std::shared_ptr<Scene> staged = scenePreparation.Take(sourcePath);
+        const bool prepared = staged != nullptr;
+        if (!staged) staged = std::make_shared<Scene>();
         std::string reloadError;
-        // A cinematic's next scene was read (and so checked) while it played.
-        const bool alreadyRead = !preparedScenePath.empty() && sourcePath.lexically_normal() == fs::path(preparedScenePath);
-        preparedScenePath.clear();
-        if (!alreadyRead && (sourcePath.empty() || !SceneSerializer::Deserialize(staged, sourcePath, reloadError))) {
+        scenePreparation.CancelAll(); // what was read ahead for the scene being left is not needed now
+        if (!prepared && (sourcePath.empty() || !SceneSerializer::Deserialize(*staged, sourcePath, reloadError))) {
             if (reloadError.empty()) reloadError = "current scene has no authored source asset";
             sceneReloadFailed = true;
             HP_LOG(Error, "Cannot load scene from '" + sourcePath.string() + "': " + reloadError);
@@ -1706,15 +1709,8 @@ int main(int argc, char* argv[]) {
         uiRenderer.Reset();
         inputSystem.ResetTransientState();
 
-        if (!SceneSerializer::Deserialize(scene, sourcePath, reloadError)) {
-            sceneReloadFailed = true;
-            HP_LOG(Error, "Failed to reconstruct scene: " + reloadError);
-            scene.Clear();
-            Bootstrap::ShowFatalError("Scene Restart Error",
-                "Failed to reconstruct the current authored scene:\n" + reloadError);
-            sceneReloadProcessing = false;
-            return true;
-        }
+        scene.TakeContents(*staged);
+        HP_LOG(Info, std::string(prepared ? "Activated the scene read ahead: " : "Loaded scene: ") + sourcePath.string());
 
         construction.Update(scene);
         quietMeshLog = true; // a line per mesh cost 50 ms of a scene change; failures are still logged
@@ -1727,7 +1723,7 @@ int main(int argc, char* argv[]) {
         sceneWarmedUp = false;
         scenePreparingSince = std::chrono::steady_clock::now();
         preloadedScene.clear();
-        upcomingPrepared.reset();
+        upcomingPrepared.clear();
         const fs::path characterRoot = !g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot;
         Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer);
         luaEngine.OnSimulationStarted();
@@ -1815,7 +1811,6 @@ int main(int argc, char* argv[]) {
     }
 #endif
 
-    Hephaestus::BackgroundJobs sceneReader(1); // reads a cinematic's next scene ahead
     Hephaestus::FrameBenchmark benchmark;
     if (!g_Config.benchmark.csvPath.empty()) {
         std::string error;
@@ -2012,51 +2007,41 @@ int main(int argc, char* argv[]) {
                 preloadedScene = cinematic->upcomingScene;
                 fs::path nextPath = fs::u8path(preloadedScene);
                 if (nextPath.is_relative()) nextPath = (!g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot) / nextPath;
-                // Read on a worker (a scene file can take 100 ms); its resources are requested here when it is read.
-                auto upcoming = std::make_shared<Scene>();
-                auto error = std::make_shared<std::string>();
-                auto ok = std::make_shared<bool>(false);
-                auto meshFiles = std::make_shared<std::vector<std::pair<std::string, fs::path>>>();
+                // Read on a worker (a scene file can take 100 ms), its models' files found there too; its models are
+                // requested when it is read, and its materials prepared a little each frame (below).
                 const std::string name = preloadedScene;
-                sceneReader.Submit(
-                    0,
-                    [upcoming, error, ok, nextPath, meshFiles, resolveMeshFile](const std::atomic<bool>&) {
-                        *ok = SceneSerializer::Deserialize(*upcoming, nextPath, *error);
-                        if (!*ok) return;
-                        std::unordered_set<std::string> seen;
-                        for (auto entity : upcoming->GetEntitiesWith<MeshRendererComponent>()) {
-                            const auto& renderer = upcoming->GetRegistry().get<MeshRendererComponent>(entity);
-                            const std::string& key = renderer.meshAssetPath;
-                            if (key.empty() || IsRuntimeGeneratedVisual(renderer) || key.rfind("builtin://", 0) == 0 ||
-                                key.find(".hpscene") != std::string::npos || !seen.insert(key).second) {
-                                continue;
-                            }
-                            fs::path file = resolveMeshFile(key, true);
-                            if (!file.empty()) meshFiles->emplace_back(key, std::move(file));
+                scenePreparation.Prepare(nextPath, [&, name, nextPath, resolveMeshFile](Scene& upcoming) -> std::function<void(Scene&)> {
+                    auto meshFiles = std::make_shared<std::vector<std::pair<std::string, fs::path>>>();
+                    std::unordered_set<std::string> seen;
+                    for (auto entity : upcoming.GetEntitiesWith<MeshRendererComponent>()) {
+                        const auto& renderer = upcoming.GetRegistry().get<MeshRendererComponent>(entity);
+                        const std::string& key = renderer.meshAssetPath;
+                        if (key.empty() || IsRuntimeGeneratedVisual(renderer) || key.rfind("builtin://", 0) == 0 ||
+                            key.find(".hpscene") != std::string::npos || !seen.insert(key).second) {
+                            continue;
                         }
-                    },
-                    [&, upcoming, error, ok, name, nextPath, meshFiles] {
-                        if (name != preloadedScene || scenePreparing) return; // the scene changed meanwhile
-                        if (!*ok) {
-                            HP_LOG(Warning, "Could not read the next scene " + name + " to prepare it: " + *error);
-                            return;
-                        }
-                        preparedScenePath = nextPath.lexically_normal().string();
-                        const auto start = std::chrono::steady_clock::now();
+                        fs::path file = resolveMeshFile(key, true);
+                        if (!file.empty()) meshFiles->emplace_back(key, std::move(file));
+                    }
+                    return [&, name, meshFiles, nextPath](Scene&) {
                         for (const auto& [key, file] : *meshFiles) frameRenderer.RequestStaticMesh(key, file);
-                        upcomingPrepared = upcoming; // its materials' textures: a little each frame, below
+                        upcomingPrepared = nextPath;
                         upcomingNext = 0;
-                        HP_LOG(Info, "Preparing the next scene " + name + " (" + std::to_string(meshFiles->size()) + " models, " +
-                                         std::to_string(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()) +
-                                         " ms to request them)");
-                    });
+                        HP_LOG(Info, "Preparing the next scene " + name + " (" + std::to_string(meshFiles->size()) + " models)");
+                    };
+                });
             }
-            if (upcomingPrepared) {
-                upcomingNext = frameRenderer.PrepareSceneResources(*upcomingPrepared, renderConfig, upcomingNext, 2.0);
-                if (upcomingNext == SIZE_MAX) upcomingPrepared.reset();
+            if (!upcomingPrepared.empty()) {
+                // The scene is still held by the preparation until it becomes active (or is cancelled).
+                if (auto upcoming = scenePreparation.Peek(upcomingPrepared)) {
+                    upcomingNext = frameRenderer.PrepareSceneResources(*upcoming, renderConfig, upcomingNext, 2.0);
+                    if (upcomingNext == SIZE_MAX) upcomingPrepared.clear();
+                } else {
+                    upcomingPrepared.clear();
+                }
             }
         }
-        sceneReader.Poll();
+        scenePreparation.Poll();
         if (rendered && benchmark.Active()) {
             // Cinematic playback figures: the music's lead over the picture's own clock, and camera cuts.
             static entt::entity lastCinematicCamera = entt::null;

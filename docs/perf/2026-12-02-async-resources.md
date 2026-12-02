@@ -45,7 +45,18 @@ picture is unchanged.
    at the 95th percentile, 17.9–36 ms at its largest across runs; the 20 ms target is met at p95 and in the best
    run's maximum. The music cursor moves in the audio device's periods (about 10 ms), so single-frame maxima carry
    that much quantisation.
-5. **The remaining 170 ms at Part 1 → Part 2** is reading the scene on the main thread (about 100 ms, the copy
+5. (Superseded by the follow-up below.) **The remaining 170 ms at Part 1 → Part 2** is reading the scene on the main thread (about 100 ms, the copy
    read ahead for preparation is not reused yet) and the game module's per-scene start. The picture is held, not
    black. Making it seamless means instantiating the prepared scene instead of reading it again.
 6. **Part 2 → voy1 (gameplay) takes about 520 ms**, outside the cinematic; not investigated here.
+
+## Follow-up: activating the prepared scene
+
+The scene read ahead is now activated as it is (`ScenePreparation`, `Scene::TakeContents`) instead of being read again, and archives mounted again at each scene start reuse what was read before.
+
+| Build | Part 1 → Part 2 change | Frame at the change | p99 frame ms | Audio drift p95 / max ms |
+| --- | --- | --- | --- | --- |
+| Activation only | 165 ms | 165 ms | 17.18 | 6.71 / 17.79 |
+| + archives mounted again from what was read | about 25 ms | 35 ms (one frame missed) | 17.06 | 6.71 / 25.69 |
+
+With the scene no longer read again, the change itself took about 2 ms; the rest was the Elite Force module re-indexing its five BaseEF archives (19,230 files) on its first update in each scene: about 145 ms. Reusing what was read and sorting the file list without a lower-cased copy per comparison brought it to about 15 ms together; how much each change saved was not measured separately. The largest audio drift varies between runs (17.8 to 25.7 ms across the last runs, 6.7 ms at the 95th percentile throughout), so the 20 ms target holds at the 95th percentile but not in every run's maximum.

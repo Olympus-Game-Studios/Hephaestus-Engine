@@ -841,6 +841,34 @@ private slots:
         QTest::keyClick(m_panel, Qt::Key_Escape);
     }
 
+    // Regression: the scene the Sequencer opened is replaced (another scene opened, Play stopped) while it stays open.
+    // Selecting, scrubbing and drawing the trail afterwards read only the scene that is active now (they used to
+    // read the old one after it was gone, an intermittent crash). Runs last: it replaces the test scene.
+    void sceneReplacedUnderTheSequencer()
+    {
+        for (int round = 0; round < 3; ++round) {
+            m_ctx.NewScene("Replaced " + std::to_string(round));
+            Scene* scene = m_ctx.GetActiveScene();
+            Entity probe = scene->CreateEntity("Probe");
+            Entity director = scene->CreateEntity("Director");
+            QVERIFY(m_doc->CreateTimelineOn(director));
+            m_doc->SetEditorSelection(probe);
+            m_doc->SetTime(0.5);
+            const entt::entity stale = probe;
+            m_ctx.NewScene("Next " + std::to_string(round)); // the document's scene is gone now
+            m_doc->SetEditorSelection(stale);
+            m_panel->SetSelection(Entity(stale, m_ctx.GetActiveScene()));
+            m_doc->SetTime(1.0);
+            std::vector<Vec3> trail;
+            std::vector<bool> keyed;
+            m_doc->MotionTrail(trail, keyed);
+            QVERIFY(trail.empty());
+            QVERIFY(!m_doc->IsOpen());
+            m_doc->EndPreview();
+            QApplication::processEvents();
+        }
+    }
+
     void cleanupTestCase()
     {
         m_doc->EndPreview();
