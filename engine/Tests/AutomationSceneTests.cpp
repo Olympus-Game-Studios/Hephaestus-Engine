@@ -49,7 +49,7 @@ public:
     {
         return {{"name", "AutomationFixture"}, {"path", "fixture"}};
     }
-    std::string ActiveScenePath() const override { return "assets/scenes/Automation.hpscene"; }
+    std::string ActiveScenePath() const override { return "assets/scenes/Automation.hescene"; }
     bool SaveActiveScene(std::string&) override
     {
         ++saves;
@@ -106,7 +106,7 @@ int main()
     bool ok = true;
 
     Scene lifecycleScene("Lifecycle identity test");
-    lifecycleScene.SetSourceAssetPath("plugin://sample/Content/Maps/Reload.hpscene");
+    lifecycleScene.SetSourceAssetPath("plugin://sample/Content/Maps/Reload.hescene");
     Entity authored = lifecycleScene.CreateEntity("Authored");
     authored.GetComponent<TransformComponent>().position.x = 3.0f;
     Automation::EntityRefTable entityRefs;
@@ -115,10 +115,10 @@ int main()
     const std::uint64_t sourceGeneration = lifecycleScene.GetRuntimeGeneration();
     const std::string authoredSnapshot = SceneSerializer(lifecycleScene).SerializeToString();
     ok &= Check(lifecycleScene.IsReloadable() &&
-                    lifecycleScene.GetSourceAssetPath() == "plugin://sample/Content/Maps/Reload.hpscene",
+                    lifecycleScene.GetSourceAssetPath() == "plugin://sample/Content/Maps/Reload.hescene",
                 "scene ownership preserves virtual authored source URIs without filesystem normalization");
     ok &= Check(SceneSerializer::DeserializeFromString(lifecycleScene, authoredSnapshot) &&
-                    lifecycleScene.GetSourceAssetPath() == "plugin://sample/Content/Maps/Reload.hpscene" &&
+                    lifecycleScene.GetSourceAssetPath() == "plugin://sample/Content/Maps/Reload.hescene" &&
                     lifecycleScene.GetRuntimeGeneration() > sourceGeneration,
                 "snapshot reconstruction advances scene generation without replacing source identity");
     ok &= Check(entityRefs.Resolve(staleRef, &lifecycleScene).status ==
@@ -190,13 +190,13 @@ int main()
 
     auto saved = Call(service, "scene.save");
     ok &= Check(saved.Ok() && backend.saves == 1, "Scene save delegates to the host subsystem");
-    auto saveAs = Call(service, "scene.save_as", {{"path", "Scenes/Automation.hpscene"}});
-    ok &= Check(saveAs.Ok() && backend.savedAs == "Scenes/Automation.hpscene",
+    auto saveAs = Call(service, "scene.save_as", {{"path", "Scenes/Automation.hescene"}});
+    ok &= Check(saveAs.Ok() && backend.savedAs == "Scenes/Automation.hescene",
                 "Save-as delegates the path and persistence to the editor backend");
-    ok &= Check(!Call(service, "scene.save_as", {{"path", "../escape.hpscene"}}).Ok(),
+    ok &= Check(!Call(service, "scene.save_as", {{"path", "../escape.hescene"}}).Ok(),
                 "Unsafe scene destinations are rejected by the host");
     backend.state = Hephaestus::PlayState::Playing;
-    auto playSave = Call(service, "scene.save_as", {{"path", "Scenes/Play.hpscene"}});
+    auto playSave = Call(service, "scene.save_as", {{"path", "Scenes/Play.hescene"}});
     ok &= Check(!playSave.Ok() && playSave.error->code == Automation::ErrorCode::PlayModeActive,
                 "Play Mode cannot persist transient scene state");
     backend.state = Hephaestus::PlayState::Editor;
@@ -207,7 +207,7 @@ int main()
         std::string error;
         fs::create_directories(root);
         ok &= Check(Automation::ResolveProjectScenePath(root, "Scenes/NewScene", output, error) &&
-                    output.extension() == ".hpscene", "Project scene path and extension");
+                    output.extension() == ".hescene", "Project scene path and extension");
         Hephaestus::EditorContext editor;
         editor.NewScene();
         editor.GetActiveScene()->CreateEntity("Persisted");
@@ -258,7 +258,7 @@ int main()
         assetManager.SetProjectRoot(projectRoot.string());
         assetManager.SetAssetRoot((projectRoot / "assets").string());
 
-        auto unavailable = Call(service, "prefab.create", {{"entity", secondRef}, {"path", "prefabs/X.hpprefab"}});
+        auto unavailable = Call(service, "prefab.create", {{"entity", secondRef}, {"path", "prefabs/X.heprefab"}});
         ok &= Check(!unavailable.Ok() && unavailable.error->code == Automation::ErrorCode::ToolUnavailable,
                     "prefab.create needs a project asset root");
         backend.assets = &assetManager;
@@ -276,14 +276,14 @@ int main()
         rootEntity.GetComponent<TransformComponent>().position = {4.0f, 0.0f, 2.0f};
 
         ok &= Check(!Call(service, "prefab.create", {{"entity", rootRef}, {"path", "prefabs/Player.txt"}}).Ok(),
-                    "prefab.create requires the .hpprefab extension");
-        ok &= Check(!Call(service, "prefab.create", {{"entity", rootRef}, {"path", "../Player.hpprefab"}}).Ok(),
+                    "prefab.create requires the .heprefab extension");
+        ok &= Check(!Call(service, "prefab.create", {{"entity", rootRef}, {"path", "../Player.heprefab"}}).Ok(),
                     "prefab.create rejects paths outside the asset root");
 
         const int structuralBefore = backend.structural;
-        auto created = Call(service, "prefab.create", {{"entity", rootRef}, {"path", "assets/prefabs/Player.hpprefab"}});
-        ok &= Check(created.Ok() && created.value["path"] == "assets/prefabs/Player.hpprefab" &&
-                        fs::exists(projectRoot / "assets/prefabs/Player.hpprefab") &&
+        auto created = Call(service, "prefab.create", {{"entity", rootRef}, {"path", "assets/prefabs/Player.heprefab"}});
+        ok &= Check(created.Ok() && created.value["path"] == "assets/prefabs/Player.heprefab" &&
+                        fs::exists(projectRoot / "assets/prefabs/Player.heprefab") &&
                         backend.structural == structuralBefore + 1,
                     "prefab.create writes the prefab as a structural edit");
 
@@ -297,7 +297,7 @@ int main()
                         instanceRoot.GetComponent<TransformComponent>().position.x == 4.0f,
                     "prefab.create replaces the entities with an override-free instance at the same place");
         const std::string otherRef = Call(service, "entity.create", {{"name", "Other"}}).value["entity"].get<std::string>();
-        auto overwrite = Call(service, "prefab.create", {{"entity", otherRef}, {"path", "assets/prefabs/Player.hpprefab"}});
+        auto overwrite = Call(service, "prefab.create", {{"entity", otherRef}, {"path", "assets/prefabs/Player.heprefab"}});
         ok &= Check(!overwrite.Ok() && overwrite.error->code == Automation::ErrorCode::InvalidArguments,
                     "prefab.create does not overwrite an existing prefab");
 
@@ -313,9 +313,9 @@ int main()
                 "Destroyed entity references expire");
     auto survivor = Call(service, "entity.get", {{"entity", secondRef}});
     ok &= Check(survivor.Ok(), "Unrelated entity reference remains valid");
-    auto opened = Call(service, "scene.open", {{"path", "Scenes/Automation.hpscene"}});
+    auto opened = Call(service, "scene.open", {{"path", "Scenes/Automation.hescene"}});
     ok &= Check(opened.Ok() && !backend.openedScene.empty(), "Scene open delegates to the editor backend");
-    ok &= Check(!Call(service, "scene.open", {{"path", "../escape.hpscene"}}).Ok(),
+    ok &= Check(!Call(service, "scene.open", {{"path", "../escape.hescene"}}).Ok(),
                 "Scene open rejects project escape");
     auto fresh = Call(service, "scene.new", {{"name", "New Automation Scene"}});
     ok &= Check(fresh.Ok() && backend.newSceneName == "New Automation Scene",

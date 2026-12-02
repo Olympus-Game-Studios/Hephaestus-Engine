@@ -179,7 +179,7 @@ std::filesystem::path PackagedEnvironmentPath(const std::filesystem::path& sourc
 {
     std::filesystem::path p = source;
     p += "." + std::to_string(settings.skyWidth) + "_" + std::to_string(settings.reflectionWidth) +
-         (settings.compressed ? "_bc6h" : "") + ".henv";
+         (settings.compressed ? "_bc6h" : "") + ".hcenv"; // cooked
     return p;
 }
 

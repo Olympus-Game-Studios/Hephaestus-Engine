@@ -458,6 +458,7 @@ add_library(HephaestusRuntime STATIC
     engine/Navigation/NavMesh.cpp
     engine/Assets/DerivedDataCache.cpp
     engine/Assets/TextureFormat.cpp
+    engine/Assets/NativeAssets.cpp
     engine/Assets/MeshLod.cpp
     engine/Assets/DetailBake.cpp
     engine/Analysis/LevelChecks.cpp
@@ -556,6 +557,8 @@ add_library(HephaestusEditorCore STATIC
     engine/Core/PlayModeManager.cpp
     engine/Assets/OpenDocumentRegistry.cpp
     engine/Assets/AssetOperationService.cpp
+    engine/Assets/ProjectUpgrade.cpp
+    engine/Assets/AssetAutoImport.cpp
     engine/Assets/AssetThumbnailRenderer.cpp
     engine/Assets/EditorAssetPipeline.cpp
     engine/Assets/EditorAssetImportService.cpp
@@ -852,6 +855,8 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/QtEditor/AnimatablePropertiesCard.h
             engine/UI/QtEditor/MaterialInspector.cpp
             engine/UI/QtEditor/MaterialInspector.h
+            engine/UI/QtEditor/NativeAssetInspector.cpp
+            engine/UI/QtEditor/NativeAssetInspector.h
             engine/UI/QtEditor/CameraPanel.cpp
             engine/UI/QtEditor/CameraPanel.h
             engine/UI/QtEditor/ParticleEmitterInspector.cpp
@@ -941,8 +946,8 @@ if(HEPHAESTUS_USE_QT)
         )
         add_custom_command(TARGET HephaestusPrimitiveTools POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/PrimitiveTools/PrimitiveTools.hpplugin"
-                "$<TARGET_FILE_DIR:HephaestusPrimitiveTools>/../PrimitiveTools.hpplugin"
+                "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/PrimitiveTools/PrimitiveTools.heplugin"
+                "$<TARGET_FILE_DIR:HephaestusPrimitiveTools>/../PrimitiveTools.heplugin"
             COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/PrimitiveTools/Content"
                 "$<TARGET_FILE_DIR:HephaestusPrimitiveTools>/../Content"
@@ -966,8 +971,8 @@ if(HEPHAESTUS_USE_QT)
         )
         add_custom_command(TARGET HephaestusFPS POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/HephaestusFPS/HephaestusFPS.hpplugin"
-                "$<TARGET_FILE_DIR:HephaestusFPS>/../HephaestusFPS.hpplugin"
+                "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/HephaestusFPS/HephaestusFPS.heplugin"
+                "$<TARGET_FILE_DIR:HephaestusFPS>/../HephaestusFPS.heplugin"
             COMMAND ${CMAKE_COMMAND} -E copy_directory
                 "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/HephaestusFPS/Content"
                 "$<TARGET_FILE_DIR:HephaestusFPS>/../Content"
@@ -998,8 +1003,8 @@ if(HEPHAESTUS_USE_QT)
             )
             add_custom_command(TARGET Hephaestus${_store} POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/${_store}/${_store}.hpplugin"
-                    "$<TARGET_FILE_DIR:Hephaestus${_store}>/../${_store}.hpplugin"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/${_store}/${_store}.heplugin"
+                    "$<TARGET_FILE_DIR:Hephaestus${_store}>/../${_store}.heplugin"
                 COMMAND ${CMAKE_COMMAND} -E copy_directory
                     "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/${_store}/Resources"
                     "$<TARGET_FILE_DIR:Hephaestus${_store}>/../Resources"
@@ -1033,8 +1038,8 @@ if(HEPHAESTUS_USE_QT)
             get_filename_component(_store_qt_bin "${_store_qt_widgets}" DIRECTORY)
             add_custom_command(TARGET HephaestusStoreBrowser POST_BUILD
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/StoreBrowser/StoreBrowser.hpplugin"
-                    "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/../StoreBrowser.hpplugin"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/StoreBrowser/StoreBrowser.heplugin"
+                    "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/../StoreBrowser.heplugin"
                 COMMAND ${CMAKE_COMMAND} -E copy_directory
                     "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/StoreBrowser/Resources"
                     "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/../Resources"
@@ -1080,8 +1085,8 @@ if(HEPHAESTUS_USE_QT)
         )
         add_custom_command(TARGET HephaestusMCP POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/HephaestusMCP/HephaestusMCP.hpplugin"
-                "$<TARGET_FILE_DIR:HephaestusMCP>/../HephaestusMCP.hpplugin"
+                "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/HephaestusMCP/HephaestusMCP.heplugin"
+                "$<TARGET_FILE_DIR:HephaestusMCP>/../HephaestusMCP.heplugin"
             VERBATIM
         )
         add_dependencies(HephaestusEngine HephaestusMCP)
@@ -1097,8 +1102,8 @@ if(HEPHAESTUS_USE_QT)
         )
         add_custom_command(TARGET HephaestusMaterialNodes POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/MaterialNodes/MaterialNodes.hpplugin"
-                "$<TARGET_FILE_DIR:HephaestusMaterialNodes>/../MaterialNodes.hpplugin"
+                "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/MaterialNodes/MaterialNodes.heplugin"
+                "$<TARGET_FILE_DIR:HephaestusMaterialNodes>/../MaterialNodes.heplugin"
             VERBATIM
         )
         add_dependencies(HephaestusEngine HephaestusMaterialNodes)
@@ -1197,8 +1202,8 @@ if(MSVC)
     )
     add_custom_command(TARGET HephaestusCppScripting POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/CppScripting/CppScripting.hpplugin"
-            "$<TARGET_FILE_DIR:HephaestusCppScripting>/../CppScripting.hpplugin"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/CppScripting/CppScripting.heplugin"
+            "$<TARGET_FILE_DIR:HephaestusCppScripting>/../CppScripting.heplugin"
         COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:HephaestusCppScripting>/../Include"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/Plugins/CppScripting/Include/HephaestusScript.h"
@@ -2372,6 +2377,26 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_include_directories(TextureBuildTests PRIVATE engine extern)
     add_test(NAME TextureBuild COMMAND TextureBuildTests)
 
+    add_executable(NativeAssetTests engine/Tests/NativeAssetTests.cpp)
+    target_link_libraries(NativeAssetTests PRIVATE HephaestusTextureBuild)
+    target_include_directories(NativeAssetTests PRIVATE engine extern)
+    add_test(NAME NativeAssets COMMAND NativeAssetTests)
+
+    add_executable(NativeExtensionTests engine/Tests/NativeExtensionTests.cpp)
+    target_link_libraries(NativeExtensionTests PRIVATE HephaestusRuntime)
+    target_include_directories(NativeExtensionTests PRIVATE engine extern)
+    add_test(NAME NativeExtensions COMMAND NativeExtensionTests)
+
+    add_executable(ProjectUpgradeTests engine/Tests/ProjectUpgradeTests.cpp)
+    target_link_libraries(ProjectUpgradeTests PRIVATE HephaestusEditorCore)
+    target_include_directories(ProjectUpgradeTests PRIVATE engine extern)
+    add_test(NAME ProjectUpgrade COMMAND ProjectUpgradeTests)
+
+    add_executable(AssetAutoImportTests engine/Tests/AssetAutoImportTests.cpp)
+    target_link_libraries(AssetAutoImportTests PRIVATE HephaestusEditorCore)
+    target_include_directories(AssetAutoImportTests PRIVATE engine extern)
+    add_test(NAME AssetAutoImport COMMAND AssetAutoImportTests)
+
     add_executable(CinematicTests engine/Tests/CinematicTests.cpp)
     target_link_libraries(CinematicTests PRIVATE HephaestusRuntime)
     target_include_directories(CinematicTests PRIVATE engine extern extern/entt/single_include)
@@ -3027,6 +3052,7 @@ if(HEPHAESTUS_BUILD_QT_TESTS AND HEPHAESTUS_USE_QT AND Qt6_FOUND)
         add_executable(EditorQtSmokeTests
             engine/Tests/EditorQtSmokeTests.cpp
             engine/UI/QtEditor/KitEditorDialog.cpp
+            engine/UI/QtEditor/NativeAssetInspector.cpp
             engine/UI/QtEditor/KitEditorDialog.h
             engine/UI/QtEditor/PropertyEditors.cpp
             engine/UI/QtEditor/PropertyEditors.h

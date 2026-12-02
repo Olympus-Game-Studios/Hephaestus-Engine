@@ -205,7 +205,7 @@ public:
         hp::Entity crate = hp::Scene::Instantiate(prefab, options);
         Report("spawned", Flag(crate.IsValid()));
         Report("spawnX", Number(crate.GetPosition().x));
-        Report("missingPrefab", Flag(!hp::Scene::Instantiate("nope.hpprefab")));
+        Report("missingPrefab", Flag(!hp::Scene::Instantiate("nope.heprefab")));
     }
 
     void OnUpdate(float) override {
@@ -491,7 +491,7 @@ end
         Entity crateRoot = scratch.CreateEntity("Crate");
         crateRoot.AddComponent<LuaScriptComponent>("scripts/crate.lua").variables["health"] = PropertyValue(10.0);
         PrefabAsset crate;
-        const fs::path cratePath = root / "assets" / "prefabs" / "Crate.hpprefab";
+        const fs::path cratePath = root / "assets" / "prefabs" / "Crate.heprefab";
         fs::create_directories(cratePath.parent_path());
         std::string prefabError;
         pass &= Check(PrefabOverrideSystem::CaptureHierarchy(scratch, crateRoot, crate) &&

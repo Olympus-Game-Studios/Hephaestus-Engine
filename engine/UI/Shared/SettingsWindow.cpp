@@ -1,4 +1,5 @@
 #include "SettingsWindow.h"
+#include "../../Assets/AssetTypes.h"
 #include "InputMapEditorWidget.h"
 #include "PhysicsLayerEditorWidget.h"
 
@@ -606,7 +607,7 @@ QStringList SettingsWindow::CollectProjectScenePaths() const
     }
 
     QDirIterator it(scenesRoot,
-                    QStringList() << QStringLiteral("*.hpscene") << QStringLiteral("*.hescene"),
+                    QString::fromStdString(NativeFilePatterns(".hescene")).split(QLatin1Char(' ')),
                     QDir::Files,
                     QDirIterator::Subdirectories);
 
@@ -780,7 +781,7 @@ bool SettingsWindow::ApplyChanges()
                 ? m_inputProfileEdit->text()
                 : m_projectPending.value(
                       QStringLiteral("project.input.defaultInputProfile"),
-                      QStringLiteral("assets/input/Default.hpinput")).toString();
+                      QStringLiteral("assets/input/Default.heinput")).toString();
             if (!m_inputMapEditor->Save(
                     std::filesystem::path(m_projectRoot.toStdWString()),
                     profile, &error)) {

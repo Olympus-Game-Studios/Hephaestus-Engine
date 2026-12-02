@@ -1,6 +1,6 @@
-# Plugin manifest (`.hpplugin`)
+# Plugin manifest (`.heplugin`)
 
-Plugin System 1.0 uses one JSON file with the `.hpplugin` extension. There is no secondary `manifest.json`.
+Plugin System 1.0 uses one JSON file with the `.heplugin` extension. There is no secondary `manifest.json`.
 
 ```json
 {

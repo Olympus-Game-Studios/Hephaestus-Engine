@@ -1,4 +1,4 @@
-// Automation character-tool tests: inspect a .hpcharacter and import a GLB/FBX
+// Automation character-tool tests: inspect a .hecharacter and import a GLB/FBX
 // source through the real CharacterImporter/CharacterSerializer.
 
 #include "Automation/AutomationService.h"
@@ -85,27 +85,27 @@ int main(int argc, char** argv)
 
     // ── inspect an empty character created by the engine serializer ────────
     std::string error;
-    const fs::path emptyCharacter = project / "assets" / "characters" / "Hero.hpcharacter";
+    const fs::path emptyCharacter = project / "assets" / "characters" / "Hero.hecharacter";
     ok &= Check(Hephaestus::CharacterSerializer::CreateNew(emptyCharacter, project, error),
                 "fixture character is created through CharacterSerializer");
 
-    auto emptyInfo = Call(service, "character.get_info", {{"path", "assets/characters/Hero.hpcharacter"}});
+    auto emptyInfo = Call(service, "character.get_info", {{"path", "assets/characters/Hero.hecharacter"}});
     ok &= Check(emptyInfo.Ok() &&
-                    emptyInfo.value["character"]["path"] == "assets/characters/Hero.hpcharacter" &&
+                    emptyInfo.value["character"]["path"] == "assets/characters/Hero.hecharacter" &&
                     emptyInfo.value["data"]["name"] == "Hero",
-                "character.get_info reads a .hpcharacter asset");
+                "character.get_info reads a .hecharacter asset");
 
-    auto missing = Call(service, "character.get_info", {{"path", "assets/characters/Nope.hpcharacter"}});
+    auto missing = Call(service, "character.get_info", {{"path", "assets/characters/Nope.hecharacter"}});
     ok &= Check(!missing.Ok() &&
                     missing.error->code == Hephaestus::Automation::ErrorCode::InvalidArguments,
                 "character.get_info rejects unknown assets");
 
     {
-        std::ofstream bogus(project / "assets" / "characters" / "Bogus.hpcharacter",
+        std::ofstream bogus(project / "assets" / "characters" / "Bogus.hecharacter",
                             std::ios::binary | std::ios::trunc);
         bogus << "{ this is not a character asset }\n";
     }
-    auto wrongType = Call(service, "character.get_info", {{"path", "assets/characters/Bogus.hpcharacter"}});
+    auto wrongType = Call(service, "character.get_info", {{"path", "assets/characters/Bogus.hecharacter"}});
     ok &= Check(!wrongType.Ok(),
                 "character.get_info rejects malformed character assets");
 
@@ -120,9 +120,9 @@ int main(int argc, char** argv)
                           {"destination", "characters"}});
     ok &= Check(imported.Ok() &&
                     imported.value["character"]["path"] ==
-                        "assets/characters/ImportedHero.hpcharacter" &&
-                    fs::exists(project / "assets" / "characters" / "ImportedHero.hpcharacter"),
-                "character.import generates a .hpcharacter through CharacterImporter");
+                        "assets/characters/ImportedHero.hecharacter" &&
+                    fs::exists(project / "assets" / "characters" / "ImportedHero.hecharacter"),
+                "character.import generates a .hecharacter through CharacterImporter");
     ok &= Check(imported.Ok() && imported.value["skeleton"]["boneCount"] >= 2,
                 "character.import reports skeleton bone count");
     ok &= Check(imported.Ok() &&
@@ -130,7 +130,7 @@ int main(int argc, char** argv)
                 "character.import reports mesh parts");
 
     auto importedInfo = Call(service, "character.get_info",
-                             {{"path", "assets/characters/ImportedHero.hpcharacter"}});
+                             {{"path", "assets/characters/ImportedHero.hecharacter"}});
     ok &= Check(importedInfo.Ok() && importedInfo.value.contains("skeletonSummary") &&
                     importedInfo.value["skeletonSummary"]["boneCount"] >= 2,
                 "character.get_info derives skeleton info from the owned source");
@@ -148,7 +148,7 @@ int main(int argc, char** argv)
     auto texturedImport = Call(service, "character.import",
                                {{"source", textured.string()}, {"name", "TexturedHero"}});
     auto texturedInfo = Call(service, "character.get_info",
-                             {{"path", "assets/characters/TexturedHero.hpcharacter"}});
+                             {{"path", "assets/characters/TexturedHero.hecharacter"}});
     bool materialWritten = false;
     if (texturedImport.Ok() && texturedInfo.Ok()) {
         for (const auto& slot : texturedInfo.value["data"]["mesh"]["parts"]) {
@@ -168,7 +168,7 @@ int main(int argc, char** argv)
     auto roughnessPixel = [&](const char* name, const fs::path& source, float& factor) -> int {
         if (!Call(service, "character.import", {{"source", source.string()}, {"name", name}}).Ok()) return -1;
         auto info = Call(service, "character.get_info",
-                         {{"path", std::string("assets/characters/") + name + ".hpcharacter"}});
+                         {{"path", std::string("assets/characters/") + name + ".hecharacter"}});
         if (!info.Ok()) return -1;
         for (const auto& slot : info.value["data"]["mesh"]["parts"]) {
             std::ifstream in(project / slot["material"].get<std::string>());
@@ -217,23 +217,23 @@ int main(int argc, char** argv)
         const auto& first = fixture.clips.front();
         const std::string take = first.sourceClip.empty() ? first.name : first.sourceClip;
         auto clipImport = Call(service, "character.import_clips",
-                               {{"path", "assets/characters/ImportedHero.hpcharacter"},
+                               {{"path", "assets/characters/ImportedHero.hecharacter"},
                                 {"source", source.string()},
                                 {"clips", Hephaestus::Automation::Json::array({{{"sourceClip", take}, {"name", "Wave"}}})}});
         ok &= Check(clipImport.Ok() && clipImport.value["added"].size() == 1 &&
                         clipImport.value["added"][0] == "Wave",
                     "character.import_clips adds the named clip");
         auto afterClips = Call(service, "character.get_info",
-                               {{"path", "assets/characters/ImportedHero.hpcharacter"}});
+                               {{"path", "assets/characters/ImportedHero.hecharacter"}});
         bool saved = false;
         if (afterClips.Ok()) {
             for (const auto& clip : afterClips.value["data"]["clips"]) {
                 saved |= clip["id"] == "Wave";
             }
         }
-        ok &= Check(saved, "character.import_clips saves the clip into the .hpcharacter");
+        ok &= Check(saved, "character.import_clips saves the clip into the .hecharacter");
         auto unknownTake = Call(service, "character.import_clips",
-                                {{"path", "assets/characters/ImportedHero.hpcharacter"},
+                                {{"path", "assets/characters/ImportedHero.hecharacter"},
                                  {"source", source.string()},
                                  {"clips", Hephaestus::Automation::Json::array({{{"sourceClip", "NoSuchTake"}}})}});
         ok &= Check(!unknownTake.Ok(), "character.import_clips rejects an unknown take");

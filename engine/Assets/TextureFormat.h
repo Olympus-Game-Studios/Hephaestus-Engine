@@ -88,7 +88,7 @@ TextureUsage ResolveTextureUsage(const std::filesystem::path& source, TextureUsa
 /// The derived-data key: the source (path, size, time), its usage and settings. Empty when the file is missing.
 std::string PreparedTextureCacheKey(const std::filesystem::path& source, TextureUsage usage, const TextureSettings& settings);
 
-/// Where a package keeps a prepared texture beside its source: `<texture>.<usage>.htex`.
+/// Where a package keeps a prepared texture beside its source: `<texture>.<usage>.hctex` (cooked: never edited, rebuilt by builds).
 std::filesystem::path PackagedTexturePath(const std::filesystem::path& texture, TextureUsage usage);
 /// The prepared texture a package carries for `requested`, read and checked.
 bool LoadPackagedTexture(const std::filesystem::path& texture, TextureUsage requested, PreparedTexture& out);

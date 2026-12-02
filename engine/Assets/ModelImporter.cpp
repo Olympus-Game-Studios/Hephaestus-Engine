@@ -1,4 +1,5 @@
 #include "ModelImporter.h"
+#include "NativeAssets.h"
 #include "FbxStaticImporter.h"
 #include "GltfDocument.h"
 
@@ -140,7 +141,7 @@ namespace {
 bool IsSupportedExtension(const std::filesystem::path& path) {
     std::string ext = path.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext == ".obj" || ext == ".fbx" || ext == ".gltf" || ext == ".glb";
+    return ext == ".obj" || ext == ".fbx" || ext == ".gltf" || ext == ".glb" || ext == ".hemesh";
 }
 
 bool LoadOBJ(const std::filesystem::path& path, MeshData& outMesh, std::string& errorMessage) {
@@ -581,6 +582,10 @@ bool LoadGLTF(const std::filesystem::path& path, MeshData& outMesh, std::string&
 bool LoadModel(const std::filesystem::path& path, MeshData& outMesh, std::string& errorMessage) {
     std::string ext = path.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    if (ext == ".hemesh") { // a native mesh asset: its imported geometry, not its source
+        return Hephaestus::NativeAssets::LoadMesh(path, outMesh, errorMessage);
+    }
 
     if (ext == ".obj") {
         return LoadOBJ(path, outMesh, errorMessage);

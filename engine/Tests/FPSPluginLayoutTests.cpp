@@ -38,14 +38,14 @@ int main(int argc, char** argv)
     const fs::path root = argv[1];
     const fs::path plugin = root / "Plugins" / "HephaestusFPS";
     bool ok = true;
-    ok &= Check(fs::exists(plugin / "HephaestusFPS.hpplugin"), "manifest exists");
+    ok &= Check(fs::exists(plugin / "HephaestusFPS.heplugin"), "manifest exists");
     ok &= Check(fs::exists(plugin / "Content" / "Scripts" / "FPS" / "Player.lua"), "player script exists");
-    ok &= Check(fs::exists(plugin / "Content" / "Prefabs" / "FPSPlayer.hpprefab"), "player prefab exists");
-    ok &= Check(fs::exists(plugin / "Content" / "Maps" / "FPSVerification.hpscene"), "verification scene exists");
+    ok &= Check(fs::exists(plugin / "Content" / "Prefabs" / "FPSPlayer.heprefab"), "player prefab exists");
+    ok &= Check(fs::exists(plugin / "Content" / "Maps" / "FPSVerification.hescene"), "verification scene exists");
     ok &= Check(fs::exists(plugin / "Content" / "UI" / "FPSHud.hui"), "HUD document exists");
     ok &= Check(fs::exists(plugin / "Documentation" / "FPS-Plugin.md"), "docs exist");
 
-    const auto parsed = ParsePluginManifest(plugin / "HephaestusFPS.hpplugin");
+    const auto parsed = ParsePluginManifest(plugin / "HephaestusFPS.heplugin");
     ok &= Check(parsed.success, "FPS manifest parses");
     ok &= Check(parsed.manifest.id == "com.hephaestus.fps", "id is com.hephaestus.fps");
     ok &= Check(parsed.manifest.type == Hephaestus::Plugins::PluginType::Editor, "type is editor");

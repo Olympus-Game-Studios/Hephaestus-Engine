@@ -71,13 +71,13 @@ bool TestCreateBlankProjectLayout()
     pass &= Check(FileExists(project, QStringLiteral("project.heproject")), "project.heproject");
     pass &= Check(FileExists(project, QStringLiteral(".hephaestus/project.heproject")),
                   ".hephaestus/project.heproject");
-    pass &= Check(FileExists(project, QStringLiteral("assets/scenes/default.hpscene")),
-                  "assets/scenes/default.hpscene");
-    pass &= Check(FileExists(project, QStringLiteral("assets/input/Default.hpinput")),
-                  "assets/input/Default.hpinput");
+    pass &= Check(FileExists(project, QStringLiteral("assets/scenes/default.hescene")),
+                  "assets/scenes/default.hescene");
+    pass &= Check(FileExists(project, QStringLiteral("assets/input/Default.heinput")),
+                  "assets/input/Default.heinput");
     pass &= Check(FileExists(project, QStringLiteral(".hephaestus/physics_layers.json")),
                   ".hephaestus/physics_layers.json");
-    pass &= Check(result.defaultSceneRelativePath == QStringLiteral("assets/scenes/default.hpscene"),
+    pass &= Check(result.defaultSceneRelativePath == QStringLiteral("assets/scenes/default.hescene"),
                   "defaultSceneRelativePath");
 
     {
@@ -120,7 +120,7 @@ bool TestCreateBlankProjectLayout()
         Hephaestus::Tools::ProjectSettingsManager settings(result.projectDir);
         settings.Load();
         pass &= Check(settings.Value(QStringLiteral("project.info.defaultScene")).toString() ==
-                          QStringLiteral("assets/scenes/default.hpscene"),
+                          QStringLiteral("assets/scenes/default.hescene"),
                       "the editor's Startup Scene setting resolves to the new default scene");
         const QString skybox = settings.Value(QStringLiteral("project.rendering.defaultSkybox")).toString();
         pass &= Check(hdriCopied ? skybox == QStringLiteral(".engine/hdris/studio_garden_1k.hdr") : skybox.isEmpty(),
@@ -138,7 +138,7 @@ bool TestCreateBlankProjectLayout()
     pass &= Check(root.value(QStringLiteral("engineVersion")).toString() == QStringLiteral("9.9.9-test"),
                   "engineVersion field");
     pass &= Check(root.value(QStringLiteral("defaultScene")).toString() ==
-                      QStringLiteral("assets/scenes/default.hpscene"),
+                      QStringLiteral("assets/scenes/default.hescene"),
                   "defaultScene field");
 
     // Second create into same folder should fail

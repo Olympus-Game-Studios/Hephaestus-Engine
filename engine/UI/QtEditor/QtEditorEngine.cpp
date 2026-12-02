@@ -2920,7 +2920,7 @@ void QtEditorEngine::loadProjectInputMap()
     }
 
     namespace fs = std::filesystem;
-    std::string profile = "assets/input/Default.hpinput";
+    std::string profile = "assets/input/Default.heinput";
     const fs::path settingsPath =
         fs::path(m_projectRoot) / ".hephaestus" / "project_settings.json";
     std::ifstream input(settingsPath, std::ios::binary);
@@ -2936,7 +2936,7 @@ void QtEditorEngine::loadProjectInputMap()
         }
     }
     if (profile.empty() || profile == "Default") {
-        profile = "assets/input/Default.hpinput";
+        profile = "assets/input/Default.heinput";
     }
 
     fs::path profilePath(profile);

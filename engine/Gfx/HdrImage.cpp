@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -49,11 +50,22 @@ bool IsHdrImageExtension(std::string extension) {
     return extension == ".hdr" || extension == ".exr";
 }
 
-bool LoadHdrImageRgba(const std::string& path, std::vector<float>& outPixels, int& outWidth, int& outHeight) {
-    std::string extension = std::filesystem::path(path).extension().string();
+bool LoadHdrImageRgba(const std::string& named, std::vector<float>& outPixels, int& outWidth, int& outHeight) {
+    // A texture asset's image is its payload (NativeAssets::TextureImagePath; not included here: HdrImage stays light).
+    std::string extension = std::filesystem::path(named).extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (extension == ".exr") {
+    const std::string path = extension == ".hetexture" ? named + ".hedata" : named;
+    // EXR by its first bytes (a texture asset's payload has no .exr extension).
+    unsigned char magic[4] = {};
+    {
+        std::FILE* file = std::fopen(path.c_str(), "rb");
+        if (file) {
+            if (std::fread(magic, 1, 4, file) != 4) magic[0] = 0;
+            std::fclose(file);
+        }
+    }
+    if (magic[0] == 0x76 && magic[1] == 0x2f && magic[2] == 0x31 && magic[3] == 0x01) {
         float* rgba = nullptr;
         const char* error = nullptr;
         if (LoadEXR(&rgba, &outWidth, &outHeight, path.c_str(), &error) != TINYEXR_SUCCESS) {

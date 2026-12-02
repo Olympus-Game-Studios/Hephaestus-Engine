@@ -64,7 +64,7 @@ int main()
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);
-    const fs::path source = root / "Restart.hpscene";
+    const fs::path source = root / "Restart.hescene";
 
     Scene authored("Restart Test");
     Entity player = authored.CreateEntity("Player");
@@ -131,7 +131,7 @@ int main()
     }
 
     // Scene.load: another scene replaces this one during Play, and Stop gives the edited scene its own path back.
-    const fs::path other = root / "Other.hpscene";
+    const fs::path other = root / "Other.hescene";
     {
         Scene otherScene("Other");
         otherScene.CreateEntity("OnlyInOther");

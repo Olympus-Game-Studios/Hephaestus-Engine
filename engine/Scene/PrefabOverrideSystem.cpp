@@ -1,4 +1,5 @@
 #include "PrefabOverrideSystem.h"
+#include "../Assets/AssetTypes.h"
 
 #include "PrefabComponentIO.h"
 #include "PrefabInstantiator.h"
@@ -282,7 +283,8 @@ std::filesystem::path PrefabOverrideSystem::ResolveAssetFilePath(const std::stri
         return input.lexically_normal();
     }
 
-    auto tryExisting = [&](const fs::path& candidate) -> fs::path {
+    auto tryExisting = [&](const fs::path& named) -> fs::path {
+        const fs::path candidate = ResolveNativeAssetPath(named); // a prefab named by its legacy or canonical extension
         if (!candidate.empty() && fs::exists(candidate, ec)) {
             return candidate.lexically_normal();
         }

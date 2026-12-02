@@ -388,7 +388,7 @@ std::string RecoveryStore::WriteSceneSnapshot(const std::string& documentId,
         return {};
     }
 
-    // Guard: never write under assets/ or with a real .hpscene extension as the destination.
+    // Guard: never write under assets/ or with a real scene extension as the destination.
     const std::string timestamp = nowIsoUtc();
     std::string compactTs;
     compactTs.reserve(timestamp.size());
@@ -402,7 +402,7 @@ std::string RecoveryStore::WriteSceneSnapshot(const std::string& documentId,
     static std::atomic<std::uint32_t> sequence{0};
     const std::uint32_t seq = sequence.fetch_add(1, std::memory_order_relaxed);
     const std::string id = "scene_" + token + "_" + compactTs + "_" + std::to_string(seq);
-    const std::string fileName = id + ".hpscene.snapshot";
+    const std::string fileName = id + ".hescene.snapshot";
     const std::filesystem::path dest = snapshotsDir_ / fileName;
 
     // Destination must stay under recovery/snapshots.
@@ -557,7 +557,8 @@ bool RecoveryStore::DiscardAll() {
                 continue;
             }
             const auto name = file.path().filename().string();
-            if (name.size() >= 17 && name.find(".hpscene.snapshot") != std::string::npos) {
+            if (name.size() >= 17 && (name.find(".hescene.snapshot") != std::string::npos ||
+                                     name.find(".hpscene.snapshot") != std::string::npos)) { // older snapshots too
                 std::filesystem::remove(file.path(), ec);
             }
         }

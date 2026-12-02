@@ -48,7 +48,7 @@ bool TestRenameRewritesReferrers(const fs::path& project) {
     WriteText(project / "assets" / "meshes" / "Cube.glb.hpmesh",
               R"({ "appliedMaterialPaths": ["assets/materials/Paint.hematerial"] })");
     WriteText(project / "assets" / "materials" / "Paint.hematerial", "{}");
-    WriteText(project / "assets" / "scenes" / "Demo.hpscene", R"({
+    WriteText(project / "assets" / "scenes" / "Demo.hescene", R"({
   "entities": [
     {
       "components": {
@@ -66,7 +66,7 @@ bool TestRenameRewritesReferrers(const fs::path& project) {
 
     OpenDocumentRegistry docs;
     docs.SetProjectRoot(project);
-    docs.Register(DocumentKind::Scene, "assets/scenes/Demo.hpscene", true);
+    docs.Register(DocumentKind::Scene, "assets/scenes/Demo.hescene", true);
 
     AssetOperationService ops;
     ops.SetProjectRoot(project);
@@ -93,7 +93,7 @@ bool TestRenameRewritesReferrers(const fs::path& project) {
                     paintReferrers.front().documentPath == "assets/meshes/CubeRenamed.glb.hpmesh",
                 "a model's default materials count as references, from its new settings file only");
 
-    const std::string sceneText = ReadText(project / "assets" / "scenes" / "Demo.hpscene");
+    const std::string sceneText = ReadText(project / "assets" / "scenes" / "Demo.hescene");
     ok &= Check(sceneText.find("assets/meshes/CubeRenamed.glb") != std::string::npos,
                 "scene rewritten to new mesh path");
     ok &= Check(sceneText.find("assets/meshes/Cube.glb") == std::string::npos,
@@ -198,7 +198,7 @@ bool TestOpenDocumentRetarget(const fs::path& project) {
 bool TestCharacterCompanionRenameAndTrash(const fs::path& project) {
     bool ok = true;
     WriteText(project / "project.heproject", R"({ "name": "CharOps" })");
-    const fs::path character = project / "assets" / "characters" / "Cultist.hpcharacter";
+    const fs::path character = project / "assets" / "characters" / "Cultist.hecharacter";
     std::string error;
     ok &= Check(Hephaestus::CharacterSerializer::CreateNew(character, project, error),
                 "CreateNew character: " + error);
@@ -211,10 +211,10 @@ bool TestCharacterCompanionRenameAndTrash(const fs::path& project) {
     ops.SetProjectRoot(project);
     ops.SetReferenceIndex(&index);
 
-    const auto renamed = ops.RenameAsset("assets/characters/Cultist.hpcharacter",
-                                         "assets/characters/Warrior.hpcharacter");
+    const auto renamed = ops.RenameAsset("assets/characters/Cultist.hecharacter",
+                                         "assets/characters/Warrior.hecharacter");
     ok &= Check(renamed.success, "rename character: " + renamed.error);
-    ok &= Check(fs::exists(project / "assets" / "characters" / "Warrior.hpcharacter"),
+    ok &= Check(fs::exists(project / "assets" / "characters" / "Warrior.hecharacter"),
                 "renamed json exists");
     ok &= Check(!fs::exists(project / "assets" / "characters" / ".source" / "Cultist"),
                 "old owned dir removed");
@@ -226,21 +226,21 @@ bool TestCharacterCompanionRenameAndTrash(const fs::path& project) {
 
     Hephaestus::CharacterAsset loaded;
     ok &= Check(Hephaestus::CharacterSerializer::Deserialize(
-                    loaded, project / "assets" / "characters" / "Warrior.hpcharacter", error),
+                    loaded, project / "assets" / "characters" / "Warrior.hecharacter", error),
                 "load renamed character: " + error);
     ok &= Check(loaded.controller.scriptPath.find("WarriorCharacter.lua") != std::string::npos,
                 "controller path rewritten: " + loaded.controller.scriptPath);
 
-    const auto trashed = ops.MoveToTrash("assets/characters/Warrior.hpcharacter");
+    const auto trashed = ops.MoveToTrash("assets/characters/Warrior.hecharacter");
     ok &= Check(trashed.success, "trash character: " + trashed.error);
-    ok &= Check(!fs::exists(project / "assets" / "characters" / "Warrior.hpcharacter"),
+    ok &= Check(!fs::exists(project / "assets" / "characters" / "Warrior.hecharacter"),
                 "trashed json gone");
     ok &= Check(!fs::exists(project / "assets" / "characters" / ".source" / "Warrior"),
                 "trashed owned dir gone");
 
     const auto restored = ops.RestoreFromTrash(trashed.opId);
     ok &= Check(restored.success, "restore character: " + restored.error);
-    ok &= Check(fs::exists(project / "assets" / "characters" / "Warrior.hpcharacter"),
+    ok &= Check(fs::exists(project / "assets" / "characters" / "Warrior.hecharacter"),
                 "restored json");
     ok &= Check(fs::exists(project / "assets" / "characters" / ".source" / "Warrior" / "mesh.glb"),
                 "restored owned mesh");

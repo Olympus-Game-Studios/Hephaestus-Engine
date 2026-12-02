@@ -1,6 +1,6 @@
 -- Cultist / YBot character controller.
 -- Assign this path on CharacterComponent (Run Controller), not LuaScriptComponent.
--- Clip ids must match the imported .hpcharacter clip.id values. Rename clips in
+-- Clip ids must match the imported .hecharacter clip.id values. Rename clips in
 -- the Character Editor after importing Mixamo YBot, or change the constants below.
 
 local CLIP_IDLE = "Idle"

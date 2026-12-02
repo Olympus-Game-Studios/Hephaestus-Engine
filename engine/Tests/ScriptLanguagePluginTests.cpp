@@ -210,16 +210,16 @@ end
     }
 
     // ── Manifests and packaged games ────────────────────────────────────────
-    WriteFile(root / "Lang" / "Lang.hpplugin", R"({"version":1,"id":"com.example.lang","name":"Lang",
+    WriteFile(root / "Lang" / "Lang.heplugin", R"({"version":1,"id":"com.example.lang","name":"Lang",
         "pluginVersion":"1.0.0","engineVersion":"*","type":"runtime","runtimeEntry":"bin/Lang.dll"})");
-    const auto runtimeOnly = Hephaestus::Plugins::ParsePluginManifest(root / "Lang" / "Lang.hpplugin");
+    const auto runtimeOnly = Hephaestus::Plugins::ParsePluginManifest(root / "Lang" / "Lang.heplugin");
     pass &= Check(runtimeOnly.success && runtimeOnly.manifest.entry.empty() &&
                   runtimeOnly.manifest.runtimeEntry.parent_path() == fs::path("bin") &&
                   runtimeOnly.manifest.runtimeEntry.stem().string().ends_with("Lang"),
                   "a runtime-only plugin needs no editor entry");
-    WriteFile(root / "Bad" / "Bad.hpplugin", R"({"version":1,"id":"com.example.bad","name":"Bad",
+    WriteFile(root / "Bad" / "Bad.heplugin", R"({"version":1,"id":"com.example.bad","name":"Bad",
         "pluginVersion":"1.0.0","engineVersion":"*","runtimeEntry":"../escape.dll"})");
-    pass &= Check(!Hephaestus::Plugins::ParsePluginManifest(root / "Bad" / "Bad.hpplugin").success,
+    pass &= Check(!Hephaestus::Plugins::ParsePluginManifest(root / "Bad" / "Bad.heplugin").success,
                   "runtimeEntry cannot leave the plugin folder");
 
     const fs::path package = root / "Package";

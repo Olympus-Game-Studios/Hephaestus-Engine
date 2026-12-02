@@ -1,4 +1,5 @@
 #include "LuaScriptEngine.h"
+#include "../Assets/AssetTypes.h"
 #include "LuaScriptComponent.h"
 #include "PluginScriptHost.h"
 #include "ScriptLanguageRegistry.h"
@@ -4715,11 +4716,12 @@ std::filesystem::path LuaScriptEngine::ResolvePrefabPath(const std::string& pref
 
     fs::path path(prefabPath);
     std::error_code ec;
-    if (path.is_absolute() && fs::exists(path, ec)) {
-        return path.lexically_normal();
+    if (path.is_absolute() && fs::exists(ResolveNativeAssetPath(path), ec)) {
+        return ResolveNativeAssetPath(path).lexically_normal();
     }
 
-    auto tryPath = [&](const fs::path& candidate) -> fs::path {
+    auto tryPath = [&](const fs::path& named) -> fs::path {
+        const fs::path candidate = ResolveNativeAssetPath(named); // scripts may name a prefab's legacy extension
         if (!candidate.empty() && fs::exists(candidate, ec)) {
             return candidate.lexically_normal();
         }

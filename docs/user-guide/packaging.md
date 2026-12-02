@@ -43,7 +43,7 @@ MyGame/
 ├── shaders/                 Compiled shaders
 ├── Plugins/                 Content from your enabled plugins
 ├── .hephaestus/ddc/         Prepared simpler versions of your models
-├── *.htex                   Your textures compressed for the GPU, beside each source
+├── *.hctex, *.hcenv         Your textures and skies prepared for the GPU (rebuilt by every build)
 ├── build_manifest.json      What went into this build
 └── ThirdPartyNotices.txt    Licences for the libraries the game uses
 ```
@@ -74,6 +74,8 @@ usage = Mask           # Automatic, Colour, TangentNormal, ObjectNormal, Mask or
 quality = High         # Automatic, Fast, High or Uncompressed
 maxSize = 2048         # the largest side in the package; 0 keeps the source size
 ```
+
+**Leaving out the originals.** Your models and images are packaged as Hephaestus assets. By default the original files ship too, because a game module or plugin might open them directly. If yours don't, turn on **Leave Out Imported Sources** under **Project Settings > Build**: the originals stay in your project but not in the game, and the package gets much smaller. List anything that must still ship under **Runtime Files**, either files or folders ending in `/`. Then test the package once on a computer, or in a folder, that doesn't have your project.
 
 Only builds from the editor compress textures. The command-line tool warns that it can't, and those packages load the source textures the old way.
 

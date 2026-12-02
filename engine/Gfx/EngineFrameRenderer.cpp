@@ -5581,7 +5581,15 @@ bool EngineFrameRenderer::loadMaterialTexture(DecodedTexture& texture, uint32_t 
         return true;
     }
     texture.prepared = {};
-    return VulkanTexture::DecodeFile(texture.file, maxDimension, texture.image);
+    if (VulkanTexture::DecodeFile(texture.file, maxDimension, texture.image)) return true;
+    // A package that left a texture asset's own image out has only its cooked copies: any of them will do.
+    for (const Hephaestus::TextureUsage other : {Hephaestus::TextureUsage::Colour, Hephaestus::TextureUsage::TangentNormal,
+                                                 Hephaestus::TextureUsage::Mask, Hephaestus::TextureUsage::ObjectNormal,
+                                                 Hephaestus::TextureUsage::Hdr}) {
+        if (other != texture.usage && Hephaestus::LoadPackagedTexture(texture.file, other, texture.prepared)) return true;
+    }
+    texture.prepared = {};
+    return false;
 }
 
 bool EngineFrameRenderer::uploadMaterialTexture(VulkanTexture& texture, const DecodedTexture& decoded)

@@ -1,6 +1,7 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "ConstructionShapeInspector.h"
+#include "../../Assets/AssetTypes.h"
 #include "PropertyEditors.h"
 
 #include "../../Assets/AssetManager.h"
@@ -72,7 +73,7 @@ QStringList ProjectKits()
             ec.clear();
             continue;
         }
-        if (it->is_regular_file(ec) && it->path().extension() == ".hpkit") {
+        if (it->is_regular_file(ec) && HasNativeExtension(it->path(), ".hekit")) {
             kits.push_back(QString::fromStdString(it->path().lexically_relative(root).generic_string()));
         }
     }
@@ -671,7 +672,7 @@ void ConstructionShapeInspector::refreshKit(Recipe recipe, bool hollow)
     m_kitCancel->setVisible(!preview.isEmpty());
     Construction::KitSummary summary;
     if (current.isEmpty()) {
-        m_kitInfo->setText(kits.isEmpty() ? tr("No kits in this project yet. Kits are .hpkit files in assets.")
+        m_kitInfo->setText(kits.isEmpty() ? tr("No kits in this project yet. Kits are .hekit files in assets.")
                                           : tr("Showing the blockout."));
     } else if (!m_system || !m_system->Kit(GetEntity(), summary)) {
         m_kitInfo->setText(QString());

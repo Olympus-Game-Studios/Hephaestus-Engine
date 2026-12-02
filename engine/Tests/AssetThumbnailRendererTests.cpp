@@ -104,7 +104,7 @@ bool TestPrefabAsset(const fs::path& dir) {
     mesh.data.objectValue["appliedMaterialPaths"] = materials;
     root.components.push_back(mesh);
     prefab.nodes.push_back(root);
-    const fs::path prefabFile = dir / "assets" / "Crate.hpprefab";
+    const fs::path prefabFile = dir / "assets" / "Crate.heprefab";
     ok &= Check(PrefabSerializer::Serialize(prefab, prefabFile, error), "write prefab: " + error);
 
     ThumbnailImage image;
@@ -120,7 +120,7 @@ bool TestPrefabAsset(const fs::path& dir) {
     }
     ok &= Check(listsMaterial, "material file is reported as a dependency");
 
-    ok &= Check(!RenderAssetThumbnail(dir, dir / "assets", dir / "missing.hpprefab", AssetType::Prefab, 64, image, dependencies, error),
+    ok &= Check(!RenderAssetThumbnail(dir, dir / "assets", dir / "missing.heprefab", AssetType::Prefab, 64, image, dependencies, error),
                 "missing prefab fails");
     return ok;
 }

@@ -1,4 +1,5 @@
 #include "Build/PackageStager.h"
+#include "../Assets/AssetTypes.h"
 #include "../PluginAPI/ScriptLanguageAPI.h"
 #include "../Plugins/PluginContent.h"
 
@@ -151,6 +152,56 @@ bool CopyOne(const std::filesystem::path& source,
     return true;
 }
 
+// Whether `relative` (project-relative) is one of the project's Runtime files, or inside one of its folders.
+bool IsRuntimeFile(const BuildRequest& request, const std::string& relative) {
+    const auto normal = [](std::string text) {
+        std::replace(text.begin(), text.end(), '\\', '/');
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    const std::string file = normal(relative);
+    for (const std::string& entry : request.runtimeFiles) {
+        const std::string pattern = normal(entry);
+        if (pattern.empty()) continue;
+        if (pattern.back() == '/' ? file.rfind(pattern, 0) == 0 : file == pattern) return true;
+    }
+    return false;
+}
+
+// Whether a native asset beside `source` (`Crate.fbx` -> `Crate.hemesh` or `Crate_fbx.hemesh`, `.hetexture` for images)
+// was imported from it. BuildCore reads the asset's JSON itself (NativeAssets is in the runtime library).
+bool HasNativeAsset(const std::filesystem::path& source) {
+    const bool texture = AssetTypeFromExtension(source.extension().string()) == AssetType::Texture;
+    const char* ext = texture ? ".hetexture" : ".hemesh";
+    std::string suffix = LowerExtension(source);
+    if (!suffix.empty()) suffix.erase(0, 1);
+    std::error_code ec;
+    const std::filesystem::path wanted = std::filesystem::absolute(source, ec).lexically_normal();
+    for (std::filesystem::path asset : {std::filesystem::path(source).replace_extension(ext),
+                                        source.parent_path() / (source.stem().string() + "_" + suffix + ext)}) {
+        std::ifstream in(asset);
+        if (!in) continue;
+        const nlohmann::json json = nlohmann::json::parse(in, nullptr, false);
+        if (!json.is_object() || !json.contains("source") || !json["source"].is_object()) continue;
+        const std::filesystem::path recorded(json["source"].value("path", std::string()));
+        if (!recorded.empty() && std::filesystem::absolute(asset.parent_path() / recorded, ec).lexically_normal() == wanted) return true;
+    }
+    return false;
+}
+
+// A model or image source that a native asset was imported from, left out of the package when the project asks
+// (BuildRequest::leaveOutImportedSources) and it is not one of the Runtime files.
+bool LeftOutSource(const BuildRequest& request, const std::filesystem::path& projectFile) {
+    if (!request.leaveOutImportedSources) return false;
+    const AssetType type = AssetTypeFromExtension(projectFile.extension().string());
+    if ((type != AssetType::StaticMesh && type != AssetType::Texture) || HasNativeExtension(projectFile, ".hemesh") ||
+        HasNativeExtension(projectFile, ".hetexture")) {
+        return false;
+    }
+    const std::string relative = projectFile.lexically_relative(request.projectRoot).generic_string();
+    return !IsRuntimeFile(request, relative) && HasNativeAsset(projectFile);
+}
+
 bool CopyTree(const std::filesystem::path& source,
               const std::filesystem::path& destination,
               const std::filesystem::path& previous,
@@ -165,7 +216,8 @@ bool CopyTree(const std::filesystem::path& source,
     for (std::filesystem::recursive_directory_iterator it(
              source, std::filesystem::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
-        if (it->is_regular_file(ec) && !it->is_symlink(ec) && !IsAuthoringOnlyFile(it->path().lexically_relative(source))) {
+        if (it->is_regular_file(ec) && !it->is_symlink(ec) && !IsAuthoringOnlyFile(it->path().lexically_relative(source)) &&
+            !LeftOutSource(request, it->path())) {
             files.push_back(it->path());
         }
     }
@@ -365,7 +417,7 @@ void PrepareTextures(const BuildRequest& request, const std::filesystem::path& s
     std::error_code ec;
     for (fs::recursive_directory_iterator it(staging, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string extension = it->path().extension().string();
-        if (!it->is_regular_file(ec) || (extension != ".hematerial" && extension != ".hpscene")) continue;
+        if (!it->is_regular_file(ec) || (extension != ".hematerial" && !HasNativeExtension(it->path(), ".hescene"))) continue;
         std::ifstream in(it->path(), std::ios::binary);
         const nlohmann::json json = nlohmann::json::parse(in, nullptr, false);
         if (!json.is_discarded()) CollectMaterialTextures(json, references);
@@ -416,6 +468,20 @@ void PrepareTextures(const BuildRequest& request, const std::filesystem::path& s
                         "A texture could not be prepared; it will be decoded when loaded",
                         source.generic_string() + " (" + usage + "): " + error);
             }
+        }
+    }
+    // With sources left out, a texture asset's own image is not shipped either once it has cooked data: the game reads
+    // the cooked copy (and decompresses it on a GPU without block compression).
+    if (request.leaveOutImportedSources) {
+        for (fs::recursive_directory_iterator it(staging / "assets", ec), end; !ec && it != end; it.increment(ec)) {
+            if (!HasNativeExtension(it->path(), ".hetexture")) continue;
+            const std::string relative = it->path().lexically_relative(staging).generic_string();
+            if (IsRuntimeFile(request, relative)) continue;
+            bool cooked = false;
+            for (const char* use : {"Colour", "Normal", "ObjectNormal", "Mask", "Hdr"}) {
+                cooked |= fs::exists(it->path().string() + "." + use + ".hctex", ec);
+            }
+            if (cooked) fs::remove(it->path().string() + ".hedata", ec);
         }
     }
     if (request.onLog) {

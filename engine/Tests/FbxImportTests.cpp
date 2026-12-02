@@ -176,7 +176,7 @@ bool TestOwnedMeshFbx(const fs::path& repoRoot) {
     ok &= Check(!fs::exists(project / "assets" / "characters" / ".source" / "FbxHero" / "mesh.glb"),
                 "did not write mesh.glb for an FBX source");
     CharacterAsset asset;
-    const fs::path characterAbs = project / "assets" / "characters" / "FbxHero.hpcharacter";
+    const fs::path characterAbs = project / "assets" / "characters" / "FbxHero.hecharacter";
     ok &= Check(CharacterSerializer::Deserialize(asset, characterAbs, error),
                 "load imported character: " + error);
     ok &= Check(asset.mesh.source.find("mesh.fbx") != std::string::npos, "JSON mesh.source is mesh.fbx");

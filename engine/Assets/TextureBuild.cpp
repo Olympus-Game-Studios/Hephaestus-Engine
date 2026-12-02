@@ -1,6 +1,7 @@
 #include "TextureBuild.h"
 
 #include "DerivedDataCache.h"
+#include "NativeAssets.h"
 #include "../Gfx/EnvironmentResources.h"
 #include "../Gfx/HdrImage.h"
 #include "../Gfx/RenderQuality.h"
@@ -193,7 +194,7 @@ bool BuildPreparedTexture(const std::filesystem::path& source, TextureUsage usag
         for (int y = 0; y < h; ++y) std::memcpy(&level.rgba[static_cast<size_t>(y) * row], &pixels[static_cast<size_t>(h - 1 - y) * row], row * sizeof(float));
     } else {
         int w = 0, h = 0, channels = 0;
-        stbi_uc* pixels = stbi_load(source.string().c_str(), &w, &h, &channels, STBI_rgb_alpha);
+        stbi_uc* pixels = stbi_load(NativeAssets::TextureImagePath(source).string().c_str(), &w, &h, &channels, STBI_rgb_alpha);
         if (!pixels) {
             error = "cannot read " + source.string();
             return false;

@@ -37,16 +37,16 @@ int main() {
     const fs::path root = fs::temp_directory_path() / "hephaestus_project_validation_tests";
     fs::remove_all(root);
     Write(root / "project.heproject",
-          R"({"name":"Tiny","defaultScene":"assets/scenes/Main.hpscene"})");
+          R"({"name":"Tiny","defaultScene":"assets/scenes/Main.hescene"})");
     Write(root / ".hephaestus" / "project_settings.json",
-          R"({"projectInfo":{"defaultScene":"assets/scenes/Main.hpscene"}})");
-    Write(root / "assets" / "scenes" / "Main.hpscene",
+          R"({"projectInfo":{"defaultScene":"assets/scenes/Main.hescene"}})");
+    Write(root / "assets" / "scenes" / "Main.hescene",
           R"({"entities":[{"meshSource":"assets/meshes/missing.glb","scriptPath":"assets/scripts/missing.lua","clipPath":"assets/audio/music.ogg","albedoTexturePath":"C:/outside/missing.png"}]})");
     Write(root / "assets" / "audio" / "music.ogg", "not real audio");
     Write(root / "assets" / "ui" / "Hud.hui",
           R"({"controller":"assets/scripts/missing-controller.lua","imageId":"assets/textures/missing-ui.png"})");
-    Write(root / "assets" / "prefabs" / "Broken.hpprefab", "{ malformed");
-    Write(root / "assets" / "characters" / "Ghost.hpcharacter",
+    Write(root / "assets" / "prefabs" / "Broken.heprefab", "{ malformed");
+    Write(root / "assets" / "characters" / "Ghost.hecharacter",
           R"({"schema":"HephaestusCharacter","assetVersion":1,"skeleton":{"source":"assets/characters/.source/Ghost/mesh.glb"},"controller":{"scriptPath":"assets/characters/.source/Ghost/GhostCharacter.lua"}})");
 
     ProjectValidator validator;
@@ -64,7 +64,7 @@ int main() {
                 "existing startup scene is accepted");
 
     Write(root / ".hephaestus" / "project_settings.json",
-          R"({"projectInfo":{"defaultScene":"assets/scenes/Absent.hpscene"}})");
+          R"({"projectInfo":{"defaultScene":"assets/scenes/Absent.hescene"}})");
     problems = validator.validate(root);
     ok &= Check(Has(problems, "STARTUP_SCENE_MISSING", ProblemSeverity::Error),
                 "settings defaultScene overrides project file");

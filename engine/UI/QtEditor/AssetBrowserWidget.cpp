@@ -30,6 +30,7 @@
 #include "../../Assets/AssetPathPolicy.h"
 #include "../../Scripting/ScriptLanguageRegistry.h"
 #include "../../Assets/AssetIntake.h"
+#include "../../Assets/NativeAssets.h"
 #include "../../Assets/UsdModel.h"
 #include "CharacterImportDialog.h"
 
@@ -386,6 +387,13 @@ void AssetBrowserWidget::setupUI()
     m_importButton->setMenu(importMenu);
     m_importButton->setToolTip(tr("Copy files into the current asset folder, or import a GLB character"));
     m_toolbar->addWidget(m_importButton);
+    auto* showSources = m_toolbar->addAction(tr("Show Sources"));
+    showSources->setCheckable(true);
+    showSources->setToolTip(tr("Also list the original model and image files that assets were imported from"));
+    connect(showSources, &QAction::toggled, this, [this](bool show) {
+        m_showSources = show;
+        rebuildContentsView();
+    });
     auto* newFolderButton = new QToolButton(this);
     newFolderButton->setIcon(Theme::Icon(QStringLiteral("folder")));
     newFolderButton->setText(tr("New folder"));
@@ -720,6 +728,20 @@ void AssetBrowserWidget::rebuildContentsView()
         }
     };
 
+    // A native asset's payload and legacy settings are never items; a source that has a native asset is shown only
+    // with Show Sources (the asset is what the artist works with).
+    auto hiddenFile = [this, &assetMgr](const QString& relativePath) {
+        if (relativePath.endsWith(QLatin1String(".hedata"), Qt::CaseInsensitive) ||
+            relativePath.endsWith(QLatin1String(".hptex"), Qt::CaseInsensitive)) {
+            return true;
+        }
+        if (m_showSources) return false;
+        const AssetType type = AssetTypeFromExtension(std::filesystem::path(relativePath.toStdString()).extension().string());
+        if (type != AssetType::StaticMesh && type != AssetType::Texture) return false;
+        const std::filesystem::path abs = std::filesystem::path(assetMgr.GetAssetRoot()) / relativePath.toStdWString();
+        return !Hephaestus::NativeAssets::FindNativeAssetForSource(abs).empty();
+    };
+
     auto parentFolderOf = [](const QString& relativePath) -> QString {
         const int slash = relativePath.lastIndexOf(QLatin1Char('/'));
         if (slash <= 0) {
@@ -738,7 +760,7 @@ void AssetBrowserWidget::rebuildContentsView()
             // A model's settings file (MeshSettings) belongs to the model, like Unity's .meta files.
             const QString assetName = QString::fromStdString(asset.name);
             if (asset.isDirectory || assetName.endsWith(".hpmesh", Qt::CaseInsensitive) ||
-                assetName.endsWith(".hemshader", Qt::CaseInsensitive)) {
+                assetName.endsWith(".hemshader", Qt::CaseInsensitive) || hiddenFile(QString::fromStdString(asset.relativePath))) {
                 continue;
             }
             const AssetType type = asset.type;
@@ -793,7 +815,8 @@ void AssetBrowserWidget::rebuildContentsView()
     for (const auto& entry : entries) {
         const QString name = QString::fromStdString(entry.name);
         if (!entry.isDirectory && (name.endsWith(".hpmesh", Qt::CaseInsensitive) ||
-                                    name.endsWith(".hemshader", Qt::CaseInsensitive))) {
+                                    name.endsWith(".hemshader", Qt::CaseInsensitive) ||
+                                    hiddenFile(QString::fromStdString(entry.relativePath)))) {
             continue;
         }
         const AssetType type = static_cast<AssetType>(entry.type);
@@ -1513,7 +1536,7 @@ void AssetBrowserWidget::createNewScene(const QString& parentRelativePath)
         ? assetMgr.GetAssetRoot()
         : assetMgr.ToAbsolutePath(parentRelativePath.toStdString());
 
-    std::filesystem::path filePath = std::filesystem::path(parentAbs) / (name.trimmed().toStdString() + ".hpscene");
+    std::filesystem::path filePath = std::filesystem::path(parentAbs) / (name.trimmed().toStdString() + ".hescene");
 
     if (std::filesystem::exists(filePath)) {
         QMessageBox::warning(this, tr("New Scene"), tr("A scene with that name already exists."));
@@ -1629,7 +1652,7 @@ void AssetBrowserWidget::createNewPrefab(const QString& parentRelativePath)
         : assetMgr.ToAbsolutePath(parentRelativePath.toStdString());
 
     std::string prefabName = name.trimmed().toStdString();
-    std::filesystem::path filePath = std::filesystem::path(parentAbs) / (prefabName + ".hpprefab");
+    std::filesystem::path filePath = std::filesystem::path(parentAbs) / (prefabName + ".heprefab");
 
     if (std::filesystem::exists(filePath)) {
         QMessageBox::warning(this, tr("New Prefab"), tr("A prefab with that name already exists."));
@@ -1657,7 +1680,7 @@ void AssetBrowserWidget::createNewPrefab(const QString& parentRelativePath)
     }
 
     Refresh();
-    const QString fileName = QString::fromStdString(prefabName) + ".hpprefab";
+    const QString fileName = QString::fromStdString(prefabName) + ".heprefab";
     const QString relativePath = parentRelativePath.isEmpty() ? fileName : parentRelativePath + "/" + fileName;
     emit assetOpenRequested(relativePath);
     std::cout << "[AssetBrowser] Created prefab: " << filePath.string() << "\n";
@@ -1677,7 +1700,7 @@ void AssetBrowserWidget::createNewCharacter(const QString& parentRelativePath)
         : assetMgr.ToAbsolutePath(parentRelativePath.toStdString());
 
     std::string characterName = name.trimmed().toStdString();
-    std::filesystem::path filePath = std::filesystem::path(parentAbs) / (characterName + ".hpcharacter");
+    std::filesystem::path filePath = std::filesystem::path(parentAbs) / (characterName + ".hecharacter");
 
     if (std::filesystem::exists(filePath)) {
         QMessageBox::warning(this, tr("New Character"), tr("A character with that name already exists."));
@@ -1693,7 +1716,7 @@ void AssetBrowserWidget::createNewCharacter(const QString& parentRelativePath)
     }
 
     Refresh();
-    const QString fileName = QString::fromStdString(characterName) + ".hpcharacter";
+    const QString fileName = QString::fromStdString(characterName) + ".hecharacter";
     const QString relativePath = parentRelativePath.isEmpty() ? fileName : parentRelativePath + "/" + fileName;
     emit assetOpenRequested(relativePath);
     std::cout << "[AssetBrowser] Created character: " << filePath.string() << "\n";
@@ -1709,7 +1732,7 @@ void AssetBrowserWidget::createNewKit(const QString& parentRelativePath)
     const std::filesystem::path folder = parentRelativePath.isEmpty()
         ? std::filesystem::path(assetMgr.GetAssetRoot())
         : std::filesystem::path(assetMgr.ToAbsolutePath(parentRelativePath.toStdString()));
-    const QString fileName = name.trimmed() + QStringLiteral(".hpkit");
+    const QString fileName = name.trimmed() + QStringLiteral(".hekit");
     const std::filesystem::path filePath = folder / fileName.toStdString();
     if (std::filesystem::exists(filePath)) {
         QMessageBox::warning(this, tr("New Kit"), tr("A kit with that name already exists."));
@@ -1795,7 +1818,7 @@ void AssetBrowserWidget::deleteAsset(const QString& relativePath, bool isDirecto
             return;
         }
 
-        if (!isDirectory && portable.endsWith(QLatin1String(".hpcharacter"), Qt::CaseInsensitive)) {
+        if (!isDirectory && HasNativeExtension(portable.toStdString(), ".hecharacter")) {
             auto& assetMgr = AssetManager::GetInstance();
             const QString abs = QString::fromStdString(
                 assetMgr.ToAbsolutePath(relativePath.toStdString()));
@@ -2024,7 +2047,9 @@ void AssetBrowserWidget::importAssets()
         this,
         tr("Import Assets"),
         QString(),
-        tr("Supported Assets (*.obj *.fbx *.gltf *.glb *.usd *.usda *.usdc *.usdz *.png *.jpg *.jpeg *.tga *.hdr *.exr *.wav *.mp3 *.ogg *.lua *.hematerial *.hpscene *.hpprefab *.hui);;All Files (*)"));
+        tr("Supported Assets (*.obj *.fbx *.gltf *.glb *.usd *.usda *.usdc *.usdz *.png *.jpg *.jpeg *.tga *.hdr *.exr *.wav *.mp3 *.ogg *.lua %1 %2 %3 *.hui);;All Files (*)")
+            .arg(QString::fromStdString(NativeFilePatterns(".hematerial")), QString::fromStdString(NativeFilePatterns(".hescene")),
+                 QString::fromStdString(NativeFilePatterns(".heprefab"))));
     if (files.isEmpty()) {
         return;
     }

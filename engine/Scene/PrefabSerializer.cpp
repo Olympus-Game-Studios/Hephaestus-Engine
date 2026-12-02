@@ -1,4 +1,5 @@
 #include "PrefabSerializer.h"
+#include "../Assets/AssetTypes.h"
 
 #include "PrefabComponentIO.h"
 
@@ -221,7 +222,7 @@ void WritePropertyValue(std::ostream& out, const PropertyValue& value, int inden
 }
 
 bool PrefabSerializer::Deserialize(PrefabAsset& asset, const std::filesystem::path& filepath, std::string& outError) {
-    std::ifstream in(filepath);
+    std::ifstream in(ResolveNativeAssetPath(filepath));
     if (!in.is_open()) {
         outError = "Unable to open prefab file.";
         return false;

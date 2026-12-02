@@ -4,6 +4,7 @@
  */
 
 #include "ModelMaterialImport.h"
+#include "NativeAssets.h"
 
 #include "AssetPathPolicy.h"
 #include "FbxDocument.h"
@@ -199,6 +200,25 @@ std::string MaterialAssetWriter::WriteTexture(const SourceTexture& texture, cons
         return found->second;
     }
     std::error_code ec;
+    // As its native asset: the asset beside it, imported now when there is none yet.
+    auto native = [&](const std::filesystem::path& file) {
+        std::filesystem::path asset = NativeAssets::FindNativeAssetForSource(file);
+        std::string error;
+        if (asset.empty() && !NativeAssets::ImportTexture(file, asset = NativeAssets::NativePathForSource(file), error)) {
+            return AssetPathPolicy::ToPortableKey(m_projectRoot, file.generic_string());
+        }
+        return AssetPathPolicy::ToPortableKey(m_projectRoot, asset.generic_string());
+    };
+    if (m_nativeInPlace && texture.embedded.empty() && !NeedsConversion(texture)) {
+        const std::filesystem::path file = std::filesystem::absolute(texture.file, ec).lexically_normal();
+        const std::filesystem::path root = std::filesystem::absolute(m_projectRoot, ec).lexically_normal();
+        const std::string relative = file.lexically_relative(root).generic_string();
+        if (!relative.empty() && relative.rfind("..", 0) != 0) {
+            const std::string portable = native(file);
+            m_written.emplace(key, portable);
+            return portable;
+        }
+    }
     std::filesystem::create_directories(m_folder, ec);
     std::filesystem::path target;
     if (!NeedsConversion(texture)) {
@@ -259,7 +279,7 @@ std::string MaterialAssetWriter::WriteTexture(const SourceTexture& texture, cons
             return {};
         }
     }
-    std::string portable = AssetPathPolicy::ToPortableKey(m_projectRoot, target.generic_string());
+    std::string portable = m_nativeInPlace ? native(target) : AssetPathPolicy::ToPortableKey(m_projectRoot, target.generic_string());
     m_written.emplace(key, portable);
     return portable;
 }

@@ -1,4 +1,5 @@
 #include "PluginSystem.h"
+#include "../Assets/AssetTypes.h"
 
 #include "../Assets/AssetMountRegistry.h"
 #include <nlohmann/json.hpp>
@@ -43,7 +44,8 @@ void PluginSystem::DiscoverRoot(const std::filesystem::path& root, PluginLocatio
     if (!std::filesystem::is_directory(root, ec)) return;
     std::vector<std::filesystem::path> paths;
     for (std::filesystem::recursive_directory_iterator it(root, ec), end; it != end && !ec; it.increment(ec)) {
-        if (it->is_regular_file(ec) && it->path().extension() == ".hpplugin") paths.push_back(it->path());
+        if (it->is_regular_file(ec) && HasNativeExtension(it->path(), ".heplugin") &&
+            !(IsLegacyNativeExtension(it->path()) && std::filesystem::exists(CanonicalNativePath(it->path()), ec))) /* an old copy beside the new manifest */ paths.push_back(it->path());
     }
     std::sort(paths.begin(), paths.end());
     for (const auto& path : paths) {

@@ -23,6 +23,8 @@
  */
 
 #include <GLFW/glfw3.h>
+#include "../Assets/NativeAssets.h"
+#include "../Assets/AssetTypes.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -174,7 +176,7 @@ struct GameConfig {
     bool vsync = true;
     std::string scenePath;
     std::string projectName;
-    std::string inputProfile = "assets/input/Default.hpinput";
+    std::string inputProfile = "assets/input/Default.heinput";
     bool physicsEnabled = true;
     std::string renderQuality;  // project default from game.ini; a player's saved choice wins
     std::string meshDetail;     // game.ini mesh_detail (Project Settings > Rendering > Mesh Detail)
@@ -304,15 +306,15 @@ static std::string DiscoverDefaultScene() {
         return "";
     }
 
-    // Look for .hpscene files
+    // Look for scene files
     for (const auto& entry : fs::directory_iterator(scenesDir)) {
-        if (entry.path().extension() == ".hpscene") {
+        if (HasNativeExtension(entry.path(), ".hescene")) {
             HP_LOG(Info, "Auto-discovered scene: " + entry.path().string());
             return entry.path().string();
         }
     }
 
-    HP_LOG(Warning, "No .hpscene files found in assets/scenes/");
+    HP_LOG(Warning, "No scene files found in assets/scenes/");
     return "";
 }
 
@@ -541,7 +543,9 @@ static int CookMeshLods(const fs::path& contentRoot, const fs::path& sharedProje
             it.disable_recursion_pending();
             continue;
         }
-        if (it->is_regular_file(ec) && ModelImporter::IsSupportedExtension(it->path())) {
+        if (it->is_regular_file(ec) && ModelImporter::IsSupportedExtension(it->path()) &&
+            (HasNativeExtension(it->path(), Hephaestus::NativeAssets::kMeshExtension) ||
+             Hephaestus::NativeAssets::FindNativeAssetForSource(it->path()).empty())) { // a source's asset is cooked instead
             models.push_back({fs::relative(it->path(), contentRoot, ec).generic_string(), it->path()});
         }
     }
@@ -603,7 +607,7 @@ static int CookMeshLods(const fs::path& contentRoot, const fs::path& sharedProje
     // Characters: their skinned parts get levels too, from the same vertices UploadVisual gives the renderer.
     for (auto it = fs::recursive_directory_iterator(contentRoot, fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_regular_file(ec) || it->path().extension() != ".hpcharacter") continue;
+        if (!it->is_regular_file(ec) || !HasNativeExtension(it->path(), ".hecharacter")) continue;
         const std::string portable = fs::relative(it->path(), contentRoot, ec).generic_string();
         Hephaestus::CharacterRuntimeData character;
         std::string error;
@@ -973,7 +977,7 @@ int main(int argc, char* argv[]) {
 
     Hephaestus::InputSystem inputSystem;
     if (g_Config.inputProfile.empty() || g_Config.inputProfile == "Default") {
-        g_Config.inputProfile = "assets/input/Default.hpinput";
+        g_Config.inputProfile = "assets/input/Default.heinput";
     }
     fs::path inputProfilePath = g_Config.inputProfile;
     if (inputProfilePath.is_relative()) {
@@ -1352,8 +1356,8 @@ int main(int argc, char* argv[]) {
             return loaded;
         }
 
-        // Skip .hpscene files (scene references, not meshes)
-        if (renderer.meshAssetPath.find(".hpscene") != std::string::npos) {
+        // Skip scene files (scene references, not meshes)
+        if (HasNativeExtension(renderer.meshAssetPath, ".hescene")) {
             info("  Skipping " + entityName + " (scene reference, not a mesh)");
             return loaded;
         }
@@ -2026,7 +2030,7 @@ int main(int argc, char* argv[]) {
                         const auto& renderer = upcoming.GetRegistry().get<MeshRendererComponent>(entity);
                         const std::string& key = renderer.meshAssetPath;
                         if (key.empty() || IsRuntimeGeneratedVisual(renderer) || key.rfind("builtin://", 0) == 0 ||
-                            key.find(".hpscene") != std::string::npos || !seen.insert(key).second) {
+                            HasNativeExtension(key, ".hescene") || !seen.insert(key).second) {
                             continue;
                         }
                         fs::path file = resolveMeshFile(key, true);

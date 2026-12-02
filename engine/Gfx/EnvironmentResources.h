@@ -58,7 +58,7 @@ bool DecodeEnvironmentResources(const std::vector<uint8_t>& bytes, EnvironmentRe
 /// A tier's settings when its environment is BC6H (RenderQualityProfile::compressedSkyWidth and reflectionWidth).
 EnvironmentResourceSettings CompressedEnvironmentSettings(RenderQuality tier);
 
-/// What a package carries beside an HDRI for these settings: `<hdri>.<sky>_<reflections>[_bc6h].henv`.
+/// What a package carries beside an HDRI for these settings: `<hdri>.<sky>_<reflections>[_bc6h].hcenv` (cooked).
 std::filesystem::path PackagedEnvironmentPath(const std::filesystem::path& source, const EnvironmentResourceSettings& settings);
 
 /// From the package when it carries these settings, else from the cache, else decoded and built (and stored when

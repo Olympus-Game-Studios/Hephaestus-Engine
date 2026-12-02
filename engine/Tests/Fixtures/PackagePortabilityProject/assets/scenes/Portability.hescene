@@ -6,7 +6,7 @@
   "prefabInstanceCount": 1,
   "prefabInstances": [
     {
-      "prefabPath": "assets/prefabs/PortabilityLamp.hpprefab",
+      "prefabPath": "assets/prefabs/PortabilityLamp.heprefab",
       "prefabGuid": "stage6-portability-lamp",
       "instanceId": "stage6-portability-instance",
       "rootNodeId": "root",

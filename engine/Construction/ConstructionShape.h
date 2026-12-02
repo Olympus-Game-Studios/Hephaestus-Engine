@@ -144,7 +144,7 @@ struct ConstructionShapeComponent {
     Hephaestus::Construction::StairsParams stairs;
     Hephaestus::Construction::WallParams wall;
     std::vector<Hephaestus::Construction::FaceMaterial> faceMaterials;
-    // A .hpkit that dresses this wall or room with prefab pieces; the shape stays the collision and navmesh shell.
+    // A .hekit that dresses this wall or room with prefab pieces; the shape stays the collision and navmesh shell.
     std::string kit;
     std::vector<Hephaestus::Construction::KitSwap> kitSwaps;
     Hephaestus::Construction::EditableMesh mesh;  // source EditableMesh

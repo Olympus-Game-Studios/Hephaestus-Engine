@@ -1,6 +1,7 @@
 #include "VulkanTexture.h"
 #include "../Gfx/VulkanBuffer.h"
 #include "HdrImage.h"
+#include "../Assets/NativeAssets.h"
 
 // STB Image for texture loading
 #define STB_IMAGE_IMPLEMENTATION
@@ -115,7 +116,9 @@ bool DownscaleRgba8ToFit(const unsigned char* pixels, uint32_t width, uint32_t h
 bool VulkanTexture::DecodeFile(const std::string& filepath, uint32_t maxDimension, DecodedImage& out)
 {
     int texWidth = 0, texHeight = 0, texChannels = 0;
-    stbi_uc* pixels = stbi_load(filepath.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
+    // A texture asset (.hetexture) is read from its payload image.
+    stbi_uc* pixels = stbi_load(Hephaestus::NativeAssets::TextureImagePath(filepath).string().c_str(), &texWidth, &texHeight,
+                                &texChannels, STBI_rgb_alpha);
     if (!pixels) {
         return false;
     }

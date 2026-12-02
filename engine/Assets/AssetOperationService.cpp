@@ -1,4 +1,6 @@
 #include "AssetOperationService.h"
+#include "AssetTypes.h"
+#include "NativeAssets.h"
 
 #include "AssetManager.h"
 #include "AssetPathPolicy.h"
@@ -518,17 +520,35 @@ AssetOperationResult AssetOperationService::executeRename(const AssetOperationPr
         }
     }
 
-    // A model's settings file (<model>.hpmesh) travels with it.
+    // A model's legacy settings file (<model>.hpmesh) travels with it.
     {
-        const std::filesystem::path oldSettings = MeshSettings::SidecarPath(preflight.absoluteOldPath);
+        const std::filesystem::path oldSettings = std::filesystem::path(preflight.absoluteOldPath + MeshSettings::kExtension);
         if (std::filesystem::is_regular_file(oldSettings, ec)) {
-            const std::filesystem::path newSettings = MeshSettings::SidecarPath(preflight.absoluteNewPath);
+            const std::filesystem::path newSettings = std::filesystem::path(preflight.absoluteNewPath + MeshSettings::kExtension);
             std::filesystem::rename(oldSettings, newSettings, ec);
             if (ec) {
                 result.warnings.push_back("Could not move " + oldSettings.filename().string() + ": " + ec.message());
             } else if (AssetReferenceIndex* settingsIndex = GetReferenceIndex()) {
                 settingsIndex->ForgetDocument(oldSettings);
                 settingsIndex->ScanDocument(newSettings);
+            }
+        }
+    }
+
+    // A native asset's payload travels with it and its source stays the same file; a source keeps its native asset.
+    {
+        const std::filesystem::path oldAbs(preflight.absoluteOldPath), newAbs(preflight.absoluteNewPath);
+        if (HasNativeExtension(newAbs, NativeAssets::kMeshExtension) || HasNativeExtension(newAbs, NativeAssets::kTextureExtension)) {
+            const std::filesystem::path oldPayload = NativeAssets::PayloadPath(oldAbs);
+            if (std::filesystem::is_regular_file(oldPayload, ec)) {
+                std::filesystem::rename(oldPayload, NativeAssets::PayloadPath(newAbs), ec);
+                if (ec) result.warnings.push_back("Could not move " + oldPayload.filename().string() + ": " + ec.message());
+            }
+            NativeAssets::KeepSourceAfterMove(newAbs, oldAbs);
+        } else if (AssetTypeFromExtension(oldAbs.extension().string()) == AssetType::StaticMesh ||
+                   AssetTypeFromExtension(oldAbs.extension().string()) == AssetType::Texture) {
+            for (const std::filesystem::path& native : NativeAssets::FindNativeAssetsForSourceIn(oldAbs, GetProjectRoot())) {
+                NativeAssets::SetSource(native, newAbs);
             }
         }
     }
@@ -824,6 +844,21 @@ AssetOperationResult AssetOperationService::MoveToTrash(const std::string& path)
                 }
             }
             info.originalPortablePaths.push_back(ownedDir);
+        }
+    }
+
+    if (HasNativeExtension(absolute, NativeAssets::kMeshExtension) || HasNativeExtension(absolute, NativeAssets::kTextureExtension)) {
+        // A native asset's payload goes with it (its source stays where it is).
+        const std::filesystem::path data = NativeAssets::PayloadPath(absolute);
+        std::error_code dataEc;
+        if (std::filesystem::is_regular_file(data, dataEc)) {
+            const std::string dataPortable = normPortable + ".hedata";
+            std::filesystem::rename(data, payloadDir / std::filesystem::path(dataPortable), dataEc);
+            if (dataEc) {
+                result.warnings.push_back("Could not move " + data.filename().string() + " to the trash: " + dataEc.message());
+            } else {
+                info.originalPortablePaths.push_back(dataPortable);
+            }
         }
     }
 

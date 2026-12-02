@@ -83,6 +83,8 @@
 #include "../../ToolsCommon/ProjectCreationService.h"
 #include "../../Assets/AssetManager.h"
 #include "../../Assets/AssetTypes.h"
+#include "../../Assets/ProjectUpgrade.h"
+#include "NativeAssetInspector.h"
 #include "../../Assets/MeshLod.h"
 #include "../../Assets/EditorAssetPipeline.h"
 #include "../../Assets/ModelImporter.h"
@@ -223,6 +225,19 @@ namespace Hephaestus {
 namespace QtEditor {
 
 namespace {
+
+/// What ships of imported sources: Leave Out Imported Sources, and the Runtime Files that always ship (project-relative
+/// files or folders ending in /, separated by ; or new lines).
+void ApplySourceSettings(Build::BuildRequest& request, const Tools::ProjectSettingsManager& settings)
+{
+    request.leaveOutImportedSources = settings.Value(QStringLiteral("project.build.leaveOutImportedSources")).toBool();
+    request.runtimeFiles.clear();
+    for (const QString& entry : settings.Value(QStringLiteral("project.build.runtimeFiles"))
+                                    .toString()
+                                    .split(QRegularExpression(QStringLiteral("[;\\n]")), Qt::SkipEmptyParts)) {
+        request.runtimeFiles.push_back(entry.trimmed().toStdString());
+    }
+}
 
 /// Packages carry their textures block-compressed, prepared here with the project's derived data.
 auto PackagedTexturePreparer(const std::filesystem::path& projectRoot)
@@ -544,6 +559,7 @@ EditorMainWindow::~EditorMainWindow()
     if (m_assetReimportTimer) {
         m_assetReimportTimer->stop();
     }
+    m_autoImport.reset();
     if (m_assetPipeline) {
         m_assetPipeline->Shutdown();
     }
@@ -1154,6 +1170,7 @@ public:
         build.validateFirst = true;
         build.engineVersion = Tools::VersionInfo::EngineVersion().toStdString();
         build.prepareTexture = PackagedTexturePreparer(build.projectRoot);
+        if (m_owner->m_projectSettingsManager) ApplySourceSettings(build, *m_owner->m_projectSettingsManager);
 
         {
             std::lock_guard<std::mutex> lock(m_buildMutex);
@@ -2883,6 +2900,7 @@ void EditorMainWindow::setupDockWidgets()
     m_characterEditorManager = std::make_unique<CharacterEditorManager>(this, this);
 
     // Connect asset browser to actions
+    connect(m_assetBrowser, &AssetBrowserWidget::selectionChanged, this, &EditorMainWindow::showAssetInspector);
     connect(m_assetBrowser, &AssetBrowserWidget::assetOpenRequested,
             this, [this](const QString& relativePath) {
                 m_assetActions->Open(relativePath);
@@ -6421,7 +6439,7 @@ void EditorMainWindow::onOpenLevel()
     
     QString filepath = QFileDialog::getOpenFileName(this, tr("Open Level"),
         QString::fromStdString("assets/scenes"),
-        tr("Scene Files (*.hpscene *.hescene);;All Files (*)"));
+        tr("Scene Files (%1);;All Files (*)").arg(QString::fromStdString(NativeFilePatterns(".hescene"))));
     
     if (filepath.isEmpty()) return;
     
@@ -6471,14 +6489,14 @@ void EditorMainWindow::onSaveLevelAs()
     if (!ctx || !ctx->HasActiveScene()) return;
     
     QString filepath = QFileDialog::getSaveFileName(this, tr("Save Level As"),
-        QString::fromStdString("assets/scenes/" + ctx->GetActiveScene()->GetName() + ".hpscene"),
-        tr("Scene Files (*.hpscene);;All Files (*)"));
+        QString::fromStdString("assets/scenes/" + ctx->GetActiveScene()->GetName() + ".hescene"),
+        tr("Scene Files (*.hescene);;All Files (*)"));
     
     if (filepath.isEmpty()) return;
     
-    // Ensure .hpscene extension
-    if (!filepath.endsWith(".hpscene", Qt::CaseInsensitive)) {
-        filepath += ".hpscene";
+    // Ensure a scene extension (new scenes use the canonical one)
+    if (!HasNativeExtension(filepath.toStdString(), ".hescene")) {
+        filepath += ".hescene";
     }
     
     if (ctx->SaveSceneAs(filepath.toStdString())) {
@@ -6635,6 +6653,7 @@ void EditorMainWindow::onCloseProject()
     if (m_assetReimportTimer) {
         m_assetReimportTimer->stop();
     }
+    m_autoImport.reset();
     if (m_assetPipeline) {
         m_assetPipeline->Shutdown();
     }
@@ -6682,6 +6701,59 @@ void EditorMainWindow::onOpenRecentProject()
     openProjectFile(projectPath);
 }
 
+bool EditorMainWindow::offerProjectUpgrade(const std::filesystem::path& projectRoot)
+{
+    if (Hephaestus::ProjectNativeFormatVersion(projectRoot) >= Hephaestus::kNativeFormatVersion) {
+        return false;
+    }
+    const Hephaestus::ProjectUpgradePlan plan = Hephaestus::PlanProjectUpgrade(projectRoot);
+    if (!plan.Needed()) {
+        Hephaestus::UpgradeProject(projectRoot); // nothing to rename: only marks the project
+        return false;
+    }
+    const auto count = [this](size_t n, const char* one, const char* many) {
+        return n == 1 ? tr(one) : tr(many).arg(static_cast<qulonglong>(n));
+    };
+    QString details = tr("This project uses the older file names (.hpscene, .hpprefab and so on). Upgrading renames %1 to "
+                         "the current names and updates the paths to them in %2. Nothing else in your files changes, and a "
+                         "backup is kept in .hephaestus/transactions so any failure puts everything back.")
+                          .arg(count(plan.renames.size(), "1 file", "%1 files"),
+                               count(plan.documentsToRewrite.size(), "1 file", "%1 files"));
+    if (!plan.conflicts.empty()) {
+        details += tr("\n\n%1 can't be renamed because a file with the new name already exists. They are left as they "
+                      "are, and you'll be asked again until they're resolved.")
+                       .arg(count(plan.conflicts.size(), "1 file", "%1 files"));
+    }
+    if (!plan.unreadable.empty()) {
+        details += tr("\n\n%1 couldn't be read (for example, a path that is too long), so the project won't be marked "
+                      "as upgraded: %2")
+                       .arg(count(plan.unreadable.size(), "1 folder", "%1 folders"),
+                            QString::fromStdString(plan.unreadable.front()));
+    }
+    if (!plan.notes.empty()) {
+        details += tr("\n\n%1 in code or tools still name old files. They keep working, and .hephaestus/upgrade.json "
+                      "lists them so you can update them.")
+                       .arg(count(plan.notes.size(), "1 line", "%1 lines"));
+    }
+    QMessageBox box(QMessageBox::Question, tr("Upgrade Project Files"), details, QMessageBox::NoButton, this);
+    QPushButton* upgrade = box.addButton(tr("Upgrade"), QMessageBox::AcceptRole);
+    box.addButton(tr("Not Now"), QMessageBox::RejectRole);
+    box.setDefaultButton(upgrade);
+    box.exec();
+    if (box.clickedButton() != upgrade) {
+        return false;
+    }
+    const Hephaestus::ProjectUpgradeResult result = Hephaestus::UpgradeProject(projectRoot);
+    if (!result.success) {
+        QMessageBox::warning(this, tr("Upgrade Project Files"),
+            tr("The upgrade stopped and every file was put back as it was:\n%1").arg(QString::fromStdString(result.error)));
+        return false;
+    }
+    statusBar()->showMessage(result.complete ? tr("Project files upgraded") : tr("Project files upgraded, with some left to resolve"),
+                             8000);
+    return true;
+}
+
 bool EditorMainWindow::openProjectFile(const QString& filepath)
 {
     if (filepath.isEmpty()) {
@@ -6698,6 +6770,11 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
     if (!m_projectContext->LoadProject(filepath.toStdString(), error)) {
         QMessageBox::critical(this, tr("Open Project Failed"),
             tr("Failed to open project:\n%1").arg(QString::fromStdString(error)));
+        return false;
+    }
+    if (offerProjectUpgrade(m_projectContext->GetProjectRootDir()) && !m_projectContext->LoadProject(filepath.toStdString(), error)) {
+        QMessageBox::critical(this, tr("Open Project Failed"),
+            tr("Failed to open the upgraded project:\n%1").arg(QString::fromStdString(error)));
         return false;
     }
 
@@ -6731,6 +6808,10 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
 
     if (m_assetPipeline) {
         m_assetPipeline->Initialize(m_projectContext->GetProjectRootDir());
+    }
+    m_autoImport.reset();
+    if (Hephaestus::ProjectNativeFormatVersion(m_projectContext->GetProjectRootDir()) >= Hephaestus::kNativeFormatVersion) {
+        m_autoImport = std::make_unique<Hephaestus::AssetAutoImport>(m_projectContext->GetProjectRootDir());
     }
     if (m_assetReimportTimer) {
         m_assetReimportTimer->start();
@@ -6839,12 +6920,54 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
     return true;
 }
 
+void EditorMainWindow::pollAutoImport()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!m_autoImport || now - m_lastAutoImportPoll < 1000) {
+        return;
+    }
+    m_lastAutoImportPoll = now;
+    if (m_pluginHost) {
+        m_autoImport->SetExtraImporters(m_pluginHost->AutoImporters());
+    }
+    const auto events = m_autoImport->Poll();
+    if (events.empty()) {
+        return;
+    }
+    int imported = 0, failed = 0;
+    bool meshChanged = false;
+    QString last;
+    for (const auto& event : events) {
+        last = QString::fromStdString(event.source.filename().string());
+        if (!event.success) {
+            ++failed;
+            statusBar()->showMessage(tr("Could not import %1: %2").arg(last, QString::fromStdString(event.message)), 8000);
+            continue;
+        }
+        ++imported;
+        meshChanged |= event.reimport && HasNativeExtension(event.asset, ".hemesh");
+    }
+    if (imported > 0) {
+        if (failed == 0) {
+            statusBar()->showMessage(imported == 1 ? tr("Imported %1").arg(last) : tr("Imported %1 files").arg(imported), 5000);
+        }
+        AssetManager::GetInstance().Refresh();
+        if (m_assetBrowser) {
+            m_assetBrowser->Refresh();
+        }
+        if (meshChanged && m_engine) {
+            m_engine->RebuildSceneMeshes();
+        }
+    }
+}
+
 void EditorMainWindow::pollAssetReimports()
 {
     if (!m_assetPipeline || !m_assetPipeline->IsInitialized()) {
         return;
     }
 
+    pollAutoImport();
     const auto completed = m_assetPipeline->DrainCompleted();
     if (completed.empty()) {
         return;
@@ -7494,13 +7617,13 @@ void EditorMainWindow::onBuildProject()
         projectPath = engineRoot.absolutePath();
     }
 
-    // Scan for .hpscene files in project and engine asset directories
+    // Scan for scene files in project and engine asset directories
     QStringList sceneFiles;
     auto scanDir = [&](const QString& rootDir) {
         QDir scenesDir(rootDir + "/assets/scenes");
         if (!scenesDir.exists()) return;
-        for (const QFileInfo& fi : scenesDir.entryInfoList({"*.hpscene"}, QDir::Files)) {
-            // Store as relative path: assets/scenes/Name.hpscene
+        for (const QFileInfo& fi : scenesDir.entryInfoList(QString::fromStdString(NativeFilePatterns(".hescene")).split(QLatin1Char(' ')), QDir::Files)) {
+            // Store as relative path: assets/scenes/Name.hescene
             QString rel = "assets/scenes/" + fi.fileName();
             if (!sceneFiles.contains(rel))
                 sceneFiles.append(rel);
@@ -7835,7 +7958,7 @@ void EditorMainWindow::startBuild(Build::BuildAction requestedAction,
 
     QStringList sceneFiles;
     QDirIterator sceneIterator(QDir(projectRoot).filePath(QStringLiteral("assets/scenes")),
-                               {QStringLiteral("*.hpscene")}, QDir::Files,
+                               QString::fromStdString(NativeFilePatterns(".hescene")).split(QLatin1Char(' ')), QDir::Files,
                                QDirIterator::Subdirectories);
     while (sceneIterator.hasNext()) {
         sceneIterator.next();
@@ -7849,7 +7972,7 @@ void EditorMainWindow::startBuild(Build::BuildAction requestedAction,
     QString version = QStringLiteral("0.1.0");
     QString company;
     QString applicationIcon;
-    QString inputProfile = QStringLiteral("assets/input/Default.hpinput");
+    QString inputProfile = QStringLiteral("assets/input/Default.heinput");
     if (m_projectSettingsManager) {
         startupScene =
             m_projectSettingsManager->Value(QStringLiteral("project.info.defaultScene")).toString();
@@ -7997,6 +8120,7 @@ void EditorMainWindow::startBuild(Build::BuildAction requestedAction,
             m_projectSettingsManager->Value(QStringLiteral("project.rendering.dynamicMax")).toString().toStdString();
         request.meshDetail =
             m_projectSettingsManager->Value(QStringLiteral("project.rendering.meshDetail")).toString().toStdString();
+        ApplySourceSettings(request, *m_projectSettingsManager);
     }
     request.configuration = selected.configuration;
     request.action = selected.action;
@@ -8372,9 +8496,40 @@ void EditorMainWindow::registerComponentInspectors()
  * Rebuild all component inspectors for the currently viewed selection.
  * One widget tree for the shared-component intersection.
  */
+void EditorMainWindow::removeAssetInspector()
+{
+    if (!m_assetCard) return;
+    m_detailsLayout->removeWidget(m_assetCard);
+    m_assetCard->deleteLater();
+    m_assetCard = nullptr;
+}
+
+void EditorMainWindow::showAssetInspector(const QString& relativePath)
+{
+    removeAssetInspector();
+    if (relativePath.isEmpty() || !m_projectContext || !m_detailsLayout) return;
+    const std::filesystem::path root = m_projectContext->GetProjectRootDir();
+    const std::filesystem::path asset =
+        std::filesystem::path(AssetManager::GetInstance().GetAssetRoot()) / relativePath.toStdWString();
+    if (!NativeAssetInspector::IsNativeAsset(asset)) return;
+    auto* card = new NativeAssetInspector(root, asset, m_detailsLayout->parentWidget());
+    connect(card, &NativeAssetInspector::reimportRequested, this, [this](const QString& source) {
+        if (m_autoImport) {
+            m_autoImport->Request(std::filesystem::path(source.toStdWString()));
+            statusBar()->showMessage(tr("Reimporting %1").arg(QFileInfo(source).fileName()), 4000);
+        }
+    });
+    connect(card, &NativeAssetInspector::settingsChanged, this, [this](const QString&) {
+        statusBar()->showMessage(tr("Saved. Applies to every use, the next time the asset loads."), 4000);
+    });
+    m_detailsLayout->insertWidget(0, card);
+    m_assetCard = card;
+}
+
 void EditorMainWindow::rebuildComponentInspectors()
 {
     if (!m_engine) return;
+    removeAssetInspector();
     auto* ctx = m_engine->GetEditorContext();
     if (!ctx || !ctx->HasActiveScene()) return;
 
@@ -8981,7 +9136,7 @@ bool EditorMainWindow::eventFilter(QObject* watched, QEvent* event)
                     return true;
                 }
                 if (ExtractInspectorAssetDrop(de->mimeData(), materialDrop) &&
-                    materialDrop.portablePath.endsWith(QStringLiteral(".hpkit"), Qt::CaseInsensitive)) {
+                    HasNativeExtension(materialDrop.portablePath.toStdString(), ".hekit")) {
                     de->acceptProposedAction();
                     handleViewportKitDrop(materialDrop.portablePath, dropPos);
                     return true;
@@ -9831,11 +9986,11 @@ void EditorMainWindow::createPrefabFromSelection(entt::entity entity)
     QString defaultName = QString::fromStdString(
         ent.HasComponent<TagComponent>() ? ent.GetComponent<TagComponent>().tag : "NewPrefab");
     QString filePath = QFileDialog::getSaveFileName(this,
-        tr("Save Prefab As"), defaultName + ".hpprefab",
-        tr("Prefab Files (*.hpprefab)"));
+        tr("Save Prefab As"), defaultName + ".heprefab",
+        tr("Prefab Files (%1)").arg(QString::fromStdString(NativeFilePatterns(".heprefab"))));
     if (filePath.isEmpty()) return;
-    if (!filePath.endsWith(".hpprefab", Qt::CaseInsensitive)) {
-        filePath += ".hpprefab";
+    if (!HasNativeExtension(filePath.toStdString(), ".heprefab")) {
+        filePath += ".heprefab";
     }
 
     EditorUndoManager::PushSnapshot(ctx, "Create prefab from selection");

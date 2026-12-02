@@ -19,7 +19,7 @@ namespace Hephaestus::Tools {
 
 namespace {
 
-constexpr const char* kDefaultSceneRelative = "assets/scenes/default.hpscene";
+constexpr const char* kDefaultSceneRelative = "assets/scenes/default.hescene";
 constexpr const char* kDefaultHdriDest = ".engine/hdris/studio_garden_1k.hdr";
 
 bool TryCopyDefaultHdri(const QDir& projectDir, QString* warningOut)
@@ -178,7 +178,7 @@ bool ProjectCreationService::CreateBlankProject(const QString& parentDir,
 
     std::string inputMapError;
     const QString inputMapPath =
-        projectDir.filePath(QStringLiteral("assets/input/Default.hpinput"));
+        projectDir.filePath(QStringLiteral("assets/input/Default.heinput"));
     if (!Hephaestus::InputMap::CreateDefault().Save(
             std::filesystem::path(inputMapPath.toStdWString()), inputMapError)) {
         if (outError) {
@@ -208,6 +208,7 @@ bool ProjectCreationService::CreateBlankProject(const QString& parentDir,
 
     QJsonObject root;
     root.insert(QStringLiteral("formatVersion"), 1);
+    root.insert(QStringLiteral("nativeFormatVersion"), 1); // canonical .he files from the start: never offered the upgrade
     root.insert(QStringLiteral("name"), trimmedName);
     root.insert(QStringLiteral("description"), QStringLiteral("New Hephaestus project"));
     root.insert(QStringLiteral("engineVersion"), version);

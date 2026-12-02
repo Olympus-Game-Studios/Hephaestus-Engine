@@ -6,7 +6,7 @@ order: 9
 
 # Characters and animation
 
-Anything that moves with a skeleton (a hero, an enemy, a dog) is a **character** in Hephaestus. A character is a `.hpcharacter` asset that bundles a skinned mesh, its skeleton, its animations, its materials and optionally a little Lua controller that decides which animation plays when.
+Anything that moves with a skeleton (a hero, an enemy, a dog) is a **character** in Hephaestus. A character is a `.hecharacter` asset that bundles a skinned mesh, its skeleton, its animations, its materials and optionally a little Lua controller that decides which animation plays when.
 
 ## Importing a character
 
@@ -38,7 +38,7 @@ Double click a character to open the **Character Editor**. It has its own previe
 
 ## Placing a character
 
-Drag the `.hpcharacter` into the viewport. In the Inspector's **Character** card you can choose the **Default Animation**, the **Playback Speed**, override materials per slot for just this copy and set the controller script.
+Drag the `.hecharacter` into the viewport. In the Inspector's **Character** card you can choose the **Default Animation**, the **Playback Speed**, override materials per slot for just this copy and set the controller script.
 
 The character stays in its rest pose in the editor. Animations play when you press Play.
 

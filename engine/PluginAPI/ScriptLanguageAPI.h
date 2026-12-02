@@ -239,7 +239,7 @@ typedef struct HPScriptHostAPI {
     int32_t (*getScale)(void* host, HPEntityId entity, HPVec3* out);
     int32_t (*setScale)(void* host, HPEntityId entity, HPVec3 value);
 
-    /* Named actions and axes from the project's .hpinput profile. */
+    /* Named actions and axes from the project's .heinput profile. */
     int32_t (*isActionDown)(void* host, const char* action);
     int32_t (*isActionPressed)(void* host, const char* action);
     int32_t (*isActionReleased)(void* host, const char* action);

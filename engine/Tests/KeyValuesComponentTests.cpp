@@ -39,7 +39,7 @@ int main() {
     }
     pass &= Check(withValues == 1 && empty == 1, "an empty Key Values component survives too");
 
-    const std::filesystem::path file = std::filesystem::temp_directory_path() / "hephaestus_keyvalues_test.hpscene";
+    const std::filesystem::path file = std::filesystem::temp_directory_path() / "hephaestus_keyvalues_test.hescene";
     pass &= Check(SceneSerializer(scene).Serialize(file), "the scene saves to a file");
     Scene fromFile("FromFile");
     pass &= Check(SceneSerializer::Deserialize(fromFile, file), "the saved file loads");

@@ -17,6 +17,12 @@
 #include "UI/QtEditor/EditorDockTitleBar.h"
 #include "UI/QtEditor/QtViewportWindow.h"
 #include "UI/QtEditor/KitEditorDialog.h"
+#include "UI/QtEditor/NativeAssetInspector.h"
+#include "Assets/NativeAssets.h"
+#include "Assets/TextureFormat.h"
+#include <QComboBox>
+#include <QImage>
+#include <fstream>
 #include "Construction/ConstructionKit.h"
 
 #include <QtTest/QtTest>
@@ -67,19 +73,61 @@ private slots:
         QCOMPARE(window.dockWidgetArea(dock), Qt::LeftDockWidgetArea);
     }
 
+    // A native asset's Inspector card shows its source and cost, and saves a changed setting into the asset.
+    void nativeAssetCardShowsAndSaves() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const std::filesystem::path root = std::filesystem::path(dir.path().toStdWString());
+        std::filesystem::create_directories(root / "assets");
+        std::ofstream(root / "assets" / "Crate.obj") << "v 0 0 0\nv 1 0 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvn 0 0 1\nf 1/1/1 2/2/1 3/3/1\n";
+        QImage image(64, 32, QImage::Format_RGBA8888);
+        image.fill(QColor(200, 80, 40));
+        QVERIFY(image.save(QString::fromStdWString((root / "assets" / "Hull.png").wstring())));
+        std::string error;
+        const auto mesh = root / "assets" / "Crate.hemesh";
+        const auto texture = root / "assets" / "Hull.hetexture";
+        QVERIFY(Hephaestus::NativeAssets::ImportMesh(root / "assets" / "Crate.obj", mesh, error));
+        QVERIFY(Hephaestus::NativeAssets::ImportTexture(root / "assets" / "Hull.png", texture, error));
+
+        Hephaestus::QtEditor::NativeAssetInspector meshCard(root, mesh);
+        bool geometry = false;
+        for (QLabel* label : meshCard.findChildren<QLabel*>()) geometry |= label->text().startsWith(QStringLiteral("1 triangles"));
+        QVERIFY2(geometry, "the mesh card shows its triangles");
+
+        Hephaestus::QtEditor::NativeAssetInspector card(root, texture);
+        card.resize(420, 320);
+        QComboBox* size = nullptr;
+        for (QComboBox* combo : card.findChildren<QComboBox*>()) {
+            if (combo->findText(QStringLiteral("Full size")) >= 0) size = combo;
+        }
+        QVERIFY(size);
+        size->setCurrentIndex(size->findText(QStringLiteral("32")) >= 0 ? size->findText(QStringLiteral("32")) : size->findText(QStringLiteral("256")));
+        QVERIFY(Hephaestus::LoadTextureSettings(texture).maxSize > 0);
+        bool stats = false;
+        for (QLabel* label : card.findChildren<QLabel*>()) stats |= label->text().contains(QStringLiteral("graphics memory"));
+        QVERIFY2(stats, "the texture card shows what it costs in the game");
+        if (const QByteArray shots = qgetenv("NATIVE_ASSET_SHOTS"); !shots.isEmpty()) {
+            card.show();
+            meshCard.show();
+            QCoreApplication::processEvents();
+            card.grab().save(QString::fromUtf8(shots) + QStringLiteral("/texture_card.png"));
+            meshCard.grab().save(QString::fromUtf8(shots) + QStringLiteral("/mesh_card.png"));
+        }
+    }
+
     // The kit editor lists a kit's pieces, tries a wall length with them and saves edits back to the file.
     void kitEditorEditsAndSaves() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const std::filesystem::path file = std::filesystem::path(dir.filePath("Stone.hpkit").toStdWString());
+        const std::filesystem::path file = std::filesystem::path(dir.filePath("Stone.hekit").toStdWString());
         Hephaestus::Construction::KitDefinition kit;
         kit.name = "Stone";
-        kit.pieces = {{"assets/Kits/Panel2m.hpprefab", "wall", 2.0f, 0.05f, 0.0f, 0.0f},
-                      {"assets/Kits/Panel1m.hpprefab", "wall", 1.0f, 0.05f, 0.0f, 0.0f}};
+        kit.pieces = {{"assets/Kits/Panel2m.heprefab", "wall", 2.0f, 0.05f, 0.0f, 0.0f},
+                      {"assets/Kits/Panel1m.heprefab", "wall", 1.0f, 0.05f, 0.0f, 0.0f}};
         std::string error;
         QVERIFY(Hephaestus::Construction::SaveKit(file, kit, error));
 
-        auto* dialog = new Hephaestus::QtEditor::KitEditorDialog(dir.filePath("Stone.hpkit"));
+        auto* dialog = new Hephaestus::QtEditor::KitEditorDialog(dir.filePath("Stone.hekit"));
         auto* table = dialog->findChild<QTableWidget*>();
         QVERIFY(table);
         QCOMPARE(table->rowCount(), 2);

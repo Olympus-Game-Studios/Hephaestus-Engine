@@ -1,6 +1,7 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "KitEditorDialog.h"
+#include "../../Assets/AssetTypes.h"
 
 #include "../../Assets/AssetManager.h"
 #include "../../Assets/AssetPathPolicy.h"
@@ -264,7 +265,7 @@ void KitEditorDialog::addPieces()
     const std::filesystem::path projectRoot(AssetManager::GetInstance().GetProjectRoot());
     const QStringList files = QFileDialog::getOpenFileNames(
         this, tr("Add Kit Pieces"), QString::fromStdString((projectRoot / "assets").string()),
-        tr("Prefabs (*.hpprefab)"));
+        tr("Prefabs (%1)").arg(QString::fromStdString(NativeFilePatterns(".heprefab"))));
     QStringList skipped;
     for (const QString& file : files) {
         const std::string key = AssetPathPolicy::ToPortableKey(projectRoot, file.toStdString());

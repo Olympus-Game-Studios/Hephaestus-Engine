@@ -88,14 +88,14 @@ bool TestMapRoundTrip()
     std::filesystem::remove_all(root, errorCode);
 
     Hephaestus::InputMap source = Hephaestus::InputMap::CreateDefault();
-    const std::filesystem::path path = root / "Default.hpinput";
+    const std::filesystem::path path = root / "Default.heinput";
     std::string error;
     ok &= Check(source.Save(path, error), "Save default input map: " + error);
 
     std::ifstream file(path, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     ok &= Check(text.find("\"context\"") == std::string::npos,
-                ".hpinput v1 contains no unused context field");
+                ".heinput v1 contains no unused context field");
 
     Hephaestus::InputMap loaded;
     error.clear();

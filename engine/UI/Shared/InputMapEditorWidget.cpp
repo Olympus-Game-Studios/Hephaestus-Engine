@@ -25,7 +25,7 @@ std::filesystem::path ResolveProfilePath(const std::filesystem::path& projectRoo
 {
     QString normalized = profilePath.trimmed();
     if (normalized.isEmpty() || normalized.compare(QStringLiteral("Default"), Qt::CaseInsensitive) == 0) {
-        normalized = QStringLiteral("assets/input/Default.hpinput");
+        normalized = QStringLiteral("assets/input/Default.heinput");
     }
     std::filesystem::path path(normalized.toStdWString());
     return path.is_absolute() ? path : projectRoot / path;

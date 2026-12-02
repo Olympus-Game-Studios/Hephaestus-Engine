@@ -11,6 +11,7 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include <QMainWindow>
+#include "../../Assets/AssetAutoImport.h"
 #include <QDockWidget>
 #include <QTreeWidget>
 #include <QDropEvent>
@@ -327,7 +328,14 @@ private:
     void refreshAssetBrowser();
     bool promptSaveDirtyScene();  // Returns true if OK to proceed, false if cancelled
     bool openProjectFile(const QString& filepath);
+    /// Offers the one-time upgrade of an older project's file names; true when it ran (the project is reloaded).
+    bool offerProjectUpgrade(const std::filesystem::path& projectRoot);
     void pollAssetReimports();
+    void pollAutoImport();
+    /// The Inspector card of a native mesh or texture asset selected in the asset browser (replaced on the next selection).
+    void showAssetInspector(const QString& relativePath);
+    void removeAssetInspector();
+    QWidget* m_assetCard = nullptr;
 
     void setupRecoveryTimers();
     void startRecoverySessionTimers();
@@ -548,6 +556,8 @@ private:
     QMenu* m_recentProjectsMenu = nullptr;
     std::unique_ptr<ProjectContext> m_projectContext;
     std::unique_ptr<EditorAssetPipeline> m_assetPipeline;
+    std::unique_ptr<Hephaestus::AssetAutoImport> m_autoImport; // models and images dropped into assets/ (upgraded projects)
+    qint64 m_lastAutoImportPoll = 0;
     QTimer* m_assetReimportTimer = nullptr;
 
     Tools::EngineSettingsManager m_engineSettingsManager;

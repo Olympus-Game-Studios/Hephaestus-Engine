@@ -135,7 +135,7 @@ void SettingsSchemaRegistry::RegisterBuiltins()
             true),
 
         MakeDef("project.input.defaultInputProfile", "input", "Input", "defaultInputProfile", "Default Input Profile", SettingControlType::String,
-            QStringLiteral("assets/input/Default.hpinput")),
+            QStringLiteral("assets/input/Default.heinput")),
 
         MakeDef("project.build.defaultConfiguration", "build", "Build", "defaultConfiguration", "Default Configuration", SettingControlType::Enum,
             QStringLiteral("Development"), {}, {}, {QStringLiteral("Development"), QStringLiteral("Release")}),
@@ -148,7 +148,11 @@ void SettingsSchemaRegistry::RegisterBuiltins()
         MakeDef("project.build.fullscreenDefault", "build", "Build", "fullscreenDefault", "Fullscreen Default", SettingControlType::Bool,
             false),
         MakeDef("project.build.vsyncDefault", "build", "Build", "vsyncDefault", "VSync Default", SettingControlType::Bool,
-            true)
+            true),
+        MakeDef("project.build.leaveOutImportedSources", "build", "Build", "leaveOutImportedSources",
+            "Leave Out Imported Sources", SettingControlType::Bool, false),
+        MakeDef("project.build.runtimeFiles", "build", "Build", "runtimeFiles", "Runtime Files", SettingControlType::String,
+            QString())
     };
 }
 

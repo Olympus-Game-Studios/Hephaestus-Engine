@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include "../Assets/AssetTypes.h"
 #include <string>
 #include <string_view>
 
@@ -26,7 +27,7 @@ inline bool ResolveProjectScenePath(const std::filesystem::path& projectRoot,
         }
     }
     fs::path target = relative;
-    if (target.extension() != ".hpscene") target += ".hpscene";
+    if (!HasNativeExtension(target, ".hescene")) target += ".hescene";
     std::error_code ec;
     const fs::path root = fs::weakly_canonical(projectRoot, ec);
     if (ec) { error = "Cannot resolve project root"; return false; }

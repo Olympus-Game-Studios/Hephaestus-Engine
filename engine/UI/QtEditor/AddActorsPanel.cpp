@@ -6,6 +6,7 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "AddActorsPanel.h"
+#include "../../Assets/AssetTypes.h"
 #include "EditorTheme.h"
 #include "ToolsCommon/PathUtils.h"
 #include "EditorMainWindow.h"
@@ -287,7 +288,7 @@ void AddActorsPanel::buildCategories()
                 if (!entry.is_regular_file()) continue;
                 auto ext = entry.path().extension().string();
                 std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-                if (ext != ".hpprefab" && ext != ".hpblueprint") continue;
+                if (!HasNativeExtension(ext, ".heprefab")) continue;
 
                 SpawnableEntry se;
                 se.kind = SpawnableEntry::Kind::Prefab;

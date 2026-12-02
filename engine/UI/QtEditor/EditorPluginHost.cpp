@@ -297,6 +297,28 @@ bool EditorPluginHost::ImportAssetPack(const Plugins::AssetPackImportRequest& r,
 }
 void EditorPluginHost::PopulateContextMenu(const char*l,QMenu&m,const QString&){bool sep=false;for(auto&x:contextActions_)if(x->location==(l?l:""))if(auto*a=FindCommand(x->command)){if(!sep){m.addSeparator();sep=true;}m.addAction(a);}}
 void EditorPluginHost::PopulateAssetCreationMenu(QMenu&m,const QString&dir){for(auto&a:assetTypes_)if(a->create){auto*x=m.addAction(QString::fromStdString(a->name));QObject::connect(x,&QAction::triggered,&m,[p=a.get(),dir]{p->create(dir.toUtf8().constData(),p->userData);});}}
+std::vector<Hephaestus::AssetAutoImport::ExtraImporter> EditorPluginHost::AutoImporters() const
+{
+    std::vector<Hephaestus::AssetAutoImport::ExtraImporter> out;
+    for (const auto& importer : importers_) {
+        Hephaestus::AssetAutoImport::ExtraImporter extra;
+        extra.id = importer->id;
+        for (QString ext : QString::fromStdString(importer->extensions).split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+            ext = ext.trimmed().toLower();
+            if (ext.startsWith(QLatin1Char('*'))) ext.remove(0, 1);
+            if (!ext.startsWith(QLatin1Char('.'))) ext.prepend(QLatin1Char('.'));
+            extra.extensions.insert(ext.toStdString());
+        }
+        const Importer* raw = importer.get();
+        extra.import = [raw](const std::filesystem::path& source, const std::filesystem::path& folder) {
+            return raw->callback(QString::fromStdWString(source.wstring()).toUtf8().constData(),
+                                 QString::fromStdWString(folder.wstring()).toUtf8().constData(), raw->userData);
+        };
+        out.push_back(std::move(extra));
+    }
+    return out;
+}
+
 void EditorPluginHost::PopulateImporterMenu(QMenu&m,const QString&dir){for(auto&i:importers_){auto*x=m.addAction(QString::fromStdString(i->id));QObject::connect(x,&QAction::triggered,&m,[p=i.get(),dir]{QString filter=QStringLiteral("Supported files (%1)").arg(QString::fromStdString(p->extensions).replace(';',' '));QString source=QFileDialog::getOpenFileName(nullptr,QObject::tr("Import with %1").arg(QString::fromStdString(p->id)),{},filter);if(!source.isEmpty())p->callback(source.toUtf8().constData(),dir.toUtf8().constData(),p->userData);});}}
 QString EditorPluginHost::CustomAssetTypeId(const QString&p)const{auto e=QFileInfo(p).suffix().toLower();for(auto&a:assetTypes_)if(QString::fromStdString(a->extension).mid(1)==e)return QString::fromStdString(a->id);return{};}
 QString EditorPluginHost::CustomAssetDisplayName(const QString&p)const{auto id=CustomAssetTypeId(p);for(auto&a:assetTypes_)if(QString::fromStdString(a->id)==id)return QString::fromStdString(a->name);return{};}

@@ -50,7 +50,7 @@ struct BuildRequest {
     std::string company;
     std::string engineVersion = "unknown";
     std::string startupScene;
-    std::string inputProfile = "assets/input/Default.hpinput";
+    std::string inputProfile = "assets/input/Default.heinput";
     std::string renderQuality = "High";  // default visual quality tier; players can change it in game
     std::string upscaling = "Native";    // default resolution mode (UpscaleMode name), likewise
     std::string upscaler = "Engine";     // default upscaler (Upscaler name), likewise
@@ -70,6 +70,11 @@ struct BuildRequest {
     bool enableRuntimeAutomation = false;
     bool physicsEnabled = true;
     std::filesystem::path applicationIcon;
+    // Models and images that have a native asset ship only as the asset (and its cooked data) when this is on; their
+    // sources stay in the project. Off by default: game modules and plugins may open files by paths they build.
+    bool leaveOutImportedSources = false;
+    // Project-relative files or folders (a trailing "/") that always ship as they are, whatever is left out.
+    std::vector<std::string> runtimeFiles;
     // Prepares (block-compresses) one texture for the package: the project's source file, its use (a TextureUsage
     // name: Colour, TangentNormal, ObjectNormal, Mask; or Environment for a sky's HDRI, prepared for every quality
     // tier), and its copy in the package, beside which the prepared one is written. The editor gives TextureBuild's (CookPackagedTexture); without one, games decode source textures.

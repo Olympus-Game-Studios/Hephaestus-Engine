@@ -1,6 +1,8 @@
 #include "TextureFormat.h"
 #include "DerivedDataCache.h"
 
+#include <nlohmann/json.hpp>
+
 #include <cmp_core.h>
 
 #include <algorithm>
@@ -17,8 +19,20 @@ namespace {
 
 constexpr uint32_t kBuildVersion = 1; // changes how textures are prepared: every cached one is made again
 
+bool IsTextureAsset(const std::filesystem::path& path)
+{
+    std::string ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext == ".hetexture";
+}
+
 bool IsHdrFile(const std::filesystem::path& source)
 {
+    if (IsTextureAsset(source)) {
+        std::ifstream in(source);
+        const nlohmann::json json = nlohmann::json::parse(in, nullptr, false);
+        return json.is_object() && json.value("hdr", false);
+    }
     std::string ext = source.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return ext == ".hdr" || ext == ".exr";
@@ -257,6 +271,15 @@ std::filesystem::path TextureSettingsPath(const std::filesystem::path& texture)
 TextureSettings LoadTextureSettings(const std::filesystem::path& texture)
 {
     TextureSettings settings;
+    if (IsTextureAsset(texture)) { // a .hetexture holds its own settings
+        std::ifstream in(texture);
+        const nlohmann::json json = nlohmann::json::parse(in, nullptr, false);
+        if (!json.is_object()) return settings;
+        if (auto u = ParseTextureUsage(json.value("usage", std::string()))) settings.usage = *u;
+        if (auto q = ParseTextureQuality(json.value("quality", std::string()))) settings.quality = *q;
+        settings.maxSize = json.value("maxSize", 0u);
+        return settings;
+    }
     std::ifstream in(TextureSettingsPath(texture));
     std::string line;
     while (std::getline(in, line)) {
@@ -281,6 +304,18 @@ TextureSettings LoadTextureSettings(const std::filesystem::path& texture)
 
 bool SaveTextureSettings(const std::filesystem::path& texture, const TextureSettings& settings)
 {
+    if (IsTextureAsset(texture)) {
+        std::ifstream in(texture);
+        nlohmann::ordered_json json = nlohmann::ordered_json::parse(in, nullptr, false);
+        in.close();
+        if (!json.is_object()) return false;
+        json["usage"] = TextureUsageName(settings.usage);
+        json["quality"] = TextureQualityName(settings.quality);
+        json["maxSize"] = settings.maxSize;
+        std::ofstream out(texture, std::ios::trunc);
+        out << json.dump(2) << "\n";
+        return static_cast<bool>(out);
+    }
     const std::filesystem::path path = TextureSettingsPath(texture);
     if (settings.usage == TextureUsage::Automatic && settings.quality == TextureQuality::Automatic && settings.maxSize == 0) {
         std::error_code ec;
@@ -303,9 +338,11 @@ TextureUsage ResolveTextureUsage(const std::filesystem::path& source, TextureUsa
 std::string PreparedTextureCacheKey(const std::filesystem::path& source, TextureUsage usage, const TextureSettings& settings)
 {
     std::error_code ec;
-    const auto size = std::filesystem::file_size(source, ec);
+    // A texture asset's image is its payload (`<asset>.hedata`): reimporting it changes the key.
+    const std::filesystem::path data = IsTextureAsset(source) ? std::filesystem::path(source.string() + ".hedata") : source;
+    const auto size = std::filesystem::file_size(data, ec);
     if (ec) return {};
-    const auto time = std::filesystem::last_write_time(source, ec);
+    const auto time = std::filesystem::last_write_time(data, ec);
     if (ec) return {};
     const std::string id = std::filesystem::absolute(source, ec).lexically_normal().generic_string() + "|" + std::to_string(size) +
                            "|" + std::to_string(time.time_since_epoch().count()) + "|" + TextureUsageName(usage) + "|" +
@@ -319,7 +356,7 @@ std::string PreparedTextureCacheKey(const std::filesystem::path& source, Texture
 std::filesystem::path PackagedTexturePath(const std::filesystem::path& texture, TextureUsage usage)
 {
     std::filesystem::path p = texture;
-    p += std::string(".") + TextureUsageName(usage) + ".htex";
+    p += std::string(".") + TextureUsageName(usage) + ".hctex"; // "hc": a cooked resource, rebuilt by every build
     return p;
 }
 

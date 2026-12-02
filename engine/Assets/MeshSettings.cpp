@@ -5,6 +5,8 @@
  */
 
 #include "MeshSettings.h"
+#include "AssetTypes.h"
+#include "NativeAssets.h"
 
 #include <nlohmann/json.hpp>
 
@@ -40,6 +42,9 @@ bool Save(const std::filesystem::path& model, nlohmann::json root, std::string& 
 } // namespace
 
 std::filesystem::path SidecarPath(const std::filesystem::path& model) {
+    // A native mesh asset holds its own settings; so does the one imported from a source model, when there is one.
+    if (HasNativeExtension(model, NativeAssets::kMeshExtension)) return model;
+    if (const std::filesystem::path native = NativeAssets::FindNativeAssetForSource(model); !native.empty()) return native;
     std::filesystem::path sidecar = model;
     sidecar += kExtension;
     return sidecar;

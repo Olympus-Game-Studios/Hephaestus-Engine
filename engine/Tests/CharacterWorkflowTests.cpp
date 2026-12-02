@@ -207,8 +207,8 @@ bool TestImportBindSerialize(const fs::path& project) {
     std::string portable;
     std::string error;
     ok &= Check(CharacterImporter::Import(request, portable, error), "import: " + error);
-    ok &= Check(portable == "assets/characters/Cultist.hpcharacter", "portable key: " + portable);
-    ok &= Check(fs::exists(project / "assets" / "characters" / "Cultist.hpcharacter"),
+    ok &= Check(portable == "assets/characters/Cultist.hecharacter", "portable key: " + portable);
+    ok &= Check(fs::exists(project / "assets" / "characters" / "Cultist.hecharacter"),
                 "hpcharacter exists");
     ok &= Check(fs::exists(project / "assets" / "characters" / ".source" / "Cultist" / "mesh.glb"),
                 "owned mesh.glb exists");
@@ -218,7 +218,7 @@ bool TestImportBindSerialize(const fs::path& project) {
 
     CharacterAsset asset;
     ok &= Check(CharacterSerializer::Deserialize(
-                    asset, project / "assets" / "characters" / "Cultist.hpcharacter", error),
+                    asset, project / "assets" / "characters" / "Cultist.hecharacter", error),
                 "deserialize imported: " + error);
     ok &= Check(asset.defaults.animation == "Idle", "default Idle: " + asset.defaults.animation);
     ok &= Check(!asset.skeleton.signature.empty(), "signature stored");
@@ -269,7 +269,7 @@ bool TestReimportCases(const fs::path& project) {
     std::string error;
     ok &= Check(CharacterImporter::Import(request, portable, error), "import soldier: " + error);
 
-    const fs::path characterAbs = project / "assets" / "characters" / "Soldier.hpcharacter";
+    const fs::path characterAbs = project / "assets" / "characters" / "Soldier.hecharacter";
     const std::string before = ReadText(characterAbs);
 
     ok &= Check(!CharacterImporter::Reimport(project, portable, incompatible, error),
@@ -298,7 +298,7 @@ bool TestReimportCases(const fs::path& project) {
 bool TestHideSourceListing(const fs::path& project) {
     bool ok = true;
     fs::create_directories(project / "assets" / "characters" / ".source" / "Hidden");
-    std::ofstream(project / "assets" / "characters" / "Hero.hpcharacter") << "{}";
+    std::ofstream(project / "assets" / "characters" / "Hero.hecharacter") << "{}";
     std::ofstream(project / "assets" / "characters" / ".source" / "Hidden" / "mesh.glb") << "x";
 
     auto& assets = AssetManager::GetInstance();
@@ -314,7 +314,7 @@ bool TestHideSourceListing(const fs::path& project) {
         if (entry.name == ".source") {
             sawSource = true;
         }
-        if (entry.name == "Hero.hpcharacter") {
+        if (entry.name == "Hero.hecharacter") {
             sawHero = true;
         }
     }
@@ -339,7 +339,7 @@ bool TestPrefabCharacterLuaCoexistence(const fs::path& outDir) {
     Scene scene("CharPrefab");
     Entity entity = scene.CreateEntity("Cultist");
     auto& character = entity.AddComponent<CharacterComponent>();
-    character.characterPath = "assets/characters/Cultist.hpcharacter";
+    character.characterPath = "assets/characters/Cultist.hecharacter";
     character.defaultAnimation = "Idle";
     character.playbackSpeed = 1.1f;
     character.runController = true;
@@ -357,7 +357,7 @@ bool TestPrefabCharacterLuaCoexistence(const fs::path& outDir) {
     runtimeMesh.runtimeGenerated = true;
     runtimeMesh.meshAssetPath = character.characterPath;
 
-    const fs::path prefabPath = outDir / "Cultist.hpprefab";
+    const fs::path prefabPath = outDir / "Cultist.heprefab";
     Entity instance;
     std::string error;
     ok &= Check(PrefabOverrideSystem::CreateFromSelection(scene, entity, prefabPath, &instance, error),
@@ -453,7 +453,7 @@ bool TestMultiMeshImportReimport(const fs::path& project) {
 
     CharacterAsset asset;
     ok &= Check(CharacterSerializer::Deserialize(
-                    asset, project / "assets" / "characters" / "YBotLike.hpcharacter", error),
+                    asset, project / "assets" / "characters" / "YBotLike.hecharacter", error),
                 "load two-mesh character: " + error);
     ok &= Check(asset.mesh.submeshes.size() >= 2, "two material slots");
     bool hasBody = false;
@@ -473,7 +473,7 @@ bool TestMultiMeshImportReimport(const fs::path& project) {
         }
     }
     ok &= Check(CharacterSerializer::Serialize(
-                    asset, project / "assets" / "characters" / "YBotLike.hpcharacter", error),
+                    asset, project / "assets" / "characters" / "YBotLike.hecharacter", error),
                 "persist Body material: " + error);
 
     CharacterRuntimeData data;
@@ -506,7 +506,7 @@ bool TestMultiMeshImportReimport(const fs::path& project) {
     ok &= Check(data.imported.meshes.size() == 2, "reimport 1→2 restores two parts");
     CharacterAsset after;
     ok &= Check(CharacterSerializer::Deserialize(
-                    after, project / "assets" / "characters" / "YBotLike.hpcharacter", error),
+                    after, project / "assets" / "characters" / "YBotLike.hecharacter", error),
                 "reload after 1→2: " + error);
     bool bodyMaterialKept = false;
     for (const auto& slot : after.mesh.submeshes) {

@@ -1,6 +1,6 @@
 /**
  * @file CharacterRuntime.h
- * @brief Shared .hpcharacter load + CharacterComponent bind (editor and game).
+ * @brief Shared .hecharacter load + CharacterComponent bind (editor and game).
  */
 
 #pragma once

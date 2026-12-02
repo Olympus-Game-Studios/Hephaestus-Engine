@@ -1,4 +1,5 @@
 #include "Build/ProjectValidator.h"
+#include "../Assets/AssetTypes.h"
 
 #include "Assets/AssetPathPolicy.h"
 #include "Assets/AssetReferenceIndex.h"
@@ -23,9 +24,9 @@ std::string Lower(std::string value) {
 }
 
 bool IsDocument(const std::filesystem::path& path) {
-    const std::string ext = Lower(path.extension().string());
-    return ext == ".hpscene" || ext == ".hpprefab" || ext == ".hematerial" ||
-           ext == ".hui" || ext == ".hpcharacter" || ext == ".hpinput" || ext == ".hpkit" || ext == ".heanim" ||
+    const std::string ext = CanonicalNativeExtension(path);
+    return ext == ".hescene" || ext == ".heprefab" || ext == ".hematerial" ||
+           ext == ".hui" || ext == ".hecharacter" || ext == ".heinput" || ext == ".hekit" || ext == ".heanim" ||
            ext == ".hesequence";
 }
 

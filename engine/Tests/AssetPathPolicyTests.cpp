@@ -47,8 +47,8 @@ bool TestMarkerRemap() {
     ok &= Check(portable == ".engine/meshes/Capsule.glb",
                 "absolute .engine remap without project root: got " + portable);
 
-    const std::string assetsAbs = "D:/Games/MyGame/assets/prefabs/Enemy.hpprefab";
-    ok &= Check(AssetPathPolicy::ToPortableKey({}, assetsAbs) == "assets/prefabs/Enemy.hpprefab",
+    const std::string assetsAbs = "D:/Games/MyGame/assets/prefabs/Enemy.heprefab";
+    ok &= Check(AssetPathPolicy::ToPortableKey({}, assetsAbs) == "assets/prefabs/Enemy.heprefab",
                 "absolute assets remap");
     return ok;
 }

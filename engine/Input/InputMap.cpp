@@ -1,4 +1,5 @@
 #include "InputMap.h"
+#include "../Assets/AssetTypes.h"
 
 #include <GLFW/glfw3.h>
 #include <nlohmann/json.hpp>
@@ -288,7 +289,7 @@ InputMap InputMap::CreateDefault()
 
 bool InputMap::Load(const std::filesystem::path& path, InputMap& outMap, std::string& outError)
 {
-    std::ifstream input(path, std::ios::binary);
+    std::ifstream input(ResolveNativeAssetPath(path), std::ios::binary);
     if (!input) {
         outError = "Could not open input map: " + path.generic_string();
         return false;

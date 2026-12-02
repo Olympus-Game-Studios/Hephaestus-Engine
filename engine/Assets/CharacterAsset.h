@@ -1,6 +1,6 @@
 /**
  * @file CharacterAsset.h
- * @brief Authored .hpcharacter schema, serializer, and owned-source path helpers.
+ * @brief Authored .hecharacter schema, serializer, and owned-source path helpers.
  *
  * The JSON file is metadata and portable references. Immutable skeleton,
  * mesh, and clip payloads live in owned source files under .source/.
@@ -120,7 +120,7 @@ public:
                                           const std::string& newOwnedDir);
 
     /**
-     * After a .hpcharacter rename/move: relocate `.source/<Stem>/`, rewrite
+     * After a .hecharacter rename/move: relocate `.source/<Stem>/`, rewrite
      * portable keys inside the character JSON, and rename the controller Lua
      * when the stem changes.
      */
@@ -146,7 +146,7 @@ public:
     static std::string SerializeToString(const CharacterAsset& asset);
 
     /**
-     * Write a valid empty .hpcharacter, create .source/<Stem>/, and a stub
+     * Write a valid empty .hecharacter, create .source/<Stem>/, and a stub
      * controller Lua sidecar. Paths in the JSON are portable assets/ keys.
      */
     static bool CreateNew(const std::filesystem::path& characterAbsolutePath,

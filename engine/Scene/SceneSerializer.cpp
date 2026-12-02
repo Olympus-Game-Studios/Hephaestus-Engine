@@ -1,4 +1,5 @@
 #include "SceneSerializer.h"
+#include "../Assets/AssetTypes.h"
 
 #include "Scene.h"
 #include "Components.h"
@@ -1383,7 +1384,7 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
 
     outError.clear();
 
-    std::ifstream stream(filepath, std::ios::binary);
+    std::ifstream stream(ResolveNativeAssetPath(filepath), std::ios::binary);
     if (!stream.is_open()) {
         outError = "unable to open '" + filepath.string() + "'";
         return false;
@@ -3150,7 +3151,7 @@ bool SceneSerializer::DeserializeFromString(Scene& scene, const std::string& dat
     const auto unique = std::to_string(stamp) + "_" +
                         std::to_string(reinterpret_cast<std::uintptr_t>(&data));
     const fs::path tempPath =
-        fs::temp_directory_path() / ("hephaestus_snapshot_" + unique + ".hpscene");
+        fs::temp_directory_path() / ("hephaestus_snapshot_" + unique + ".hescene");
 
     {
         std::ofstream tempFile(tempPath, std::ios::binary | std::ios::trunc);

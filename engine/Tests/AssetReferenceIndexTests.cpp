@@ -40,7 +40,7 @@ bool ContainsRef(const std::vector<Hephaestus::AssetReference>& refs,
 bool TestSceneAndPrefabIndex(const fs::path& project) {
     bool ok = true;
 
-    WriteText(project / "assets" / "scenes" / "Demo.hpscene", R"({
+    WriteText(project / "assets" / "scenes" / "Demo.hescene", R"({
   "entities": [
     {
       "id": 1,
@@ -62,11 +62,11 @@ bool TestSceneAndPrefabIndex(const fs::path& project) {
     }
   ],
   "prefabInstances": [
-    { "prefabPath": "assets/prefabs/Lamp.hpprefab" }
+    { "prefabPath": "assets/prefabs/Lamp.heprefab" }
   ]
 })");
 
-    WriteText(project / "assets" / "prefabs" / "Lamp.hpprefab", R"({
+    WriteText(project / "assets" / "prefabs" / "Lamp.heprefab", R"({
   "nodes": [
     {
       "components": [
@@ -107,18 +107,18 @@ bool TestSceneAndPrefabIndex(const fs::path& project) {
 
     WriteText(project / "project.heproject", R"({
   "name": "RefIndexTest",
-  "defaultScene": "assets/scenes/Demo.hpscene",
-  "lastScene": "assets/scenes/Demo.hpscene"
+  "defaultScene": "assets/scenes/Demo.hescene",
+  "lastScene": "assets/scenes/Demo.hescene"
 })");
     WriteText(project / ".hephaestus" / "project_settings.json", R"({
   "input": {
-    "defaultInputProfile": "assets/input/Default.hpinput"
+    "defaultInputProfile": "assets/input/Default.heinput"
   }
 })");
-    WriteText(project / "assets" / "input" / "Default.hpinput",
+    WriteText(project / "assets" / "input" / "Default.heinput",
               R"({"version":1,"actions":[],"axes":[]})");
 
-    WriteText(project / "assets" / "characters" / "Cultist.hpcharacter", R"({
+    WriteText(project / "assets" / "characters" / "Cultist.hecharacter", R"({
   "schema": "HephaestusCharacter",
   "assetVersion": 1,
   "name": "Cultist",
@@ -141,26 +141,26 @@ bool TestSceneAndPrefabIndex(const fs::path& project) {
     WriteText(project / "assets" / "scripts" / "Demo.lua",
               "local p = \"assets/textures/should_not_index.png\"\n");
 
-    WriteText(project / "assets" / "kits" / "Stone.hpkit", R"({
+    WriteText(project / "assets" / "kits" / "Stone.hekit", R"({
   "schema": "HephaestusKit",
   "name": "Stone",
-  "pieces": [{"prefab": "assets/prefabs/Lamp.hpprefab", "role": "wall", "width": 2, "stretch": 0.05}]
+  "pieces": [{"prefab": "assets/prefabs/Lamp.heprefab", "role": "wall", "width": 2, "stretch": 0.05}]
 })");
-    WriteText(project / "assets" / "scenes" / "Kitted.hpscene", R"({
-  "entities": [{"components": {"ConstructionShape": {"recipe": "wall", "kit": "assets/kits/Stone.hpkit"}}}]
+    WriteText(project / "assets" / "scenes" / "Kitted.hescene", R"({
+  "entities": [{"components": {"ConstructionShape": {"recipe": "wall", "kit": "assets/kits/Stone.hekit"}}}]
 })");
 
     AssetReferenceIndex index;
     index.ScanProject(project);
 
-    ok &= Check(ContainsRef(index.GetDependencies("assets/kits/Stone.hpkit"), AssetReferenceFieldKind::PrefabPath,
-                            "assets/prefabs/Lamp.hpprefab"),
+    ok &= Check(ContainsRef(index.GetDependencies("assets/kits/Stone.hekit"), AssetReferenceFieldKind::PrefabPath,
+                            "assets/prefabs/Lamp.heprefab"),
                 "a kit references its piece prefabs");
-    ok &= Check(ContainsRef(index.GetDependencies("assets/scenes/Kitted.hpscene"), AssetReferenceFieldKind::KitPath,
-                            "assets/kits/Stone.hpkit"),
+    ok &= Check(ContainsRef(index.GetDependencies("assets/scenes/Kitted.hescene"), AssetReferenceFieldKind::KitPath,
+                            "assets/kits/Stone.hekit"),
                 "a construction shape references its kit");
 
-    const auto sceneDeps = index.GetDependencies("assets/scenes/Demo.hpscene");
+    const auto sceneDeps = index.GetDependencies("assets/scenes/Demo.hescene");
     ok &= Check(ContainsRef(sceneDeps, AssetReferenceFieldKind::MeshSource, "assets/meshes/Cube.glb"),
                 "scene meshSource");
     ok &= Check(ContainsRef(sceneDeps, AssetReferenceFieldKind::AppliedMaterialPath,
@@ -172,15 +172,15 @@ bool TestSceneAndPrefabIndex(const fs::path& project) {
                 "scene clipPath");
     ok &= Check(ContainsRef(sceneDeps, AssetReferenceFieldKind::HdriPath, "assets/textures/env.hdr"),
                 "scene hdriPath");
-    ok &= Check(ContainsRef(sceneDeps, AssetReferenceFieldKind::PrefabPath, "assets/prefabs/Lamp.hpprefab"),
+    ok &= Check(ContainsRef(sceneDeps, AssetReferenceFieldKind::PrefabPath, "assets/prefabs/Lamp.heprefab"),
                 "scene prefabPath");
 
     const auto meshReferrers = index.GetReferrers("assets/meshes/Cube.glb");
     ok &= Check(!meshReferrers.empty(), "mesh has referrers");
-    ok &= Check(AssetPathPolicy::KeysEqual(meshReferrers.front().documentPath, "assets/scenes/Demo.hpscene"),
+    ok &= Check(AssetPathPolicy::KeysEqual(meshReferrers.front().documentPath, "assets/scenes/Demo.hescene"),
                 "mesh referrer is scene");
 
-    const auto prefabDeps = index.GetDependencies("assets/prefabs/Lamp.hpprefab");
+    const auto prefabDeps = index.GetDependencies("assets/prefabs/Lamp.heprefab");
     ok &= Check(ContainsRef(prefabDeps, AssetReferenceFieldKind::MeshSource, "assets/meshes/cube.mesh"),
                 "prefab meshSource");
     bool foundAdvisory = false;
@@ -208,16 +208,16 @@ bool TestSceneAndPrefabIndex(const fs::path& project) {
                 "hui backgroundImageId");
 
     const auto projectDeps = index.GetDependencies("project.heproject");
-    ok &= Check(ContainsRef(projectDeps, AssetReferenceFieldKind::DefaultScene, "assets/scenes/Demo.hpscene"),
+    ok &= Check(ContainsRef(projectDeps, AssetReferenceFieldKind::DefaultScene, "assets/scenes/Demo.hescene"),
                 "heproject defaultScene");
     const auto inputProfileRefs =
-        index.GetReferrers("assets/input/Default.hpinput");
+        index.GetReferrers("assets/input/Default.heinput");
     ok &= Check(ContainsRef(inputProfileRefs,
                             AssetReferenceFieldKind::DefaultInputProfile,
-                            "assets/input/Default.hpinput"),
+                            "assets/input/Default.heinput"),
                 "project settings default input profile");
 
-    const auto characterDeps = index.GetDependencies("assets/characters/Cultist.hpcharacter");
+    const auto characterDeps = index.GetDependencies("assets/characters/Cultist.hecharacter");
     ok &= Check(ContainsRef(characterDeps, AssetReferenceFieldKind::MeshSource,
                             "assets/characters/.source/Cultist/mesh.glb"),
                 "character source");
@@ -238,7 +238,7 @@ bool TestSceneAndPrefabIndex(const fs::path& project) {
 bool TestRewriteAndMalformed(const fs::path& project) {
     bool ok = true;
 
-    const fs::path scene = project / "assets" / "scenes" / "Rewrite.hpscene";
+    const fs::path scene = project / "assets" / "scenes" / "Rewrite.hescene";
     WriteText(scene, R"({
   "entities": [
     {
@@ -265,10 +265,10 @@ bool TestRewriteAndMalformed(const fs::path& project) {
     ok &= Check(index.GetReferrers("assets/meshes/Old.glb").empty(), "old mesh referrers cleared");
 
     // Malformed scene: fallback scan should still find meshSource.
-    WriteText(project / "assets" / "scenes" / "Broken.hpscene",
+    WriteText(project / "assets" / "scenes" / "Broken.hescene",
               "{ this is not json \"meshSource\": \"assets/meshes/Broken.glb\" trailing");
-    index.ScanDocument("assets/scenes/Broken.hpscene");
-    const auto brokenDeps = index.GetDependencies("assets/scenes/Broken.hpscene");
+    index.ScanDocument("assets/scenes/Broken.hescene");
+    const auto brokenDeps = index.GetDependencies("assets/scenes/Broken.hescene");
     ok &= Check(ContainsRef(brokenDeps, AssetReferenceFieldKind::MeshSource, "assets/meshes/Broken.glb"),
                 "malformed scene fallback finds meshSource");
     ok &= Check(!index.GetDiagnostics().empty(), "malformed JSON produces diagnostics");

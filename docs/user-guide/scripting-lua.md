@@ -77,7 +77,7 @@ if hit and hit.entity then
 end
 
 -- Spawn and remove prefabs
-local enemy = Scene.instantiate("assets/prefabs/Enemy.hpprefab", {
+local enemy = Scene.instantiate("assets/prefabs/Enemy.heprefab", {
     position = { x = 0, y = 1, z = 0 },
     vars = { health = 40 },          -- overrides the prefab script's Expose values
 })

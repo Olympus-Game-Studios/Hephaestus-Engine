@@ -43,7 +43,7 @@ public:
     /// whatever differs from the nested prefab stored as its overrides. raw is the prefab as last saved.
     static PrefabAsset CollapseNested(const PrefabAsset& expanded, const PrefabAsset& raw);
 
-    /// Project root used to resolve portable prefab paths (e.g. assets/prefabs/X.hpprefab).
+    /// Project root used to resolve portable prefab paths (e.g. assets/prefabs/X.heprefab).
     static void SetProjectRoot(const std::filesystem::path& projectRoot);
     static const std::filesystem::path& GetProjectRoot();
     /// Resolve a portable or absolute prefab path to an existing (or write-target) file path.

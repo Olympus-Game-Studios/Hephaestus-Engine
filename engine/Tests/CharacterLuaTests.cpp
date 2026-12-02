@@ -406,8 +406,8 @@ end
     ok &= Check(acceptedRequests == 1 && engine.ExecuteString("assert(_G.reloadAccepted == true)"),
                 "Scene.reload accepts a gameplay-originated deferred request");
     ok &= Check(requestedScene.empty(), "Scene.reload asks for the current scene");
-    ok &= Check(engine.ExecuteString("assert(Scene.load('assets/scenes/Other.hpscene') == true)") &&
-                    requestedScene == "assets/scenes/Other.hpscene" && acceptedRequests == 2,
+    ok &= Check(engine.ExecuteString("assert(Scene.load('assets/scenes/Other.hescene') == true)") &&
+                    requestedScene == "assets/scenes/Other.hescene" && acceptedRequests == 2,
                 "Scene.load asks the host for the named scene");
 
     ok &= Check(engine.ExecuteString("Time.setScale(0.25); assert(Time.getScale() == 0.25)") &&
@@ -508,7 +508,7 @@ bool TestInstantiateWithParent(const fs::path& root) {
         Entity part = source.CreateEntity("SpawnedPart");
         PrefabAsset asset;
         std::string error;
-        const fs::path prefabPath = root / "assets" / "prefabs" / "Part.hpprefab";
+        const fs::path prefabPath = root / "assets" / "prefabs" / "Part.heprefab";
         fs::create_directories(prefabPath.parent_path());
         ok &= Check(PrefabOverrideSystem::CaptureHierarchy(source, part, asset), "capture part prefab");
         ok &= Check(PrefabSerializer::Serialize(asset, prefabPath, error), "save part prefab: " + error);
@@ -519,8 +519,8 @@ function onUpdate(dt)
     if _G.spawned then
         return
     end
-    _G.spawned = Scene.instantiate("assets/prefabs/Part.hpprefab", { parent = this, position = { x = 1, y = 2, z = 3 } })
-    _G.badParent = pcall(Scene.instantiate, "assets/prefabs/Part.hpprefab", { parent = 5 })
+    _G.spawned = Scene.instantiate("assets/prefabs/Part.heprefab", { parent = this, position = { x = 1, y = 2, z = 3 } })
+    _G.badParent = pcall(Scene.instantiate, "assets/prefabs/Part.heprefab", { parent = 5 })
 end
 )"), "write SpawnChild script");
     Scene scene("InstantiateParent");

@@ -210,7 +210,7 @@ bool TestDocumentDirtySave(const fs::path& project) {
     std::string portable;
     std::string error;
     ok &= Check(ImportHero(project, portable, error), "import hero: " + error);
-    const fs::path assetPath = project / "assets" / "characters" / "Hero.hpcharacter";
+    const fs::path assetPath = project / "assets" / "characters" / "Hero.hecharacter";
 
     Scene scene("CharacterEditor");
     CharacterDocument doc(&scene);
@@ -248,7 +248,7 @@ bool TestClipRenameAndImportNames(const fs::path& project) {
     std::string portable;
     std::string error;
     ok &= Check(ImportHero(project, portable, error), "import hero: " + error);
-    const fs::path assetPath = project / "assets" / "characters" / "Hero.hpcharacter";
+    const fs::path assetPath = project / "assets" / "characters" / "Hero.hecharacter";
 
     Scene scene("ClipRename");
     CharacterDocument doc(&scene);
@@ -289,7 +289,7 @@ bool TestImportUndoLeavesGlb(const fs::path& project) {
     std::string portable;
     std::string error;
     ok &= Check(ImportHero(project, portable, error), "import hero: " + error);
-    const fs::path assetPath = project / "assets" / "characters" / "Hero.hpcharacter";
+    const fs::path assetPath = project / "assets" / "characters" / "Hero.hecharacter";
 
     Scene scene("ImportUndo");
     CharacterDocument doc(&scene);
@@ -334,7 +334,7 @@ bool TestDuplicateSourceClipNamesBind(const fs::path& project) {
     Scene scene("DupClips");
     CharacterDocument doc(&scene);
     doc.SetProjectRoot(project);
-    const fs::path assetPath = project / "assets" / "characters" / "Hero.hpcharacter";
+    const fs::path assetPath = project / "assets" / "characters" / "Hero.hecharacter";
     ok &= Check(doc.OnOpen(assetPath, error), "open: " + error);
 
     const fs::path jog = project / "jog.glb";
@@ -503,7 +503,7 @@ bool TestSocketParentKeepsLocal(const fs::path& project) {
     std::string portable;
     std::string error;
     ok &= Check(ImportHero(project, portable, error), "import hero: " + error);
-    const fs::path assetPath = project / "assets" / "characters" / "Hero.hpcharacter";
+    const fs::path assetPath = project / "assets" / "characters" / "Hero.hecharacter";
 
     Scene scene("Sockets");
     CharacterDocument doc(&scene);
@@ -555,7 +555,7 @@ bool TestBindEntityDoesNotClobber(const fs::path& project) {
     character.materialOverrides = {"assets/materials/Override.hematerial"};
 
     CharacterAsset asset;
-    const fs::path assetPath = project / "assets" / "characters" / "Hero.hpcharacter";
+    const fs::path assetPath = project / "assets" / "characters" / "Hero.hecharacter";
     ok &= Check(CharacterSerializer::Deserialize(asset, assetPath, error), "load asset: " + error);
     asset.defaults.animation.clear();
     asset.defaults.playbackSpeed = 9.0f;
@@ -591,7 +591,7 @@ bool TestMultiMeshDocument(const fs::path& project) {
     std::string error;
     ok &= Check(CharacterImporter::Import(request, portable, error), "import two-mesh: " + error);
 
-    const fs::path assetPath = project / "assets" / "characters" / "YBotLike.hpcharacter";
+    const fs::path assetPath = project / "assets" / "characters" / "YBotLike.hecharacter";
     Scene scene("MultiMeshEditor");
     CharacterDocument doc(&scene);
     doc.SetProjectRoot(project);

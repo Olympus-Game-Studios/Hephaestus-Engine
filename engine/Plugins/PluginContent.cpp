@@ -1,4 +1,5 @@
 #include "PluginContent.h"
+#include "../Assets/AssetTypes.h"
 
 #include "PluginManifest.h"
 #include "../Assets/AssetMountRegistry.h"
@@ -22,7 +23,8 @@ void DiscoverManifests(const std::filesystem::path& root,
     std::vector<std::filesystem::path> paths;
     for (std::filesystem::recursive_directory_iterator it(root, ec), end;
          it != end && !ec; it.increment(ec)) {
-        if (it->is_regular_file(ec) && it->path().extension() == ".hpplugin") {
+        if (it->is_regular_file(ec) && HasNativeExtension(it->path(), ".heplugin") &&
+            !(IsLegacyNativeExtension(it->path()) && std::filesystem::exists(CanonicalNativePath(it->path()), ec))) /* an old copy beside the new manifest */ {
             paths.push_back(it->path());
         }
     }

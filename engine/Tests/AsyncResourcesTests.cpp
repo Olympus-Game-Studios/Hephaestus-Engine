@@ -146,7 +146,7 @@ int main()
                     "a cancelled mesh is not uploaded and leaves nothing pending");
 
         // Repeated scene changes: each scene read ahead once (asking again does nothing) and activated as it is.
-        const fs::path sceneFile = dir / "level.hpscene";
+        const fs::path sceneFile = dir / "level.hescene";
         ok &= Check(SceneSerializer(scene).Serialize(sceneFile), "the test scene is saved");
         Hephaestus::ScenePreparation preparation;
         for (int round = 0; round < 5; ++round) {
@@ -178,15 +178,15 @@ int main()
         // A read that is cancelled never arrives; one of a missing file fails without touching anything.
         preparation.Prepare(sceneFile);
         preparation.Cancel(sceneFile);
-        preparation.Prepare(dir / "missing.hpscene");
+        preparation.Prepare(dir / "missing.hescene");
         const auto start = std::chrono::steady_clock::now();
-        while (preparation.GetState(dir / "missing.hpscene") == Hephaestus::ScenePreparation::State::Reading &&
+        while (preparation.GetState(dir / "missing.hescene") == Hephaestus::ScenePreparation::State::Reading &&
                std::chrono::steady_clock::now() - start < std::chrono::seconds(10)) {
             preparation.Poll();
         }
         ok &= Check(preparation.GetState(sceneFile) == Hephaestus::ScenePreparation::State::None, "a cancelled read is gone");
-        ok &= Check(preparation.GetState(dir / "missing.hpscene") == Hephaestus::ScenePreparation::State::Failed &&
-                        !preparation.Take(dir / "missing.hpscene"),
+        ok &= Check(preparation.GetState(dir / "missing.hescene") == Hephaestus::ScenePreparation::State::Failed &&
+                        !preparation.Take(dir / "missing.hescene"),
                     "a scene that cannot be read fails and is never handed out");
 
         // Shutting down with loads in flight: they are cancelled, uploads recorded are waited for, nothing hangs.

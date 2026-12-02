@@ -56,12 +56,12 @@ int main(int argc, char** argv) {
     const fs::path runtime = root / "runtime";
     const fs::path outputRoot = root / "output";
 
-    Write(project / "assets" / "scenes" / "Main.hpscene", "{}");
+    Write(project / "assets" / "scenes" / "Main.hescene", "{}");
     Write(project / "assets" / "meshes" / "ship.glb", "mesh");
     Write(project / "assets" / "materials" / "ship.hematerial", "{}");
     Write(project / "assets" / "textures" / "ship.png", "texture");
-    Write(project / "assets" / "prefabs" / "Ship.hpprefab", "{}");
-    Write(project / "assets" / "characters" / "Cultist.hpcharacter", "{}");
+    Write(project / "assets" / "prefabs" / "Ship.heprefab", "{}");
+    Write(project / "assets" / "characters" / "Cultist.hecharacter", "{}");
     Write(project / "assets" / "characters" / ".source" / "Cultist" / "mesh.glb", "mesh");
     Write(project / "assets" / "characters" / ".source" / "Cultist" / "Cultist.blend", "blender scene");
     Write(project / "assets" / "characters" / ".source" / "Cultist" / "CultistCharacter.lua",
@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
     Write(project / "assets" / "ui" / "Hud.hui", "{}");
     Write(project / "assets" / "EditorOnly" / "Levels" / "level.glb", "editor preview");
     Write(project / "assets" / "audio" / "engine.wav", "audio");
-    Write(project / "assets" / "input" / "Default.hpinput",
+    Write(project / "assets" / "input" / "Default.heinput",
           R"({"version":1,"actions":[],"axes":[]})");
     Write(project / "scripts" / "boot.lua", "return true");
     Write(project / ".engine" / "meshes" / "project.mesh", "mesh");
@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
             const auto typePos = text.find("\"type\":\"editor\"");
             text.insert(typePos, "\"defaultEnabled\":false,");
         }
-        Write(root / "Plugins" / id / (id + ".hpplugin"), text);
+        Write(root / "Plugins" / id / (id + ".heplugin"), text);
         Write(root / "Plugins" / id / "Content" / "Scripts" / "Boot.lua", "return true");
         Write(root / "Plugins" / id / "Content" / "UI" / "Hud.hui", "{}");
         if (withDll) {
@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
     request.productName = "Tiny Game!";
     request.version = "1.2.3";
     request.engineVersion = "2026.9.0";
-    request.startupScene = "assets/scenes/Main.hpscene";
+    request.startupScene = "assets/scenes/Main.hescene";
     request.physicsEnabled = false;
     request.prepareMeshLevels = false; // the player here is a stand-in file
     std::vector<std::string> stages;
@@ -136,11 +136,11 @@ int main(int argc, char** argv) {
     ok &= Check(result.success, "initial package succeeds");
     ok &= Check(fs::exists(PackageStager::launchPath(package, "Tiny_Game")), "runtime is renamed");
     ok &= Check(!kRuntimeShipsLua || fs::exists(package / "lua54.dll"), "Lua is normalized to lua54.dll");
-    ok &= Check(fs::exists(content / "assets" / "scenes" / "Main.hpscene"),
+    ok &= Check(fs::exists(content / "assets" / "scenes" / "Main.hescene"),
                 "assets are packaged");
-    ok &= Check(fs::exists(content / "assets" / "prefabs" / "Ship.hpprefab"),
+    ok &= Check(fs::exists(content / "assets" / "prefabs" / "Ship.heprefab"),
                 "prefabs are packaged");
-    ok &= Check(fs::exists(content / "assets" / "characters" / "Cultist.hpcharacter"),
+    ok &= Check(fs::exists(content / "assets" / "characters" / "Cultist.hecharacter"),
                 "character assets are packaged");
     ok &= Check(!fs::exists(content / "assets" / "characters" / ".source" / "Cultist" / "Cultist.blend"),
                 "Blender scenes are not packaged");
@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
                 "HUI documents are packaged");
     ok &= Check(fs::exists(content / "assets" / "audio" / "engine.wav"),
                 "audio is packaged");
-    ok &= Check(fs::exists(content / "assets" / "input" / "Default.hpinput"),
+    ok &= Check(fs::exists(content / "assets" / "input" / "Default.heinput"),
                 "input map is packaged");
     ok &= Check(fs::exists(content / "scripts" / "boot.lua"), "scripts are packaged");
     ok &= Check(fs::exists(content / "Plugins" / "com.engine.content" / "Content" / "Scripts" /
@@ -230,9 +230,9 @@ int main(int argc, char** argv) {
         std::ifstream iniStream(content / "game.ini");
         const std::string ini((std::istreambuf_iterator<char>(iniStream)),
                               std::istreambuf_iterator<char>());
-        ok &= Check(ini.find("scene = assets/scenes/Main.hpscene") != std::string::npos,
+        ok &= Check(ini.find("scene = assets/scenes/Main.hescene") != std::string::npos,
                     "game.ini records the startup scene");
-        ok &= Check(ini.find("input_profile = assets/input/Default.hpinput") != std::string::npos,
+        ok &= Check(ini.find("input_profile = assets/input/Default.heinput") != std::string::npos,
                     "game.ini records the input profile");
         ok &= Check(ini.find("physics_enabled = false") != std::string::npos,
                     "game.ini records the project physics switch");
@@ -295,7 +295,7 @@ int main(int argc, char** argv) {
     if (argc > 2) {
         const fs::path testModule = argv[2];
         const fs::path languagePlugin = engine / "Plugins" / "com.test.language";
-        Write(languagePlugin / "com.test.language.hpplugin",
+        Write(languagePlugin / "com.test.language.heplugin",
               R"({"version":1,"apiVersion":1,"id":"com.test.language","name":"Language","author":"Tests",)"
               R"("pluginVersion":"1.0.0","engineVersion":">=2026.9.0","type":"runtime",)"
               R"("runtimeEntry":"bin/ScriptLanguageTestPlugin.dll","content":"Content"})");

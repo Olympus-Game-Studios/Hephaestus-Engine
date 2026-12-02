@@ -6,6 +6,7 @@
 #include "AssetIntake.h"
 
 #include "AssetPathPolicy.h"
+#include "AssetTypes.h"
 #include "FbxDocument.h"
 #include "FbxStaticImporter.h"
 #include "GltfDocument.h"
@@ -871,9 +872,9 @@ bool AssetIntake::Import(const AssetIntakeRequest& request, AssetIntakeResult& o
             }
             prefab.nodes.push_back(std::move(meshNode));
         }
-        fs::path prefabPath = folder / "Prefabs" / (prefab.name + ".hpprefab");
+        fs::path prefabPath = folder / "Prefabs" / (prefab.name + ".heprefab");
         for (int n = 2; fs::exists(prefabPath, ec); ++n) {
-            prefabPath = folder / "Prefabs" / (prefab.name + "_" + std::to_string(n) + ".hpprefab");
+            prefabPath = folder / "Prefabs" / (prefab.name + "_" + std::to_string(n) + ".heprefab");
         }
         fs::create_directories(prefabPath.parent_path(), ec);
         std::string error;
@@ -1303,7 +1304,7 @@ bool AssetIntake::Reimport(const fs::path& projectRoot, const std::string& folde
     };
     auto isText = [](const fs::path& file) {
         const std::string ext = Ext(file);
-        return ext == ".hpprefab" || ext == ".hematerial" || ext == ".hpmesh" || ext == ".json" || ext == ".lua";
+        return HasNativeExtension(file, ".heprefab") || ext == ".hematerial" || ext == ".hpmesh" || ext == ".json" || ext == ".lua";
     };
     bool ok = true;
     for (auto it = fs::recursive_directory_iterator(staged, ec); !ec && it != fs::recursive_directory_iterator();
@@ -1312,9 +1313,11 @@ bool AssetIntake::Reimport(const fs::path& projectRoot, const std::string& folde
             continue;
         }
         const fs::path relative = it->path().lexically_relative(staged);
-        const fs::path destination = target / relative;
+        fs::path destination = target / relative;
         fs::create_directories(destination.parent_path(), ec);
-        if (Ext(it->path()) == ".hpprefab" && fs::exists(destination, ec)) {
+        // A pack imported before the upgrade to canonical names keeps its prefab file, updated in place.
+        if (HasNativeExtension(it->path(), ".heprefab")) destination = ResolveNativeAssetPath(destination);
+        if (HasNativeExtension(it->path(), ".heprefab") && fs::exists(destination, ec)) {
             PrefabAsset updated;
             PrefabAsset existing;
             std::string error;
