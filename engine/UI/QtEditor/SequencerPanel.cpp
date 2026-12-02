@@ -946,23 +946,51 @@ void SequencerPanel::AddCinematicMenu(QMenu& menu, Scene* scene)
         });
         ShowView(View::Sequence);
     })->setEnabled(open);
-    cine->addAction(tr("Shot from File..."), this, [this, time]() {
-        const QString path = chooseAssetFile ? chooseAssetFile(tr("Shot to place"), tr("Sequences (*.hesequence)"), false) : QString();
-        if (path.isEmpty()) return;
-        const auto shot = AnimationLibrary::Load(path.toStdString());
-        m_doc->Edit(tr("Add shot"), [&](AnimationAsset& a) {
-            const uint32_t track = AnimationEdit::FindOrAddTrack(a, AnimationTrackKind::Shots, 0, {}, {});
+    // Places a shot's sequence on the Shots track at the playhead; returns its track and index there.
+    auto placeShot = [this, time](const QString& path, double length, uint32_t& track, uint32_t& index) {
+        return m_doc->Edit(tr("Add shot"), [&](AnimationAsset& a) {
+            track = AnimationEdit::FindOrAddTrack(a, AnimationTrackKind::Shots, 0, {}, {});
             AnimationSection s;
             s.time = time;
-            s.length = shot ? std::max(shot->duration, 0.1) : 5.0;
+            s.length = length;
             s.clipPath = path.toStdString();
             s.name = QFileInfo(path).baseName().toStdString();
             auto& list = a.tracks[track].sections;
             list.push_back(s);
             std::stable_sort(list.begin(), list.end(), [](const AnimationSection& x, const AnimationSection& y) { return x.time < y.time; });
+            index = static_cast<uint32_t>(std::find_if(list.begin(), list.end(), [&](const AnimationSection& x) {
+                                              return x.time == s.time && x.clipPath == s.clipPath;
+                                          }) - list.begin());
             a.duration = std::max(a.duration, s.End());
             return true;
         });
+    };
+    cine->addAction(tr("New Shot at Playhead..."), this, [this, placeShot]() {
+        const QString path = chooseAssetFile ? chooseAssetFile(tr("New shot"), tr("Sequence (*.hesequence)"), true) : QString();
+        if (path.isEmpty()) return;
+        // An empty shot in the sequence's own frame rate and letterbox, opened at once to add its cameras and motion.
+        AnimationAsset shot;
+        shot.kind = AnimationAssetKind::Sequence;
+        shot.name = QFileInfo(path).baseName().toStdString();
+        shot.duration = 5.0;
+        shot.frameRate = m_doc->Asset().frameRate;
+        shot.letterbox = m_doc->Asset().letterbox;
+        std::string error;
+        if (!AnimationLibrary::Save(path.toStdString(), shot, error)) {
+            ShowMessage(tr("Could not save the shot: %1").arg(QString::fromStdString(error)));
+            return;
+        }
+        uint32_t track = 0, index = 0;
+        if (!placeShot(path, shot.duration, track, index)) return;
+        ShowView(View::Sequence);
+        if (m_doc->EnterShot(track, index)) ShowMessage(tr("Editing the new shot; choose Back to the Sequence in the sequence menu to return."));
+    })->setEnabled(open);
+    cine->addAction(tr("Shot from File..."), this, [this, placeShot]() {
+        const QString path = chooseAssetFile ? chooseAssetFile(tr("Shot to place"), tr("Sequences (*.hesequence)"), false) : QString();
+        if (path.isEmpty()) return;
+        const auto shot = AnimationLibrary::Load(path.toStdString());
+        uint32_t track = 0, index = 0;
+        placeShot(path, shot ? std::max(shot->duration, 0.1) : 5.0, track, index);
         ShowView(View::Sequence);
     })->setEnabled(open);
     cine->addSeparator();

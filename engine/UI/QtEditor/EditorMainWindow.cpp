@@ -785,6 +785,20 @@ public:
         return true;
     }
 
+    bool PilotCamera(entt::entity camera, std::string& outError) override
+    {
+        EditorContext* ctx = Context();
+        if (!ctx || !m_owner->m_engine) { outError = "Viewport camera is unavailable"; return false; }
+        if (camera != entt::null) {
+            Scene* scene = ctx->GetActiveScene();
+            if (!scene || !scene->GetRegistry().all_of<CameraComponent>(camera)) { outError = "Not a camera"; return false; }
+            ctx->SelectEntity(camera); // Auto Key keys the selection
+        }
+        m_owner->updateFramingGuides();
+        m_owner->m_engine->SetPilotCamera(camera);
+        return true;
+    }
+
     bool FocusEntities(const std::vector<entt::entity>& handles, std::string& outError) override
     {
         EditorContext* ctx = Context();
@@ -3226,6 +3240,8 @@ void EditorMainWindow::setupDockWidgets()
         }
     };
     if (SequencerDocument* doc = m_sequencerPanel->Document()) {
+        connect(doc, &SequencerDocument::opened, this, &EditorMainWindow::updateFramingGuides);
+        connect(doc, &SequencerDocument::assetChanged, this, &EditorMainWindow::updateFramingGuides);
         // Recording a camera move flies the recorded camera with the viewport camera.
         doc->viewportCamera = [this](Vec3& position, float& yaw, float& pitch) {
             if (!m_engine || !m_engine->GetCameraController()) return false;
@@ -3713,6 +3729,22 @@ void EditorMainWindow::setupCentralWidget()
     showBtn->setMenu(showMenu);
     tbLayout->addWidget(showBtn);
 
+    m_pilotBtn = new QToolButton(m_viewportToolbar);
+    m_pilotBtn->setObjectName(QStringLiteral("StripDropdown"));
+    m_pilotBtn->setText(tr("Pilot"));
+    m_pilotBtn->setCheckable(true);
+    m_pilotBtn->setToolTip(tr("Look through the selected camera and move it by flying the view, with its framing guides. "
+                              "With Auto Key on in the Sequencer, each move becomes a key."));
+    connect(m_pilotBtn, &QToolButton::toggled, this, [this](bool on) { setPilotCamera(on); });
+    QAction* guides = showMenu->addAction(tr("Framing guides while piloting"));
+    guides->setCheckable(true);
+    guides->setChecked(true);
+    connect(guides, &QAction::toggled, this, [this](bool on) {
+        m_pilotGuides = on;
+        updateFramingGuides();
+    });
+    tbLayout->addWidget(m_pilotBtn);
+
     auto* cameraIcon = new QLabel(m_viewportToolbar);
     cameraIcon->setPixmap(Theme::Icon(QStringLiteral("camera"), Theme::IconTone::Muted).pixmap(QSize(16, 16), devicePixelRatioF()));
     cameraIcon->setToolTip(tr("Camera speed"));
@@ -4130,6 +4162,15 @@ void EditorMainWindow::setupEditorCallbacks()
     connect(m_engine.get(), &QtEditorEngine::viewportContextMenuRequested,
             this, &EditorMainWindow::showViewportContextMenu,
             Qt::UniqueConnection);
+    connect(m_engine.get(), &QtEditorEngine::pilotCameraChanged, this, [this]() {
+        const bool piloting = m_engine && m_engine->PilotCamera() != entt::null;
+        if (m_pilotBtn) {
+            const QSignalBlocker block(m_pilotBtn);
+            m_pilotBtn->setChecked(piloting);
+        }
+        statusBar()->showMessage(piloting ? tr("Piloting the camera: fly the view to move it; press Pilot again to stop.")
+                                          : tr("Stopped piloting"), 3000);
+    });
     connect(m_engine.get(), &QtEditorEngine::cameraSpeedChanged,
             this, [this](float speed) {
                 statusBar()->showMessage(
@@ -4137,6 +4178,36 @@ void EditorMainWindow::setupEditorCallbacks()
                     1500);
             },
             Qt::UniqueConnection);
+}
+
+void EditorMainWindow::setPilotCamera(bool on)
+{
+    if (!m_engine) return;
+    entt::entity camera = entt::null;
+    if (on) {
+        EditorContext* ctx = m_engine->GetEditorContext();
+        Scene* scene = ctx && ctx->HasActiveScene() ? ctx->GetActiveScene() : nullptr;
+        const auto selected = ctx ? ctx->GetSelectedEntities() : std::vector<entt::entity>{};
+        if (scene && selected.size() == 1 && scene->GetRegistry().all_of<CameraComponent>(selected.front())) {
+            camera = selected.front();
+        } else {
+            statusBar()->showMessage(tr("Select one camera to pilot."), 3000);
+        }
+    }
+    updateFramingGuides();
+    m_engine->SetPilotCamera(camera);
+    if (on && camera == entt::null && m_pilotBtn) {
+        const QSignalBlocker block(m_pilotBtn);
+        m_pilotBtn->setChecked(false);
+    }
+}
+
+void EditorMainWindow::updateFramingGuides()
+{
+    if (!m_engine) return;
+    // The open sequence's letterbox is the frame the shot is composed in.
+    const SequencerDocument* doc = m_sequencerPanel ? m_sequencerPanel->Document() : nullptr;
+    m_engine->SetFramingGuides(m_pilotGuides, doc && doc->IsOpen() ? doc->Asset().letterbox : 0.0f);
 }
 
 void EditorMainWindow::setupViewportRenderingToggles()

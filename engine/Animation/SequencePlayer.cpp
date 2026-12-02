@@ -426,8 +426,21 @@ void ApplyInto(Scene& scene, Entity owner, const AnimationAsset& asset, double t
         if (track.kind == AnimationTrackKind::Shots) ApplyShots(scene, owner, track, time, rest, sampleCharacterClips, pending, cut, depth);
     }
     for (const AnimationLayer& layer : asset.layers) ApplyLayer(scene, owner, asset, layer, time, pending, rest);
+    // Motion reads where things are now (a path's points, the object looked at or chased), so what this frame has
+    // set so far is written first, and each motion before the next: otherwise a path in a set shown from this frame,
+    // or a ship that a camera follows, is where it was a frame ago (at a cut, somewhere else entirely).
+    auto write = [&]() {
+        for (Pending& p : pending) {
+            if (p.property->set) p.property->set(p.target, p.value);
+        }
+    };
+    bool wrote = false;
     for (const AnimationTrack& track : asset.tracks) {
-        if (track.kind == AnimationTrackKind::Motion && !track.muted && (!anySolo || track.solo)) ApplyMotion(scene, owner, asset, track, time, pending);
+        if (track.kind != AnimationTrackKind::Motion || track.muted || (anySolo && !track.solo)) continue;
+        if (!wrote) write();
+        ApplyMotion(scene, owner, asset, track, time, pending);
+        write();
+        wrote = true;
     }
 }
 

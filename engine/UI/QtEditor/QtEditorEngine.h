@@ -208,6 +208,18 @@ public:
     bool MakeCameraEntityView(entt::entity camera, Hephaestus::RenderCamera& out);
     /// Show the selected camera's view in the viewport's lower right while editing.
     void SetSelectedCameraPreviewEnabled(bool enabled) { m_selectedCameraPreview = enabled; }
+    /// Pilot: the viewport looks through `camera` (its lens and roll) and flying the view moves the camera, as an
+    /// undoable edit that Auto Key keys; when something else moves the camera (scrubbing a sequence) the view
+    /// follows it. Null stops and gives the viewport its own lens back. Editing only.
+    void SetPilotCamera(entt::entity camera);
+    entt::entity PilotCamera() const { return m_pilotCamera; }
+    /// Lines over the piloted view: the frame at `aspect` (a sequence's letterbox; 0 is the whole view), its thirds
+    /// and the 90% title-safe area.
+    void SetFramingGuides(bool on, float aspect)
+    {
+        m_framingGuides = on;
+        m_framingAspect = aspect;
+    }
     /// The Camera window's views, drawn each frame after the selected camera's preview until changed.
     void SetCameraPanelViews(std::vector<Hephaestus::EngineFrameRenderer::CameraViewRequest> views) {
         m_cameraPanelViews = std::move(views);
@@ -386,6 +398,7 @@ signals:
     void kitPiecePicked();
     void viewportContextMenuRequested(float x, float y);
     void cameraSpeedChanged(float speed);
+    void pilotCameraChanged(); ///< piloting started or stopped (also when the piloted camera goes away)
 
     /**
      * @brief Emitted when engine initialization completes.
@@ -583,6 +596,15 @@ private:
     std::vector<EditorDebugLine> m_heatmapLines;
     std::vector<EditorDebugLine> m_motionTrailLines;
     std::vector<EditorDebugPoint> m_motionTrailPoints;
+    void UpdatePilot();
+    void AppendFramingGuides(std::vector<EditorDebugLine>& lines) const;
+    entt::entity m_pilotCamera = entt::null;
+    Hephaestus::RenderCamera m_pilotWritten; ///< the view pose last given to the camera or taken from it
+    float m_pilotSavedFov = 60.0f;
+    bool m_pilotFlying = false;              ///< the view is moving the camera (one undo step per flight)
+    float m_pilotStill = 0.0f;               ///< seconds since the view last moved the camera
+    bool m_framingGuides = true;
+    float m_framingAspect = 0.0f;
     entt::entity m_viewportPickOpening = entt::null;  // the opening the last pick click passed through
     Hephaestus::Construction::ConstructionTool m_constructionTool;
     std::uint64_t m_constructionSceneIdentity = 0;

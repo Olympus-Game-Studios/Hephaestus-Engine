@@ -2314,6 +2314,12 @@ void QtEditorEngine::onTick()
         m_cameraController.Update(m_inputState, dt);
         m_cameraController.BuildRenderCamera(m_camera);
     }
+    if (!isPlayOrPause) {
+        m_pilotStill += dt;
+        UpdatePilot();
+    } else if (m_pilotCamera != entt::null) {
+        SetPilotCamera(entt::null); // Play has its own camera, and its scene copy has other handles
+    }
 
     // If a script is driving the camera, follow the active CameraComponent after LateUpdate.
     // Editor fly control stays in place until Camera.setActive(true).
@@ -2476,6 +2482,110 @@ bool QtEditorEngine::MakeCameraEntityView(entt::entity camera, Hephaestus::Rende
     return true;
 }
 
+void QtEditorEngine::SetPilotCamera(entt::entity camera)
+{
+    Hephaestus::RenderCamera view;
+    if (camera != entt::null && !MakeCameraEntityView(camera, view)) camera = entt::null;
+    if (camera == m_pilotCamera) return;
+    if (m_pilotCamera == entt::null) m_pilotSavedFov = m_cameraController.fovDeg;
+    m_pilotCamera = camera;
+    m_pilotFlying = false;
+    if (camera != entt::null) {
+        // Start looking through it: the view jumps to the camera, not the other way round.
+        m_cameraController.orthographic = false;
+        m_cameraController.positionX = view.positionX;
+        m_cameraController.positionY = view.positionY;
+        m_cameraController.positionZ = view.positionZ;
+        m_cameraController.yawDeg = view.yawDeg;
+        m_cameraController.pitchDeg = view.pitchDeg;
+        m_pilotWritten = view;
+    } else {
+        m_cameraController.fovDeg = m_pilotSavedFov;
+    }
+    emit pilotCameraChanged();
+}
+
+void QtEditorEngine::UpdatePilot()
+{
+    if (m_pilotCamera == entt::null) return;
+    Scene* scene = m_editorContext.GetActiveScene();
+    Hephaestus::RenderCamera view;
+    if (!scene || !MakeCameraEntityView(m_pilotCamera, view)) {
+        SetPilotCamera(entt::null);
+        return;
+    }
+    auto& c = m_cameraController;
+    auto differs = [](const Hephaestus::RenderCamera& a, float x, float y, float z, float yaw, float pitch) {
+        constexpr float kMove = 1e-4f, kTurn = 1e-3f;
+        float dyaw = std::fmod(std::fabs(a.yawDeg - yaw), 360.0f);
+        dyaw = std::min(dyaw, 360.0f - dyaw);
+        return std::fabs(a.positionX - x) > kMove || std::fabs(a.positionY - y) > kMove || std::fabs(a.positionZ - z) > kMove ||
+               dyaw > kTurn || std::fabs(a.pitchDeg - pitch) > kTurn;
+    };
+    if (differs(m_pilotWritten, c.positionX, c.positionY, c.positionZ, c.yawDeg, c.pitchDeg)) {
+        // The view was flown: move the camera there, one undo step per flight.
+        if (!m_pilotFlying) EditorUndoManager::PushSnapshot(&m_editorContext, "Pilot camera");
+        m_pilotFlying = true;
+        m_pilotStill = 0.0f;
+        Entity camera(m_pilotCamera, scene);
+        auto& t = camera.GetComponent<TransformComponent>();
+        const Vec3 world(c.positionX, c.positionY, c.positionZ);
+        Entity parent = scene->GetParent(camera);
+        t.position = parent ? Mat4::TransformPoint(Mat4::Invert(scene->GetWorldTransform(parent)), world) : world;
+        // shortcut: the angles are the view's as for an unparented camera (as Record does); a rotated parent turns them.
+        constexpr float kDegToRad = 3.14159265358979f / 180.0f;
+        t.rotation = Vec3(c.pitchDeg * kDegToRad, c.yawDeg * kDegToRad, t.rotation.z);
+        m_editorContext.MarkDirty();
+        MakeCameraEntityView(m_pilotCamera, view);
+    } else if (!differs(m_pilotWritten, view.positionX, view.positionY, view.positionZ, view.yawDeg, view.pitchDeg)) {
+        const bool navigating = c.IsFlyModeActive() || c.IsOrbitModeActive() || c.IsPanModeActive() || c.IsDollyModeActive();
+        if (!navigating && m_pilotStill > 0.3f) m_pilotFlying = false;
+    }
+    // Otherwise something else moved the camera (a sequence, the gizmo, undo): the view follows it.
+    c.positionX = view.positionX;
+    c.positionY = view.positionY;
+    c.positionZ = view.positionZ;
+    c.yawDeg = view.yawDeg;
+    c.pitchDeg = view.pitchDeg;
+    c.fovDeg = view.fovDeg;
+    m_pilotWritten = view;
+    m_camera = view; // its lens, roll and clip planes too
+}
+
+void QtEditorEngine::AppendFramingGuides(std::vector<EditorDebugLine>& lines) const
+{
+    if (m_pilotCamera == entt::null || !m_framingGuides || !m_swapchain || !m_swapchain->extent.height) return;
+    constexpr float kDegToRad = 3.14159265358979f / 180.0f;
+    const Mat4 frame = Hephaestus::MakeCameraViewFrame(Vec3(m_camera.positionX, m_camera.positionY, m_camera.positionZ),
+                                                       m_camera.yawDeg * kDegToRad, m_camera.pitchDeg * kDegToRad,
+                                                       m_camera.rollDeg * kDegToRad);
+    // Drawn on a plane just past the near clip, so they sit over everything in the shot.
+    const float d = std::max(m_camera.nearPlane * 2.0f, 1e-3f);
+    const float halfH = d * std::tan(m_camera.fovDeg * 0.5f * kDegToRad);
+    const float viewAspect = static_cast<float>(m_swapchain->extent.width) / static_cast<float>(m_swapchain->extent.height);
+    float halfW = halfH * viewAspect, frameH = halfH;
+    if (m_framingAspect > 0.0f) {
+        if (m_framingAspect > viewAspect) frameH = halfW / m_framingAspect;
+        else halfW = halfH * m_framingAspect;
+    }
+    auto at = [&](float x, float y) { // x, y in -1..1 of the frame
+        return Mat4::TransformPoint(frame, Vec3(d, y * frameH, x * halfW));
+    };
+    auto rect = [&](float s, const Vec3& colour) {
+        lines.push_back({at(-s, -s), at(s, -s), colour});
+        lines.push_back({at(s, -s), at(s, s), colour});
+        lines.push_back({at(s, s), at(-s, s), colour});
+        lines.push_back({at(-s, s), at(-s, -s), colour});
+    };
+    const Vec3 edge(1.0f, 0.75f, 0.2f), thirds(0.6f, 0.6f, 0.6f), safe(0.35f, 0.6f, 0.9f);
+    if (m_framingAspect > 0.0f) rect(1.0f, edge); // without a letterbox the frame is the view's own edge
+    rect(0.9f, safe);
+    for (float t : {-1.0f / 3.0f, 1.0f / 3.0f}) {
+        lines.push_back({at(t, -1.0f), at(t, 1.0f), thirds});
+        lines.push_back({at(-1.0f, t), at(1.0f, t), thirds});
+    }
+}
+
 void QtEditorEngine::renderFrame()
 {
     static std::string lastSceneName;
@@ -2571,6 +2681,7 @@ void QtEditorEngine::renderFrame()
         AppendPathDebugDraw(*scene, m_renderConfig.debugLines, m_renderConfig.debugPoints);
         m_renderConfig.debugLines.insert(m_renderConfig.debugLines.end(), m_motionTrailLines.begin(), m_motionTrailLines.end());
         m_renderConfig.debugPoints.insert(m_renderConfig.debugPoints.end(), m_motionTrailPoints.begin(), m_motionTrailPoints.end());
+        AppendFramingGuides(m_renderConfig.debugLines);
     }
     if (m_playModeManager.IsEditor()) {
         m_constructionTool.AppendOverlay(*scene, m_construction, m_renderConfig.debugLines, m_renderConfig.debugPoints);
@@ -2686,7 +2797,7 @@ void QtEditorEngine::renderFrame()
         const std::vector<entt::entity> selected = m_editorContext.GetSelectedEntities();
         Hephaestus::RenderCamera camera;
         if (m_selectedCameraPreview && m_swapchain && m_playModeManager.IsEditor() && !IsPresentingToPlayWindow() &&
-            selected.size() == 1 && MakeCameraEntityView(selected.front(), camera)) {
+            selected.size() == 1 && selected.front() != m_pilotCamera && MakeCameraEntityView(selected.front(), camera)) {
             const float dpr = m_viewport ? static_cast<float>(m_viewport->devicePixelRatio()) : 1.0f;
             const VkExtent2D extent = m_swapchain->extent;
             const uint32_t width = std::min(static_cast<uint32_t>(extent.width * 0.3f), static_cast<uint32_t>(480 * dpr));

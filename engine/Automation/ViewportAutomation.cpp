@@ -21,7 +21,8 @@ void Add(AutomationService& service, std::string name, Json schema, ToolHandler 
     // Play Mode may drive its own runtime camera. Do not advertise editor-camera
     // controls as control of the rendered camera during that mode.
     if (tool.name == "viewport.set_camera" || tool.name == "viewport.focus_entity" ||
-        tool.name == "viewport.focus_selection" || tool.name == "viewport.get_camera")
+        tool.name == "viewport.focus_selection" || tool.name == "viewport.get_camera" ||
+        tool.name == "viewport.pilot")
         tool.playRequirement = PlayRequirement::EditorOnly;
     tool.handler = std::move(handler);
     std::string error;
@@ -123,6 +124,23 @@ void RegisterViewportAutomation(AutomationService& service)
             if (!entity.IsResolved()) return ToolResult::Failure(ErrorCode::EntityRefExpired, "Entity reference is unknown, stale, or destroyed");
             std::string error;
             if (!ctx.Backend().FocusEntities({entity.handle}, error)) return ToolResult::Failure(ErrorCode::ToolUnavailable, std::move(error));
+            return ToolResult::Success(ctx.Backend().GetViewportCamera());
+        });
+    Add(service, "viewport.pilot", {{"type", "object"}, {"properties", {{"entity", {{"type", "string"}}}}},
+        {"additionalProperties", false}},
+        [](ToolContext& ctx, const Json& args) -> ToolOutcome {
+            if (!Available(ctx)) return Unavailable();
+            Scene* scene = ctx.Backend().ActiveScene().scene;
+            if (!scene) return ToolResult::Failure(ErrorCode::NoActiveScene, "No active scene");
+            entt::entity camera = entt::null;
+            if (args.contains("entity")) {
+                if (!args["entity"].is_string()) return ToolResult::Failure(ErrorCode::InvalidArguments, "entity must be an EntityRef");
+                const auto entity = ctx.Entities().Resolve(EntityRef{args["entity"].get<std::string>()}, scene);
+                if (!entity.IsResolved()) return ToolResult::Failure(ErrorCode::EntityRefExpired, "Entity reference is unknown, stale, or destroyed");
+                camera = entity.handle;
+            }
+            std::string error;
+            if (!ctx.Backend().PilotCamera(camera, error)) return ToolResult::Failure(ErrorCode::ToolUnavailable, std::move(error));
             return ToolResult::Success(ctx.Backend().GetViewportCamera());
         });
     Add(service, "viewport.focus_selection", empty, [](ToolContext& ctx, const Json&) -> ToolOutcome {

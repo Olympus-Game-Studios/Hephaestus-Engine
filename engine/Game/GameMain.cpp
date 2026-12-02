@@ -188,6 +188,7 @@ struct GameConfig {
     float captureAt = -1.0f;    // --capture <seconds> <png>: a picture of the frame at that game time (comparisons)
     std::string exportDir;      // --export <dir>: every frame as a numbered PNG at a fixed frame rate (offline export)
     float exportFps = 30.0f;    // --export-fps
+    float exportFrom = 0.0f;    // --export-from: frames before this game time are played but not written
     int exportSupersample = 1;  // --export-supersample: draw this many times larger and filter down
     std::string capturePath;
     bool cookMeshLods = false;  // --cook-mesh-lods [<shared cache>]: prepare every model's automatic levels, then quit
@@ -382,6 +383,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             config.exportDir = argv[++i];
         } else if (arg == "--export-fps" && i + 1 < argc) {
             config.exportFps = std::clamp(std::stof(argv[++i]), 1.0f, 240.0f);
+        } else if (arg == "--export-from" && i + 1 < argc) {
+            config.exportFrom = std::max(0.0f, std::stof(argv[++i]));
         } else if (arg == "--export-supersample" && i + 1 < argc) {
             config.exportSupersample = std::clamp(std::stoi(argv[++i]), 1, 4);
         } else if (arg == "--capture" && i + 2 < argc) {
@@ -414,7 +417,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             std::cout << "  --capture <s> <png>    Save the frame shown at <s> seconds of game time as a PNG\n";
             std::cout << "  --export <dir>         Offline export: every frame as <dir>/frame_00000.png at --export-fps (default 30)\n";
             std::cout << "                         for --benchmark-seconds of game time; --export-supersample <n> draws n times\n";
-            std::cout << "                         larger and filters each frame down to --width\n";
+            std::cout << "                         larger and filters each frame down to --width; --export-from <s> writes only the\n";
+            std::cout << "                         frames from <s> seconds on, numbered as in the whole export\n";
             std::cout << "  --cook-mesh-lods [<dir>]  Build step: prepare every packaged model's automatic levels and quit;\n";
             std::cout << "                         <dir> is a project whose derived-data cache is reused and filled\n";
             std::cout << "  --help                 Show this help message\n";
@@ -1871,11 +1875,16 @@ int main(int argc, char* argv[]) {
         const bool exportWaiting = !g_Config.exportDir.empty() && frameRenderer.HasPendingScreenshots();
         if (exportWaiting) deltaTime = 0.0f;
         if (!g_Config.exportDir.empty() && benchmark.Active() && !exportWaiting && !benchmarkDone) {
+            // Frames keep their number in the whole export (frame N is N / fps seconds in), so a part re-exported
+            // with --export-from drops in among the others.
             static uint32_t exportFrame = 0;
-            char name[32];
-            std::snprintf(name, sizeof name, "frame_%05u.png", exportFrame++);
-            Hephaestus::ScreenshotRequests::Instance().Request(
-                {(std::filesystem::path(g_Config.exportDir) / name).string(), exportWidth});
+            const uint32_t frame = exportFrame++;
+            if (frame >= static_cast<uint32_t>(std::lround(g_Config.exportFrom * g_Config.exportFps))) {
+                char name[32];
+                std::snprintf(name, sizeof name, "frame_%05u.png", frame);
+                Hephaestus::ScreenshotRequests::Instance().Request(
+                    {(std::filesystem::path(g_Config.exportDir) / name).string(), exportWidth});
+            }
         }
         static double captureClock = 0.0;
         captureClock += deltaTime;

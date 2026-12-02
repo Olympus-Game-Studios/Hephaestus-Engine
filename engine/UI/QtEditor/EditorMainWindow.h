@@ -201,6 +201,8 @@ private:
     bool initializeEngine();
     void setupEditorCallbacks();
     void setupViewportRenderingToggles();
+    void setPilotCamera(bool on);
+    void updateFramingGuides();
     void registerComponentInspectors();
 
     // Outliner management
@@ -507,6 +509,8 @@ private:
     QAction* m_viewModeWireframeAction = nullptr;
     QToolButton* m_viewGridBtn = nullptr;
     QToolButton* m_viewStatsBtn = nullptr;
+    QToolButton* m_pilotBtn = nullptr;
+    bool m_pilotGuides = true;
     QLabel* m_overlayFpsLabel = nullptr;
     QLabel* m_overlayDrawCallsLabel = nullptr;
     QLabel* m_overlayGpuLabel = nullptr;
