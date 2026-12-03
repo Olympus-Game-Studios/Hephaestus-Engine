@@ -177,6 +177,9 @@ struct AnimationTrack {
     std::string group;     ///< a folder in the editor's track list
     std::array<AnimationCurve, 4> curves; ///< one per channel of the property
     RotationMode rotationMode = RotationMode::Smooth;
+    /// Transform.position tracks: the object turns to face the way its keyed path goes (+X forward, upright; a
+    /// camera looks along it), instead of keeping the rotation it is given.
+    bool faceTravel = false;
     std::vector<DiscreteKey> discrete;
     std::vector<EventKey> events;
     std::vector<EffectKey> effects;

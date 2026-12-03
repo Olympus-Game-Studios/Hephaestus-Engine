@@ -23,7 +23,10 @@ KeyDiamond::KeyDiamond(std::function<entt::entity()> entity, std::string propert
     connect(this, &QToolButton::clicked, this, [this]() {
         if (SequencerDocument* doc = SequencerDocument::Active()) {
             const entt::entity e = m_entity();
-            if (e != entt::null) doc->ToggleKey(e, m_property);
+            if (e != entt::null) {
+                if (m_properties.empty()) doc->ToggleKey(e, m_property);
+                else doc->ToggleKeys(e, m_properties);
+            }
             UpdateState();
         }
     });
@@ -33,11 +36,22 @@ KeyDiamond::KeyDiamond(std::function<entt::entity()> entity, std::string propert
     UpdateState();
 }
 
+KeyDiamond::KeyDiamond(std::function<entt::entity()> entity, std::vector<std::string> properties, QWidget* parent)
+    : KeyDiamond(std::move(entity), properties.empty() ? std::string() : properties.front(), parent)
+{
+    m_properties = std::move(properties);
+    setToolTip(QString());
+    UpdateState();
+}
+
 void KeyDiamond::UpdateState()
 {
     SequencerDocument* doc = SequencerDocument::Active();
     const entt::entity e = m_entity ? m_entity() : entt::null;
-    const int state = doc && e != entt::null ? static_cast<int>(doc->StateOf(e, m_property)) : 0;
+    int state = 0;
+    if (doc && e != entt::null) {
+        state = static_cast<int>(m_properties.empty() ? doc->StateOf(e, m_property) : doc->StateOf(e, m_properties));
+    }
     if (state == m_state && !toolTip().isEmpty()) return;
     m_state = state;
     switch (static_cast<SequencerDocument::KeyState>(state)) {

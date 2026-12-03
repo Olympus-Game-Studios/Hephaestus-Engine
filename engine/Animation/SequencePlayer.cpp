@@ -238,6 +238,37 @@ void ApplySections(Scene& scene, Entity owner, const AnimationAsset& asset, cons
 
 // A Motion track: the object's position and facing from a path, a look-at target or an orbit, over whatever its
 // keys and clips set (constraints apply last).
+// The value an object's property will be given this frame, starting from what it has now.
+Pending* PendingFor(std::vector<Pending>& pending, Entity object, const AnimatableProperty* property)
+{
+    Pending* p = FindPending(pending, object, property);
+    if (!p) {
+        Pending made{object, property, {}};
+        property->get(object, made.value);
+        pending.push_back(made);
+        p = &pending.back();
+    }
+    return p;
+}
+
+bool FacesTravel(const AnimationTrack& track)
+{
+    return track.faceTravel && track.kind == AnimationTrackKind::Property && track.property == "Transform.position";
+}
+
+// A position track that faces the way it goes turns its object along its keyed path (after any rotation keys).
+void ApplyFaceTravel(Scene& scene, Entity owner, const AnimationAsset& asset, const AnimationTrack& track, double time,
+                     std::vector<Pending>& pending)
+{
+    Entity object = TrackTarget(scene, owner, asset, track.slot, track.childPath);
+    const AnimatableProperty* rotation = AnimatablePropertyRegistry::Instance().Find("Transform.rotation");
+    Vec3 direction;
+    if (!object || !rotation || !object.HasComponent<TransformComponent>() || !TravelDirection(track, time, direction)) return;
+    Pending* rot = PendingFor(pending, object, rotation);
+    const EulerDegrees facing = FacingAlong(scene, object, direction, {rot->value[0], rot->value[1], rot->value[2]});
+    rot->value = {facing[0], facing[1], facing[2], rot->value[3]};
+}
+
 void ApplyMotion(Scene& scene, Entity owner, const AnimationAsset& asset, const AnimationTrack& track, double time,
                  std::vector<Pending>& pending)
 {
@@ -248,16 +279,7 @@ void ApplyMotion(Scene& scene, Entity owner, const AnimationAsset& asset, const 
     const AnimatableProperty* position = registry.Find("Transform.position");
     const AnimatableProperty* rotation = registry.Find("Transform.rotation");
     if (!position || !rotation) return;
-    auto entry = [&](const AnimatableProperty* property) {
-        Pending* p = FindPending(pending, object, property);
-        if (!p) {
-            Pending made{object, property, {}};
-            property->get(object, made.value);
-            pending.push_back(made);
-            p = &pending.back();
-        }
-        return p;
-    };
+    auto entry = [&](const AnimatableProperty* property) { return PendingFor(pending, object, property); };
     Pending* rot = entry(rotation);
     MotionResult result;
     if (!EvaluateMotion(scene, object, target, track, time, {rot->value[0], rot->value[1], rot->value[2]}, result)) return;
@@ -436,9 +458,14 @@ void ApplyInto(Scene& scene, Entity owner, const AnimationAsset& asset, double t
     };
     bool wrote = false;
     for (const AnimationTrack& track : asset.tracks) {
-        if (track.kind != AnimationTrackKind::Motion || track.muted || (anySolo && !track.solo)) continue;
+        const bool faces = FacesTravel(track);
+        if ((track.kind != AnimationTrackKind::Motion && !faces) || track.muted || (anySolo && !track.solo)) continue;
         if (!wrote) write();
-        ApplyMotion(scene, owner, asset, track, time, pending);
+        if (faces) {
+            ApplyFaceTravel(scene, owner, asset, track, time, pending);
+        } else {
+            ApplyMotion(scene, owner, asset, track, time, pending);
+        }
         write();
         wrote = true;
     }
@@ -559,6 +586,7 @@ void ForEachBoundProperty(Scene& scene, Entity owner, const AnimationAsset& asse
             track.kind == AnimationTrackKind::Discrete) {
             visit(track.slot, track.childPath, track.property);
         }
+        if (FacesTravel(track)) visit(track.slot, track.childPath, "Transform.rotation");
         if (track.kind == AnimationTrackKind::Motion) {
             visit(track.slot, track.childPath, "Transform.position");
             visit(track.slot, track.childPath, "Transform.rotation");

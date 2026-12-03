@@ -566,12 +566,13 @@ void RegisterAnimationAutomation(AutomationService& service)
         }, true);
 
     RegisterTool(service, "animation.set_track",
-        "Change a track: mute, solo, lock, colour (0xRRGGBB), group, name, rotation mode (smooth or spin), or delete it.",
+        "Change a track: mute, solo, lock, colour (0xRRGGBB), group, name, rotation mode (smooth or spin), faceTravel "
+        "(a Transform.position track turns its object to face the way it moves), or delete it.",
         ObjectSchema(TargetProperties({{"track", {{"type", "integer"}}}, {"muted", {{"type", "boolean"}}}, {"solo", {{"type", "boolean"}}},
                                        {"locked", {{"type", "boolean"}}}, {"colour", {{"type", "integer"}}}, {"group", {{"type", "string"}}},
                                        {"name", {{"type", "string"}}},
                                        {"rotationMode", {{"type", "string"}, {"enum", Json::array({"smooth", "spin"})}}},
-                                       {"delete", {{"type", "boolean"}}}}),
+                                       {"faceTravel", {{"type", "boolean"}}}, {"delete", {{"type", "boolean"}}}}),
                      Json::array({"track"})),
         [](ToolContext& context, const Json& arguments) -> ToolOutcome {
             return EditTarget(context, arguments, "Edit track", [&](AnimationAsset& asset, Json& result, std::string& error) {
@@ -590,6 +591,12 @@ void RegisterAnimationAutomation(AutomationService& service)
                 t.group = arguments.value("group", t.group);
                 t.name = arguments.value("name", t.name);
                 if (arguments.contains("rotationMode")) t.rotationMode = arguments["rotationMode"] == "spin" ? RotationMode::Spin : RotationMode::Smooth;
+                if (arguments.contains("faceTravel")) {
+                    if (t.kind != AnimationTrackKind::Property || t.property != "Transform.position") {
+                        return (error = "faceTravel is for Transform.position tracks", false);
+                    }
+                    t.faceTravel = arguments.value("faceTravel", false);
+                }
                 result["track"] = index;
                 return true;
             });

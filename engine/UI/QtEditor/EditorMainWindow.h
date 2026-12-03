@@ -373,8 +373,6 @@ private:
     QDockWidget* m_codeEditorDock = nullptr;
     QDockWidget* m_searchDock = nullptr;
     QDockWidget* m_debuggerDock = nullptr;
-    QDockWidget* m_timelineDock = nullptr;
-    class TimelinePanel* m_timelinePanel = nullptr;
     QDockWidget* m_sequencerDock = nullptr;
     class SequencerPanel* m_sequencerPanel = nullptr;
     QDockWidget* m_cameraDock = nullptr;

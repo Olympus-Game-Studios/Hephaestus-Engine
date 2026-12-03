@@ -483,6 +483,64 @@ bool TestRecording()
     return ok;
 }
 
+// A position track that faces the way it moves: keyed round a circle, the object turns with it (+X along the way it
+// goes, upright) instead of keeping its rotation; it holds its last heading after the last key; it saves.
+bool TestFaceTravel()
+{
+    bool ok = true;
+    Scene scene;
+    Entity director = scene.CreateEntity("Director");
+    Entity ship = scene.CreateEntity("Ship");
+    AnimationAsset seq{AnimationAssetKind::Sequence};
+    seq.bindings = {Slot("Ship")};
+    AnimationTrack position;
+    position.property = "Transform.position";
+    for (int k = 0; k <= 8; ++k) {
+        const double a = k * kPi / 4.0;
+        position.curves[0].SetKey(k, static_cast<float>(10.0 * std::cos(a)));
+        position.curves[1].SetKey(k, 0.0f);
+        position.curves[2].SetKey(k, static_cast<float>(10.0 * std::sin(a)));
+    }
+    seq.tracks = {position};
+    std::vector<SequenceRestValue> rest;
+    auto heading = [&](double t) {
+        SequencePlayer::Apply(scene, director, seq, t, rest, false);
+        const Vec3 r = ship.GetComponent<TransformComponent>().rotation;
+        const float k = static_cast<float>(180.0 / kPi);
+        return std::pair{Axis({r.x * k, r.y * k, r.z * k}, Vec3(1, 0, 0)), Axis({r.x * k, r.y * k, r.z * k}, Vec3(0, 1, 0))};
+    };
+    ok &= Check(vlen(vsub(heading(3.0).first, Vec3(1, 0, 0))) < 1e-4f, "a position track keeps the object's rotation unless it faces the way it moves");
+
+    seq.tracks[0].faceTravel = true;
+    for (double t : {0.5, 1.5, 2.0, 3.25, 5.0, 6.5}) {
+        const auto [forward, up] = heading(t);
+        const AnimationTrack& tr = seq.tracks[0];
+        auto at = [&](double s) { return Vec3(tr.curves[0].Evaluate(s), tr.curves[1].Evaluate(s), tr.curves[2].Evaluate(s)); };
+        const Vec3 travel = vnorm(vsub(at(t + 1e-3), at(t - 1e-3)));
+        ok &= Check(vdot(forward, travel) > 0.999f && up.y > 0.999f, "it faces the way it moves, upright, at " + std::to_string(t));
+    }
+    // A quarter of the way round (at +Z, going towards -X) it faces -X; halfway (at -X, going towards -Z) it faces -Z.
+    ok &= Check(vdot(heading(2.0).first, Vec3(-1, 0, 0)) > 0.99f && vdot(heading(4.0).first, Vec3(0, 0, -1)) > 0.99f,
+                "going round a circle turns it round with the circle");
+    ok &= Check(vdot(heading(12.0).first, heading(7.999).first) > 0.999f, "after the last key it keeps its last heading");
+
+    std::string error;
+    AnimationAsset loaded;
+    ok &= Check(ReadAnimationAsset(WriteAnimationAsset(seq), loaded, error) && loaded.tracks.size() == 1 && loaded.tracks[0].faceTravel,
+                "facing the way it moves saves and loads");
+    ok &= Check(!AnimationEdit::SameTrack(seq.tracks[0], position), "facing the way it moves is a change to the track for undo");
+
+    // Smoothing between keys: one smoothing modifier on each keyed curve, set again in place, and removed at 0.
+    ok &= Check(AnimationEdit::SetSmoothing(seq, 0, 40.0f) && Near(AnimationEdit::Smoothing(seq.tracks[0]), 40.0), "smoothing is set on a track");
+    ok &= Check(AnimationEdit::SetSmoothing(seq, 0, 60.0f) && seq.tracks[0].curves[0].modifiers.size() == 1 &&
+                    seq.tracks[0].curves[3].modifiers.empty() && Near(seq.tracks[0].curves[2].modifiers[0].amount, 60.0),
+                "smoothing again changes it in place, only on keyed curves");
+    ok &= Check(!AnimationEdit::SetSmoothing(seq, 0, 60.0f), "the same smoothing is no change");
+    ok &= Check(!Near(seq.tracks[0].curves[0].Evaluate(0.5), position.curves[0].Evaluate(0.5), 1e-3), "smoothing changes the path between keys");
+    ok &= Check(AnimationEdit::SetSmoothing(seq, 0, 0.0f) && seq.tracks[0].curves[0].modifiers.empty(), "smoothing 0 removes it");
+    return ok;
+}
+
 } // namespace
 
 int main()
@@ -495,6 +553,7 @@ int main()
     pass &= TestPaths();
     pass &= TestFollowPath();
     pass &= TestLookAtAndOrbit();
+    pass &= TestFaceTravel();
     pass &= TestMotionSeesThisFrame();
     pass &= TestRecording();
     std::cout << (pass ? "Motion tests passed\n" : "Motion tests FAILED\n");

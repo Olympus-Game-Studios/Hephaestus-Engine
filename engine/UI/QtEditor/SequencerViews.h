@@ -135,7 +135,10 @@ protected:
 
 private:
     int MarkerAt(int x) const;
+    bool NearEnd(int x) const;
     bool m_scrubbing = false;
+    bool m_draggingEnd = false; ///< dragging the sequence's end to change its length
+    double m_endPreview = 0.0;
 };
 
 /// The rows' names on the left: bindings (missing ones in red, right-click to rebind), tracks with mute, solo
@@ -189,7 +192,8 @@ private:
         enum class Part { Key, Span, SpanStart, SpanEnd } part = Part::Key;
         double time = 0.0;
     };
-    std::optional<Hit> HitAt(const QPoint& pos) const;
+    /// `keysOnly`: the nearest key even on a Sequence view's track bar (a tick), not the bar.
+    std::optional<Hit> HitAt(const QPoint& pos, bool keysOnly = false) const;
     std::vector<AnimationEdit::KeyRef> KeysOfRow(const SequencerRow& row) const;
     std::vector<AnimationEdit::KeyRef> KeysInRect(const QRect& rect) const;
     void DrawRowKeys(QPainter& p, const SequencerRow& row, int y) const;
@@ -231,6 +235,7 @@ public:
     double m_span = 0.0;
     AnimationAsset m_dragBase;
     std::vector<AnimationEdit::KeyRef> m_dragKeys;
+    std::optional<Hit> m_tickHit; ///< Sequence view: the key tick pressed, picked alone if the press is not a drag
     bool m_dragStarted = false;
 };
 

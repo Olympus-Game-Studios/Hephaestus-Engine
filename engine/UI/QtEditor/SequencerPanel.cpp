@@ -257,8 +257,47 @@ void SequencerPanel::BuildToolbar(QVBoxLayout* root)
     m_units->setToolTip(tr("Show time in seconds or frames (T)"));
     connect(m_units, qOverload<int>(&QComboBox::activated), this, [this](int i) { m_doc->SetShowFrames(i == 1); });
     bar->addWidget(m_timeSpin);
+    m_lengthSpin = new QDoubleSpinBox(m_frame);
+    m_lengthSpin->setRange(0.001, 36000.0);
+    m_lengthSpin->setDecimals(3);
+    m_lengthSpin->setKeyboardTracking(false);
+    m_lengthSpin->setPrefix(tr("Length "));
+    m_lengthSpin->setToolTip(tr("How long the sequence (or the open shot) is. You can also drag its end in the time ruler."));
+    m_lengthSpin->setMinimumWidth(128);
+    connect(m_lengthSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+        if (m_updating) return;
+        m_doc->SetDuration(m_doc->ShowFrames() ? v / m_doc->FrameRate() : v);
+    });
+    bar->addWidget(m_lengthSpin);
     bar->addWidget(m_units);
     bar->addSpacing(8);
+
+    // Adding keys: one button, keying the whole transform by default; its menu keys parts of it or what is animated.
+    m_keyButton = ToolButton(m_frame, tr("◆ Key"),
+                             tr("Key the selected object's position, rotation and scale at the playhead (K keys what is "
+                                "already animated). The arrow keys one part. Or turn on Auto Key and just move it."));
+    m_keyButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_keyButton->setPopupMode(QToolButton::MenuButtonPopup);
+    auto keyNow = [this](std::vector<std::string> properties) {
+        if (m_selected == entt::null) {
+            ShowMessage(tr("Select an object first, then key it."));
+            return;
+        }
+        m_doc->KeyProperties(m_selected, properties);
+    };
+    connect(m_keyButton, &QToolButton::clicked, this, [keyNow]() {
+        keyNow({"Transform.position", "Transform.rotation", "Transform.scale"});
+    });
+    auto* keyMenu = new QMenu(m_keyButton);
+    keyMenu->addAction(tr("Key Transform (position, rotation and scale)"), this,
+                       [keyNow]() { keyNow({"Transform.position", "Transform.rotation", "Transform.scale"}); });
+    keyMenu->addAction(tr("Key Position"), this, [keyNow]() { keyNow({"Transform.position"}); });
+    keyMenu->addAction(tr("Key Rotation"), this, [keyNow]() { keyNow({"Transform.rotation"}); });
+    keyMenu->addAction(tr("Key Scale"), this, [keyNow]() { keyNow({"Transform.scale"}); });
+    keyMenu->addSeparator();
+    keyMenu->addAction(tr("Key Everything Animated (K)"), this, [this]() { m_doc->KeySelection(); });
+    m_keyButton->setMenu(keyMenu);
+    bar->addWidget(m_keyButton);
 
     m_autoKey = ToolButton(m_frame, tr("● Auto Key"),
                            tr("While on, every change you make to the selected object (gizmo or Inspector) becomes a key at "
@@ -378,17 +417,10 @@ void SequencerPanel::BuildToolbar(QVBoxLayout* root)
         if (ok) m_doc->Edit(tr("Frame rate"), [&](AnimationAsset& a) { a.frameRate = fps; return true; });
     });
     moreMenu->addAction(tr("Sequence Length..."), this, [this]() {
-        TimelineComponent* timeline = m_doc->Timeline();
-        if (!timeline) return;
+        if (!m_doc->IsOpen()) return;
         bool ok = false;
-        const double length = QInputDialog::getDouble(this, tr("Sequence length"), tr("Seconds"), timeline->duration, 0.1, 36000.0, 3, &ok);
-        if (ok) {
-            m_doc->Edit(tr("Sequence length"), [&](AnimationAsset& a) {
-                a.duration = length;
-                m_doc->Timeline()->duration = static_cast<float>(length);
-                return true;
-            });
-        }
+        const double length = QInputDialog::getDouble(this, tr("Sequence length"), tr("Seconds"), m_doc->Duration(), 0.001, 36000.0, 3, &ok);
+        if (ok) m_doc->SetDuration(length);
     });
     moreMenu->addSeparator();
     moreMenu->addAction(tr("Insert Time at Playhead..."), this, [this]() {
@@ -723,11 +755,15 @@ void SequencerPanel::RefreshToolbar()
     m_units->setCurrentIndex(m_doc->ShowFrames() ? 1 : 0);
     m_timeSpin->setDecimals(m_doc->ShowFrames() ? 0 : 3);
     m_timeSpin->setValue(m_doc->ShowFrames() ? std::round(m_doc->Time() * m_doc->FrameRate()) : m_doc->Time());
+    m_lengthSpin->setDecimals(m_doc->ShowFrames() ? 0 : 3);
+    m_lengthSpin->setSuffix(m_doc->ShowFrames() ? tr(" f") : tr(" s"));
+    m_lengthSpin->setValue(m_doc->ShowFrames() ? std::round(m_doc->Duration() * m_doc->FrameRate()) : m_doc->Duration());
     m_recordingBadge->setVisible(m_doc->AutoKey());
     m_previewBadge->setVisible(m_doc->Previewing() && !m_doc->AutoKey());
     m_frame->setStyleSheet(m_doc->AutoKey() ? QStringLiteral("QFrame#SequencerFrame { border: 2px solid #d93b3b; }")
                                             : QStringLiteral("QFrame#SequencerFrame { border: 2px solid transparent; }"));
-    for (QWidget* w : {static_cast<QWidget*>(m_play), static_cast<QWidget*>(m_timeSpin), static_cast<QWidget*>(m_autoKey)}) w->setEnabled(open);
+    for (QWidget* w : {static_cast<QWidget*>(m_play), static_cast<QWidget*>(m_timeSpin), static_cast<QWidget*>(m_lengthSpin),
+                       static_cast<QWidget*>(m_autoKey)}) w->setEnabled(open);
     m_updating = false;
 }
 

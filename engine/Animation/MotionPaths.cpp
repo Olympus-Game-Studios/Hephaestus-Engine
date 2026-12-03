@@ -163,6 +163,34 @@ EulerDegrees Facing(Scene& scene, Entity object, const Vec3& worldForward, const
 
 } // namespace
 
+bool TravelDirection(const AnimationTrack& track, double time, Vec3& out)
+{
+    double first = 0.0, last = 0.0;
+    if (!track.KeyRange(first, last) || last <= first) return false;
+    auto at = [&](double s) { return Vec3(track.curves[0].Evaluate(s), track.curves[1].Evaluate(s), track.curves[2].Evaluate(s)); };
+    const double t = std::clamp(time, first, last);
+    const float scale = 1.0f + vlen(at(t));
+    for (double h = 1.0 / 240.0;; h *= 4.0) {
+        const double a = std::max(first, t - h), b = std::min(last, t + h);
+        const Vec3 d = vsub(at(b), at(a));
+        if (vlen(d) > 1e-5f * scale) {
+            out = vnorm(d);
+            return true;
+        }
+        if (a <= first && b >= last) return false;
+    }
+}
+
+EulerDegrees FacingAlong(Scene& scene, Entity object, const Vec3& parentForward, const EulerDegrees& current)
+{
+    Vec3 world = parentForward;
+    if (Entity parent = scene.GetParent(object)) {
+        const Vec4 d = Mat4::TransformVec4(scene.GetWorldTransform(parent), Vec4(world.x, world.y, world.z, 0.0f));
+        world = vnorm(Vec3(d.x, d.y, d.z));
+    }
+    return Facing(scene, object, world, Vec3(0.0f, 1.0f, 0.0f), 0.0f, current);
+}
+
 bool EvaluateMotion(Scene& scene, Entity object, Entity target, const AnimationTrack& track, double time,
                     const EulerDegrees& currentRotation, MotionResult& out)
 {

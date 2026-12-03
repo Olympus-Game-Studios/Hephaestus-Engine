@@ -39,7 +39,6 @@
 #include "KeyValuesInspector.h"
 #include "TimelineInspector.h"
 #include "PathInspector.h"
-#include "TimelinePanel.h"
 #include "SequencerPanel.h"
 #include "CameraPanel.h"
 #include "ParticleEmitterInspector.h"
@@ -1895,7 +1894,7 @@ void EditorMainWindow::setupTopToolbar()
             { EditorMode::Default, "layout", QT_TR_NOOP("Default"), QT_TR_NOOP("Hierarchy, viewport, Inspector, Content Browser and Console") },
             { EditorMode::Artist, "paint", QT_TR_NOOP("Artist"), QT_TR_NOOP("Viewport first, tools on a rail, large thumbnails") },
             { EditorMode::Programmer, "code", QT_TR_NOOP("Programmer"), QT_TR_NOOP("Project files, viewport, Inspector, Console and build output") },
-            { EditorMode::Animation, "keyframe", QT_TR_NOOP("Animation"), QT_TR_NOOP("Viewport, Hierarchy and Inspector over a full-width Timeline") },
+            { EditorMode::Animation, "keyframe", QT_TR_NOOP("Animation"), QT_TR_NOOP("Viewport, Hierarchy and Inspector over a full-width Sequencer") },
         };
         for (const auto& entry : modes) {
             auto* button = new QToolButton(modeSwitch);
@@ -2758,6 +2757,21 @@ void EditorMainWindow::setupDockWidgets()
         return ctx ? ctx->GetSelectedEntity() : entt::null;
     };
     AttachKeyDiamond(posRow, selectedEntity, "Transform.position");
+    {
+        // One diamond for position, rotation and scale together.
+        auto* keyAll = new QWidget();
+        auto* keyAllLayout = new QHBoxLayout(keyAll);
+        keyAllLayout->setContentsMargins(0, 0, 0, 0);
+        keyAllLayout->setSpacing(6);
+        auto* diamond = new KeyDiamond(selectedEntity, std::vector<std::string>{"Transform.position", "Transform.rotation", "Transform.scale"},
+                                       keyAll);
+        auto* text = new QLabel(tr("Position, rotation and scale together"), keyAll);
+        text->setObjectName(QStringLiteral("HintLabel"));
+        keyAllLayout->addWidget(diamond);
+        keyAllLayout->addWidget(text, 1);
+        keyAll->setToolTip(tr("Key the whole transform at the Sequencer's playhead (the K shortcut does the same)"));
+        transformLayout->insertRow(0, tr("Keys"), keyAll);
+    }
     
     // Rotation (degrees)
     // Wide range: a Spin rotation keys whole turns (720 is two).
@@ -3204,23 +3218,6 @@ void EditorMainWindow::setupDockWidgets()
         m_searchPanel->FocusSearch();
     });
 
-    m_timelineDock = new QDockWidget(tr("Timeline"), this);
-    m_timelineDock->setObjectName("TimelineDock");
-    m_timelinePanel = new TimelinePanel(
-        [this]() { return m_engine ? m_engine->GetEditorContext() : nullptr; },
-        [this]() { return m_engine && (m_engine->IsPlaying() || m_engine->IsPaused()); },
-        m_timelineDock);
-    m_timelinePanel->onComponentsChanged = [this]() {
-        QMetaObject::invokeMethod(this, [this]() {
-            refreshDetailsPanel();
-            rebuildOutliner();
-        }, Qt::QueuedConnection);
-    };
-    m_timelineDock->setWidget(m_timelinePanel);
-    InstallDockTitleBar(m_timelineDock);
-    addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
-    tabifyDockWidget(m_assetBrowserDock, m_timelineDock);
-
     m_sequencerDock = new QDockWidget(tr("Sequencer"), this);
     m_sequencerDock->setObjectName("SequencerDock");
     m_sequencerPanel = new SequencerPanel(
@@ -3241,6 +3238,8 @@ void EditorMainWindow::setupDockWidgets()
     };
     if (SequencerDocument* doc = m_sequencerPanel->Document()) {
         connect(doc, &SequencerDocument::opened, this, &EditorMainWindow::updateFramingGuides);
+        // Sequencer edits push undo steps without an editor mutation: enable Undo (Ctrl+Z) for them.
+        connect(doc, &SequencerDocument::assetChanged, this, &EditorMainWindow::updateUndoRedoActions);
         connect(doc, &SequencerDocument::assetChanged, this, &EditorMainWindow::updateFramingGuides);
         // Recording a camera move flies the recorded camera with the viewport camera.
         doc->viewportCamera = [this](Vec3& position, float& yaw, float& pitch) {
@@ -3373,7 +3372,6 @@ void EditorMainWindow::setupDockWidgets()
         viewMenu->addAction(m_searchDock->toggleViewAction());
         viewMenu->addAction(m_debuggerDock->toggleViewAction());
         viewMenu->addAction(m_sequencerDock->toggleViewAction());
-        viewMenu->addAction(m_timelineDock->toggleViewAction());
         viewMenu->addAction(m_cameraDock->toggleViewAction());
         
         // Viewport rendering toggles are added after engine initialization
@@ -3984,7 +3982,6 @@ bool EditorMainWindow::initializeEngine()
             return true;
         };
     }    m_engine->SetBeforePlayCallback([this]() {
-        if (m_timelinePanel) m_timelinePanel->EndPreview();
         if (m_sequencerPanel) m_sequencerPanel->EndPreview();
     });
     if (auto* context = m_engine->GetEditorContext()) {
@@ -5134,7 +5131,7 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
 {
     const QList<QDockWidget*> editorDocks = { m_outlinerDock, m_detailsDock, m_assetBrowserDock,
                                               m_consoleDock, m_buildOutputDock, m_addActorsDock,
-                                              m_codeEditorDock, m_searchDock, m_debuggerDock, m_timelineDock,
+                                              m_codeEditorDock, m_searchDock, m_debuggerDock,
                                               m_sequencerDock, m_cameraDock };
     for (QDockWidget* dock : editorDocks) {
         dock->setFloating(false);
@@ -5147,13 +5144,13 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         addDockWidget(area, dock);
         dock->show();
     };
-    // Default, Artist and Animation: Content Browser, Timeline, Console, Output, Search, Debugger as one tab group.
+    // Default, Artist and Animation: Content Browser, Sequencer, Console, Output, Search, Debugger as one tab group.
     auto placeBottomTabs = [this, &place]() {
-        for (QDockWidget* dock : { m_assetBrowserDock, m_sequencerDock, m_timelineDock, m_consoleDock, m_buildOutputDock,
+        for (QDockWidget* dock : { m_assetBrowserDock, m_sequencerDock, m_consoleDock, m_buildOutputDock,
                                    m_searchDock, m_debuggerDock }) {
             place(dock, Qt::BottomDockWidgetArea);
         }
-        for (QDockWidget* dock : { m_sequencerDock, m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock,
+        for (QDockWidget* dock : { m_sequencerDock, m_consoleDock, m_buildOutputDock, m_searchDock,
                                    m_debuggerDock }) {
             tabifyDockWidget(m_assetBrowserDock, dock);
         }
@@ -5219,9 +5216,6 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         tabifyDockWidget(m_consoleDock, m_searchDock);
         tabifyDockWidget(m_consoleDock, m_debuggerDock);
         m_consoleDock->raise();
-        addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
-        tabifyDockWidget(m_consoleDock, m_timelineDock);
-        m_timelineDock->hide();
         addDockWidget(Qt::BottomDockWidgetArea, m_sequencerDock);
         tabifyDockWidget(m_consoleDock, m_sequencerDock);
         m_sequencerDock->hide();
@@ -5564,9 +5558,6 @@ void EditorMainWindow::refreshDetailsPanel()
     Scene* scene = ctx->GetActiveScene();
     auto& registry = scene->GetRegistry();
     InspectorSelectionModel model = resolveInspectorSelection();
-    if (m_timelinePanel) {
-        m_timelinePanel->SetSelection(model.Empty() ? entt::null : model.primary);
-    }
     if (m_sequencerPanel) {
         m_sequencerPanel->SetSelection(model.Empty() ? entt::null : model.primary);
     }
@@ -8683,11 +8674,6 @@ void EditorMainWindow::rebuildComponentInspectors()
                 m_sequencerDock->show();
                 m_sequencerDock->raise();
                 m_sequencerPanel->SetSelection(entity);
-            });
-            connect(timeline, &TimelineInspector::openTimelineRequested, this, [this, entity = model.primary]() {
-                m_timelineDock->show();
-                m_timelineDock->raise();
-                m_timelinePanel->SetSelection(entity);
             });
         }
         if (auto* meshInspector = qobject_cast<MeshRendererInspector*>(insp)) {

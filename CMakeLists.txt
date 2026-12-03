@@ -841,8 +841,6 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/QtEditor/TimelineInspector.h
             engine/UI/QtEditor/PathInspector.cpp
             engine/UI/QtEditor/PathInspector.h
-            engine/UI/QtEditor/TimelinePanel.cpp
-            engine/UI/QtEditor/TimelinePanel.h
             engine/UI/QtEditor/SequencerDocument.cpp
             engine/UI/QtEditor/SequencerDocument.h
             engine/UI/QtEditor/SequencerViews.cpp

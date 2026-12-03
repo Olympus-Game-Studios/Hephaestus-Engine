@@ -59,4 +59,12 @@ struct MotionResult {
 bool EvaluateMotion(Scene& scene, Entity object, Entity target, const AnimationTrack& track, double time,
                     const EulerDegrees& currentRotation, MotionResult& out);
 
+/// The way a Transform.position track's keyed path goes at `time`, a unit direction in the object's parent space.
+/// Where the path slows to a stop (an eased key) it looks further either side; before the first key and after the
+/// last it keeps the direction it had there. False when the keys never move.
+bool TravelDirection(const AnimationTrack& track, double time, Vec3& out);
+/// Transform.rotation (degrees) facing `parentForward`, a direction in the object's parent space, upright: an
+/// object's +X along it, or a camera looking along it. Unwound towards `current` so going round does not flip.
+EulerDegrees FacingAlong(Scene& scene, Entity object, const Vec3& parentForward, const EulerDegrees& current);
+
 } // namespace Hephaestus

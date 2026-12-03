@@ -379,6 +379,28 @@ private slots:
         QVERIFY(std::fabs(TrackOf(m_doc->Asset(), "Transform.rotation")->curves[1].keys[1].value - 720.0f) < 0.01f);
     }
 
+    // The whole transform keys as one (◆ Key, the Transform card's diamond), and the length is set, not stretched by keys.
+    void keyWholeTransformAndSetLength()
+    {
+        Entity crate = m_ctx.GetActiveScene()->CreateEntity("Crate");
+        m_ctx.SelectEntity(crate);
+        m_panel->SetSelection(crate);
+        const std::vector<std::string> transform{"Transform.position", "Transform.rotation", "Transform.scale"};
+        m_doc->SetTime(1.0);
+        m_doc->ToggleKeys(crate, transform);
+        for (const std::string& p : transform) QCOMPARE(m_doc->StateOf(crate, p), SequencerDocument::KeyState::KeyHere);
+        QCOMPARE(m_doc->StateOf(crate, transform), SequencerDocument::KeyState::KeyHere);
+        m_doc->ToggleKeys(crate, transform); // all keyed here: removes them
+        QVERIFY(m_doc->StateOf(crate, transform) != SequencerDocument::KeyState::KeyHere);
+        m_doc->KeyProperties(crate, {"Transform.scale"});
+        QCOMPARE(m_doc->StateOf(crate, "Transform.scale"), SequencerDocument::KeyState::KeyHere);
+
+        m_doc->SetDuration(0.5); // shorter than the keys
+        QVERIFY(std::fabs(m_doc->Duration() - 0.5) < 1e-6);
+        m_doc->SetDuration(12.0);
+        QVERIFY(std::fabs(m_doc->Duration() - 12.0) < 1e-6);
+    }
+
     // Quick Animate from the menu makes ordinary keys that edit like any others.
     void quickAnimateIsEditable()
     {
@@ -522,6 +544,47 @@ private slots:
         QVERIFY(EditorUndoManager::Undo(&m_ctx, undoError));
         QCOMPARE(m_doc->Asset().tracks[clips].sections.size(), size_t(1));
         Shot(m_panel, "sequence-view-clip-sections");
+        m_panel->ShowView(SequencerPanel::View::DopeSheet);
+    }
+
+    // Sequence view: clicking a key's tick in a track bar picks that key alone, so Delete removes only it; undo
+    // brings it back. Dragging the bar still moves the whole track.
+    void deleteOneKeyInSequenceView()
+    {
+        Entity probe = m_ctx.GetActiveScene()->CreateEntity("Probe");
+        m_ctx.SelectEntity(probe);
+        m_panel->SetSelection(probe);
+        auto& t = probe.GetComponent<TransformComponent>();
+        for (double time : {1.0, 2.0, 3.0}) {
+            m_doc->SetTime(time);
+            t.position = Vec3(static_cast<float>(time), 0, 0);
+            m_doc->ToggleKey(probe, "Transform.position");
+        }
+        uint32_t track = 0;
+        for (uint32_t i = 0; i < m_doc->Asset().tracks.size(); ++i) {
+            if (m_doc->Asset().tracks[i].property == "Transform.position" && m_doc->SlotEntity(m_doc->Asset().tracks[i].slot) == probe) track = i;
+        }
+        QCOMPARE(m_doc->Asset().tracks[track].curves[0].keys.size(), size_t(3));
+        m_panel->ShowView(SequencerPanel::View::Sequence);
+        Layout()->SetView(0.0, 100.0);
+        QWidget* view = CurrentView();
+        auto* keyView = static_cast<SequencerTimeWidget*>(view);
+        int rowY = -1;
+        for (int i = 0; i < static_cast<int>(Layout()->Rows().size()); ++i) {
+            const SequencerRow& row = Layout()->Rows()[i];
+            if (row.kind == SequencerRow::Kind::Track && row.track == track) rowY = i * Layout()->RowHeight() - Layout()->ScrollY() + Layout()->RowHeight() / 2;
+        }
+        QVERIFY(rowY >= 0);
+        QTest::mouseClick(view, Qt::LeftButton, {}, QPoint(static_cast<int>(std::lround(keyView->XAt(2.0))), rowY));
+        QVERIFY(m_doc->SelectedTracks().empty());
+        QVERIFY(!m_doc->SelectedKeys().empty());
+        for (const auto& k : m_doc->SelectedKeys()) QCOMPARE(m_doc->Asset().tracks[k.track].curves[k.lane].keys[k.index].time, 2.0);
+        FocusPanel();
+        QTest::keyClick(m_panel, Qt::Key_Delete);
+        QCOMPARE(m_doc->Asset().tracks[track].curves[0].keys.size(), size_t(2));
+        std::string error;
+        QVERIFY(EditorUndoManager::Undo(&m_ctx, error));
+        QCOMPARE(m_doc->Asset().tracks[track].curves[0].keys.size(), size_t(3));
         m_panel->ShowView(SequencerPanel::View::DopeSheet);
     }
 

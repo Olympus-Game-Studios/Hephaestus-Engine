@@ -99,6 +99,8 @@ private:
     QLabel* m_recordingBadge = nullptr;
     QLabel* m_previewBadge = nullptr;
     QDoubleSpinBox* m_timeSpin = nullptr;
+    QDoubleSpinBox* m_lengthSpin = nullptr;
+    QToolButton* m_keyButton = nullptr;
     QComboBox* m_units = nullptr;
     QTabBar* m_tabs = nullptr;
     QLineEdit* m_search = nullptr;
