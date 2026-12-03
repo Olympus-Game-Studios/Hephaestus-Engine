@@ -2,6 +2,7 @@
 
 #include "../UIDynamicImages.h"
 
+#include "../../../Gfx/ShaderBinaries.h"
 #include "../../../Gfx/VulkanDevice.h"
 
 #include <algorithm>
@@ -9,7 +10,6 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <string_view>
 
@@ -759,46 +759,6 @@ void VulkanHUIRenderer::destroyFrameBuffers() {
 // ─────────────────────────────────────────────────────────────────────────────
 // Pipeline
 // ─────────────────────────────────────────────────────────────────────────────
-
-VkShaderModule VulkanHUIRenderer::LoadShaderModule(VkDevice device, const std::string& name) {
-    const std::vector<std::string> candidates = {
-        "shaders/" + name,
-        "../shaders/" + name,
-        "build/Release/shaders/" + name,
-        "../build/Release/shaders/" + name,
-        "build/Debug/shaders/" + name,
-        "../build/Debug/shaders/" + name,
-    };
-
-    std::vector<char> code;
-    for (const std::string& path : candidates) {
-        std::ifstream file(path, std::ios::ate | std::ios::binary);
-        if (!file.is_open()) continue;
-        const std::streamsize size = file.tellg();
-        if (size <= 0) continue;
-        code.resize(static_cast<std::size_t>(size));
-        file.seekg(0, std::ios::beg);
-        file.read(code.data(), size);
-        if (file.good() || file.eof()) break;
-        code.clear();
-    }
-    if (code.empty()) {
-        std::cerr << "[HUI] Failed to load shader: " << name << "\n";
-        return VK_NULL_HANDLE;
-    }
-
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = code.size();
-    createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-
-    VkShaderModule module = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(device, &createInfo, nullptr, &module) != VK_SUCCESS) {
-        std::cerr << "[HUI] Failed to create shader module: " << name << "\n";
-        return VK_NULL_HANDLE;
-    }
-    return module;
-}
 
 bool VulkanHUIRenderer::createPipeline(VkRenderPass renderPass) {
     if (!m_Device) return false;

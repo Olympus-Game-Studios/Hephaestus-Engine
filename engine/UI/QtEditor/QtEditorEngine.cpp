@@ -23,6 +23,8 @@
 #include "../../Gfx/VulkanSwapchain.h"
 #include "../../Gfx/VulkanPipeline.h"
 #include "../../Gfx/EngineFrameRenderer.h"
+#include "../../Scene/FrameSceneAdapter.h"
+#include "../HephaestusUI/Rendering/HUIOverlay.h"
 #include "../../Gfx/Vertex.h"
 #include "../../Scene/ActiveCameraSync.h"
 #include "../../Scene/Scene.h"
@@ -590,6 +592,7 @@ bool QtEditorEngine::createSwapchain()
         
         // Initialize the frame renderer
         m_frameRenderer = std::make_unique<Hephaestus::EngineFrameRenderer>();
+        Hephaestus::HephaestusUI::AttachHUIOverlay(*m_frameRenderer);
         if (!m_frameRenderer->Init(m_device.get(), m_swapchain.get(), true)) {
             throw std::runtime_error("Failed to initialize frame renderer");
         }
@@ -1977,7 +1980,7 @@ void QtEditorEngine::FocusOnSelection()
         // Try to get bounds from mesh
         auto* meshRenderer = scene->GetRegistry().try_get<MeshRendererComponent>(selected);
         if (meshRenderer && transform) {
-            AABB bounds = meshRenderer->GetWorldBounds(*transform);
+            AABB bounds = meshRenderer->GetWorldBounds(transform->GetLocalMatrix());
             // Calculate center and radius
             focusX = (bounds.min.x + bounds.max.x) * 0.5f;
             focusY = (bounds.min.y + bounds.max.y) * 0.5f;
@@ -2787,7 +2790,7 @@ void QtEditorEngine::renderFrame()
     
     // A Play window has no Qt overlay, so the game UI is drawn by the renderer, as in a packaged game.
     if (IsPresentingToPlayWindow() && !m_playModeManager.IsEditor()) {
-        m_frameRenderer->SubmitHUICommands(GetRuntimeUIDrawCommands());
+        Hephaestus::HephaestusUI::SubmitHUICommands(*m_frameRenderer, GetRuntimeUIDrawCommands());
     }
 
     // The selected camera's view framed in the lower right (always view 0, so its target keeps its size), then the
@@ -2819,8 +2822,9 @@ void QtEditorEngine::renderFrame()
     }
 
     // Render frame using shared renderer
-    bool success = m_frameRenderer->RenderFrame(
-        m_editorContext.GetActiveScene(), 
+    bool success = Hephaestus::RenderSceneFrame(
+        *m_frameRenderer,
+        m_editorContext.GetActiveScene(),
         m_camera, 
         m_renderConfig,
         deltaTime
@@ -3475,7 +3479,7 @@ void QtEditorEngine::RebuildSceneMeshes()
         if (!renderer.visible || !renderer.HasValidMesh()) {
             continue;
         }
-        AABB worldBounds = renderer.GetWorldBounds(transform);
+        AABB worldBounds = renderer.GetWorldBounds(transform.GetLocalMatrix());
         if (!hasBounds) {
             sceneBounds = worldBounds;
             hasBounds = true;

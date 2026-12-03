@@ -67,5 +67,5 @@ private:
     bool buildSurfacePipelines(VkShaderModule fragShader, bool wireframe, SurfacePipelines& out);
     VkShaderModule createShaderModule(const std::vector<char>& code);
     std::vector<char> m_vertexCode;
-    static std::vector<char> readFile(const std::string& filename);
+    static std::vector<char> readShader(const std::string& name);
 };

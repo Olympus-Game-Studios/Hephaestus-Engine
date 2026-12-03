@@ -897,10 +897,14 @@ private slots:
         const double editMs = timer.nsecsElapsed() / 1e6;
         qInfo("400 tracks x 300 keys: dope sheet paint %.1f ms, curve paint %.1f ms, scrub %.1f ms, edit with undo %.1f ms",
               paintMs, curveMs, scrubMs, editMs);
-        QVERIFY2(paintMs < 20.0, qPrintable(QString::number(paintMs)));
-        QVERIFY2(curveMs < 50.0, qPrintable(QString::number(curveMs)));
-        QVERIFY2(scrubMs < 33.0, qPrintable(QString::number(scrubMs)));
-        QVERIFY2(editMs < 100.0, qPrintable(QString::number(editMs))); // no whole-scene snapshot for key edits
+        if (HEPHAESTUS_TIMING_BUDGETS) {
+            QVERIFY2(paintMs < 20.0, qPrintable(QString::number(paintMs)));
+            QVERIFY2(curveMs < 50.0, qPrintable(QString::number(curveMs)));
+            QVERIFY2(scrubMs < 33.0, qPrintable(QString::number(scrubMs)));
+            QVERIFY2(editMs < 100.0, qPrintable(QString::number(editMs))); // no whole-scene snapshot for key edits
+        } else {
+            qInfo("Timing budgets are not enforced in an unoptimised build");
+        }
         QTest::keyClick(m_panel, Qt::Key_Escape);
     }
 

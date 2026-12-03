@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-struct ProbeVolumeComponent;
+struct RenderProbeVolume;
 
 namespace Hephaestus {
 
@@ -57,10 +57,10 @@ uint64_t ProbeBakeGeometrySignature(const ProbeBakeGeometry& geometry);
 Vec3 ProbeRayDirection(uint32_t i, uint32_t n);
 
 ProbeBake BakeProbeVolume(const ProbeBakeGeometry& geometry, const Vec3& center,
-                          const ProbeVolumeComponent& volume, uint32_t raysPerProbe = kProbeBakeRaysPerProbe);
+                          const RenderProbeVolume& volume, uint32_t raysPerProbe = kProbeBakeRaysPerProbe);
 
 // True when the bake was made for this volume at this centre; compare geometrySignature for geometry changes.
-bool ProbeBakeMatchesVolume(const ProbeBake& bake, const Vec3& center, const ProbeVolumeComponent& volume);
+bool ProbeBakeMatchesVolume(const ProbeBake& bake, const Vec3& center, const RenderProbeVolume& volume);
 
 bool WriteProbeBake(const std::filesystem::path& path, const ProbeBake& bake, std::string& outError);
 bool ReadProbeBake(const std::filesystem::path& path, ProbeBake& bake, std::string& outError);

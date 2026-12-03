@@ -1,0 +1,313 @@
+{
+  "capture": {
+    "frameSeconds": 0.01666666753590107,
+    "height": 288,
+    "settleFrames": 60,
+    "temporalAntiAliasing": false,
+    "upscaling": "native",
+    "width": 512
+  },
+  "cases": {
+    "editor_overlays.high": {
+      "height": 288,
+      "image": "editor_overlays.high.png",
+      "profile": {
+        "lighting": "high",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 2,
+        "localShadowTiles": 6,
+        "meshesCulled": 0,
+        "meshesDrawn": 2,
+        "pointLights": 1,
+        "spotLights": 0,
+        "triangles": 1036
+      },
+      "width": 512
+    },
+    "environment.high": {
+      "height": 288,
+      "image": "environment.high.png",
+      "profile": {
+        "lighting": "high",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 5,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 5,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 4108
+      },
+      "width": 512
+    },
+    "environment.medium": {
+      "height": 288,
+      "image": "environment.medium.png",
+      "profile": {
+        "lighting": "medium",
+        "rayTracing": false
+      },
+      "stats": {
+        "drawCalls": 5,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 5,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 4108
+      },
+      "width": 512
+    },
+    "gi_probes.ultra": {
+      "height": 288,
+      "image": "gi_probes.ultra.png",
+      "profile": {
+        "lighting": "ultra",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 5,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 5,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 60
+      },
+      "width": 512
+    },
+    "local_lights.high": {
+      "height": 288,
+      "image": "local_lights.high.png",
+      "profile": {
+        "lighting": "high",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 6,
+        "localShadowTiles": 14,
+        "meshesCulled": 0,
+        "meshesDrawn": 6,
+        "pointLights": 2,
+        "spotLights": 1,
+        "triangles": 1084
+      },
+      "width": 512
+    },
+    "local_lights.medium": {
+      "height": 288,
+      "image": "local_lights.medium.png",
+      "profile": {
+        "lighting": "medium",
+        "rayTracing": false
+      },
+      "stats": {
+        "drawCalls": 6,
+        "localShadowTiles": 14,
+        "meshesCulled": 0,
+        "meshesDrawn": 6,
+        "pointLights": 2,
+        "spotLights": 1,
+        "triangles": 1084
+      },
+      "width": 512
+    },
+    "planar_shadows.high": {
+      "height": 288,
+      "image": "planar_shadows.high.png",
+      "profile": {
+        "lighting": "high",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 4,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 4,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 18
+      },
+      "width": 512
+    },
+    "planar_shadows.low": {
+      "height": 288,
+      "image": "planar_shadows.low.png",
+      "profile": {
+        "lighting": "low",
+        "rayTracing": false
+      },
+      "stats": {
+        "drawCalls": 4,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 4,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 18
+      },
+      "width": 512
+    },
+    "planar_shadows.medium": {
+      "height": 288,
+      "image": "planar_shadows.medium.png",
+      "profile": {
+        "lighting": "medium",
+        "rayTracing": false
+      },
+      "stats": {
+        "drawCalls": 4,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 4,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 18
+      },
+      "width": 512
+    },
+    "planar_traced_shadows.high": {
+      "height": 288,
+      "image": "planar_traced_shadows.high.png",
+      "profile": {
+        "lighting": "high",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 4,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 4,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 18
+      },
+      "width": 512
+    },
+    "skinned.high": {
+      "height": 288,
+      "image": "skinned.high.png",
+      "profile": {
+        "lighting": "high",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 3,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 3,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 60
+      },
+      "width": 512
+    },
+    "skinned.medium": {
+      "height": 288,
+      "image": "skinned.medium.png",
+      "profile": {
+        "lighting": "medium",
+        "rayTracing": false
+      },
+      "stats": {
+        "drawCalls": 3,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 3,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 60
+      },
+      "width": 512
+    },
+    "static_materials.high": {
+      "height": 288,
+      "image": "static_materials.high.png",
+      "profile": {
+        "lighting": "high",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 13,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 13,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 10276
+      },
+      "width": 512
+    },
+    "static_materials.medium": {
+      "height": 288,
+      "image": "static_materials.medium.png",
+      "profile": {
+        "lighting": "medium",
+        "rayTracing": false
+      },
+      "stats": {
+        "drawCalls": 13,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 13,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 10276
+      },
+      "width": 512
+    },
+    "transparency.high": {
+      "height": 288,
+      "image": "transparency.high.png",
+      "profile": {
+        "lighting": "high",
+        "rayTracing": true
+      },
+      "stats": {
+        "drawCalls": 7,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 7,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 1096
+      },
+      "width": 512
+    },
+    "transparency.medium": {
+      "height": 288,
+      "image": "transparency.medium.png",
+      "profile": {
+        "lighting": "medium",
+        "rayTracing": false
+      },
+      "stats": {
+        "drawCalls": 7,
+        "localShadowTiles": 0,
+        "meshesCulled": 0,
+        "meshesDrawn": 7,
+        "pointLights": 0,
+        "spotLights": 0,
+        "triangles": 1096
+      },
+      "width": 512
+    }
+  },
+  "reference": {
+    "build": "Release",
+    "date": "2026-12-03",
+    "driver": "610.88",
+    "gpu": "NVIDIA GeForce RTX 5090",
+    "os": "Windows",
+    "vulkan": "1.4.341"
+  },
+  "tolerance": {
+    "maxDifferingPercent": 0.02,
+    "minPsnr": 50.0,
+    "threshold": 16
+  }
+}

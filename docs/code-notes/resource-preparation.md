@@ -25,7 +25,7 @@ Shared by gameplay and cinematics; nothing in it knows about either.
   reads them; staging buffers are freed when the fence signals. Textures are never committed while a frame is
   being recorded: its descriptor set would not include them.
 - **Scenes read ahead** (`engine/Scene/ScenePreparation.*`): `Prepare(file, onRead)` reads a scene on its own worker (one request per file; asking again does nothing), runs `onRead` there (file lookups) and its returned step on the main thread in `Poll`; `Peek` gives the read scene while it is held, `Take` hands it over, `Cancel`/`CancelAll` drop requests (a read in flight is discarded). `Scene::TakeContents` activates it: the running scene takes its entities, name and source file and keeps its own identity, so everything holding the scene stays valid. Not specific to cinematics: any scene change, and later streamed world cells, can use it.
-- **Scene preparation.** `PrepareSceneResources(scene, config, from, budgetMs)` asks for a scene's material
+- **Scene preparation.** `PrepareSceneResources(renderer, scene, config, from, budgetMs)` (Runtime, `FrameSceneAdapter.h`) asks for a scene's material
   textures and sky; with a budget it stops and returns where to continue, so a scene prepared ahead is spread over
   frames.
 

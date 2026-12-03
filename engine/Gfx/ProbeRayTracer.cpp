@@ -1,5 +1,6 @@
 #include "ProbeRayTracer.h"
 
+#include "ShaderBinaries.h"
 #include "VulkanDevice.h"
 #include "../Assets/MeshAsset.h"
 
@@ -28,26 +29,6 @@ enum Binding : uint32_t {
     kInstances = 12,
     kHits = 13,
 };
-
-VkShaderModule LoadShader(VkDevice device, const std::string& name) {
-    const std::string candidates[] = {"shaders/" + name, "../shaders/" + name, "build/Release/shaders/" + name,
-                                      "../build/Release/shaders/" + name};
-    for (const auto& path : candidates) {
-        std::ifstream file(path, std::ios::ate | std::ios::binary);
-        if (!file.is_open()) continue;
-        const size_t size = static_cast<size_t>(file.tellg());
-        std::vector<char> code(size);
-        file.seekg(0);
-        file.read(code.data(), static_cast<std::streamsize>(size));
-        VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        info.codeSize = code.size();
-        info.pCode = reinterpret_cast<const uint32_t*>(code.data());
-        VkShaderModule module = VK_NULL_HANDLE;
-        return vkCreateShaderModule(device, &info, nullptr, &module) == VK_SUCCESS ? module : VK_NULL_HANDLE;
-    }
-    std::cerr << "[ProbeRayTracer] Missing shader " << name << "\n";
-    return VK_NULL_HANDLE;
-}
 
 VkDeviceAddress AlignUp(VkDeviceAddress value, VkDeviceSize alignment) {
     return (value + alignment - 1) / alignment * alignment;
@@ -91,7 +72,7 @@ bool ProbeRayTracer::Init(VulkanDevice* device) {
     pl.pSetLayouts = &m_setLayout;
     if (vkCreatePipelineLayout(device->device, &pl, nullptr, &m_pipelineLayout) != VK_SUCCESS) return false;
 
-    VkShaderModule module = LoadShader(device->device, "probe_trace.comp.spv");
+    VkShaderModule module = LoadShaderModule(device->device, "probe_trace.comp.spv");
     if (!module) return false;
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -130,7 +111,7 @@ bool ProbeRayTracer::initSkinning() {
     pl.pushConstantRangeCount = 1;
     pl.pPushConstantRanges = &push;
     if (vkCreatePipelineLayout(m_device->device, &pl, nullptr, &m_skinPipelineLayout) != VK_SUCCESS) return false;
-    VkShaderModule module = LoadShader(m_device->device, "skin_vertices.comp.spv");
+    VkShaderModule module = LoadShaderModule(m_device->device, "skin_vertices.comp.spv");
     if (!module) return false;
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,

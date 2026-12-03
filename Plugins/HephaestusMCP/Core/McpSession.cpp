@@ -108,10 +108,7 @@ std::string PrimitiveString(const Json& value, std::string_view type)
 
 bool IsToolAvailable(const Plugins::IAutomationService& service, const ToolDefinition* definition)
 {
-    if (!definition) return false;
-    const auto available = service.GetRegistry().Available(service.GetHost(),
-                                                           service.GetPlayState());
-    return std::find(available.begin(), available.end(), definition) != available.end();
+    return definition && HasHost(definition->hostMask, service.GetHost());
 }
 
 } // namespace

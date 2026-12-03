@@ -1,31 +1,17 @@
 ﻿#include "VulkanPipeline.h"
 #include "MaterialTextureSlots.h"
 #include "VulkanSwapchain.h"
-#include <fstream>
+#include "ShaderBinaries.h"
 #include <stdexcept>
 #include <iostream>
 
-std::vector<char> VulkanPipeline::readFile(const std::string& filename)
+std::vector<char> VulkanPipeline::readShader(const std::string& name)
 {
-    std::ifstream file(filename, std::ios::ate | std::ios::binary);
-
-    if (!file.is_open()) {
-        // Try to load from project root instead of working directory
-        std::string alt = "../" + filename;
-        file.open(alt, std::ios::ate | std::ios::binary);
-
-        if (!file.is_open()) {
-            std::cerr << "Tried both: " << filename << " and " << alt << std::endl;
-            throw std::runtime_error("Failed to open file: " + filename);
-        }
+    std::vector<char> code = Hephaestus::ReadShaderBinary(name);
+    if (code.empty()) {
+        throw std::runtime_error("Missing compiled shader " + name);
     }
-
-    size_t fileSize = (size_t)file.tellg();
-    std::vector<char> buffer(fileSize);
-    file.seekg(0);
-    file.read(buffer.data(), fileSize);
-    file.close();
-    return buffer;
+    return code;
 }
 
 
@@ -130,37 +116,8 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &descriptorSetLayout) != VK_SUCCESS)
         throw std::runtime_error("Failed to create descriptor set layout");
 
-    // Try a few likely shader locations
-    std::vector<std::string> candidates = {
-        "shaders/triangle.vert.spv",
-        "../shaders/triangle.vert.spv",
-        "build/Release/shaders/triangle.vert.spv",
-        "../build/Release/shaders/triangle.vert.spv"
-    };
-    std::vector<std::string> candidatesFrag = {
-        "shaders/" + fragmentShader,
-        "../shaders/" + fragmentShader,
-        "build/Release/shaders/" + fragmentShader,
-        "../build/Release/shaders/" + fragmentShader
-    };
-    std::vector<char> vertCode;
-    std::vector<char> fragCode;
-    bool loaded = false;
-    for (size_t i = 0; i < candidates.size() && i < candidatesFrag.size(); ++i) {
-        try {
-            vertCode = readFile(candidates[i]);
-            fragCode = readFile(candidatesFrag[i]);
-            loaded = true;
-            break;
-        } catch (...) {
-            // try next
-        }
-    }
-    if (!loaded) {
-        // Final attempt, throw a more descriptive error
-        vertCode = readFile("shaders/triangle.vert.spv");
-        fragCode = readFile("shaders/" + fragmentShader);
-    }
+    const std::vector<char> vertCode = readShader("triangle.vert.spv");
+    const std::vector<char> fragCode = readShader(fragmentShader);
 
     m_vertexCode = vertCode;
 
@@ -452,8 +409,8 @@ void VulkanPipeline::CreateBillboardPipeline(VkDevice dev, VkRenderPass rp, VkEx
     ownsDescriptorSetLayout = false;
 
     // Load billboard shaders
-    auto vertCode = readFile("shaders/billboard.vert.spv");
-    auto fragCode = readFile("shaders/billboard.frag.spv");
+    auto vertCode = readShader("billboard.vert.spv");
+    auto fragCode = readShader("billboard.frag.spv");
 
     VkShaderModule vertShader = createShaderModule(vertCode);
     VkShaderModule fragShader = createShaderModule(fragCode);

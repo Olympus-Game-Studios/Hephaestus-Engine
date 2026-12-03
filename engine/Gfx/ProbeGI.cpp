@@ -2,9 +2,7 @@
 
 #include "ProbeGpuUtil.h"
 #include "VulkanDevice.h"
-#include "../Scene/Components.h"
-#include "../Scene/Entity.h"
-#include "../Scene/Scene.h"
+#include "FrameScene.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,7 +16,6 @@ namespace Hephaestus {
 
 namespace {
 
-using ProbeGpu::LoadShader;
 using ProbeGpu::SubmitOnce;
 
 constexpr int kIrradianceTile = 10;  // shaders/probe_common.glsl IRRADIANCE_TILE
@@ -212,7 +209,7 @@ bool ProbeGI::createPlaceholders() {
 
 bool ProbeGI::createComputePipeline() {
     if (!m_device->SupportsStorageImageExtendedFormats()) return false;
-    VkShaderModule module = LoadShader(m_device->device, "probe_update.comp.spv");
+    VkShaderModule module = LoadShaderModule(m_device->device, "probe_update.comp.spv");
     if (!module) return false;
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -369,8 +366,8 @@ bool ProbeGI::CreateSwapchainResources(VkRenderPass sceneRenderPass, uint32_t sc
     info.subpass = sceneSubpass;
     // Spheres drawn per probe: the placed volume's (probe_debug) and the finest camera-following grid's.
     auto build = [&](const char* vertName, const char* fragName, VkPipeline& out) {
-        VkShaderModule vert = LoadShader(device, vertName);
-        VkShaderModule frag = LoadShader(device, fragName);
+        VkShaderModule vert = LoadShaderModule(device, vertName);
+        VkShaderModule frag = LoadShaderModule(device, fragName);
         VkResult result = VK_ERROR_INITIALIZATION_FAILED;
         if (vert && frag) {
             const VkPipelineShaderStageCreateInfo stages[2] = {
@@ -598,22 +595,19 @@ bool ProbeGI::createAtlases(const int counts[3]) {
     return true;
 }
 
-void ProbeGI::Prepare(Scene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
+void ProbeGI::Prepare(const FrameScene* frame, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
                       const Vec3* sunDirection, bool allowHardware, bool traceShadows, const Cell* cascadeCounts,
                       const Vec3& camera, const std::function<std::vector<ProbeTraceInstance>()>& collectInstances) {
-    prepareVolume(scene, projectRoot, imageIndex, lightingBuffer, sunDirection, allowHardware);
+    prepareVolume(frame, projectRoot, imageIndex, lightingBuffer, sunDirection, allowHardware);
     m_sceneTraced = false;
     if (!m_device || imageIndex >= m_sets.size()) return;
     const Cell* cascades = m_tracerReady ? cascadeCounts : nullptr;
-    if (scene) {
-        const std::pair<uint64_t, uint64_t> sceneKey{scene->GetIdentity(), scene->GetRuntimeGeneration()};
-        if (sceneKey != m_cascadeScene) {
-            m_cascades.Invalidate();
-            m_cascadeScene = sceneKey;
-        }
+    if (frame && frame->key != m_cascadeScene) {
+        m_cascades.Invalidate();
+        m_cascadeScene = frame->key;
     }
     if (m_tracerReady) {
-        prepareScene(scene, imageIndex, lightingBuffer, traceShadows || cascades, collectInstances);
+        prepareScene(frame != nullptr, imageIndex, lightingBuffer, traceShadows || cascades, collectInstances);
     }
     m_cascades.Prepare(imageIndex, cascades, camera, RandomRotation(m_rng), lightingBuffer,
                        m_sceneTraced ? m_tracer.SceneStructure(imageIndex) : VK_NULL_HANDLE,
@@ -621,9 +615,9 @@ void ProbeGI::Prepare(Scene* scene, const std::string& projectRoot, uint32_t ima
     writeCascadeDescriptors(imageIndex);
 }
 
-void ProbeGI::prepareScene(Scene* scene, uint32_t imageIndex, VkBuffer lightingBuffer, bool traceScene,
+void ProbeGI::prepareScene(bool hasScene, uint32_t imageIndex, VkBuffer lightingBuffer, bool traceScene,
                            const std::function<std::vector<ProbeTraceInstance>()>& collectInstances) {
-    if (scene && (traceScene || (m_active && m_hardware))) {
+    if (hasScene && (traceScene || (m_active && m_hardware))) {
         m_sceneTraced = m_tracer.PrepareScene(imageIndex, collectInstances());
     }
     if (m_active && m_hardware) {
@@ -693,7 +687,7 @@ void ProbeGI::writeCascadeDescriptors(uint32_t imageIndex) {
     vkUpdateDescriptorSets(m_device->device, 5, writes, 0, nullptr);
 }
 
-void ProbeGI::prepareVolume(Scene* scene, const std::string& projectRoot, uint32_t imageIndex,
+void ProbeGI::prepareVolume(const FrameScene* frame, const std::string& projectRoot, uint32_t imageIndex,
                             VkBuffer lightingBuffer, const Vec3* sunDirection, bool allowHardware) {
     const bool traceVolumes = m_tracerReady && allowHardware;
     m_active = false;
@@ -707,7 +701,7 @@ void ProbeGI::prepareVolume(Scene* scene, const std::string& projectRoot, uint32
         vmaUnmapMemory(m_device->allocator, m_paramBuffers[imageIndex].allocation);
         writeDescriptorSets(imageIndex, lightingBuffer);
     };
-    if (!m_computePipeline || !scene) {
+    if (!m_computePipeline || !frame) {
         writeInactive();
         return;
     }
@@ -721,16 +715,16 @@ void ProbeGI::prepareVolume(Scene* scene, const std::string& projectRoot, uint32
         m_queryWritten[imageIndex] = false;
     }
 
-    const ProbeVolumeComponent* volume = nullptr;
-    entt::entity volumeEntity = entt::null;
-    for (entt::entity handle : scene->GetRegistry().view<ProbeVolumeComponent>()) {
-        const auto& candidate = scene->GetRegistry().get<ProbeVolumeComponent>(handle);
-        if (candidate.enabled && ((candidate.hardwareRayTracing && traceVolumes) || !candidate.bakePath.empty())) {
-            volume = &candidate;
-            volumeEntity = handle;
+    const FrameProbeVolume* chosen = nullptr;
+    for (const FrameProbeVolume& candidate : frame->probeVolumes) {
+        const RenderProbeVolume& settings = *candidate.volume;
+        if (settings.enabled && ((settings.hardwareRayTracing && traceVolumes) || !settings.bakePath.empty())) {
+            chosen = &candidate;
             break;
         }
     }
+    const RenderProbeVolume* volume = chosen ? chosen->volume : nullptr;
+    const RenderId volumeEntity = chosen ? chosen->id : kNoRenderId;
     if (!volume) {
         if (!m_bakeKey.empty()) {
             vkDeviceWaitIdle(m_device->device);
@@ -749,9 +743,9 @@ void ProbeGI::prepareVolume(Scene* scene, const std::string& projectRoot, uint32
     }
     const std::string key = hardware
         ? "rt|" + std::to_string(counts[0]) + "x" + std::to_string(counts[1]) + "x" + std::to_string(counts[2]) + "|" +
-              std::to_string(static_cast<uint32_t>(volumeEntity))
+              std::to_string(volumeEntity)
         : file.generic_string() + "|" + std::to_string(static_cast<long long>(WriteTime(file).time_since_epoch().count())) + "|" +
-              std::to_string(static_cast<uint32_t>(volumeEntity));
+              std::to_string(volumeEntity);
     if (hardware && key != m_bakeKey) {
         vkDeviceWaitIdle(m_device->device);
         destroyBake();
@@ -783,12 +777,12 @@ void ProbeGI::prepareVolume(Scene* scene, const std::string& projectRoot, uint32
     }
     if (m_hardware) {
         // Traced volumes follow the component live; only a probe-count change rebuilds them.
-        const Mat4 world = scene->GetWorldTransform(Entity(volumeEntity, scene));
+        const Mat4& world = chosen->world;
         m_bakeGrid.center = Vec3(world.m[12], world.m[13], world.m[14]);
         m_bakeGrid.size = volume->size;
     }
 
-    ProbeVolumeComponent grid;
+    RenderProbeVolume grid;
     grid.size = m_bakeGrid.size;
     grid.probeCountX = m_bakeGrid.probeCounts[0];
     grid.probeCountY = m_bakeGrid.probeCounts[1];

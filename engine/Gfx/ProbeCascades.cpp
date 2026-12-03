@@ -77,7 +77,7 @@ bool ProbeCascades::Init(VulkanDevice* device, bool rayQueries) {
     if (vkCreatePipelineLayout(device->device, &pl, nullptr, &m_pipelineLayout) != VK_SUCCESS) return false;
 
     auto build = [&](const char* shader, VkPipeline& out) {
-        VkShaderModule module = ProbeGpu::LoadShader(device->device, shader);
+        VkShaderModule module = LoadShaderModule(device->device, shader);
         if (!module) return false;
         VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,

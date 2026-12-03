@@ -199,8 +199,9 @@ endif()
 # ─────────────────────────────────────────────────────────────────────────────
 # Build Configuration Options
 # ─────────────────────────────────────────────────────────────────────────────
-option(HEPHAESTUS_BUILD_EDITOR "Build the editor (HephaestusEngine.exe)" ON)
-option(HEPHAESTUS_BUILD_GAME "Build the standalone game runtime (HephaestusGame.exe)" ON)
+option(HEPHAESTUS_BUILD_EDITOR "Build the editor (HephaestusEngine.exe)" ${PROJECT_IS_TOP_LEVEL})
+option(HEPHAESTUS_BUILD_GAME "Build the standalone game runtime (HephaestusGame.exe)" ${PROJECT_IS_TOP_LEVEL})
+option(HEPHAESTUS_BUILD_LAUNCHER "Build the launcher (HephaestusLauncher.exe; needs Qt)" ${PROJECT_IS_TOP_LEVEL})
 option(HEPHAESTUS_GAME_SCRIPTING "Start scripts (Lua and plugin languages) in the game runtime (Lua support itself follows LUA_FOUND)" ON)
 option(HEPHAESTUS_USE_QT "Enable Qt-based editor UI" ON)
 option(HEPHAESTUS_USE_SHARED_ASSETS "Use shared runtime/editor/launcher asset folders" ON)
@@ -363,15 +364,8 @@ add_library(HephaestusPluginCore STATIC
 )
 target_include_directories(HephaestusPluginCore PUBLIC engine extern)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# HephaestusRuntime: the Qt-free engine shared by the editor, the packaged game
-# and the tests. Never link Qt here.
-# ─────────────────────────────────────────────────────────────────────────────
-add_library(HephaestusRuntime STATIC
-    engine/Audio/AudioEngine.cpp
-    engine/Audio/AudioMath.cpp
-    engine/Audio/MiniaudioImplementation.c
-    engine/Audio/VideoPlayer.cpp
+add_library(HephaestusFoundation STATIC
+    engine/Core/ApplicationIdentity.cpp
     engine/Assets/ArchiveFileSystem.cpp
     engine/Assets/GltfDocument.cpp
     engine/Assets/ModelImporter.cpp
@@ -384,24 +378,16 @@ add_library(HephaestusRuntime STATIC
     engine/Assets/AssetManager.cpp
     engine/Assets/CharacterAsset.cpp
     engine/Assets/CompiledMaterialShader.cpp
-    engine/Assets/CharacterRuntime.cpp
-    engine/Assets/CharacterRuntimeGpu.cpp
-    engine/Assets/CharacterImport.cpp
-    engine/Assets/ModelMaterialImport.cpp
     engine/Assets/MeshSettings.cpp
     engine/Assets/SkeletalModelImporter.cpp
     engine/Animation/Skeleton.cpp
     engine/Animation/AnimationClip.cpp
-    engine/Animation/CharacterPlayback.cpp
-    engine/Animation/Timeline.cpp
-    engine/Animation/MotionPaths.cpp
-    engine/Core/ProjectContext.cpp
     engine/Core/EngineLog.cpp
     engine/Core/AppPaths.cpp
+    engine/Gfx/ShaderBinaries.cpp
+    engine/Gfx/CameraFrame.cpp
     engine/Core/IniFile.cpp
-    engine/Core/SimulationStep.cpp
     engine/Core/BackgroundJobs.cpp
-    engine/Scene/ScenePreparation.cpp
     engine/Gfx/VulkanDevice.cpp
     engine/Gfx/VulkanSwapchain.cpp
     engine/Gfx/VulkanPipeline.cpp
@@ -412,7 +398,6 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/Screenshots.cpp
     engine/Gfx/VulkanGizmo.cpp
     engine/Gfx/VulkanLightGizmo.cpp
-    engine/Gfx/BuiltinMeshes.cpp
     engine/Gfx/SkyIrradiance.cpp
     engine/Gfx/RenderQuality.cpp
     engine/Gfx/ProbeCascadeGrid.cpp
@@ -423,19 +408,61 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/FsrUpscaler.cpp
     engine/Gfx/LightGrid.cpp
     engine/Gfx/GpuFrameTimer.cpp
-    engine/Gfx/FrameBenchmark.cpp
     engine/Animation/AnimationCurve.cpp
-    engine/Animation/AnimatableProperties.cpp
     engine/Animation/AnimationAsset.cpp
+    engine/Animation/AnimationLibrary.cpp
+    engine/Gfx/ProbeRayTracer.cpp
+    engine/Scene/Json.cpp
+    engine/Scene/MaterialLayers.cpp
+    engine/Assets/DerivedDataCache.cpp
+    engine/Assets/TextureFormat.cpp
+    engine/Assets/NativeAssets.cpp
+    engine/Assets/MeshLod.cpp
+    engine/Assets/DetailBake.cpp
+    engine/Gfx/BuiltinMeshes.cpp
+    engine/Gfx/ProbeBake.cpp
+    engine/Gfx/ProbeGI.cpp
+    engine/Gfx/EngineFrameRenderer.cpp
+)
+target_include_directories(HephaestusFoundation PUBLIC
+    engine
+    extern
+    extern/FidelityFX-SDK/ffx-api/include
+    extern/VMA
+    "${CMAKE_BINARY_DIR}/generated"
+)
+target_link_libraries(HephaestusFoundation PUBLIC HephaestusPluginCore Vulkan::Vulkan glfw ufbx meshoptimizer xatlas)
+# Its block decoders only: a GPU without block-compressed sampling gets prepared textures decompressed (TextureFormat).
+target_link_libraries(HephaestusFoundation PRIVATE CMP_Core)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(HephaestusFoundation PUBLIC ${CMAKE_DL_LIBS} m pthread)
+endif()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HephaestusRuntime: the Qt-free engine shared by the editor, the packaged game
+# and the tests. Never link Qt here.
+# ─────────────────────────────────────────────────────────────────────────────
+add_library(HephaestusRuntime STATIC
+    engine/Audio/AudioEngine.cpp
+    engine/Audio/AudioMath.cpp
+    engine/Audio/MiniaudioImplementation.c
+    engine/Audio/VideoPlayer.cpp
+    engine/Assets/CharacterRuntime.cpp
+    engine/Assets/CharacterRuntimeGpu.cpp
+    engine/Assets/CharacterImport.cpp
+    engine/Assets/ModelMaterialImport.cpp
+    engine/Animation/CharacterPlayback.cpp
+    engine/Animation/Timeline.cpp
+    engine/Animation/MotionPaths.cpp
+    engine/Core/ProjectContext.cpp
+    engine/Core/SimulationStep.cpp
+    engine/Scene/ScenePreparation.cpp
+    engine/Gfx/FrameBenchmark.cpp
+    engine/Animation/AnimatableProperties.cpp
     engine/Animation/AnimationEvaluator.cpp
     engine/Animation/SequencePlayer.cpp
     engine/Animation/LegacyTimeline.cpp
-    engine/Animation/AnimationLibrary.cpp
     engine/Animation/AnimationEditing.cpp
-    engine/Gfx/ProbeBake.cpp
-    engine/Gfx/ProbeGI.cpp
-    engine/Gfx/ProbeRayTracer.cpp
-    engine/Gfx/EngineFrameRenderer.cpp
     engine/Physics/MeshCollisionSystem.cpp
     engine/Physics/PhysicsLayerConfig.cpp
     engine/Physics/JoltPhysicsEngine.cpp
@@ -446,21 +473,15 @@ add_library(HephaestusRuntime STATIC
     engine/Physics/CharacterControllerSystem.cpp
     engine/Scene/ActiveCameraSync.cpp
     engine/Scene/EditorIcons.cpp
+    engine/Scene/FrameSceneAdapter.cpp
     engine/Scene/Scene.cpp
     engine/Scene/SceneAuthoring.cpp
     engine/Scene/Entity.cpp
-    engine/Scene/Json.cpp
-    engine/Scene/MaterialLayers.cpp
     engine/Scene/PrefabSerializer.cpp
     engine/Scene/PrefabInstantiator.cpp
     engine/Scene/PrefabComponentIO.cpp
     engine/Scene/ParticleSimulation.cpp
     engine/Navigation/NavMesh.cpp
-    engine/Assets/DerivedDataCache.cpp
-    engine/Assets/TextureFormat.cpp
-    engine/Assets/NativeAssets.cpp
-    engine/Assets/MeshLod.cpp
-    engine/Assets/DetailBake.cpp
     engine/Analysis/LevelChecks.cpp
     engine/Analysis/Playtest.cpp
     engine/Construction/ConstructionShape.cpp
@@ -506,6 +527,7 @@ add_library(HephaestusRuntime STATIC
     engine/UI/HephaestusUI/Rendering/HUIGeometryBuilder.cpp
     engine/UI/HephaestusUI/Rendering/UIFontAtlas.cpp
     engine/UI/HephaestusUI/Rendering/VulkanHUIRenderer.cpp
+    engine/UI/HephaestusUI/Rendering/HUIOverlay.cpp
 )
 target_include_directories(HephaestusRuntime PUBLIC
     engine
@@ -518,10 +540,8 @@ target_include_directories(HephaestusRuntime PUBLIC
     "${CMAKE_BINARY_DIR}/generated"
 )
 target_link_libraries(HephaestusRuntime PUBLIC
-    HephaestusInputCore HephaestusPluginCore Vulkan::Vulkan glfw Jolt ufbx RecastDetour meshoptimizer xatlas
+    HephaestusFoundation HephaestusInputCore HephaestusPluginCore Jolt RecastDetour
 )
-# Its block decoders only: a GPU without block-compressed sampling gets prepared textures decompressed (TextureFormat).
-target_link_libraries(HephaestusRuntime PRIVATE CMP_Core)
 if(LUA_FOUND)
     if(TARGET Lua::Lua)
         target_link_libraries(HephaestusRuntime PUBLIC Lua::Lua)
@@ -638,6 +658,28 @@ if(UNIX)
     target_link_libraries(HephaestusBuildCore PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
+foreach(_heph_lib Foundation Runtime InputCore PluginCore AutomationCore McpCore TextureBuild EditorCore BuildCore)
+    add_library(Hephaestus::${_heph_lib} ALIAS Hephaestus${_heph_lib})
+endforeach()
+
+if(TARGET Qt6::Gui)
+    add_library(HephaestusQtViewport STATIC
+        engine/UI/QtEditor/QtViewportWindow.cpp
+        engine/UI/QtEditor/QtViewportWindow.h
+        engine/Gfx/NativeSurface.h
+    )
+    if(APPLE)
+        target_sources(HephaestusQtViewport PRIVATE
+            engine/UI/QtEditor/MacNativeSurface.h
+            engine/UI/QtEditor/MacNativeSurface.mm
+        )
+    endif()
+    set_target_properties(HephaestusQtViewport PROPERTIES AUTOMOC ON)
+    target_include_directories(HephaestusQtViewport PUBLIC engine)
+    target_link_libraries(HephaestusQtViewport PUBLIC Qt6::Gui)
+    add_library(Hephaestus::QtViewport ALIAS HephaestusQtViewport)
+endif()
+
 add_executable(HephaestusBuildCli engine/BuildCli.cpp)
 target_link_libraries(HephaestusBuildCli PRIVATE HephaestusBuildCore)
 target_include_directories(HephaestusBuildCli PRIVATE engine extern "${CMAKE_BINARY_DIR}/generated")
@@ -695,6 +737,9 @@ if(HEPHAESTUS_BUILD_EDITOR)
 add_executable(HephaestusEngine
     engine/Core/main.cpp
 )
+if(MSVC)
+    target_compile_options(HephaestusEngine PRIVATE /bigobj)
+endif()
 
 if (WIN32)
     # Raster sizes of Branding/logo/pngs/HephaestusEngineLogo_Main.png, the same logo as the runtime window icon.
@@ -732,25 +777,6 @@ endif()
 
 target_link_libraries(HephaestusEngine PRIVATE HephaestusEditorCore HephaestusBuildCore HephaestusAutomationCore HephaestusTextureBuild)
 
-# Copy Lua DLL to output directory
-if(LUA_FOUND AND DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-    get_filename_component(LUA_DLL_NAME "${LUA_DLL_PATH}" NAME)
-    add_custom_command(TARGET HephaestusEngine POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${LUA_DLL_PATH}"
-            "$<TARGET_FILE_DIR:HephaestusEngine>/${LUA_DLL_NAME}"
-        COMMENT "Copying ${LUA_DLL_NAME} to output directory"
-    )
-endif()
-
-# AMD's signed FidelityFX runtime (FSR 3.1), loaded at run time when present (FsrUpscaler).
-set(HEPHAESTUS_FFX_DLL "${CMAKE_CURRENT_SOURCE_DIR}/extern/FidelityFX-SDK/PrebuiltSignedDLL/amd_fidelityfx_vk.dll")
-if(WIN32 AND EXISTS "${HEPHAESTUS_FFX_DLL}")
-    add_custom_command(TARGET HephaestusEngine POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${HEPHAESTUS_FFX_DLL}" "$<TARGET_FILE_DIR:HephaestusEngine>/amd_fidelityfx_vk.dll"
-        COMMENT "Copying amd_fidelityfx_vk.dll to output directory"
-    )
-endif()
 
 
 # Qt editor UI (optional)
@@ -786,8 +812,6 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/QtEditor/Resources/EditorResources.qrc
             engine/UI/QtEditor/EditorMainWindow.cpp
             engine/UI/QtEditor/EditorMainWindow.h
-            engine/UI/QtEditor/QtViewportWindow.cpp
-            engine/UI/QtEditor/QtViewportWindow.h
             engine/UI/QtEditor/QtEditorEngine.cpp
             engine/UI/QtEditor/QtEditorEngine.h
             engine/UI/QtEditor/RuntimeUIOverlayWidget.cpp
@@ -916,17 +940,11 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/Shared/PhysicsLayerEditorWidget.h
         )
 
-        if(APPLE)
-            target_sources(HephaestusEngine PRIVATE
-                engine/UI/QtEditor/MacNativeSurface.h
-                engine/UI/QtEditor/MacNativeSurface.mm
-            )
-        endif()
 
         if(NOT TARGET Qt6::Svg)
             message(FATAL_ERROR "The Qt editor requires the Qt6 Svg module for its icon set.")
         endif()
-        target_link_libraries(HephaestusEngine PRIVATE Qt6::Widgets Qt6::Svg)
+        target_link_libraries(HephaestusEngine PRIVATE Qt6::Widgets Qt6::Svg HephaestusQtViewport)
         if(TARGET HephaestusToolsCommon)
             target_link_libraries(HephaestusEngine PRIVATE HephaestusToolsCommon)
         endif()
@@ -1112,55 +1130,31 @@ if(HEPHAESTUS_USE_QT)
             get_target_property(_qt6_widgets_location Qt6::Widgets LOCATION)
             get_filename_component(_qt6_bin_dir "${_qt6_widgets_location}" DIRECTORY)
 
-            add_custom_command(TARGET HephaestusEngine POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${_qt6_bin_dir}/Qt6Core.dll"
-                    "$<TARGET_FILE_DIR:HephaestusEngine>/Qt6Core.dll"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${_qt6_bin_dir}/Qt6Gui.dll"
-                    "$<TARGET_FILE_DIR:HephaestusEngine>/Qt6Gui.dll"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${_qt6_bin_dir}/Qt6Widgets.dll"
-                    "$<TARGET_FILE_DIR:HephaestusEngine>/Qt6Widgets.dll"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${_qt6_bin_dir}/Qt6Svg.dll"
-                    "$<TARGET_FILE_DIR:HephaestusEngine>/Qt6Svg.dll"
-                COMMENT "Copying Qt6 DLLs to output directory"
-            )
             if(TARGET HephaestusSketchfab)
                 add_custom_command(TARGET HephaestusEngine POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${_qt6_bin_dir}/Qt6Network.dll"
-                        "$<TARGET_FILE_DIR:HephaestusEngine>/Qt6Network.dll"
+                        "$<TARGET_FILE:Qt6::Network>"
+                        "$<TARGET_FILE_DIR:HephaestusEngine>"
                     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:HephaestusEngine>/tls"
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${_qt6_bin_dir}/../plugins/tls/qschannelbackend.dll"
-                        "$<TARGET_FILE_DIR:HephaestusEngine>/tls/qschannelbackend.dll"
+                        "${_qt6_bin_dir}/../plugins/tls/qschannelbackend$<$<CONFIG:Debug>:d>.dll"
+                        "$<TARGET_FILE_DIR:HephaestusEngine>/tls/qschannelbackend$<$<CONFIG:Debug>:d>.dll"
                     COMMENT "Copying Qt6 Network and its Windows TLS backend for the Sketchfab plugin"
                 )
             endif()
             if(TARGET HephaestusCargo AND TARGET Qt6::Sql)
                 add_custom_command(TARGET HephaestusEngine POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${_qt6_bin_dir}/Qt6Sql.dll"
-                        "$<TARGET_FILE_DIR:HephaestusEngine>/Qt6Sql.dll"
+                        "$<TARGET_FILE:Qt6::Sql>"
+                        "$<TARGET_FILE_DIR:HephaestusEngine>"
                     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:HephaestusEngine>/sqldrivers"
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${_qt6_bin_dir}/../plugins/sqldrivers/qsqlite.dll"
-                        "$<TARGET_FILE_DIR:HephaestusEngine>/sqldrivers/qsqlite.dll"
+                        "${_qt6_bin_dir}/../plugins/sqldrivers/qsqlite$<$<CONFIG:Debug>:d>.dll"
+                        "$<TARGET_FILE_DIR:HephaestusEngine>/sqldrivers/qsqlite$<$<CONFIG:Debug>:d>.dll"
                     COMMENT "Copying Qt6 Sql and its SQLite driver for the Cargo plugin"
                 )
             endif()
 
-            # Copy Qt platform plugin (required for Qt apps to run)
-            add_custom_command(TARGET HephaestusEngine POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E make_directory
-                    "$<TARGET_FILE_DIR:HephaestusEngine>/platforms"
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${_qt6_bin_dir}/../plugins/platforms/qwindows.dll"
-                    "$<TARGET_FILE_DIR:HephaestusEngine>/platforms/qwindows.dll"
-                COMMENT "Copying Qt6 platform plugin"
-            )
         endif()
 
         message(STATUS "Qt6 editor UI enabled. Qt sources added to HephaestusEngine.")
@@ -1217,7 +1211,7 @@ endif()
 # ─────────────────────────────────────────────────────────────────────────────
 # HephaestusLauncher (Qt-based launcher)
 # ─────────────────────────────────────────────────────────────────────────────
-if(HEPHAESTUS_USE_QT AND Qt6_FOUND)
+if(HEPHAESTUS_BUILD_LAUNCHER AND HEPHAESTUS_USE_QT AND Qt6_FOUND)
 if(NOT TARGET Qt6::Svg)
     message(FATAL_ERROR "The Qt launcher requires the Qt6 Svg module for the editor icon set.")
 endif()
@@ -1295,38 +1289,14 @@ if(WIN32)
     get_target_property(_qt6_widgets_location Qt6::Widgets LOCATION)
     get_filename_component(_qt6_bin_dir "${_qt6_widgets_location}" DIRECTORY)
 
-    add_custom_command(TARGET HephaestusLauncher POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_qt6_bin_dir}/Qt6Core.dll"
-            "$<TARGET_FILE_DIR:HephaestusLauncher>/Qt6Core.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_qt6_bin_dir}/Qt6Gui.dll"
-            "$<TARGET_FILE_DIR:HephaestusLauncher>/Qt6Gui.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_qt6_bin_dir}/Qt6Widgets.dll"
-            "$<TARGET_FILE_DIR:HephaestusLauncher>/Qt6Widgets.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_qt6_bin_dir}/Qt6Svg.dll"
-            "$<TARGET_FILE_DIR:HephaestusLauncher>/Qt6Svg.dll"
-        COMMENT "Copying Qt6 DLLs for launcher"
-    )
-
-    add_custom_command(TARGET HephaestusLauncher POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E make_directory
-            "$<TARGET_FILE_DIR:HephaestusLauncher>/platforms"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${_qt6_bin_dir}/../plugins/platforms/qwindows.dll"
-            "$<TARGET_FILE_DIR:HephaestusLauncher>/platforms/qwindows.dll"
-        COMMENT "Copying Qt6 platform plugin for launcher"
-    )
 
     if(TARGET Qt6::Svg)
         add_custom_command(TARGET HephaestusLauncher POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E make_directory
                 "$<TARGET_FILE_DIR:HephaestusLauncher>/iconengines"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${_qt6_bin_dir}/../plugins/iconengines/qsvgicon.dll"
-                "$<TARGET_FILE_DIR:HephaestusLauncher>/iconengines/qsvgicon.dll"
+                "${_qt6_bin_dir}/../plugins/iconengines/qsvgicon$<$<CONFIG:Debug>:d>.dll"
+                "$<TARGET_FILE_DIR:HephaestusLauncher>/iconengines/qsvgicon$<$<CONFIG:Debug>:d>.dll"
             COMMENT "Copying Qt6 SVG icon engine plugin for launcher"
         )
     endif()
@@ -1385,29 +1355,6 @@ set_target_properties(HephaestusGame PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug"
 )
 
-# Copy Lua DLL to game output directory
-if(LUA_FOUND AND WIN32)
-    if(DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-        get_filename_component(LUA_DLL_NAME "${LUA_DLL_PATH}" NAME)
-        add_custom_command(TARGET HephaestusGame POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${LUA_DLL_PATH}"
-                "$<TARGET_FILE_DIR:HephaestusGame>/${LUA_DLL_NAME}"
-            COMMENT "Copying ${LUA_DLL_NAME} to game output directory"
-        )
-    endif()
-endif()
-if(WIN32 AND EXISTS "${HEPHAESTUS_FFX_DLL}")
-    add_custom_command(TARGET HephaestusGame POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${HEPHAESTUS_FFX_DLL}" "$<TARGET_FILE_DIR:HephaestusGame>/amd_fidelityfx_vk.dll"
-        COMMENT "Copying amd_fidelityfx_vk.dll to game output directory"
-    )
-endif()
-
-# Depend on shaders
-if(TARGET Shaders)
-    add_dependencies(HephaestusGame Shaders)
-endif()
 
 endif() # End HEPHAESTUS_BUILD_GAME
 
@@ -1528,75 +1475,83 @@ if (GLSLC_EXECUTABLE)
     endforeach()
 
     add_custom_target(Shaders ALL DEPENDS ${SHADER_OUTPUTS})
-    
-    # Add shader dependency to both targets
-    if(TARGET HephaestusEngine)
-        add_dependencies(HephaestusEngine Shaders)
-    endif()
-    if(TARGET HephaestusGame)
-        add_dependencies(HephaestusGame Shaders)
-    endif()
+    add_dependencies(HephaestusFoundation Shaders)
 else()
-    message(WARNING "glslc not found; expecting precompiled .spv under build/<config>/shaders")
+    message(WARNING "glslc not found: no shaders are compiled, and nothing can render until build/<config>/shaders holds them")
 endif()
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Shared Post-Build Assets Copy (Editor/Game/Launcher)
+# Runtime staging (Editor/Game/Launcher)
 # ─────────────────────────────────────────────────────────────────────────────
-function(hephaestus_add_shared_assets_copy target_name)
-    if(NOT TARGET ${target_name})
+set(HEPHAESTUS_APP_OUTPUT_DIR "${CMAKE_BINARY_DIR}/$<CONFIG>")
+set(HEPHAESTUS_FFX_DLL "${CMAKE_CURRENT_SOURCE_DIR}/extern/FidelityFX-SDK/PrebuiltSignedDLL/amd_fidelityfx_vk.dll")
+set(_heph_copy_dir copy_directory)
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.26)
+    set(_heph_copy_dir copy_directory_if_different)
+endif()
+set(_heph_stage_commands
+    COMMAND ${CMAKE_COMMAND} -E ${_heph_copy_dir} "${CMAKE_CURRENT_SOURCE_DIR}/assets" "${HEPHAESTUS_APP_OUTPUT_DIR}/assets"
+    COMMAND ${CMAKE_COMMAND} -E ${_heph_copy_dir} "${CMAKE_CURRENT_SOURCE_DIR}/scripts" "${HEPHAESTUS_APP_OUTPUT_DIR}/scripts"
+    COMMAND ${CMAKE_COMMAND} -E ${_heph_copy_dir} "${CMAKE_CURRENT_SOURCE_DIR}/.engine/meshes" "${HEPHAESTUS_APP_OUTPUT_DIR}/.engine/meshes"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE.md"
+        "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md" "${HEPHAESTUS_APP_OUTPUT_DIR}")
+if(HEPHAESTUS_USE_SHARED_ASSETS)
+    list(APPEND _heph_stage_commands
+        COMMAND ${CMAKE_COMMAND} -E ${_heph_copy_dir} "${CMAKE_CURRENT_SOURCE_DIR}/editor" "${HEPHAESTUS_APP_OUTPUT_DIR}/editor")
+endif()
+if(TARGET HephaestusEngine OR TARGET HephaestusGame)
+    if(LUA_FOUND AND DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
+        list(APPEND _heph_stage_commands
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LUA_DLL_PATH}" "${HEPHAESTUS_APP_OUTPUT_DIR}")
+    endif()
+    if(WIN32 AND EXISTS "${HEPHAESTUS_FFX_DLL}")
+        list(APPEND _heph_stage_commands
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${HEPHAESTUS_FFX_DLL}" "${HEPHAESTUS_APP_OUTPUT_DIR}")
+    endif()
+endif()
+if(TARGET HephaestusEngine OR TARGET HephaestusGame OR TARGET HephaestusLauncher)
+    add_custom_target(HephaestusStageRuntime ${_heph_stage_commands}
+        COMMENT "Staging shared runtime files into ${HEPHAESTUS_APP_OUTPUT_DIR}"
+        VERBATIM)
+endif()
+
+if(WIN32 AND (TARGET HephaestusLauncher OR (TARGET HephaestusEngine AND HEPHAESTUS_USE_QT AND Qt6_FOUND)))
+    get_target_property(_qt6_widgets_location Qt6::Widgets LOCATION)
+    get_filename_component(_qt6_bin_dir "${_qt6_widgets_location}" DIRECTORY)
+    add_custom_target(HephaestusStageQtRuntime
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:Qt6::Core>" "$<TARGET_FILE:Qt6::Gui>" "$<TARGET_FILE:Qt6::Widgets>" "$<TARGET_FILE:Qt6::Svg>"
+            "${HEPHAESTUS_APP_OUTPUT_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${HEPHAESTUS_APP_OUTPUT_DIR}/platforms"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${_qt6_bin_dir}/../plugins/platforms/qwindows$<$<CONFIG:Debug>:d>.dll"
+            "${HEPHAESTUS_APP_OUTPUT_DIR}/platforms"
+        COMMENT "Staging the Qt runtime into ${HEPHAESTUS_APP_OUTPUT_DIR}"
+        VERBATIM)
+endif()
+
+foreach(_heph_app HephaestusEngine HephaestusGame HephaestusLauncher)
+    if(TARGET ${_heph_app})
+        add_dependencies(${_heph_app} HephaestusStageRuntime)
+        if(TARGET HephaestusStageQtRuntime AND NOT _heph_app STREQUAL "HephaestusGame")
+            add_dependencies(${_heph_app} HephaestusStageQtRuntime)
+        endif()
+    endif()
+endforeach()
+
+function(hephaestus_stage_test_lua target_name)
+    if(NOT (DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}"))
         return()
     endif()
-    # macOS .app bundles read these from the folder holding the bundle (see AppPaths.h).
-    if(APPLE)
-        set(asset_dir "${CMAKE_BINARY_DIR}/$<CONFIG>")
-    else()
-        set(asset_dir "$<TARGET_FILE_DIR:${target_name}>")
+    if(NOT TARGET HephaestusStageTestLua)
+        add_custom_target(HephaestusStageTestLua
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${HEPHAESTUS_APP_OUTPUT_DIR}/tests"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${LUA_DLL_PATH}" "${HEPHAESTUS_APP_OUTPUT_DIR}/tests"
+            COMMENT "Staging ${LUA_DLL_PATH} into the test output directory"
+            VERBATIM)
     endif()
-
-    if(HEPHAESTUS_USE_SHARED_ASSETS)
-        add_custom_command(TARGET ${target_name} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets"
-                "${asset_dir}/assets"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/editor"
-                "${asset_dir}/editor"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/scripts"
-                "${asset_dir}/scripts"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/.engine/meshes"
-                "${asset_dir}/.engine/meshes"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE.md"
-                "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
-                "${asset_dir}"
-            COMMENT "Copying shared runtime/editor assets for ${target_name}"
-        )
-    else()
-        add_custom_command(TARGET ${target_name} POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/assets"
-                "${asset_dir}/assets"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/scripts"
-                "${asset_dir}/scripts"
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                "${CMAKE_CURRENT_SOURCE_DIR}/.engine/meshes"
-                "${asset_dir}/.engine/meshes"
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE.md"
-                "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
-                "${asset_dir}"
-            COMMENT "Copying runtime assets for ${target_name}"
-        )
-    endif()
+    add_dependencies(${target_name} HephaestusStageTestLua)
 endfunction()
-
-hephaestus_add_shared_assets_copy(HephaestusEngine)
-hephaestus_add_shared_assets_copy(HephaestusGame)
-hephaestus_add_shared_assets_copy(HephaestusLauncher)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # macOS .app bundles (Editor/Game/Launcher)
@@ -1706,10 +1661,6 @@ if(TARGET HephaestusLauncher)
 endif()
 
 # Install shaders
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/shaders/
-    DESTINATION shaders
-    FILES_MATCHING PATTERN "*.spv"
-)
 install(DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/shaders/"
     DESTINATION shaders
     OPTIONAL
@@ -1763,7 +1714,7 @@ endif()
 # ─────────────────────────────────────────────────────────────────────────────
 # Material compatibility tests
 # ─────────────────────────────────────────────────────────────────────────────
-option(HEPHAESTUS_BUILD_COMPAT_TESTS "Build material compatibility tests" ON)
+option(HEPHAESTUS_BUILD_COMPAT_TESTS "Build material compatibility tests" ${PROJECT_IS_TOP_LEVEL})
 if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     include(CTest)
 
@@ -1871,6 +1822,16 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     add_test(
         NAME AppPaths
         COMMAND AppPathsTests
+    )
+
+    add_executable(ShaderResolutionTests
+        engine/Tests/ShaderResolutionTests.cpp
+    )
+    target_link_libraries(ShaderResolutionTests PRIVATE HephaestusFoundation)
+    target_include_directories(ShaderResolutionTests PRIVATE engine)
+    add_test(
+        NAME ShaderResolution
+        COMMAND ShaderResolutionTests ${CMAKE_CURRENT_SOURCE_DIR}
     )
 
     add_executable(SwapchainFormatTests
@@ -2334,6 +2295,13 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_include_directories(AsyncResourcesTests PRIVATE engine extern extern/entt/single_include)
     add_test(NAME AsyncResources COMMAND AsyncResourcesTests WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
 
+    add_executable(RenderRegressionTests engine/Tests/RenderRegressionTests.cpp)
+    target_link_libraries(RenderRegressionTests PRIVATE HephaestusRuntime)
+    target_include_directories(RenderRegressionTests PRIVATE engine extern extern/entt/single_include)
+    add_test(NAME RenderRegression COMMAND RenderRegressionTests ${CMAKE_CURRENT_SOURCE_DIR}
+             WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
+    set_tests_properties(RenderRegression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
     add_executable(AnimationCurveTests
         engine/Tests/AnimationCurveTests.cpp
     )
@@ -2404,6 +2372,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(AnimationEditingTests PRIVATE HephaestusRuntime)
     target_include_directories(AnimationEditingTests PRIVATE engine extern extern/entt/single_include)
     add_test(NAME AnimationEditing COMMAND AnimationEditingTests)
+    target_compile_definitions(AnimationEditingTests PRIVATE HEPHAESTUS_TIMING_BUDGETS=$<NOT:$<CONFIG:Debug>>)
 
     add_executable(ProbeCascadeTests
         engine/Tests/ProbeCascadeTests.cpp
@@ -2609,14 +2578,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
             NAME CharacterLua
             COMMAND CharacterLuaTests
         )
-        if(DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-            get_filename_component(LUA_DLL_NAME "${LUA_DLL_PATH}" NAME)
-            add_custom_command(TARGET CharacterLuaTests POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${LUA_DLL_PATH}"
-                    "$<TARGET_FILE_DIR:CharacterLuaTests>/${LUA_DLL_NAME}"
-            )
-        endif()
+        hephaestus_stage_test_lua(CharacterLuaTests)
 
         add_executable(PhysicsLuaTests
             engine/Tests/PhysicsLuaTests.cpp
@@ -2640,14 +2602,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         endif()
         hephaestus_target_ufbx(PhysicsLuaTests SKELETAL)
         add_test(NAME PhysicsLua COMMAND PhysicsLuaTests)
-        if(DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-            get_filename_component(PHYSICS_LUA_DLL_NAME "${LUA_DLL_PATH}" NAME)
-            add_custom_command(TARGET PhysicsLuaTests POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${LUA_DLL_PATH}"
-                    "$<TARGET_FILE_DIR:PhysicsLuaTests>/${PHYSICS_LUA_DLL_NAME}"
-            )
-        endif()
+        hephaestus_stage_test_lua(PhysicsLuaTests)
 
         # A scripting language written in C, linked in and also loaded as a module.
         add_library(ScriptLanguageTestPlugin SHARED engine/Tests/ScriptLanguageTestPlugin.c)
@@ -2659,13 +2614,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         add_dependencies(ScriptLanguagePluginTests ScriptLanguageTestPlugin)
         add_test(NAME ScriptLanguagePlugins
             COMMAND ScriptLanguagePluginTests $<TARGET_FILE:ScriptLanguageTestPlugin>)
-        if(DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-            add_custom_command(TARGET ScriptLanguagePluginTests POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${LUA_DLL_PATH}"
-                    "$<TARGET_FILE_DIR:ScriptLanguagePluginTests>/${PHYSICS_LUA_DLL_NAME}"
-            )
-        endif()
+        hephaestus_stage_test_lua(ScriptLanguagePluginTests)
 
         # Game modules and archive mounts, with a C game module linked in and also loaded as a module.
         add_library(GameModuleTestPlugin SHARED engine/Tests/GameModuleTestPlugin.c)
@@ -2679,13 +2628,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         add_executable(MaterialLayersTests engine/Tests/MaterialLayersTests.cpp)
         target_link_libraries(MaterialLayersTests PRIVATE HephaestusRuntime)
         add_test(NAME MaterialLayers COMMAND MaterialLayersTests)
-        if(DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-            add_custom_command(TARGET GameModuleTests POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${LUA_DLL_PATH}"
-                    "$<TARGET_FILE_DIR:GameModuleTests>/${PHYSICS_LUA_DLL_NAME}"
-            )
-        endif()
+        hephaestus_stage_test_lua(GameModuleTests)
 
         if(TARGET HephaestusCppScripting)
             add_executable(CppScriptingTests engine/Tests/CppScriptingTests.cpp)
@@ -2693,25 +2636,13 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
             add_dependencies(CppScriptingTests HephaestusCppScripting)
             add_test(NAME CppScripting
                 COMMAND CppScriptingTests $<TARGET_FILE:HephaestusCppScripting>)
-            if(DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-                add_custom_command(TARGET CppScriptingTests POST_BUILD
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                        "${LUA_DLL_PATH}"
-                        "$<TARGET_FILE_DIR:CppScriptingTests>/${PHYSICS_LUA_DLL_NAME}"
-                )
-            endif()
+            hephaestus_stage_test_lua(CppScriptingTests)
         endif()
 
         add_executable(SimulationStepTests engine/Tests/SimulationStepTests.cpp)
         target_link_libraries(SimulationStepTests PRIVATE HephaestusRuntime)
         add_test(NAME SimulationStep COMMAND SimulationStepTests)
-        if(DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-            add_custom_command(TARGET SimulationStepTests POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${LUA_DLL_PATH}"
-                    "$<TARGET_FILE_DIR:SimulationStepTests>/${PHYSICS_LUA_DLL_NAME}"
-            )
-        endif()
+        hephaestus_stage_test_lua(SimulationStepTests)
     endif()
 
     add_executable(AssetReferenceIndexTests
@@ -3021,14 +2952,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
             NAME FPSLogic
             COMMAND FPSLogicTests ${CMAKE_CURRENT_SOURCE_DIR}
         )
-        if(DEFINED LUA_DLL_PATH AND EXISTS "${LUA_DLL_PATH}")
-            get_filename_component(FPS_LOGIC_LUA_DLL_NAME "${LUA_DLL_PATH}" NAME)
-            add_custom_command(TARGET FPSLogicTests POST_BUILD
-                COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                    "${LUA_DLL_PATH}"
-                    "$<TARGET_FILE_DIR:FPSLogicTests>/${FPS_LOGIC_LUA_DLL_NAME}"
-            )
-        endif()
+        hephaestus_stage_test_lua(FPSLogicTests)
     endif()
 
     add_executable(HUIRendererTests
@@ -3060,12 +2984,11 @@ if(HEPHAESTUS_BUILD_QT_TESTS AND HEPHAESTUS_USE_QT AND Qt6_FOUND)
             engine/UI/QtEditor/ProjectSearchPanel.cpp
             engine/UI/QtEditor/EditorTheme.cpp
             engine/UI/QtEditor/EditorDockTitleBar.cpp
-            engine/UI/QtEditor/QtViewportWindow.cpp
             engine/UI/QtEditor/Resources/EditorResources.qrc
         )
         set_target_properties(EditorQtSmokeTests PROPERTIES AUTOMOC ON AUTORCC ON)
         target_compile_definitions(EditorQtSmokeTests PRIVATE HEPHAESTUS_EDITOR_QT_UI=1)
-        target_link_libraries(EditorQtSmokeTests PRIVATE Qt6::Test Qt6::Widgets Qt6::Svg HephaestusEditorCore)
+        target_link_libraries(EditorQtSmokeTests PRIVATE Qt6::Test Qt6::Widgets Qt6::Svg HephaestusEditorCore HephaestusQtViewport)
         target_include_directories(EditorQtSmokeTests PRIVATE engine)
         add_test(NAME EditorQtSmoke COMMAND EditorQtSmokeTests)
         add_executable(SequencerUiTests
@@ -3082,7 +3005,8 @@ if(HEPHAESTUS_BUILD_QT_TESTS AND HEPHAESTUS_USE_QT AND Qt6_FOUND)
             engine/UI/QtEditor/ComponentInspector.h
         )
         set_target_properties(SequencerUiTests PROPERTIES AUTOMOC ON)
-        target_compile_definitions(SequencerUiTests PRIVATE HEPHAESTUS_EDITOR_QT_UI=1)
+        target_compile_definitions(SequencerUiTests PRIVATE HEPHAESTUS_EDITOR_QT_UI=1
+            HEPHAESTUS_TIMING_BUDGETS=$<NOT:$<CONFIG:Debug>>)
         target_link_libraries(SequencerUiTests PRIVATE Qt6::Test Qt6::Widgets HephaestusEditorCore)
         target_include_directories(SequencerUiTests PRIVATE engine extern extern/entt/single_include)
         add_test(NAME SequencerUi COMMAND SequencerUiTests)
@@ -3111,3 +3035,5 @@ foreach(HEPHAESTUS_TARGET IN LISTS HEPHAESTUS_DIRECTORY_TARGETS)
 endforeach()
 unset(HEPHAESTUS_DIRECTORY_TARGETS)
 unset(HEPHAESTUS_TARGET)
+
+include(cmake/FoundationBoundary.cmake)

@@ -7,6 +7,7 @@
 
 #include "Core/BackgroundJobs.h"
 #include "Gfx/EngineFrameRenderer.h"
+#include "Scene/FrameSceneAdapter.h"
 #include "Gfx/VulkanDevice.h"
 #include "Gfx/VulkanSwapchain.h"
 #include "Scene/Components.h"
@@ -54,10 +55,10 @@ bool RenderUntil(EngineFrameRenderer& renderer, Scene& scene, const std::functio
     const auto start = std::chrono::steady_clock::now();
     while (!done()) {
         glfwPollEvents();
-        renderer.RenderFrame(&scene, Hephaestus::RenderCamera{}, config, 1.0f / 60.0f);
+        Hephaestus::RenderSceneFrame(renderer, &scene, Hephaestus::RenderCamera{}, config, 1.0f / 60.0f);
         if (std::chrono::steady_clock::now() - start > std::chrono::seconds(10)) return false;
     }
-    renderer.RenderFrame(&scene, Hephaestus::RenderCamera{}, config, 1.0f / 60.0f);
+    Hephaestus::RenderSceneFrame(renderer, &scene, Hephaestus::RenderCamera{}, config, 1.0f / 60.0f);
     return true;
 }
 
@@ -131,7 +132,7 @@ int main()
         const size_t again = addCube(scene, "test/cube.obj");
         ok &= Check(first == again && first != MeshRendererComponent::InvalidMesh, "asking for a mesh twice gives one handle");
         ok &= Check(renderer.GetMesh(first)->indexCount == 0, "a requested mesh is not drawn before it is loaded");
-        renderer.PrepareSceneResources(scene, Hephaestus::FrameRenderConfig{});
+        Hephaestus::PrepareSceneResources(renderer, scene, Hephaestus::FrameRenderConfig{});
         ok &= Check(renderer.PendingResources() >= 2, "the mesh and its texture are pending");
         ok &= Check(RenderUntil(renderer, scene, [&] { return renderer.PendingResources() == 0; }), "they load within frames");
         ok &= Check(renderer.GetMesh(first)->indexCount == 36, "the mesh is uploaded");
@@ -171,7 +172,7 @@ int main()
             ok &= Check(scene.GetEntitiesWith<MeshRendererComponent>().size() == before &&
                             prepared->GetEntitiesWith<MeshRendererComponent>().size() == 0,
                         "round " + std::to_string(round) + ": the active scene takes the prepared one's contents");
-            renderer.PrepareSceneResources(scene, Hephaestus::FrameRenderConfig{});
+            Hephaestus::PrepareSceneResources(renderer, scene, Hephaestus::FrameRenderConfig{});
             ok &= Check(RenderUntil(renderer, scene, [&] { return renderer.PendingResources() == 0; }),
                         "round " + std::to_string(round) + ": it renders with nothing left loading");
         }

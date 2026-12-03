@@ -68,6 +68,24 @@ std::filesystem::path ExecutableDirectory()
 #endif
 }
 
+std::filesystem::path RuntimeResourceRootFor(const std::filesystem::path& executableDirectory)
+{
+    if (executableDirectory.empty()) return {};
+    for (const std::filesystem::path& root : {ResourceRootFor(executableDirectory), executableDirectory.parent_path()}) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(root / "shaders", ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() == ".spv") return root;
+        }
+    }
+    return {};
+}
+
+std::filesystem::path RuntimeResourceRoot()
+{
+    static const std::filesystem::path root = RuntimeResourceRootFor(ExecutableDirectory());
+    return root;
+}
+
 std::filesystem::path LocalAppDataFor(const std::filesystem::path& appName)
 {
     if (!UserDataRootOverride().empty()) {

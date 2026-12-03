@@ -14,7 +14,8 @@
 #include <vector>
 
 class Scene;
-struct MeshRendererComponent;
+struct RenderMesh;
+using MeshRendererComponent = RenderMesh;
 struct MeshData;
 
 namespace Hephaestus::Construction {

@@ -9,8 +9,6 @@
  * and only processes input when the viewport has focus or the mouse is inside.
  */
 
-#if HEPHAESTUS_EDITOR_QT_UI
-
 #include <QWindow>
 #include <QPoint>
 #include <QTimer>
@@ -250,5 +248,3 @@ private:
 
 } // namespace QtEditor
 } // namespace Hephaestus
-
-#endif // HEPHAESTUS_EDITOR_QT_UI

@@ -31,7 +31,7 @@
 #include "VulkanPipeline.h"
 #include "VulkanBuffer.h"
 #include "VulkanTexture.h"
-#include "../Scene/EditorIcons.h"
+#include "FrameScene.h"
 #include <array>
 #include "VulkanGizmo.h"
 #include "VulkanLightGizmo.h"
@@ -57,20 +57,15 @@
 #include <deque>
 #include <mutex>
 #include <thread>
-#include "../Scene/Components.h"
+#include "RenderTypes.h"
 #include "../Core/EditorDebugDraw.h"
-#include "../UI/HephaestusUI/UIRenderer.h"
+#include "OverlayRenderer.h"
 
 // Forward declarations
 class VulkanDevice;
 class VulkanSwapchain;
 class VulkanPipeline;
-class Entity;
-class Scene;
 
-namespace Hephaestus::HephaestusUI {
-class VulkanHUIRenderer;
-} // namespace Hephaestus::HephaestusUI
 
 namespace Hephaestus {
 
@@ -119,6 +114,9 @@ struct RenderCamera {
         outPos[2] = positionZ;
     }
 };
+
+inline constexpr const char* kEditorCameraMeshKey = ".engine/meshes/Camera.glb";
+inline constexpr float kEditorCameraMeshScale = 0.3f; // Camera.glb is about a metre long
 
 /**
  * @brief Configuration for frame rendering.
@@ -226,13 +224,13 @@ public:
 
     /**
      * @brief Render a frame.
-     * @param scene Scene to render (can be null for empty frame)
+     * @param frame What to draw (null for an empty frame); read only during the call
      * @param camera Camera data for view/projection
      * @param config Render configuration
      * @param deltaTime Time since last frame in seconds
      * @return true if frame was rendered successfully
      */
-    bool RenderFrame(Scene* scene, const RenderCamera& camera, 
+    bool RenderFrame(const FrameScene* frame, const RenderCamera& camera,
                      const FrameRenderConfig& config, float deltaTime);
 
     /**
@@ -295,7 +293,7 @@ public:
 
     /// Draws a material that is not a file (the Material Editor preview's) with a compiled graph; null removes it.
     /// The component must stay at the same address while the override is set.
-    void SetMaterialShaderOverride(const MaterialComponent* material, const CompiledMaterialShader* shader);
+    void SetMaterialShaderOverride(const RenderMaterial* material, const CompiledMaterialShader* shader);
     uint32_t GetMaxMaterialTextureSize() const { return m_maxMaterialTextureSize; }
 
     /**
@@ -315,17 +313,12 @@ public:
     void SetScopeLens(const ScopeLens& lens) { m_scopeLens = lens; }
     const ScopeLens& GetScopeLens() const { return m_scopeLens; }
 
-    // --- Runtime HUI Overlay ---
+    // --- Overlay drawn over the finished frame (the packaged game's UI) ---
 
-    /**
-     * @brief Provide the current HUI draw commands to render as an overlay.
-     * The vector must stay alive until RenderFrame() (which consumes it)
-     * returns. Pass an empty list or skip calling to draw no overlay.
-     */
-    void SubmitHUICommands(const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands);
-
-    /** @brief True when the Vulkan HUI overlay backend was initialized. */
-    bool HasHUIOverlay() const;
+    /// Takes the overlay and starts it on this renderer's swapchain (now, or in Init). Returns it, or null when it
+    /// could not start. It draws in the overlay subpass on frames where it has draw commands.
+    IOverlayRenderer* SetOverlayRenderer(std::unique_ptr<IOverlayRenderer> overlay);
+    IOverlayRenderer* GetOverlayRenderer() const { return m_uiOverlay.get(); }
 
     // --- Mesh Library Management ---
 
@@ -338,7 +331,7 @@ public:
 
     /**
      * @brief Upload static mesh data to device-local buffers and add it to the library.
-     * @return Mesh handle, or MeshRendererComponent::InvalidMesh when there is no geometry
+     * @return Mesh handle, or RenderMesh::InvalidMesh when there is no geometry
      */
     /// Automatic decimation: the largest error, in drawn pixels, a coarser level of a static mesh may show.
     /// 0 draws every mesh's original geometry. Levels are built when a mesh is added (AddStaticMesh).
@@ -377,18 +370,19 @@ public:
     /// A model file's static mesh, loading in the background: its handle at once (drawn once ready), or the handle
     /// `key` already has. `file` is the model on disk; `key` is how scenes name it (and where its derived data is).
     size_t RequestStaticMesh(const std::string& key, const std::filesystem::path& file);
-    /// Starts preparing what `scene` will draw: its materials' textures and its sky (its meshes are requested by the
+    /// Starts preparing what `frame` will draw: its materials' textures and its sky (its meshes are requested by the
     /// host, which resolves their files). Used for the scene being loaded and for one coming up next.
     /// With a budget it stops after about budgetMs and returns where to go on from (rom next time); SIZE_MAX when
     /// it has done the whole scene. A scene prepared ahead can so be spread over frames.
-    size_t PrepareSceneResources(Scene& scene, const FrameRenderConfig& config, size_t from = 0, double budgetMs = 1.0e30);
+    size_t PrepareSceneResources(const FrameScene& frame, const FrameRenderConfig& config, size_t from = 0,
+                                 double budgetMs = 1.0e30);
     /// Resources requested and not ready yet (meshes, textures, the sky); ones that failed are not counted.
     size_t PendingResources() const;
     /// Meshes that finished loading since the last call (their submesh counts are known now).
     std::vector<size_t> TakeLoadedMeshes();
     /// Applies finished background work without drawing (a scene change holding the last picture on screen):
     /// uploads within the budget, and the scene's sky once it is decoded.
-    void PumpResources(Scene* scene, const FrameRenderConfig& config);
+    void PumpResources(const FrameScene* frame, const FrameRenderConfig& config);
     /// Where a game keeps environment derived data (a writable folder; the package's own cache is read only).
     void SetEnvironmentCacheRoot(const std::filesystem::path& root)
     {
@@ -425,7 +419,7 @@ public:
     size_t GetMeshHandle(const std::string& sourceKey) const;
 
     // Static, visible mesh triangles in world space for probe baking. Editor only: packaged games keep no CPU copy.
-    ProbeBakeGeometry CollectProbeBakeGeometry(Scene& scene);
+    ProbeBakeGeometry CollectProbeBakeGeometry(const FrameScene& frame);
     bool ProbeHardwareRayTracingAvailable() const { return m_probeGI.HardwareRayTracingAvailable(); }
 
     /**
@@ -444,7 +438,7 @@ public:
     /**
      * @brief Upload a mesh that is replaced often (construction shapes) into host-visible buffers.
      * Replacing never waits on the GPU: the previous buffers are released once no frame in flight reads them.
-     * @param handle Slot to replace, or MeshRendererComponent::InvalidMesh for a new slot
+     * @param handle Slot to replace, or RenderMesh::InvalidMesh for a new slot
      * @return The slot holding the mesh, or InvalidMesh when there is no geometry
      */
     size_t UploadDynamicMesh(size_t handle, const std::string& name, const MeshData& data);
@@ -580,25 +574,23 @@ private:
     void cleanupSkinnedGraphicsPipelines();
     void cleanupSkinnedResources();
     void allocateSkinnedBoneDescriptor(MeshGPU& mesh);
-    VkDescriptorSet resolveSkinnedBoneSet(entt::entity entity, const CharacterComponent* character,
-                                          const MeshGPU& mesh);
+    VkDescriptorSet resolveSkinnedBoneSet(RenderId id, std::span<const Mat4> bonePalette, const MeshGPU& mesh);
     void destroyCharacterBonePalettes();
     VkPipeline getSkinnedPipeline(bool backfaceCulling, bool wireframe) const;
 
     // Per-frame helpers
     void updateCameraUBO(uint32_t imageIndex, const RenderCamera& camera,
                          const FrameRenderConfig& config);
-    void updateLightingUBO(uint32_t imageIndex, Scene* scene, const RenderCamera& camera);
-    void recordShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const RenderCamera& camera,
+    void updateLightingUBO(uint32_t imageIndex, const FrameScene& frame, const RenderCamera& camera);
+    void recordShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame, const RenderCamera& camera,
                           const FrameRenderConfig& config);
     // frameSlot picks the per-view camera/material buffers and descriptor sets (imageIndex for the main view).
-    void recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, uint32_t frameSlot, Scene* scene,
+    void recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, uint32_t frameSlot, const FrameScene* frame,
                         const FrameRenderConfig& config);
-    void recordGizmo(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene);
-    void recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene);
-    void recordLightGizmos(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+    void recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame);
+    void recordLightGizmos(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame,
                            const FrameRenderConfig& config);
-    bool recordOutlineMask(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+    bool recordOutlineMask(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame,
                            const FrameRenderConfig& config);
     void recordOutlines(VkCommandBuffer cmd);
     void recordGrid(VkCommandBuffer cmd, uint32_t imageIndex, const FrameRenderConfig& config);
@@ -607,19 +599,20 @@ private:
     bool createUIResources();
     bool createGridResources();
     bool createDebugOverlayResources();
+    void cleanupDebugOverlayResources();
     bool createToneMapResources();
     void cleanupToneMapResources();
-    void recordToneMap(VkCommandBuffer cmd, Scene* scene);
+    void recordToneMap(VkCommandBuffer cmd, const FrameScene* frame);
     bool createBloomResources();
     void cleanupBloomResources();
-    bool bloomEnabled(Scene* scene);
-    void recordBloom(VkCommandBuffer cmd, const EnvironmentComponent::PostProcess& post);
+    bool bloomEnabled(const FrameScene* frame);
+    void recordBloom(VkCommandBuffer cmd, const RenderEnvironment::PostProcess& post);
     bool createOutlineResources();
     void cleanupOutlineResources();
     
     // ID picking helpers
     bool createIdPickerResources();
-    void recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+    void recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame,
                       const FrameRenderConfig& config);
     void cleanupIdPickerResources();
     uint32_t resolvePickRegion() const;
@@ -646,10 +639,7 @@ private:
     VulkanDevice* m_device = nullptr;
     VulkanSwapchain* m_swapchain = nullptr;
 
-    // Runtime HUI overlay (Vulkan backend for the packaged game UI)
-    std::unique_ptr<Hephaestus::HephaestusUI::VulkanHUIRenderer> m_uiOverlay;
-    const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>* m_uiCommands = nullptr;
-    bool m_uiCommandsSubmitted = false;
+    std::unique_ptr<IOverlayRenderer> m_uiOverlay;
 
     // Owned resources
     std::unique_ptr<VulkanPipeline> m_pipeline;
@@ -740,7 +730,7 @@ private:
         VkDescriptorSet previousSets[MAX_FRAMES_IN_FLIGHT] = {};
         std::vector<Mat4> lastPalette;
     };
-    VkDescriptorSet previousSkinnedBoneSet(entt::entity entity);
+    VkDescriptorSet previousSkinnedBoneSet(RenderId id);
     std::unordered_map<uint32_t, CharacterBoneGpu> m_characterBonePalettes;
     struct RetiredMesh {
         MeshGPU mesh;
@@ -794,21 +784,21 @@ private:
         bool pipelinesFailed = false;
     };
     struct MaterialCacheEntry {
-        MaterialComponent material;
+        RenderMaterial material;
         std::filesystem::file_time_type lastWriteTime{};
         std::filesystem::file_time_type shaderWriteTime{};
         std::unique_ptr<MaterialShaderProgram> shader;
     };
-    std::unordered_map<const MaterialComponent*, MaterialShaderProgram*> m_materialShaderPrograms;
-    std::unordered_map<const MaterialComponent*, std::unique_ptr<MaterialShaderProgram>> m_materialShaderOverrides;
+    std::unordered_map<const RenderMaterial*, MaterialShaderProgram*> m_materialShaderPrograms;
+    std::unordered_map<const RenderMaterial*, std::unique_ptr<MaterialShaderProgram>> m_materialShaderOverrides;
     /// The compiled graph's pipelines for a material, or null to draw it with the standard surface shader.
-    const SurfacePipelines* materialShaderPipelines(const MaterialComponent* material);
+    const SurfacePipelines* materialShaderPipelines(const RenderMaterial* material);
     void destroyMaterialShaderPipelines();
     std::unordered_map<std::string, MaterialCacheEntry> m_materialAssetCache;
     std::unordered_map<std::string, std::filesystem::file_time_type> m_materialAssetCacheFailed;
     // What each material path resolved to and when its file was last checked, so draws don't touch the disk.
     struct MaterialPathCheck {
-        const MaterialComponent* material = nullptr;
+        const RenderMaterial* material = nullptr;
         std::chrono::steady_clock::time_point checkedAt{};
     };
     std::unordered_map<std::string, MaterialPathCheck> m_materialPathChecks;
@@ -822,23 +812,24 @@ private:
     const std::vector<std::string>& meshDefaultMaterials(const std::string& meshAssetPath);
 
     // Material system helpers
-    const MaterialComponent* resolveMaterialFromPath(const std::string& materialPath);
-    const MaterialComponent* loadMaterialFromPath(const std::string& materialPath);
+    const RenderMaterial* resolveMaterialFromPath(const std::string& materialPath);
+    const RenderMaterial* loadMaterialFromPath(const std::string& materialPath);
     uint32_t ensureMaterialTextureSlot(const std::string& rawPath,
                                        Hephaestus::TextureUsage usage = Hephaestus::TextureUsage::Colour);
     void updateEnvironmentReflectionDescriptor(uint32_t imageIndex);
-    EnvironmentComponent* findEnvironment(Scene* scene);
-    const MaterialComponent* resolveMaterialForSlot(Entity& entity, const MeshRendererComponent& renderer, int slot);
+    const RenderMaterial* resolveMaterialForSlot(const FrameMesh& frameMesh, int slot);
+    std::unordered_set<RenderId> m_warmedHiddenMeshes;
+    std::pair<uint64_t, uint64_t> m_warmedHiddenScene{0, 0};
     // Loads every texture a frame's materials use before the frame is recorded, and writes the new ones into this
     // frame's descriptor set, so a texture is never sampled before its descriptor is written (a first use, such as a
     // face swapping skins, drew the default white for a frame or two).
-    void warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
-    void warmMaterialTextures(const MaterialComponent* material);
-    std::unordered_set<const MaterialComponent*> m_warmedMaterials; // cleared now and then: pointers can be reused
+    void warmFrameTextures(const FrameScene* frame, const FrameRenderConfig& config, uint32_t imageIndex);
+    void warmMaterialTextures(const RenderMaterial* material);
+    std::unordered_set<const RenderMaterial*> m_warmedMaterials; // cleared now and then: pointers can be reused
     std::string textureKey(const std::string& rawPath, Hephaestus::TextureUsage usage) const;
     std::filesystem::path resolveTexturePath(const std::string& rawPath) const;
     uint32_t m_warmFrames = 0;
-    void prepareEnvironment(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
+    void prepareEnvironment(const FrameScene* frame, const FrameRenderConfig& config, uint32_t imageIndex);
     void updateTextureSlotInDescriptors(uint32_t slotIndex, uint32_t imageIndex);
     void flushPendingTextureDescriptorUpdates(uint32_t imageIndex);
 
@@ -892,7 +883,7 @@ private:
     std::array<CachedShadowTile, 32> m_cachedShadowTiles{};
     uint32_t m_shadowTilesDrawn = 0;   // this frame (statistics)
     uint32_t m_shadowTilesCached = 0;
-    uint64_t localShadowSignature(Scene* scene, const FrameRenderConfig& config, const Vec3& center, float radius,
+    uint64_t localShadowSignature(const FrameScene& frame, const FrameRenderConfig& config, const Vec3& center, float radius,
                                   bool& animated);
     struct LocalShadowJob {
         Mat4 viewProj;
@@ -906,12 +897,12 @@ private:
     bool m_sunRayTraced = false;    // the sun's shadow is ray traced, so the cascade pass is skipped
     bool createLocalShadowResources();
     void transitionShadowMapForSampling(VkImage image);
-    void recordLocalShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const FrameRenderConfig& config);
+    void recordLocalShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame, const FrameRenderConfig& config);
     // The ray-query build of triangle.frag reads the scene acceleration structure in ProbeGI's set.
     const char* surfaceFragmentShader() const {
         return m_probeGI.HardwareRayTracingAvailable() ? "triangle_rt.frag.spv" : "triangle.frag.spv";
     }
-    void drawShadowCasters(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const FrameRenderConfig& config,
+    void drawShadowCasters(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene& frame, const FrameRenderConfig& config,
                            const Mat4& viewProj, const Vec3* cullCenter, float cullRadius);
     // Masked (alpha cutout) static surfaces in the shadow passes; reads materialTextures from the main set 0.
     VkPipelineLayout m_maskedShadowLayout = VK_NULL_HANDLE;
@@ -1077,7 +1068,7 @@ private:
     Mat4 m_jitteredViewProj = Mat4::Identity();
     Mat4 m_lastViewProj = Mat4::Identity(); // unjittered, last frame
     bool m_resetHistoryNextFrame = false;
-    entt::entity m_lastViewCamera = entt::null;
+    RenderId m_lastViewCamera = kNoRenderId;
     Vec3 m_lastViewPosition{0.0f, 0.0f, 0.0f};
     UpscaleSettings m_upscale;
     float m_dynamicScale = 1.0f;
@@ -1106,7 +1097,7 @@ private:
     Vec4 m_cameraDepth{0.1f, 1000.0f, 1.0f, 0.0f};  // near, far, 1 = perspective; set by updateCameraUBO
     std::pair<uint64_t, uint64_t> m_temporalScene{0, 0};  // scene identity and generation the history belongs to
     uint32_t m_frameIndex = 0;  // varies stochastic sampling patterns so the temporal pass averages them
-    void recordProbeGISunPass(VkCommandBuffer cmd, Scene* scene);
+    void recordProbeGISunPass(VkCommandBuffer cmd, const FrameScene* frame);
 
     // Billboard resources for light icons
     struct BillboardPipeline {
@@ -1185,8 +1176,6 @@ private:
         void CreateCubeVertexBuffer(VmaAllocator allocator);
         void CreateDescriptorSetLayout(VkDevice device);
         void CreatePipeline(VkDevice device, VkRenderPass renderPass, VkExtent2D extent);
-        static std::vector<char> ReadShaderFile(const std::string& name);
-        VkShaderModule CreateShaderModule(VkDevice device, const std::vector<char>& code);
     };
     Skybox m_skybox;
     bool createSkyboxResources();
@@ -1377,7 +1366,7 @@ private:
     void destroyCameraViewTarget(CameraViewTarget& view);
     void destroyCameraViews();
     void prepareCameraViews(); // collects finished readbacks and (re)creates the requested targets
-    void recordCameraViews(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const FrameRenderConfig& config);
+    void recordCameraViews(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame, const FrameRenderConfig& config);
     void recordCameraViewOverlays(VkCommandBuffer cmd, uint32_t imageIndex);
     // Points the swapchain-shaped state (target, bloom, tone map) at a view while it is created, drawn or destroyed.
     void swapCameraViewState(CameraViewTarget& view);

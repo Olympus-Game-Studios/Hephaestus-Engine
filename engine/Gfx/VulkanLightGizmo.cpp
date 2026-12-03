@@ -3,36 +3,11 @@
 #include "GizmoGeometry.h"
 #include "VulkanBuffer.h"
 #include "VulkanSwapchain.h"
+#include "ShaderBinaries.h"
 #include <iostream>
 #include <cmath>
-#include <fstream>
 #include <stdexcept>
 #include <algorithm>
-
-// ── helpers (local) ──────────────────────────────────────────────────────────
-
-static std::vector<char> readFile(const std::string& filename) {
-    std::ifstream file(filename, std::ios::ate | std::ios::binary);
-    if (!file.is_open())
-        throw std::runtime_error("VulkanLightGizmo: failed to open file: " + filename);
-    size_t sz = static_cast<size_t>(file.tellg());
-    std::vector<char> buf(sz);
-    file.seekg(0);
-    file.read(buf.data(), sz);
-    return buf;
-}
-
-static VkShaderModule createShaderModule(VkDevice device,
-                                         const std::vector<char>& code) {
-    VkShaderModuleCreateInfo ci{};
-    ci.sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    ci.codeSize = code.size();
-    ci.pCode    = reinterpret_cast<const uint32_t*>(code.data());
-    VkShaderModule sm;
-    if (vkCreateShaderModule(device, &ci, nullptr, &sm) != VK_SUCCESS)
-        throw std::runtime_error("VulkanLightGizmo: failed to create shader module");
-    return sm;
-}
 
 // ── VulkanLightGizmo implementation ─────────────────────────────────────────
 
@@ -78,11 +53,13 @@ void VulkanLightGizmo::Cleanup(VkDevice device, VmaAllocator allocator) {
 void VulkanLightGizmo::CreatePipeline(VkDevice device, VkRenderPass renderPass,
                                       VkExtent2D extent,
                                       VkDescriptorSetLayout cameraDescLayout) {
-    auto vertCode = readFile("shaders/gizmo.vert.spv");
-    auto fragCode = readFile("shaders/gizmo.frag.spv");
-
-    VkShaderModule vertShader = createShaderModule(device, vertCode);
-    VkShaderModule fragShader = createShaderModule(device, fragCode);
+    VkShaderModule vertShader = Hephaestus::LoadShaderModule(device, "gizmo.vert.spv");
+    VkShaderModule fragShader = Hephaestus::LoadShaderModule(device, "gizmo.frag.spv");
+    if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
+        if (vertShader) vkDestroyShaderModule(device, vertShader, nullptr);
+        if (fragShader) vkDestroyShaderModule(device, fragShader, nullptr);
+        throw std::runtime_error("VulkanLightGizmo: missing gizmo shaders");
+    }
 
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;

@@ -14,6 +14,8 @@
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "../../extern/glfw/deps/stb_image_write.h"
 
+#include "ImageDifference.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -68,27 +70,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "the region is empty\n");
         return 2;
     }
-    double absSum = 0.0, sqSum = 0.0;
-    size_t differing = 0;
-    std::vector<unsigned char> diff(diffPath.empty() ? 0 : pixels * 3);
-    for (int y = 0; y < rh; ++y) {
-        for (int x = 0; x < rw; ++x) {
-            const size_t i = (static_cast<size_t>(ry + y) * w + (rx + x)) * 3;
-            int largest = 0;
-            for (int c = 0; c < 3; ++c) {
-                const int d = std::abs(int(a[i + c]) - int(b[i + c]));
-                largest = std::max(largest, d);
-                absSum += d;
-                sqSum += double(d) * d;
-                if (!diff.empty()) diff[(static_cast<size_t>(y) * rw + x) * 3 + c] = static_cast<unsigned char>(std::min(255, d * 4));
-            }
-            if (largest > threshold) ++differing;
-        }
-    }
-    const double mean = absSum / (pixels * 3.0);
-    const double mse = sqSum / (pixels * 3.0);
-    const double psnr = mse > 0.0 ? 10.0 * std::log10(255.0 * 255.0 / mse) : 99.0;
-    const double differingPercent = 100.0 * differing / pixels;
+    const Hephaestus::ImageDifference d =
+        Hephaestus::CompareImages(a, b, w, 3, rx, ry, rw, rh, threshold, !diffPath.empty());
+    const double mean = d.meanAbsolute;
+    const double psnr = d.psnr;
+    const double differingPercent = d.differingPercent;
+    const std::vector<unsigned char>& diff = d.amplified;
     std::printf("mean %.3f  psnr %.2f dB  differing %.3f%% (over %d)  region %d %d %d %d\n", mean, psnr, differingPercent,
                 threshold, rx, ry, rw, rh);
     if (!diff.empty()) stbi_write_png(diffPath.c_str(), rw, rh, 3, diff.data(), rw * 3);

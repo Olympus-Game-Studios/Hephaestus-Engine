@@ -1163,7 +1163,7 @@ void SequencerPanel::ShowAddTrackMenu()
                 float size = 20.0f; // an object without a mesh of its own (a ship made of parts): a ship-sized guess
                 auto& registry = scene->GetRegistry();
                 if (const auto* mesh = registry.try_get<MeshRendererComponent>(target); mesh && registry.all_of<TransformComponent>(target)) {
-                    const AABB box = mesh->GetWorldBounds(registry.get<TransformComponent>(target));
+                    const AABB box = mesh->GetWorldBounds(registry.get<TransformComponent>(target).GetLocalMatrix());
                     size = std::max(1.0f, vlen(vsub(box.max, box.min)));
                 }
                 t.motion.offset = {-1.2f * size, 0.35f * size, 0.0f};

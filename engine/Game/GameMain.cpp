@@ -62,6 +62,8 @@
 #include "../Gfx/VulkanBuffer.h"
 #include "../Gfx/VulkanDevice.h"
 #include "../Gfx/EngineFrameRenderer.h"
+#include "../Scene/FrameSceneAdapter.h"
+#include "../UI/HephaestusUI/Rendering/HUIOverlay.h"
 #include "../Gfx/FrameBenchmark.h"
 #include <map>
 #include "../Gfx/VulkanSwapchain.h"
@@ -673,7 +675,7 @@ int main(int argc, char* argv[]) {
     g_RuntimeRoot = Bootstrap::GetRuntimeRoot();
     HP_LOG(Info, "Runtime root: " + g_RuntimeRoot.string());
 
-    // Change working directory to runtime root so shader paths work correctly
+    // Relative asset and script paths resolve against the runtime root.
     std::error_code ec;
     fs::current_path(g_RuntimeRoot, ec);
     if (ec) {
@@ -876,6 +878,7 @@ int main(int argc, char* argv[]) {
     }
 
     Hephaestus::EngineFrameRenderer frameRenderer;
+    Hephaestus::HephaestusUI::AttachHUIOverlay(frameRenderer);
     if (!frameRenderer.Init(&vkdev, &swap, false)) {
         Bootstrap::ShowFatalError("Renderer Error", "Failed to initialize the frame renderer.");
         frameRenderer.Shutdown();
@@ -1483,7 +1486,7 @@ int main(int argc, char* argv[]) {
     };
     loadSceneMeshes();
     
-    frameRenderer.PrepareSceneResources(scene, Hephaestus::FrameRenderConfig{});
+    Hephaestus::PrepareSceneResources(frameRenderer, scene, Hephaestus::FrameRenderConfig{});
     HP_LOG(Info, "Requested " + std::to_string(frameRenderer.GetMeshCount()) + " unique meshes");
     
     // ── Find Active Camera ────────────────────────
@@ -1733,7 +1736,7 @@ int main(int argc, char* argv[]) {
         quietMeshLog = true; // a line per mesh cost 50 ms of a scene change; failures are still logged
         loadSceneMeshes();
         quietMeshLog = false;
-        frameRenderer.PrepareSceneResources(scene, renderConfig);
+        Hephaestus::PrepareSceneResources(frameRenderer, scene, renderConfig);
         scenePreparing = true;
         holdPicture = true;
         scenePreparingFrames = 0;
@@ -1980,16 +1983,16 @@ int main(int argc, char* argv[]) {
 
         // Submit the renderer-independent HUI command list to the Vulkan overlay
         // backend; the frame renderer consumes it during RenderFrame().
-        frameRenderer.SubmitHUICommands(uiRenderer.GetDrawCommands());
+        Hephaestus::HephaestusUI::SubmitHUICommands(frameRenderer, uiRenderer.GetDrawCommands());
 
         // A scene change keeps the last picture while the next scene prepares: its resources are loaded and its scripts
         // start without a frame being drawn (no black flash between a cinematic's scenes, no half-loaded frame).
         bool rendered = true;
         if (scenePreparing && holdPicture) {
-            frameRenderer.PumpResources(&scene, renderConfig);
+            Hephaestus::PumpSceneResources(frameRenderer, &scene, renderConfig);
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         } else {
-            rendered = frameRenderer.RenderFrame(&scene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
+            rendered = Hephaestus::RenderSceneFrame(frameRenderer, &scene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
         }
         physicsSystem.RestoreSimulationPoses(scene);
         // Meshes that finished loading: the scene's renderers learn their submesh counts.
@@ -2056,7 +2059,7 @@ int main(int argc, char* argv[]) {
             if (!upcomingPrepared.empty()) {
                 // The scene is still held by the preparation until it becomes active (or is cancelled).
                 if (auto upcoming = scenePreparation.Peek(upcomingPrepared)) {
-                    upcomingNext = frameRenderer.PrepareSceneResources(*upcoming, renderConfig, upcomingNext, 2.0);
+                    upcomingNext = Hephaestus::PrepareSceneResources(frameRenderer, *upcoming, renderConfig, upcomingNext, 2.0);
                     if (upcomingNext == SIZE_MAX) upcomingPrepared.clear();
                 } else {
                     upcomingPrepared.clear();

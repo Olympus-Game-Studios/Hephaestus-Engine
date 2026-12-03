@@ -21,6 +21,14 @@ bool Check(bool condition, const std::string& message) {
     return condition;
 }
 
+bool CheckBudget(double measuredMs, double budgetMs, const std::string& message) {
+    if (!HEPHAESTUS_TIMING_BUDGETS) {
+        std::cout << "[timing not enforced in an unoptimised build] " << message << " (" << measuredMs << " ms)\n";
+        return true;
+    }
+    return Check(measuredMs < budgetMs, message + " (" + std::to_string(measuredMs) + " ms)");
+}
+
 bool Near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
 
 } // namespace
@@ -346,7 +354,7 @@ int main() {
         for (int frame = 0; frame < 60; ++frame) SequencePlayer::Apply(big, director, huge, frame / 6.0, rest, false);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 60.0;
         std::cout << "400 tracks, 300,000 keys: " << ms << " ms per evaluation\n";
-        pass &= Check(ms < 8.0, "a 400-track, 300,000-key sequence evaluates in under 8 ms (" + std::to_string(ms) + " ms)");
+        pass &= CheckBudget(ms, 8.0, "a 400-track, 300,000-key sequence evaluates in under 8 ms");
         std::vector<KeyRef> all;
         for (uint32_t t = 0; t < huge.tracks.size(); ++t) {
             for (int lane : Lanes(huge.tracks[t])) {
@@ -357,7 +365,7 @@ int main() {
         MoveKeys(huge, all, 0.01, 0.0f);
         const double editMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - editStart).count();
         std::cout << "moving " << all.size() << " keys: " << editMs << " ms\n";
-        pass &= Check(editMs < 250.0, "moving 30,000 selected keys takes under 250 ms (" + std::to_string(editMs) + " ms)");
+        pass &= CheckBudget(editMs, 250.0, "moving 30,000 selected keys takes under 250 ms");
     }
 
     std::cout << (pass ? "AnimationEditingTests passed\n" : "AnimationEditingTests FAILED\n");

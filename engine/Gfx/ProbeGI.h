@@ -17,10 +17,11 @@
 #include <utility>
 #include <vector>
 
-class Scene;
 class VulkanDevice;
 
 namespace Hephaestus {
+
+struct FrameScene;
 
 // Only the first enabled ProbeVolumeComponent that is baked, or that asks for hardware ray tracing on a GPU
 // that supports it, is lit.
@@ -48,7 +49,7 @@ public:
     // collectInstances is called only when the volume traces with hardware ray tracing or traceShadows is set.
     // allowHardware = false makes volumes that ask for hardware ray tracing use their bakes (lower quality tiers).
     // cascadeCounts turns on the camera-following probe grids at that size (nullptr = off).
-    void Prepare(Scene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
+    void Prepare(const FrameScene* frame, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
                  const Vec3* sunDirection, bool allowHardware, bool traceShadows, const Cell* cascadeCounts,
                  const Vec3& camera, const std::function<std::vector<ProbeTraceInstance>()>& collectInstances);
     bool Active() const { return m_active; }
@@ -83,13 +84,13 @@ private:
     bool createPlaceholders();
     bool loadBake(const std::filesystem::path& file, std::string& outError);
     bool createHardwareVolume(const int counts[3], std::string& outError);
-    void prepareVolume(Scene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
+    void prepareVolume(const FrameScene* frame, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
                        const Vec3* sunDirection, bool allowHardware);
     bool createAtlases(const int counts[3]);
     void destroyBake();
     void writeDescriptorSets(uint32_t imageIndex, VkBuffer lightingBuffer);
     void writeCascadeDescriptors(uint32_t imageIndex);
-    void prepareScene(Scene* scene, uint32_t imageIndex, VkBuffer lightingBuffer, bool traceScene,
+    void prepareScene(bool hasScene, uint32_t imageIndex, VkBuffer lightingBuffer, bool traceScene,
                       const std::function<std::vector<ProbeTraceInstance>()>& collectInstances);
 
     VulkanDevice* m_device = nullptr;

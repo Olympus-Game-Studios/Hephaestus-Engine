@@ -53,7 +53,8 @@ class PluginScriptHost;
 class ScriptEngine;
 class AudioEngine;
 struct GLFWwindow;
-struct MeshRendererComponent;
+struct RenderMesh;
+using MeshRendererComponent = RenderMesh;
 
 namespace Physics {
 class JoltPhysicsEngine;

@@ -15,13 +15,11 @@
 #include "VulkanPipeline.h"
 #include "Vertex.h"
 #include "../Assets/MeshAsset.h"
-#include "../Scene/Scene.h"
-#include "../Scene/Components.h"
-#include "../Scene/ActiveCameraSync.h"
-#include "../Scene/EditorIcons.h"
-#include "../UI/HephaestusUI/Rendering/VulkanHUIRenderer.h"
+#include "CameraFrame.h"
 #include "RenderTargets.h"
 #include "Screenshots.h"
+#include "ShaderBinaries.h"
+#include "../Core/AppPaths.h"
 
 #include <nlohmann/json.hpp>
 #include "../Scene/MaterialLayersJson.h"
@@ -115,30 +113,6 @@ static_assert(offsetof(MaterialUBO, detail) == 896);     // shaders/triangle.fra
 constexpr VkDeviceSize kBoneUboSize = 128 * sizeof(Mat4);
 constexpr float kLightIconHalfExtent = 0.045f; // fraction of the viewport half-height
 
-// Mixamo-style characters often have the pivot at the hips. Lift the mesh so
-// feet sit on the entity origin without moving the physics capsule. Use the
-// current pose (Idle/Walk) because bind-pose bounds miss planted feet.
-static Mat4 CharacterAwareModelMatrix(Scene* scene, Entity entity, const MeshRendererComponent& mesh)
-{
-    Mat4 model = scene->GetWorldTransform(entity);
-    if (!mesh.runtimeGenerated) {
-        return model;
-    }
-    float minY = mesh.localBounds.min.y;
-    if (entity.HasComponent<CharacterComponent>()) {
-        const CharacterComponent& character = entity.GetComponent<CharacterComponent>();
-        if (character.runtimeReady) {
-            for (const Mat4& pose : character.worldPose) {
-                minY = std::min(minY, pose.m[13]);
-            }
-        }
-    }
-    if (minY >= -1.0e-3f) {
-        return model;
-    }
-    return Mat4::Multiply(model, Mat4::Translation(Vec3(0.0f, -minY, 0.0f)));
-}
-
 // Layout must match shaders/shadowmap_masked.vert:MaskedShadowPush (128 bytes, the guaranteed push constant size).
 struct MaskedShadowPushConstants {
     Mat4 lightModelViewProj;
@@ -152,7 +126,7 @@ static_assert(sizeof(MaskedShadowPushConstants) == 128);
 
 // material null draws solid (nothing cut out).
 static MaskedShadowPushConstants MakeMaskedShadowPush(const Mat4& viewProj, const Mat4& model,
-                                                      uint32_t albedoTextureIndex, const MaterialComponent* material)
+                                                      uint32_t albedoTextureIndex, const RenderMaterial* material)
 {
     MaskedShadowPushConstants pc{};
     pc.lightModelViewProj = Mat4::Multiply(viewProj, model);
@@ -173,34 +147,6 @@ struct OutlineEdgePushConstants {
     float color[4];
     float depthFromView[4];
 };
-
-static VkShaderModule LoadSpvModule(VkDevice device, const std::string& name) {
-    const std::string candidates[] = {
-        "shaders/" + name,
-        "../shaders/" + name,
-        "build/Release/shaders/" + name,
-        "../build/Release/shaders/" + name
-    };
-    for (const auto& path : candidates) {
-        std::ifstream file(path, std::ios::ate | std::ios::binary);
-        if (!file.is_open()) continue;
-        const size_t fileSize = static_cast<size_t>(file.tellg());
-        std::vector<char> code(fileSize);
-        file.seekg(0);
-        file.read(code.data(), static_cast<std::streamsize>(fileSize));
-        file.close();
-        VkShaderModuleCreateInfo createInfo{};
-        createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        createInfo.codeSize = code.size();
-        createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-        VkShaderModule module = VK_NULL_HANDLE;
-        if (vkCreateShaderModule(device, &createInfo, nullptr, &module) != VK_SUCCESS) {
-            return VK_NULL_HANDLE;
-        }
-        return module;
-    }
-    return VK_NULL_HANDLE;
-}
 
 struct ToneMapPush {
     uint32_t outputIsSrgb;
@@ -303,7 +249,7 @@ struct LightGridLight {
     Vec4 kind;
 };
 
-static bool MeshAllowsHiddenEditorOutline(const MeshRendererComponent& renderer,
+static bool MeshAllowsHiddenEditorOutline(const RenderMesh& renderer,
                                           const FrameRenderConfig& config)
 {
     return !renderer.visible
@@ -323,7 +269,7 @@ static bool ContainsSortedEntityId(const std::vector<uint32_t>& ids, uint32_t id
     return std::binary_search(ids.begin(), ids.end(), id);
 }
 
-static std::vector<size_t> MeshHandlesForDraw(const MeshRendererComponent& renderer)
+static std::vector<size_t> MeshHandlesForDraw(const RenderMesh& renderer)
 {
     return RuntimeMeshPartHandles(renderer);
 }
@@ -341,39 +287,21 @@ static bool IsEditorEntityVisible(uint32_t entityId,
            ContainsEntityId(config.editorIsolatedEntities, entityId);
 }
 
-constexpr const char* kEditorCameraMeshKey = ".engine/meshes/Camera.glb";
-constexpr float kEditorCameraMeshScale = 0.3f; // Camera.glb is about a metre long
-
 // Cameras that show the built-in camera mesh in the editor, posed by their view (the mesh's lens is +X). Cameras
 // made before this carry the mesh as their own hidden-in-game MeshRenderer and are left to draw it themselves.
-static std::vector<std::pair<entt::entity, Mat4>> EditorCameraMeshes(Scene& scene, const FrameRenderConfig& config)
+static std::vector<const FrameCameraMesh*> EditorCameraMeshes(const FrameScene& frame, const FrameRenderConfig& config)
 {
-    std::vector<std::pair<entt::entity, Mat4>> out;
+    std::vector<const FrameCameraMesh*> out;
     if (!config.isEditorMode || config.isPlaying || !config.renderBillboards) {
         return out;
     }
-    auto view = scene.GetRegistry().view<TransformComponent, CameraComponent>();
-    for (auto handle : view) {
-        if (!view.get<CameraComponent>(handle).showEditorMesh ||
-            !IsEditorEntityVisible(static_cast<uint32_t>(handle), config)) {
-            continue;
-        }
-        if (const auto* own = scene.GetRegistry().try_get<MeshRendererComponent>(handle);
-            own && own->meshAssetPath == kEditorCameraMeshKey) {
-            continue;
-        }
-        Hephaestus::ActiveCameraView cameraView;
-        if (Hephaestus::TryMakeCameraView(scene, Entity(handle, &scene), cameraView)) {
-            const Mat4 frame = Hephaestus::MakeCameraViewFrame(cameraView.position, cameraView.yawRadians,
-                                                               cameraView.pitchRadians, cameraView.rollRadians);
-            out.emplace_back(handle, Mat4::Multiply(frame, Mat4::Scale(Vec3(kEditorCameraMeshScale, kEditorCameraMeshScale,
-                                                                            kEditorCameraMeshScale))));
-        }
+    for (const FrameCameraMesh& cameraMesh : frame.editorCameraMeshes) {
+        if (IsEditorEntityVisible(cameraMesh.id, config)) out.push_back(&cameraMesh);
     }
     return out;
 }
 
-static bool MeshIncludedInIdPick(const MeshRendererComponent& renderer,
+static bool MeshIncludedInIdPick(const RenderMesh& renderer,
                                  const FrameRenderConfig& config,
                                  uint32_t entityId)
 {
@@ -423,7 +351,6 @@ EngineFrameRenderer::~EngineFrameRenderer()
     Shutdown();
 }
 
-static bool FindShadowCastingSun(Scene* scene, Vec3& outDirection);
 
 bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain, bool editorOverlays)
 {
@@ -627,10 +554,8 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
         std::cerr << "[EngineFrameRenderer] Warning: Failed to create skybox resources (skybox will be disabled)\n";
     }
 
-    // Create the runtime HUI overlay backend (used by packaged games; dormant
-    // in the editor where Qt paints the HUI overlay).
-    if (!createUIResources()) {
-        std::cerr << "[EngineFrameRenderer] Warning: Failed to create HUI overlay resources (runtime UI will be disabled)\n";
+    if (m_uiOverlay && !createUIResources()) {
+        std::cerr << "[EngineFrameRenderer] Warning: Failed to create overlay resources (runtime UI will be disabled)\n";
     }
     
     m_initialized = true;
@@ -760,30 +685,24 @@ void EngineFrameRenderer::SetProjectRoot(const std::string& root)
     }
 }
 
-void EngineFrameRenderer::SubmitHUICommands(
-    const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands)
+IOverlayRenderer* EngineFrameRenderer::SetOverlayRenderer(std::unique_ptr<IOverlayRenderer> overlay)
 {
-    if (!m_uiOverlay) {
-        return;
+    if (m_uiOverlay) {
+        if (m_device) vkDeviceWaitIdle(m_device->device);
+        m_uiOverlay->Shutdown();
     }
-    m_uiCommands = &commands;
-    m_uiCommandsSubmitted = true;
-    m_uiOverlay->SetViewportSize({static_cast<float>(m_swapchain->extent.width),
-                                  static_cast<float>(m_swapchain->extent.height)});
-    m_uiOverlay->SetDrawCommands(commands);
-}
-
-bool EngineFrameRenderer::HasHUIOverlay() const
-{
-    return m_uiOverlay != nullptr;
+    m_uiOverlay = std::move(overlay);
+    if (m_uiOverlay && m_initialized && !createUIResources()) {
+        std::cerr << "[EngineFrameRenderer] Warning: Failed to create overlay resources (runtime UI will be disabled)\n";
+    }
+    return m_uiOverlay.get();
 }
 
 bool EngineFrameRenderer::createUIResources()
 {
-    if (!m_device || !m_swapchain) {
+    if (!m_device || !m_swapchain || !m_uiOverlay) {
         return false;
     }
-    m_uiOverlay = std::make_unique<Hephaestus::HephaestusUI::VulkanHUIRenderer>();
     const bool ok = m_uiOverlay->Init(m_device, m_swapchain->renderPass,
                                       VulkanSwapchain::kOverlaySubpass, m_swapchain->format,
                                       m_swapchain->extent,
@@ -813,13 +732,13 @@ void EngineFrameRenderer::GetGpuMemory(uint64_t& usedBytes, uint64_t& budgetByte
 
 void EngineFrameRenderer::recordHUIOverlay(VkCommandBuffer cmd, uint32_t imageIndex)
 {
-    if (!m_uiOverlay || !m_uiCommandsSubmitted) {
+    if (!m_uiOverlay || !m_uiOverlay->HasDrawCommands()) {
         return;
     }
     m_uiOverlay->RecordDraw(cmd, imageIndex);
 }
 
-bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera, 
+bool EngineFrameRenderer::RenderFrame(const FrameScene* frame, const RenderCamera& camera,
                                        const FrameRenderConfig& config, float deltaTime)
 {
     const auto frameStart = std::chrono::steady_clock::now();
@@ -1006,8 +925,12 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     m_lastPacedTime = pacedNow;
     m_hasPacedTime = true;
     flushPendingTextureDescriptorUpdates(imageIndex);
+    if (frame && frame->key != m_warmedHiddenScene) {
+        m_warmedHiddenMeshes.clear();
+        m_warmedHiddenScene = frame->key;
+    }
     // Before anything binds this frame's set: the frame's new textures are loaded and written now.
-    warmFrameTextures(scene, config, imageIndex);
+    warmFrameTextures(frame, config, imageIndex);
     if (imageIndex < kMaxTimedImages) {
         m_gpuTimer.Collect(imageIndex);  // that image's last frame has finished
     }
@@ -1068,10 +991,10 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
 
     // Update uniform buffers
     updateCameraUBO(imageIndex, camera, config);
-    if (scene) {
-        updateLightingUBO(imageIndex, scene, camera);
+    if (frame) {
+        updateLightingUBO(imageIndex, *frame, camera);
     }
-    prepareEnvironment(scene, config, imageIndex);
+    prepareEnvironment(frame, config, imageIndex);
     if (m_temporal.HasLastResult()) {
         // This image's set is idle (its fence was waited on), so it can point at the newest temporal result.
         const VkDescriptorImageInfo previous{m_temporal.LinearSampler(), m_temporal.LastResultView(),
@@ -1086,22 +1009,25 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     }
     {
         Vec3 sunDirection;
-        const bool hasSun = scene && FindShadowCastingSun(scene, sunDirection);
+        bool hasSun = false;
+        for (size_t i = 0; frame && i < frame->lights.size() && !hasSun; ++i) {
+            const RenderLight& light = *frame->lights[i].light;
+            hasSun = light.type == LightType::Directional && light.castShadows && light.enabled;
+            if (hasSun) sunDirection = frame->lights[i].direction;
+        }
         // Hardware tracing sees every visible mesh, posing animated ones each frame, so moving objects and
         // characters block, bounce and reflect light too.
         auto collectInstances = [&]() {
             std::vector<ProbeTraceInstance> instances;
-            auto view = scene->GetRegistry().view<MeshRendererComponent>();
-            for (entt::entity handle : view) {
-                auto& renderer = view.get<MeshRendererComponent>(handle);
+            for (const FrameMesh& frameMesh : frame->meshes) {
+                const RenderMesh& renderer = *frameMesh.mesh;
                 if (!renderer.visible || renderer.hideInGame || renderer.viewModel || !renderer.HasValidMesh() ||
                     !renderer.renderTarget.empty()) {
                     continue;
                 }
-                Entity entity(handle, scene);
-                const CharacterComponent* character = scene->GetRegistry().try_get<CharacterComponent>(handle);
-                const Mat4 world = CharacterAwareModelMatrix(scene, entity, renderer);
-                const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, 0);
+                const RenderId handle = frameMesh.id;
+                const Mat4& world = frameMesh.model;
+                const RenderMaterial* material = resolveMaterialForSlot(frameMesh, 0);
                 for (size_t meshHandle : MeshHandlesForDraw(renderer)) {
                     if (meshHandle >= m_meshLibrary.size()) continue;
                     MeshGPU& mesh = m_meshLibrary[meshHandle];
@@ -1109,14 +1035,14 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
                     ProbeTraceInstance instance;
                     if (mesh.skinned) {
                         // Same palette the skinned draw uses: the character's live pose, else the mesh's rest pose.
-                        const VkDescriptorSet boneSet = resolveSkinnedBoneSet(handle, character, mesh);
-                        auto palette = m_characterBonePalettes.find(static_cast<uint32_t>(handle));
+                        const VkDescriptorSet boneSet = resolveSkinnedBoneSet(handle, frameMesh.bonePalette, mesh);
+                        auto palette = m_characterBonePalettes.find(handle);
                         const int slot = static_cast<int>(m_currentFrame);
                         instance.bones = palette != m_characterBonePalettes.end() &&
                                                  boneSet == palette->second.sets[slot]
                                              ? palette->second.buffers[slot].buffer
                                              : mesh.boneBuffer.buffer;
-                        instance.poseKey = (static_cast<uint64_t>(static_cast<uint32_t>(handle)) << 32) | meshHandle;
+                        instance.poseKey = (static_cast<uint64_t>(handle) << 32) | meshHandle;
                     }
                     instance.mesh = &mesh;
                     instance.world = world;
@@ -1131,15 +1057,15 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         };
         const RenderQualityProfile quality = GetRenderQualityProfile();
         const Cell cascadeCounts = quality.requested == RenderQuality::Ultra ? Cell{32, 16, 32} : Cell{24, 12, 24};
-        m_probeGI.Prepare(scene, m_projectRoot, imageIndex, m_lightingBuffers[imageIndex].buffer,
-                          hasSun ? &sunDirection : nullptr, quality.rayTracing, scene && m_traceShadows,
+        m_probeGI.Prepare(frame, m_projectRoot, imageIndex, m_lightingBuffers[imageIndex].buffer,
+                          hasSun ? &sunDirection : nullptr, quality.rayTracing, frame && m_traceShadows,
                           quality.rayTracing ? &cascadeCounts : nullptr,
                           Vec3(camera.positionX, camera.positionY, camera.positionZ), collectInstances);
     }
 
     // Prepare the runtime HUI overlay geometry/uploads (queue work is allowed
     // here; the command buffer has not been recorded yet).
-    if (m_uiOverlay && m_uiCommandsSubmitted) {
+    if (m_uiOverlay && m_uiOverlay->HasDrawCommands()) {
         m_uiOverlay->PrepareFrame();
     }
 
@@ -1153,13 +1079,13 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     
     const bool timed = imageIndex < kMaxTimedImages;
     if (timed) m_gpuTimer.Begin(cmd, imageIndex);
-    if (m_uiOverlay && m_uiCommandsSubmitted) {
+    if (m_uiOverlay && m_uiOverlay->HasDrawCommands()) {
         m_uiOverlay->RecordUploads(cmd);
     }
 
     // Record ID pass for entity picking (editor only)
     if (config.isEditorMode && m_idPicker.initialized) {
-        recordIdPass(cmd, imageIndex, scene, config);
+        recordIdPass(cmd, imageIndex, frame, config);
         
         // Copy a small region around the click to staging for multi-pixel sampling.
         if (m_idPicker.pickCopyRequested && m_idPicker.pickX < m_idPicker.width &&
@@ -1200,31 +1126,31 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     }
     
     // Record shadow pass (before main pass)
-    if (config.renderShadows && m_directionalShadow.IsValid() && !(scene && m_sunRayTraced)) {
-        recordShadowPass(cmd, imageIndex, scene, camera, config);
+    if (config.renderShadows && m_directionalShadow.IsValid() && !(frame && m_sunRayTraced)) {
+        recordShadowPass(cmd, imageIndex, frame, camera, config);
     }
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::Shadows);
     m_probeGI.RecordScene(cmd, imageIndex);
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::RayTracing);
     if (config.renderShadows && m_localShadow.IsValid() && !m_localShadowJobs.empty()) {
-        recordLocalShadowPass(cmd, imageIndex, scene, config);
+        recordLocalShadowPass(cmd, imageIndex, frame, config);
     }
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::LocalShadows);
     if (m_probeGI.Active()) {
         m_probeGI.BeginTiming(cmd, imageIndex);
         if (m_probeGI.HasSunMap()) {
-            recordProbeGISunPass(cmd, scene);
+            recordProbeGISunPass(cmd, frame);
         }
         m_probeGI.RecordUpdate(cmd, imageIndex);
     }
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::ProbeVolume);
     
     m_outlineRenderer.maskReady = config.isEditorMode && config.renderOutlines &&
-                                  recordOutlineMask(cmd, imageIndex, scene, config);
+                                  recordOutlineMask(cmd, imageIndex, frame, config);
 
 // Record main render pass
-    recordMainPass(cmd, imageIndex, imageIndex, scene, config);
-    recordCameraViews(cmd, imageIndex, scene, config);
+    recordMainPass(cmd, imageIndex, imageIndex, frame, config);
+    recordCameraViews(cmd, imageIndex, frame, config);
     recordCameraViewOverlays(cmd, imageIndex);
     m_lastFrameStats.probeGIGpuMs = m_probeGI.Active() ? m_probeGI.LastGpuMilliseconds() : -1.0f;
     m_lastFrameStats.gpu = m_gpuTimer.Smoothed();
@@ -1285,8 +1211,6 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     if (m_uiOverlay) {
         m_uiOverlay->ClearDrawCommands();
     }
-    m_uiCommands = nullptr;
-    m_uiCommandsSubmitted = false;
 
     // Submit
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1397,7 +1321,7 @@ size_t EngineFrameRenderer::AddMesh(MeshGPU mesh)
 // How much a light adds to what the view sees: directional lights first; a local light by its brightness times how
 // much of the view its reach covers (all of it when the camera is inside, about its angular size squared from
 // outside, nothing when its reach is wholly out of view), weighted by the artist's shadow priority.
-static float LightImportance(const LightComponent& light, const Vec3& lightPos, const Vec3& viewPos, const Vec3& viewForward,
+static float LightImportance(const RenderLight& light, const Vec3& lightPos, const Vec3& viewPos, const Vec3& viewForward,
                              float halfFov)
 {
     if (light.type == LightType::Directional) return 1e30f;
@@ -1414,9 +1338,9 @@ static float LightImportance(const LightComponent& light, const Vec3& lightPos, 
     const float brightness = std::max(light.intensity, 0.0f) * std::max({light.color.x, light.color.y, light.color.z, 0.0f});
     float importance = brightness * coverage + (light.castShadows ? 1e-6f : 0.0f);
     switch (light.shadowPriority) {
-        case LightComponent::ShadowPriority::Low: importance *= 0.25f; break;
-        case LightComponent::ShadowPriority::High: importance *= 4.0f; break;
-        case LightComponent::ShadowPriority::Always: importance += 1e20f; break;
+        case RenderLight::ShadowPriority::Low: importance *= 0.25f; break;
+        case RenderLight::ShadowPriority::High: importance *= 4.0f; break;
+        case RenderLight::ShadowPriority::Always: importance += 1e20f; break;
         default: break;
     }
     return importance;
@@ -1437,7 +1361,7 @@ size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshDat
                                           const std::filesystem::path& sourcePath, bool imported)
 {
     if (!m_device || data.vertices.empty() || data.indices.empty()) {
-        return MeshRendererComponent::InvalidMesh;
+        return RenderMesh::InvalidMesh;
     }
     bool file = false;
     const std::filesystem::path model = modelPath(sourcePath, file);
@@ -1558,7 +1482,7 @@ size_t EngineFrameRenderer::RequestStaticMesh(const std::string& key, const std:
 {
     const size_t existing = GetMeshHandle(key);
     if (existing != SIZE_MAX) return existing;
-    if (!m_device || key.empty()) return MeshRendererComponent::InvalidMesh;
+    if (!m_device || key.empty()) return RenderMesh::InvalidMesh;
     // An empty slot (not drawn) now; its geometry when a worker has imported and prepared it.
     MeshGPU placeholder{};
     placeholder.name = key;
@@ -1598,11 +1522,11 @@ size_t EngineFrameRenderer::RequestStaticMesh(const std::string& key, const std:
     return handle;
 }
 
-void EngineFrameRenderer::PumpResources(Scene* scene, const FrameRenderConfig& config)
+void EngineFrameRenderer::PumpResources(const FrameScene* frame, const FrameRenderConfig& config)
 {
     if (!m_initialized) return;
     pollMeshPreparations();
-    prepareEnvironment(scene, config, UINT32_MAX); // no frame's descriptors are touched
+    prepareEnvironment(frame, config, UINT32_MAX); // no frame's descriptors are touched
     submitUploadBatch();
 }
 
@@ -1878,7 +1802,7 @@ size_t EngineFrameRenderer::UploadDynamicMesh(size_t handle, const std::string& 
 {
     if (!m_device || data.vertices.empty() || data.indices.empty()) {
         ReleaseDynamicMesh(handle);
-        return MeshRendererComponent::InvalidMesh;
+        return RenderMesh::InvalidMesh;
     }
     VmaAllocator allocator = m_device->allocator;
     MeshGPU mesh{};
@@ -2217,23 +2141,20 @@ float EngineFrameRenderer::CurrentRenderScale() const
                                                   : UpscaleRenderScale(m_upscale.mode);
 }
 
-VkDescriptorSet EngineFrameRenderer::previousSkinnedBoneSet(entt::entity entity)
+VkDescriptorSet EngineFrameRenderer::previousSkinnedBoneSet(RenderId id)
 {
-    const auto it = m_characterBonePalettes.find(static_cast<uint32_t>(entity));
+    const auto it = m_characterBonePalettes.find(id);
     if (it == m_characterBonePalettes.end()) return VK_NULL_HANDLE;
     return it->second.previousSets[m_currentFrame];
 }
 
-VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(entt::entity entity,
-                                                           const CharacterComponent* character,
+VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(RenderId id, std::span<const Mat4> bonePalette,
                                                            const MeshGPU& mesh)
 {
-    if (!character || !character->runtimeReady || character->bonePalette.empty() ||
-        !m_skinned.layoutReady || m_skinned.bonePool == VK_NULL_HANDLE || !m_device) {
+    if (bonePalette.empty() || !m_skinned.layoutReady || m_skinned.bonePool == VK_NULL_HANDLE || !m_device) {
         return mesh.boneDescriptorSet;
     }
 
-    const uint32_t id = static_cast<uint32_t>(entity);
     CharacterBoneGpu& gpu = m_characterBonePalettes[id];
     gpu.lastUsedFrame = m_frameSerial;
     const int slot = static_cast<int>(m_currentFrame);
@@ -2272,9 +2193,9 @@ VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(entt::entity entity,
         vmaMapMemory(m_device->allocator, buffer.allocation, &mapped) == VK_SUCCESS) {
         gpu.writtenFrame[slot] = m_frameSerial;
         std::vector<Mat4> palette(128, Mat4::Identity());
-        const size_t copyCount = std::min(character->bonePalette.size(), palette.size());
+        const size_t copyCount = std::min(bonePalette.size(), palette.size());
         for (size_t i = 0; i < copyCount; ++i) {
-            palette[i] = character->bonePalette[i];
+            palette[i] = bonePalette[i];
         }
         std::memcpy(mapped, palette.data(), static_cast<size_t>(kBoneUboSize));
         vmaFlushAllocation(m_device->allocator, buffer.allocation, 0, VK_WHOLE_SIZE);
@@ -2391,8 +2312,8 @@ bool EngineFrameRenderer::createSkinnedMainPipelines()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "triangle_skinned.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, surfaceFragmentShader());
+    VkShaderModule vert = LoadShaderModule(m_device->device, "triangle_skinned.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, surfaceFragmentShader());
     if (!vert || !frag) {
         std::cerr << "[EngineFrameRenderer] Failed to load skinned triangle shaders\n";
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
@@ -2525,8 +2446,8 @@ bool EngineFrameRenderer::createSkinnedShadowPipeline()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "shadowmap_skinned.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "shadowmap.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "shadowmap_skinned.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "shadowmap.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
         if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2644,8 +2565,8 @@ bool EngineFrameRenderer::createMaskedShadowPipeline()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "shadowmap_masked.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "shadowmap_masked.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "shadowmap_masked.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "shadowmap_masked.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
         if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2820,8 +2741,8 @@ bool EngineFrameRenderer::createRenderTargetPipeline()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "render_target.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "render_target.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "render_target.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "render_target.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
         if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -3160,7 +3081,7 @@ bool EngineFrameRenderer::createSkinnedOutlinePipelines()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "outline_skinned.vert.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "outline_skinned.vert.spv");
     if (!vert) {
         return false;
     }
@@ -3241,8 +3162,8 @@ bool EngineFrameRenderer::createSkinnedIdPipelines()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "entityid_skinned.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "entityid.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "entityid_skinned.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "entityid.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
         if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -3938,39 +3859,9 @@ bool EngineFrameRenderer::createShadowResources()
         return false;
     }
     
-    // Load shadow shaders - try multiple paths for compatibility
-    auto loadShader = [device](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) continue;
-            size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), fileSize);
-            file.close();
-            
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            
-            VkShaderModule shaderModule;
-            if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-                return VK_NULL_HANDLE;
-            }
-            return shaderModule;
-        }
-        return VK_NULL_HANDLE;
-    };
     
-    VkShaderModule vertShader = loadShader("shadowmap.vert.spv");
-    VkShaderModule fragShader = loadShader("shadowmap.frag.spv");
+    VkShaderModule vertShader = LoadShaderModule(device, "shadowmap.vert.spv");
+    VkShaderModule fragShader = LoadShaderModule(device, "shadowmap.frag.spv");
     
     if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
         std::cerr << "[ShadowMap] Failed to load shadow shaders\n";
@@ -3990,16 +3881,8 @@ bool EngineFrameRenderer::createShadowResources()
     shaderStages[1].pName = "main";
     
     // Vertex input - only position needed
-    VkVertexInputBindingDescription bindingDescription{};
-    bindingDescription.binding = 0;
-    bindingDescription.stride = sizeof(float) * 11; // Same vertex format as main mesh
-    bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-    
-    VkVertexInputAttributeDescription attributeDescription{};
-    attributeDescription.binding = 0;
-    attributeDescription.location = 0;
-    attributeDescription.format = VK_FORMAT_R32G32B32_SFLOAT;
-    attributeDescription.offset = 0;
+    const VkVertexInputBindingDescription bindingDescription = Vertex::getBindingDescription();
+    const VkVertexInputAttributeDescription attributeDescription = Vertex::getAttributeDescriptions()[0];
     
     VkPipelineVertexInputStateCreateInfo vertexInputInfo{};
     vertexInputInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -4109,21 +3992,10 @@ bool EngineFrameRenderer::createBillboardResources()
     size_t imageCount = m_swapchain->images.size();
 
     // ── 1. Load icon textures ────────────────────────────────────────────
+    const std::filesystem::path iconDirectory = RuntimeResourceRoot() / "editor" / "assets" / "billboards";
     auto loadTex = [&](VulkanTexture& tex, const std::string& filename) -> bool {
-        const std::string candidates[] = {
-            "editor/assets/billboards/" + filename,
-            "../editor/assets/billboards/" + filename,
-            "build/Release/editor/assets/billboards/" + filename,
-            "../build/Release/editor/assets/billboards/" + filename
-        };
-        for (const auto& path : candidates) {
-            if (tex.LoadFromFile(m_device->allocator, device, m_device->physicalDevice,
-                                 m_device->commandPool, m_device->graphicsQueue, path, false)) {
-                std::cout << "[Billboard] Loaded texture: " << path << "\n";
-                return true;
-            }
-        }
-        return false;
+        return tex.LoadFromFile(m_device->allocator, device, m_device->physicalDevice, m_device->commandPool,
+                                m_device->graphicsQueue, (iconDirectory / filename).string(), false);
     };
 
     constexpr size_t kIconCount = static_cast<size_t>(Hephaestus::EditorIcon::Count);
@@ -4244,32 +4116,9 @@ bool EngineFrameRenderer::createBillboardResources()
 
     // ── 6. Create billboard ID pipeline for entity picking ───────────────
     if (m_idPicker.initialized) {
-        // Load billboard_id shaders
-        auto loadShader = [device](const std::string& name) -> VkShaderModule {
-            const std::string candidates[] = {
-                "shaders/" + name, "../shaders/" + name,
-                "build/Release/shaders/" + name, "../build/Release/shaders/" + name
-            };
-            for (const auto& path : candidates) {
-                std::ifstream file(path, std::ios::ate | std::ios::binary);
-                if (!file.is_open()) continue;
-                size_t sz = static_cast<size_t>(file.tellg());
-                std::vector<char> code(sz);
-                file.seekg(0);
-                file.read(code.data(), sz);
-                file.close();
-                VkShaderModuleCreateInfo ci{};
-                ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-                ci.codeSize = code.size();
-                ci.pCode = reinterpret_cast<const uint32_t*>(code.data());
-                VkShaderModule sm;
-                if (vkCreateShaderModule(device, &ci, nullptr, &sm) == VK_SUCCESS) return sm;
-            }
-            return VK_NULL_HANDLE;
-        };
 
-        VkShaderModule vertSM = loadShader("billboard_id.vert.spv");
-        VkShaderModule fragSM = loadShader("billboard_id.frag.spv");
+        VkShaderModule vertSM = LoadShaderModule(device, "billboard_id.vert.spv");
+        VkShaderModule fragSM = LoadShaderModule(device, "billboard_id.frag.spv");
 
         if (vertSM && fragSM) {
             VkPipelineShaderStageCreateInfo stages[2]{};
@@ -4449,7 +4298,7 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderCamer
     vmaUnmapMemory(m_device->allocator, m_uniformBuffers[imageIndex].allocation);
 }
 
-void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, const RenderCamera& camera)
+void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const FrameScene& frame, const RenderCamera& camera)
 {
     LightingUBO lightUBO{};
     
@@ -4482,8 +4331,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
              static_cast<float>(m_frameIndex++ % 4096u));
     // Without ray tracing, Medium and up march reflections through the previous frame (perspective cameras only),
     // once that frame shows this scene.
-    const bool historyIsThisScene =
-        std::make_pair(scene->GetIdentity(), scene->GetRuntimeGeneration()) == m_temporalScene;
+    const bool historyIsThisScene = frame.key == m_temporalScene;
     const bool screenSpaceReflections = !canTrace && quality.requested != RenderQuality::Low &&
                                         m_temporal.HasLastResult() && historyIsThisScene &&
                                         camera.projectionMode == ProjectionMode::Perspective;
@@ -4501,14 +4349,11 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
         m_localShadowJobs.push_back({lightUBO.localShadowViewProj[tile], pos, range, tile});
     };
 
-    // If scene is provided, gather lights from it
-    if (scene) {
-        auto envView = scene->GetEntitiesWith<EnvironmentComponent>();
-        for (auto entityHandle : envView) {
-            Entity entity(entityHandle, scene);
-            const auto& env = entity.GetComponent<EnvironmentComponent>();
+    {
+        if (frame.lightingEnvironment) {
+            const RenderEnvironment& env = *frame.lightingEnvironment;
             const bool enableReflections =
-                env.type == EnvironmentComponent::BackgroundType::HDRI &&
+                env.type == RenderEnvironment::BackgroundType::HDRI &&
                 env.useAsIBL &&
                 !env.hdriPath.empty() &&
                 m_skybox.hasHDRI;
@@ -4520,10 +4365,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     lightUBO.skyIrradianceSH[i] = Vec4(c[0], c[1], c[2], 0.0f);
                 }
             }
-            break;
         }
 
-        auto lightView = scene->GetEntitiesWith<LightComponent>();
         int pointLightIndex = 0;
         int spotLightIndex = 0;
         std::vector<LightGridLight> gridLights;
@@ -4540,46 +4383,25 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
         const float halfFov = camera.projectionMode == ProjectionMode::Orthographic
                                   ? 3.14159265f // an orthographic view: no cone to test against
                                   : std::atan(std::tan(halfFovY) * std::sqrt(1.0f + aspect * aspect));
-        std::vector<std::pair<float, entt::entity>> ordered;
-        for (auto entityHandle : lightView) {
-            const auto& light = lightView.get<LightComponent>(entityHandle);
+        std::vector<std::pair<float, const FrameLight*>> ordered;
+        for (const FrameLight& frameLight : frame.lights) {
+            const RenderLight& light = *frameLight.light;
             if (!light.enabled) continue;
-            Vec3 pos(0.0f, 0.0f, 0.0f);
-            if (const auto* transform = scene->GetRegistry().try_get<TransformComponent>(entityHandle)) pos = transform->position;
             // A light that had a shadow keeps it until another is clearly more important, so shadows do not pop
             // on and off as the camera moves between two similar lights.
-            const float held = m_shadowedLights.count(static_cast<uint32_t>(entityHandle)) ? 1.5f : 1.0f;
-            ordered.emplace_back(LightImportance(light, pos, viewPos, viewForward, halfFov) * held, entityHandle);
+            const float held = m_shadowedLights.count(frameLight.id) ? 1.5f : 1.0f;
+            ordered.emplace_back(LightImportance(light, frameLight.position, viewPos, viewForward, halfFov) * held,
+                                 &frameLight);
         }
         std::stable_sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::unordered_set<uint32_t> shadowedNow;
 
-        for (const auto& [importance, entityHandle] : ordered) {
-            Entity entity(entityHandle, scene);
-            auto& light = entity.GetComponent<LightComponent>();
-            
-            // Skip disabled lights
-            if (!light.enabled) continue;
-
-            Vec3 lightPos{0.0f, 0.0f, 0.0f};
-            Vec3 lightDir{0.0f, -1.0f, 0.0f};
-            Vec3 lightRight{1.0f, 0.0f, 0.0f};
-            
-            if (entity.HasComponent<TransformComponent>()) {
-                auto& transform = entity.GetComponent<TransformComponent>();
-                lightPos = transform.position;
-                
-                // Match runtime semantics: directional and spot lights point
-                // along transformed local -Z.
-                if (light.type == LightType::Directional || light.type == LightType::Spot || light.type == LightType::Area) {
-                    Mat4 rotation = Mat4::RotationZ(transform.rotation.z);
-                    rotation = Mat4::Multiply(Mat4::RotationY(transform.rotation.y), rotation);
-                    rotation = Mat4::Multiply(Mat4::RotationX(transform.rotation.x), rotation);
-                    lightDir = Mat4::TransformDirection(rotation, Vec3(0, 0, -1));
-                    lightDir = vnorm(lightDir);
-                    lightRight = vnorm(Mat4::TransformDirection(rotation, Vec3(1, 0, 0)));
-                }
-            }
+        for (const auto& [importance, frameLight] : ordered) {
+            const RenderLight& light = *frameLight->light;
+            const RenderId lightId = frameLight->id;
+            const Vec3 lightPos = frameLight->position;
+            const Vec3 lightDir = frameLight->direction;
+            const Vec3 lightRight = frameLight->right;
             
             const int pointBefore = pointLightIndex, spotBefore = spotLightIndex;
             if (light.type == LightType::Directional) {
@@ -4664,7 +4486,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     }
                     lightUBO.pointShadowParams[pointLightIndex] = Vec4(base, light.shadowStrength, light.range, 1.0f);
                     ++shadowedPoints;
-                    shadowedNow.insert(static_cast<uint32_t>(entityHandle));
+                    shadowedNow.insert(lightId);
                 }
                 ++pointLightIndex;
             } else if (light.type == LightType::Spot && spotLightIndex < 16) {
@@ -4687,7 +4509,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     lightUBO.spotShadowParams[spotLightIndex] =
                         Vec4(tile, light.shadowStrength, light.range, std::tan(fovY * 0.5f));
                     ++shadowedSpots;
-                    shadowedNow.insert(static_cast<uint32_t>(entityHandle));
+                    shadowedNow.insert(lightId);
                 }
                 ++spotLightIndex;
             }
@@ -4739,7 +4561,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     addShadowTile(lightPos, lightDir, up, kAreaShadowFov, light.range);
                     g.shadow = Vec4(tile, light.shadowStrength, light.range, std::tan(kAreaShadowFov * 0.5f));
                     ++shadowedSpots;
-                    shadowedNow.insert(static_cast<uint32_t>(entityHandle));
+                    shadowedNow.insert(lightId);
                 }
                 g.kind = Vec4(2.0f, 0.0f, 0.0f, 0.0f);
                 if (gridLights.size() < kMaxGridLights) {
@@ -4751,17 +4573,15 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
             }
         }
 
-        // Glowing materials that light their surroundings (MaterialComponent::emissiveLight): a soft light at each mesh
+        // Glowing materials that light their surroundings (RenderMaterial::emissiveLight): a soft light at each mesh
         // using one, coloured by the glow and reaching about four times the mesh's size. No shadow: the glow is spread
         // over the mesh, so its light is soft anyway.
-        auto glowing = scene->GetEntitiesWith<MeshRendererComponent>();
-        for (auto entityHandle : glowing) {
-            const auto& renderer = glowing.get<MeshRendererComponent>(entityHandle);
+        for (const FrameMesh& frameMesh : frame.meshes) {
+            const RenderMesh& renderer = *frameMesh.mesh;
             if (!renderer.visible || !renderer.HasValidMesh() || renderer.meshHandle >= m_meshLibrary.size()) continue;
-            Entity owner(entityHandle, scene);
-            const MaterialComponent* glow = nullptr;
+            const RenderMaterial* glow = nullptr;
             for (int slot = 0; slot < std::max(1, renderer.submeshCount) && !glow; ++slot) {
-                const MaterialComponent* m = resolveMaterialForSlot(owner, renderer, slot);
+                const RenderMaterial* m = resolveMaterialForSlot(frameMesh, slot);
                 if (m && m->emissiveLight > 0.0f && m->emissiveStrength > 0.0f &&
                     std::max({m->emissive.x, m->emissive.y, m->emissive.z}) > 0.0f) {
                     glow = m;
@@ -4769,7 +4589,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
             }
             if (!glow) continue;
             const MeshGPU& mesh = m_meshLibrary[renderer.meshHandle];
-            const Mat4 model = CharacterAwareModelMatrix(scene, owner, renderer);
+            const Mat4& model = frameMesh.model;
             const Vec3 lo = mesh.bounds.min, hi = mesh.bounds.max;
             const Vec3 local((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
             const float* mm = model.m;
@@ -4824,36 +4644,27 @@ void EngineFrameRenderer::buildLightGrid(uint32_t slot, const std::vector<LightG
                     grid.cellSize);
 }
 
-void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const RenderCamera& camera,
-                                           const FrameRenderConfig& config)
+void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame,
+                                           const RenderCamera& camera, const FrameRenderConfig& config)
 {
-    if (!m_directionalShadow.IsValid() || !scene) {
+    if (!m_directionalShadow.IsValid() || !frame) {
         static bool skipDebugPrinted = false;
         if (!skipDebugPrinted) {
             std::cout << "[ShadowPass] Skipping: IsValid=" << m_directionalShadow.IsValid()
-                      << " scene=" << (scene != nullptr) << "\n";
+                      << " scene=" << (frame != nullptr) << "\n";
             skipDebugPrinted = true;
         }
         return;
     }
     
     // Find the first directional light with castShadows enabled
-    auto& registry = scene->GetRegistry();
     bool hasDirectionalLight = false;
     Mat4 cascadeVPs[CSM_CASCADE_COUNT];
     
-    auto lightView = registry.view<TransformComponent, LightComponent>();
-    for (auto entity : lightView) {
-        auto& light = lightView.get<LightComponent>(entity);
+    for (const FrameLight& frameLight : frame->lights) {
+        const RenderLight& light = *frameLight.light;
         if (light.type == LightType::Directional && light.castShadows && light.enabled) {
-            auto& transform = lightView.get<TransformComponent>(entity);
-            
-            // Compute light direction from rotation
-            Mat4 rotation = Mat4::RotationZ(transform.rotation.z);
-            rotation = Mat4::Multiply(Mat4::RotationY(transform.rotation.y), rotation);
-            rotation = Mat4::Multiply(Mat4::RotationX(transform.rotation.x), rotation);
-            Vec3 lightDir = Mat4::TransformDirection(rotation, Vec3(0, 0, -1));
-            lightDir = vnorm(lightDir);
+            const Vec3 lightDir = frameLight.direction;
             
             constexpr float D2R = 3.1415926535f / 180.0f;
             uint32_t sw = std::max(m_swapchain->extent.width, 1u);
@@ -4922,7 +4733,7 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
         sc.extent = { halfRes, halfRes };
         vkCmdSetScissor(cmd, 0, 1, &sc);
         
-        drawShadowCasters(cmd, imageIndex, scene, config, cascadeVPs[cascade], nullptr, 0.0f);
+        drawShadowCasters(cmd, imageIndex, *frame, config, cascadeVPs[cascade], nullptr, 0.0f);
     }
 
     static bool shadowPassDebugPrinted = false;
@@ -4934,12 +4745,10 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
     vkCmdEndRenderPass(cmd);
 }
 
-void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene& frame,
                                             const FrameRenderConfig& config, const Mat4& viewProj,
                                             const Vec3* cullCenter, float cullRadius)
 {
-    auto& registry = scene->GetRegistry();
-    auto meshView = registry.view<TransformComponent, MeshRendererComponent>();
     struct ShadowPushConstants {
         Mat4 lightViewProj;
         Mat4 model;
@@ -4989,29 +4798,28 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
         struct ShadowRange {
             uint32_t indexOffset = 0;
             uint32_t indexCount = 0;
-            const MaterialComponent* material = nullptr;
+            const RenderMaterial* material = nullptr;
         };
         std::vector<ShadowRange> ranges;
 
-        for (auto entity : meshView) {
-            auto& meshComp = meshView.get<MeshRendererComponent>(entity);
-            if (!IsEditorEntityVisible(static_cast<uint32_t>(entity), config)) continue;
+        for (const FrameMesh& frameMesh : frame.meshes) {
+            const RenderMesh& meshComp = *frameMesh.mesh;
+            const RenderId entity = frameMesh.id;
+            if (!IsEditorEntityVisible(entity, config)) continue;
             if (!meshComp.HasValidMesh() || !meshComp.visible) continue;
             if (config.isPlaying && meshComp.hideInGame) continue;
             if (meshComp.viewModel || !meshComp.castShadows || !meshComp.renderTarget.empty()) continue;
-            Entity owner(entity, scene);
-            const MaterialComponent* surface = resolveMaterialForSlot(owner, meshComp, 0);
+            const RenderMaterial* surface = resolveMaterialForSlot(frameMesh, 0);
 
-            const CharacterComponent* character = registry.try_get<CharacterComponent>(entity);
             const std::vector<size_t> handles = MeshHandlesForDraw(meshComp);
             for (size_t handle : handles) {
                 if (handle >= m_meshLibrary.size()) continue;
                 const MeshGPU& mesh = m_meshLibrary[handle];
                 if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
-                const Mat4 model = CharacterAwareModelMatrix(scene, owner, meshComp);
+                const Mat4& model = frameMesh.model;
                 // A cascade only needs the casters over its area (skinned bounds are the bind pose: kept).
                 if (!cullCenter && !mesh.skinned && AabbOutsideClip(Mat4::Multiply(viewProj, model), mesh.bounds, 4)) continue;
-                VkDescriptorSet boneSet = resolveSkinnedBoneSet(entity, character, mesh);
+                VkDescriptorSet boneSet = resolveSkinnedBoneSet(entity, frameMesh.bonePalette, mesh);
                 const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
                                      m_skinned.shadowPipeline != VK_NULL_HANDLE;
 
@@ -5026,8 +4834,7 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
                     bool allOpaque = true;
                     for (const auto& submesh : casterSubmeshes) {
                         if (submesh.indexCount == 0) continue;
-                        const MaterialComponent* material =
-                            resolveMaterialForSlot(owner, meshComp, submesh.materialSlot);
+                        const RenderMaterial* material = resolveMaterialForSlot(frameMesh, submesh.materialSlot);
                         ranges.push_back({submesh.indexOffset, submesh.indexCount, material});
                         allOpaque &= !material || material->blendMode == MaterialBlendMode::Opaque;
                     }
@@ -5088,7 +4895,7 @@ void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageI
                     }
 
                     if (masked) {
-                        const MaterialComponent& material = *range.material;
+                        const RenderMaterial& material = *range.material;
                         const MaskedShadowPushConstants pc = MakeMaskedShadowPush(
                             viewProj, model,
                             material.useAlbedoTexture && !material.albedoTexturePath.empty()
@@ -5190,16 +4997,16 @@ void EngineFrameRenderer::transitionShadowMapForSampling(VkImage image)
     vkFreeCommandBuffers(m_device->device, m_device->commandPool, 1, &cmd);
 }
 
-void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame,
                                                 const FrameRenderConfig& config)
 {
-    if (!scene) return;
+    if (!frame) return;
     // Which tiles need drawing: a tile is kept from an earlier frame while it shows the same light from the same place
     // and nothing casting into its light's reach moved, changed level or animates.
     std::vector<const LocalShadowJob*> redraw;
     for (const LocalShadowJob& job : m_localShadowJobs) {
         bool animated = false;
-        const uint64_t casters = localShadowSignature(scene, config, job.lightPos, job.range, animated);
+        const uint64_t casters = localShadowSignature(*frame, config, job.lightPos, job.range, animated);
         CachedShadowTile& cached = m_cachedShadowTiles[job.tile % m_cachedShadowTiles.size()];
         const bool same = cached.valid && !animated && cached.casters == casters &&
                           std::memcmp(cached.viewProj.m, job.viewProj.m, sizeof(job.viewProj.m)) == 0;
@@ -5234,13 +5041,13 @@ void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t im
         }
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
-        drawShadowCasters(cmd, imageIndex, scene, config, job->viewProj, &job->lightPos, job->range);
+        drawShadowCasters(cmd, imageIndex, *frame, config, job->viewProj, &job->lightPos, job->range);
     }
     vkCmdEndRenderPass(cmd);
 }
 
-uint64_t EngineFrameRenderer::localShadowSignature(Scene* scene, const FrameRenderConfig& config, const Vec3& center,
-                                                   float radius, bool& animated)
+uint64_t EngineFrameRenderer::localShadowSignature(const FrameScene& frame, const FrameRenderConfig& config,
+                                                   const Vec3& center, float radius, bool& animated)
 {
     // Mirrors drawShadowCasters' choice of casters for a light's reach.
     uint64_t hash = 1469598103934665603ull;
@@ -5248,20 +5055,18 @@ uint64_t EngineFrameRenderer::localShadowSignature(Scene* scene, const FrameRend
         const auto* bytes = static_cast<const unsigned char*>(data);
         for (size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
     };
-    auto& registry = scene->GetRegistry();
-    auto meshView = registry.view<TransformComponent, MeshRendererComponent>();
-    for (auto entity : meshView) {
-        const auto& meshComp = meshView.get<MeshRendererComponent>(entity);
-        if (!IsEditorEntityVisible(static_cast<uint32_t>(entity), config)) continue;
+    for (const FrameMesh& frameMesh : frame.meshes) {
+        const RenderMesh& meshComp = *frameMesh.mesh;
+        const RenderId entity = frameMesh.id;
+        if (!IsEditorEntityVisible(entity, config)) continue;
         if (!meshComp.HasValidMesh() || !meshComp.visible) continue;
         if (config.isPlaying && meshComp.hideInGame) continue;
         if (meshComp.viewModel || !meshComp.castShadows || !meshComp.renderTarget.empty()) continue;
-        Entity owner(entity, scene);
         for (size_t handle : MeshHandlesForDraw(meshComp)) {
             if (handle >= m_meshLibrary.size()) continue;
             const MeshGPU& mesh = m_meshLibrary[handle];
             if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
-            const Mat4 model = CharacterAwareModelMatrix(scene, owner, meshComp);
+            const Mat4& model = frameMesh.model;
             const Vec3 lo = mesh.bounds.min, hi = mesh.bounds.max;
             const Vec3 local((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
             const float* m = model.m;
@@ -5288,7 +5093,7 @@ uint64_t EngineFrameRenderer::localShadowSignature(Scene* scene, const FrameRend
 // Material system helpers
 // ============================================================================
 
-const MaterialComponent* EngineFrameRenderer::resolveMaterialFromPath(const std::string& materialPath)
+const RenderMaterial* EngineFrameRenderer::resolveMaterialFromPath(const std::string& materialPath)
 {
     if (materialPath.empty()) return nullptr;
     const auto now = std::chrono::steady_clock::now();
@@ -5296,12 +5101,12 @@ const MaterialComponent* EngineFrameRenderer::resolveMaterialFromPath(const std:
     if (known != m_materialPathChecks.end() && now - known->second.checkedAt < kMaterialRecheckInterval) {
         return known->second.material;
     }
-    const MaterialComponent* material = loadMaterialFromPath(materialPath);
+    const RenderMaterial* material = loadMaterialFromPath(materialPath);
     m_materialPathChecks[materialPath] = {material, now};
     return material;
 }
 
-const MaterialComponent* EngineFrameRenderer::loadMaterialFromPath(const std::string& materialPath)
+const RenderMaterial* EngineFrameRenderer::loadMaterialFromPath(const std::string& materialPath)
 {
     namespace fs = std::filesystem;
     fs::path resolvedPath = fs::path(materialPath);
@@ -5357,7 +5162,7 @@ const MaterialComponent* EngineFrameRenderer::loadMaterialFromPath(const std::st
     }
 
     // Load material from .hematerial JSON file (standalone, no MaterialEditor dependency)
-    MaterialComponent loadedMaterial;
+    RenderMaterial loadedMaterial;
     {
         std::ifstream inFile(resolvedPath);
         if (!inFile.is_open()) {
@@ -5463,7 +5268,7 @@ const MaterialComponent* EngineFrameRenderer::loadMaterialFromPath(const std::st
     return &entry.material;
 }
 
-const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(const MaterialComponent* material)
+const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(const RenderMaterial* material)
 {
     if (!material || !m_pipeline) return nullptr;
     const auto it = m_materialShaderPrograms.find(material);
@@ -5481,7 +5286,7 @@ const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(const Mater
     return program.pipelinesFailed ? nullptr : &program.pipelines;
 }
 
-void EngineFrameRenderer::SetMaterialShaderOverride(const MaterialComponent* material,
+void EngineFrameRenderer::SetMaterialShaderOverride(const RenderMaterial* material,
                                                     const CompiledMaterialShader* shader)
 {
     if (!material) return;
@@ -5869,7 +5674,7 @@ void EngineFrameRenderer::updateTextureSlotInDescriptors(uint32_t slotIndex, uin
 namespace {
 // Every texture a material samples, with what it is used for.
 template <typename Fn>
-void ForEachMaterialTexture(const MaterialComponent& mat, Fn&& fn)
+void ForEachMaterialTexture(const RenderMaterial& mat, Fn&& fn)
 {
     using U = Hephaestus::TextureUsage;
     if (mat.useAlbedoTexture && !mat.albedoTexturePath.empty()) fn(mat.albedoTexturePath, U::Colour);
@@ -5885,25 +5690,23 @@ void ForEachMaterialTexture(const MaterialComponent& mat, Fn&& fn)
 }
 } // namespace
 
-void EngineFrameRenderer::warmMaterialTextures(const MaterialComponent* material)
+void EngineFrameRenderer::warmMaterialTextures(const RenderMaterial* material)
 {
     if (!material || !m_warmedMaterials.insert(material).second) return;
     ForEachMaterialTexture(*material, [&](const std::string& path, Hephaestus::TextureUsage usage) { ensureMaterialTextureSlot(path, usage); });
 }
 
-void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfig& config, uint32_t imageIndex)
+void EngineFrameRenderer::warmFrameTextures(const FrameScene* frame, const FrameRenderConfig& config, uint32_t imageIndex)
 {
-    if (!scene) return;
+    if (!frame) return;
     if (++m_warmFrames % 600 == 0) m_warmedMaterials.clear();
-    std::vector<const MaterialComponent*> materials;
-    auto view = scene->GetRegistry().view<MeshRendererComponent>();
-    for (entt::entity handle : view) {
-        auto& renderer = view.get<MeshRendererComponent>(handle);
+    std::vector<const RenderMaterial*> materials;
+    for (const FrameMesh& frameMesh : frame->meshes) {
+        const RenderMesh& renderer = *frameMesh.mesh;
         if (!renderer.HasValidMesh() || (config.isPlaying && renderer.hideInGame)) continue;
-        Entity entity(handle, scene);
         const int slots = std::max(1, std::max(renderer.submeshCount, static_cast<int>(renderer.appliedMaterialPaths.size())));
         for (int slot = 0; slot < slots; ++slot) {
-            const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, slot);
+            const RenderMaterial* material = resolveMaterialForSlot(frameMesh, slot);
             if (material && !m_warmedMaterials.count(material)) materials.push_back(material);
         }
     }
@@ -5911,7 +5714,7 @@ void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfi
     // them one by one: 1.7 s for the EF Voyager); each is then uploaded as it is first used.
     std::vector<std::string> keys;
     if (!m_asyncResources) {
-        for (const MaterialComponent* material : materials) {
+        for (const RenderMaterial* material : materials) {
             ForEachMaterialTexture(*material, [&](const std::string& path, Hephaestus::TextureUsage usage) {
                 const std::string key = textureKey(path, usage);
                 if (m_materialTextureLookup.count(key) || m_decodedTextures.count(key)) return;
@@ -5935,7 +5738,7 @@ void EngineFrameRenderer::warmFrameTextures(Scene* scene, const FrameRenderConfi
         work();
         for (auto& worker : workers) worker.join();
     }
-    for (const MaterialComponent* material : materials) warmMaterialTextures(material);
+    for (const RenderMaterial* material : materials) warmMaterialTextures(material);
     if (!m_asyncResources) m_decodedTextures.clear();
     flushPendingTextureDescriptorUpdates(imageIndex); // called before recording: this frame's set is not bound yet
 }
@@ -5956,35 +5759,12 @@ void EngineFrameRenderer::flushPendingTextureDescriptorUpdates(uint32_t imageInd
     pending.clear();
 }
 
-EnvironmentComponent* EngineFrameRenderer::findEnvironment(Scene* scene)
-{
-    EnvironmentComponent* envComp = nullptr;
-    
-    // Prefer entity named "Environment"
-    auto envView = scene->GetEntitiesWith<EnvironmentComponent>();
-    for (auto ent : envView) {
-        auto* tagComp = scene->GetRegistry().try_get<TagComponent>(ent);
-        if (tagComp && tagComp->tag == "Environment") {
-            envComp = &scene->GetRegistry().get<EnvironmentComponent>(ent);
-            break;
-        }
-    }
-    // Fallback: first entity with EnvironmentComponent
-    if (!envComp) {
-        for (auto ent : envView) {
-            envComp = &scene->GetRegistry().get<EnvironmentComponent>(ent);
-            break;
-        }
-    }
-    return envComp;
-}
-
-void EngineFrameRenderer::prepareEnvironment(Scene* scene, const FrameRenderConfig& config,
+void EngineFrameRenderer::prepareEnvironment(const FrameScene* frame, const FrameRenderConfig& config,
                                              uint32_t imageIndex)
 {
-    EnvironmentComponent* envComp =
-        (config.renderSkybox && m_skybox.initialized && scene) ? findEnvironment(scene) : nullptr;
-    if (envComp && envComp->type == EnvironmentComponent::BackgroundType::HDRI &&
+    const RenderEnvironment* envComp =
+        (config.renderSkybox && m_skybox.initialized && frame) ? frame->environment : nullptr;
+    if (envComp && envComp->type == RenderEnvironment::BackgroundType::HDRI &&
         !envComp->hdriPath.empty()) {
         const std::string wanted = skyIdentity(envComp->hdriPath); // a quality change derives the sky again
         if (wanted != m_lastSkyboxPath && m_asyncResources) {
@@ -6143,41 +5923,39 @@ void EngineFrameRenderer::requestSky(const std::string& hdriPath)
         });
 }
 
-size_t EngineFrameRenderer::PrepareSceneResources(Scene& scene, const FrameRenderConfig& config, size_t from, double budgetMs)
+size_t EngineFrameRenderer::PrepareSceneResources(const FrameScene& frame, const FrameRenderConfig& config, size_t from,
+                                                  double budgetMs)
 {
     const auto start = std::chrono::steady_clock::now();
-    auto view = scene.GetRegistry().view<MeshRendererComponent>();
     size_t index = 0;
-    for (entt::entity handle : view) {
+    for (const FrameMesh& frameMesh : frame.meshes) {
         if (index++ < from) continue;
         if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budgetMs) {
             return index - 1; // this entity next time
         }
-        auto& renderer = view.get<MeshRendererComponent>(handle);
+        const RenderMesh& renderer = *frameMesh.mesh;
         if (config.isPlaying && renderer.hideInGame) continue;
-        Entity entity(handle, &scene);
         const int slots = std::max(1, std::max(renderer.submeshCount, static_cast<int>(renderer.appliedMaterialPaths.size())));
         for (int slot = 0; slot < slots; ++slot) {
-            if (const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, slot)) {
+            if (const RenderMaterial* material = resolveMaterialForSlot(frameMesh, slot)) {
                 ForEachMaterialTexture(*material, [&](const std::string& path, Hephaestus::TextureUsage usage) { ensureMaterialTextureSlot(path, usage); });
             }
         }
     }
-    if (EnvironmentComponent* env = findEnvironment(&scene);
-        env && env->type == EnvironmentComponent::BackgroundType::HDRI && !env->hdriPath.empty() &&
+    if (const RenderEnvironment* env = frame.environment;
+        env && env->type == RenderEnvironment::BackgroundType::HDRI && !env->hdriPath.empty() &&
         skyIdentity(env->hdriPath) != m_lastSkyboxPath && skyIdentity(env->hdriPath) != m_skyRequested && m_asyncResources) {
         requestSky(env->hdriPath);
     }
     return SIZE_MAX;
 }
 
-const MaterialComponent* EngineFrameRenderer::resolveMaterialForSlot(Entity& entity,
-                                                                    const MeshRendererComponent& renderer,
-                                                                    int slot)
+const RenderMaterial* EngineFrameRenderer::resolveMaterialForSlot(const FrameMesh& frameMesh, int slot)
 {
+    const RenderMesh& renderer = *frameMesh.mesh;
     if (renderer.previewGhost) {
-        static const MaterialComponent ghost = [] {
-            MaterialComponent material(Vec3(0.45f, 0.7f, 1.0f));
+        static const RenderMaterial ghost = [] {
+            RenderMaterial material(Vec3(0.45f, 0.7f, 1.0f));
             material.blendMode = MaterialBlendMode::AlphaBlend;
             material.opacity = 0.35f;
             return material;
@@ -6189,7 +5967,7 @@ const MaterialComponent* EngineFrameRenderer::resolveMaterialForSlot(Entity& ent
     if (static_cast<size_t>(slot) < renderer.appliedMaterialPaths.size()) {
         const std::string& slotPath = renderer.appliedMaterialPaths[slot];
         if (!slotPath.empty()) {
-            if (const MaterialComponent* mat = resolveMaterialFromPath(slotPath)) {
+            if (const RenderMaterial* mat = resolveMaterialFromPath(slotPath)) {
                 return mat;
             }
         }
@@ -6198,17 +5976,13 @@ const MaterialComponent* EngineFrameRenderer::resolveMaterialForSlot(Entity& ent
     if (!renderer.meshAssetPath.empty()) {
         const std::vector<std::string>& defaults = meshDefaultMaterials(renderer.meshAssetPath);
         if (static_cast<size_t>(slot) < defaults.size() && !defaults[slot].empty()) {
-            if (const MaterialComponent* mat = resolveMaterialFromPath(defaults[slot])) {
+            if (const RenderMaterial* mat = resolveMaterialFromPath(defaults[slot])) {
                 return mat;
             }
         }
     }
-    // 3) Fallback: entity's own MaterialComponent (single material for all submeshes)
-    if (entity.HasComponent<MaterialComponent>()) {
-        return &entity.GetComponent<MaterialComponent>();
-    }
-    // 4) No material assigned
-    return nullptr;
+    // 3) Fallback: entity's own RenderMaterial (single material for all submeshes), or no material
+    return frameMesh.material;
 }
 
 const std::vector<std::string>& EngineFrameRenderer::meshDefaultMaterials(const std::string& meshAssetPath)
@@ -6233,38 +6007,7 @@ const std::vector<std::string>& EngineFrameRenderer::meshDefaultMaterials(const 
     return entry.materials;
 }
 
-// Static geometry the probes bake against and the probe sun map draws.
-static bool IsProbeStaticMesh(Scene& scene, entt::entity handle, const MeshRendererComponent& renderer)
-{
-    if (!renderer.visible || renderer.hideInGame || renderer.viewModel || !renderer.HasValidMesh() ||
-        !renderer.renderTarget.empty()) {
-        return false;
-    }
-    const auto& registry = scene.GetRegistry();
-    if (registry.all_of<CharacterComponent>(handle) || registry.all_of<CharacterControllerComponent>(handle)) {
-        return false;
-    }
-    const auto* body = registry.try_get<RigidBodyComponent>(handle);
-    return !body || body->IsStatic();
-}
-
-static bool FindShadowCastingSun(Scene* scene, Vec3& outDirection)
-{
-    auto view = scene->GetRegistry().view<TransformComponent, LightComponent>();
-    for (auto entity : view) {
-        const auto& light = view.get<LightComponent>(entity);
-        if (light.type != LightType::Directional || !light.castShadows || !light.enabled) continue;
-        const auto& transform = view.get<TransformComponent>(entity);
-        Mat4 rotation = Mat4::RotationZ(transform.rotation.z);
-        rotation = Mat4::Multiply(Mat4::RotationY(transform.rotation.y), rotation);
-        rotation = Mat4::Multiply(Mat4::RotationX(transform.rotation.x), rotation);
-        outDirection = vnorm(Mat4::TransformDirection(rotation, Vec3(0, 0, -1)));
-        return true;
-    }
-    return false;
-}
-
-void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, Scene* scene)
+void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, const FrameScene* frame)
 {
     // The previous frame's probe update sampled this map.
     VkMemoryBarrier reads{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -6297,11 +6040,11 @@ void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, Scene* scene
         Mat4 model;
     } pc;
     pc.lightViewProj = m_probeGI.SunViewProj();
-    auto view = scene->GetRegistry().view<MeshRendererComponent>();
-    for (entt::entity handle : view) {
-        const auto& renderer = view.get<MeshRendererComponent>(handle);
-        if (!IsProbeStaticMesh(*scene, handle, renderer)) continue;
-        pc.model = scene->GetWorldTransform(Entity(handle, scene));
+    for (size_t i = 0; frame && i < frame->meshes.size(); ++i) {
+        const FrameMesh& frameMesh = frame->meshes[i];
+        const RenderMesh& renderer = *frameMesh.mesh;
+        if (!frameMesh.probeStatic) continue;
+        pc.model = frameMesh.world;
         for (size_t meshHandle : MeshHandlesForDraw(renderer)) {
             if (meshHandle >= m_meshLibrary.size()) continue;
             const MeshGPU& mesh = m_meshLibrary[meshHandle];
@@ -6322,11 +6065,11 @@ void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, Scene* scene
                          &written, 0, nullptr, 0, nullptr);
 }
 
-ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
+ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(const FrameScene& frame)
 {
     ProbeBakeGeometry geometry;
-    std::unordered_map<const MaterialComponent*, uint32_t> materialIndex;
-    auto addMaterial = [&](const MaterialComponent* material) {
+    std::unordered_map<const RenderMaterial*, uint32_t> materialIndex;
+    auto addMaterial = [&](const RenderMaterial* material) {
         const auto found = materialIndex.find(material);
         if (found != materialIndex.end()) {
             return found->second;
@@ -6342,14 +6085,12 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
         return index;
     };
 
-    auto view = scene.GetRegistry().view<MeshRendererComponent>();
-    for (entt::entity handle : view) {
-        Entity entity(handle, &scene);
-        const MeshRendererComponent& renderer = view.get<MeshRendererComponent>(handle);
-        if (!IsProbeStaticMesh(scene, handle, renderer)) {
+    for (const FrameMesh& frameMesh : frame.meshes) {
+        const RenderMesh& renderer = *frameMesh.mesh;
+        if (!frameMesh.probeStatic) {
             continue;
         }
-        const Mat4 world = scene.GetWorldTransform(entity);
+        const Mat4& world = frameMesh.world;
         auto toWorld = [&](const Vec3& p) {
             const float* m = world.m;
             return Vec3(m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
@@ -6374,11 +6115,11 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
             };
             if (mesh.submeshes.empty()) {
                 addRange(0, static_cast<uint32_t>(mesh.cpuIndices.size()),
-                         addMaterial(resolveMaterialForSlot(entity, renderer, 0)));
+                         addMaterial(resolveMaterialForSlot(frameMesh, 0)));
             } else {
                 for (const auto& submesh : mesh.submeshes) {
                     addRange(submesh.indexOffset, submesh.indexCount,
-                             addMaterial(resolveMaterialForSlot(entity, renderer, submesh.materialSlot)));
+                             addMaterial(resolveMaterialForSlot(frameMesh, submesh.materialSlot)));
                 }
             }
         }
@@ -6387,7 +6128,7 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
 }
 
 void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, uint32_t frameSlot,
-                                          Scene* scene, const FrameRenderConfig& config)
+                                          const FrameScene* frame, const FrameRenderConfig& config)
 {
     if (!m_recordingCameraView) {
         syncRenderTargets();
@@ -6404,7 +6145,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     
     VkRenderPassBeginInfo renderPassInfo{};
     renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    m_toneMap.bloomThisFrame = bloomEnabled(scene);
+    m_toneMap.bloomThisFrame = bloomEnabled(frame);
     // The tone map always samples the bloom image, so it must leave UNDEFINED even in scenes without bloom.
     if (m_bloom.image && !m_bloom.layoutReady) {
         VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -6453,10 +6194,10 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     constexpr float kOverWorldDepthEnd = 0.05f;
     std::optional<Mat4> viewModelRebase;
     // A cinematic camera holds the view: the player's arms and weapon are not in its shots.
-    const bool cinematicView = scene && config.isPlaying && Hephaestus::GetCinematicCamera(*scene) != nullptr;
-    if (scene && config.isPlaying) {
-        if (const auto activeCamera = Hephaestus::TryReadActiveCameraView(*scene)) {
-            const Mat4 cameraWorld = scene->GetWorldTransform(Entity(activeCamera->entity, scene));
+    const bool cinematicView = frame && config.isPlaying && frame->cinematicView;
+    if (frame && config.isPlaying) {
+        if (const auto& activeCamera = frame->viewCamera) {
+            const Mat4& cameraWorld = activeCamera->world;
             viewModelRebase = Mat4::Multiply(m_frameViewFrame, Mat4::Invert(cameraWorld));
             viewModelRebase = Mat4::Multiply(
                 Hephaestus::MakeViewModelFovAdjust(m_frameViewMatrix, activeCamera->fovDegrees,
@@ -6479,13 +6220,13 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     vkCmdSetViewport(cmd, 0, 1, &layerViewports[kWorldLayer]);
 
     // ── Skybox / Environment background ──────────────────────────────
-    if (config.renderSkybox && m_skybox.initialized && scene) {
-        EnvironmentComponent* envComp = findEnvironment(scene);
+    if (config.renderSkybox && m_skybox.initialized && frame) {
+        const RenderEnvironment* envComp = frame->environment;
         
         if (envComp) {
             Skybox::SkyboxPushConstants pc;
             
-            if (envComp->type == EnvironmentComponent::BackgroundType::HDRI &&
+            if (envComp->type == RenderEnvironment::BackgroundType::HDRI &&
                 !envComp->hdriPath.empty()) {
                 
                 
@@ -6521,8 +6262,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     // Render scene meshes if we have a scene
     static std::string lastSceneName;
     bool debugPrint = false;
-    if (scene) {
-        std::string sceneName = scene->GetName();
+    if (frame) {
+        std::string sceneName = frame->name;
         if (sceneName != lastSceneName) {
             debugPrint = true;
             lastSceneName = sceneName;
@@ -6531,8 +6272,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         }
     }
     
-    if (scene && !m_meshLibrary.empty()) {
-        auto renderView = scene->GetEntitiesWith<TransformComponent, MeshRendererComponent>();
+    if (frame && !m_meshLibrary.empty()) {
         
         int drawnCount = 0;
         int skippedCount = 0;
@@ -6579,8 +6319,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
             matSlotNext = 1;
         }
 
-        // Lambda: build MaterialUBO from MaterialComponent
-        auto buildMaterialUBO = [&](const MaterialComponent* material, MaterialUBO& matUBO) {
+        // Lambda: build MaterialUBO from RenderMaterial
+        auto buildMaterialUBO = [&](const RenderMaterial* material, MaterialUBO& matUBO) {
             if (material) {
                 const auto& mat = *material;
                 matUBO.albedo = mat.albedo;
@@ -6763,7 +6503,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         // Lambda: upload material to dynamic UBO and issue draw call
         struct TranslucentDraw {
             const MeshGPU* mesh = nullptr;
-            const MaterialComponent* material = nullptr;
+            const RenderMaterial* material = nullptr;
             Mat4 model;
             uint32_t indexOffset = 0;
             uint32_t indexCount = 0;
@@ -6780,7 +6520,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         // A mesh with surface detail (DetailBake.h) gets its own copy of each material, carrying its maps; on its
         // simpler versions the map's normals replace the vertices'.
         struct MaterialKey {
-            const MaterialComponent* material;
+            const RenderMaterial* material;
             const MeshGPU* detailMesh;
             bool detailNormals;
             uint32_t level; // the Levels view mode's colour (version drawn, surface detail); 0 otherwise
@@ -6797,7 +6537,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         std::unordered_map<MaterialKey, uint32_t, MaterialKeyHash> frameMaterialSlots;
         const MeshGPU* drawDetailMesh = nullptr; // the mesh being drawn when it has surface detail
         bool drawDetailNormals = false;         // and it is drawn at a simpler version
-        auto materialSlotFor = [&](const MaterialComponent* material, const char* entityName, int submeshIdx,
+        auto materialSlotFor = [&](const RenderMaterial* material, const char* entityName, int submeshIdx,
                                    int submeshMatSlot) -> uint32_t {
             uint32_t slot = 0; // slot 0 is the default material, the fallback when the frame runs out of slots
             const MaterialKey key{material, drawDetailMesh, drawDetailMesh && drawDetailNormals, levelsView ? drawLevel : 0u};
@@ -6852,7 +6592,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
             drawnCount++;
             batch.instances = 0;
         };
-        auto drawWithMaterial = [&](const MaterialComponent* material,
+        auto drawWithMaterial = [&](const RenderMaterial* material,
                                     uint32_t indexOffset, uint32_t indexCount,
                                     const char* entityName, int submeshIdx, int submeshMatSlot) {
             if (indexCount == 0) return;
@@ -6886,13 +6626,12 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         };
 
         m_renderTargetDraws.clear();
-        for (auto entityHandle : renderView) {
-            Entity entity(entityHandle, scene);
-            auto& transform = entity.GetComponent<TransformComponent>();
-            auto& renderer = entity.GetComponent<MeshRendererComponent>();
+        for (const FrameMesh& frameMesh : frame->meshes) {
+            const RenderId entityHandle = frameMesh.id;
+            const RenderMesh& renderer = *frameMesh.mesh;
             if (!renderer.renderTarget.empty()) { // drawn into its render target after this pass, not here
                 if (!renderer.HasValidMesh() || !m_renderTargets.count(renderer.renderTarget)) continue;
-                const Mat4 model = CharacterAwareModelMatrix(scene, entity, renderer);
+                const Mat4& model = frameMesh.model;
                 for (size_t handle : MeshHandlesForDraw(renderer)) {
                     if (handle >= m_meshLibrary.size()) continue;
                     const MeshGPU& mesh = m_meshLibrary[handle];
@@ -6901,7 +6640,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                         continue;
                     }
                     const auto add = [&](uint32_t offset, uint32_t count, int materialSlot) {
-                        const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, materialSlot);
+                        const RenderMaterial* material = resolveMaterialForSlot(frameMesh, materialSlot);
                         m_renderTargetDraws.push_back({renderer.renderTarget, &mesh, model, offset, count,
                                                        materialSlotFor(material, nullptr, 0, materialSlot)});
                     };
@@ -6922,12 +6661,11 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
             
             if (!renderer.visible) {
                 // Load a hidden mesh's textures now (with the scene) rather than on the frame it first shows.
-                if (!renderer.texturesWarmed && renderer.HasValidMesh()) {
-                    renderer.texturesWarmed = true;
+                if (renderer.HasValidMesh() && m_warmedHiddenMeshes.insert(entityHandle).second) {
                     const int slots = std::max(1, std::max(renderer.submeshCount,
                                                            static_cast<int>(renderer.appliedMaterialPaths.size())));
                     for (int slot = 0; slot < slots; ++slot) {
-                        if (const MaterialComponent* mat = resolveMaterialForSlot(entity, renderer, slot)) {
+                        if (const RenderMaterial* mat = resolveMaterialForSlot(frameMesh, slot)) {
                             if (mat->useAlbedoTexture && !mat->albedoTexturePath.empty()) {
                                 ensureMaterialTextureSlot(mat->albedoTexturePath);
                             }
@@ -6958,11 +6696,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 continue;
             }
 
-            const CharacterComponent* character = entity.HasComponent<CharacterComponent>()
-                ? &entity.GetComponent<CharacterComponent>()
-                : nullptr;
             const std::vector<size_t> handles = MeshHandlesForDraw(renderer);
-            const Mat4 entityModel = CharacterAwareModelMatrix(scene, entity, renderer);
+            const Mat4& entityModel = frameMesh.model;
             bool drewAny = false;
             for (size_t handle : handles) {
                 if (handle >= m_meshLibrary.size()) {
@@ -6992,7 +6727,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                 drawDetailNormals = lod != nullptr;
                 drawLevel = (lod ? static_cast<uint32_t>(lod - mesh.lods.data()) + 1u : 0u) | (drawDetailMesh ? 0x100u : 0u);
                 const bool wantWireframe = (config.shadingMode == ViewShadingMode::Wireframe);
-                VkDescriptorSet boneSet = resolveSkinnedBoneSet(entityHandle, character, mesh);
+                VkDescriptorSet boneSet = resolveSkinnedBoneSet(entityHandle, frameMesh.bonePalette, mesh);
                 const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
                                      m_skinned.pipeline != VK_NULL_HANDLE;
                 VkPipeline desiredPipeline = skinned
@@ -7076,13 +6811,10 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     }
                 }
 
-                const char* entityName = nullptr;
-                if (entity.HasComponent<TagComponent>()) {
-                    entityName = entity.GetComponent<TagComponent>().tag.c_str();
-                }
+                const char* entityName = frameMesh.name;
 
                 // Translucent submeshes of unskinned meshes are drawn after every opaque surface.
-                auto drawOrDefer = [&](const MaterialComponent* mat, uint32_t offset, uint32_t count, int si, int slot) {
+                auto drawOrDefer = [&](const RenderMaterial* mat, uint32_t offset, uint32_t count, int si, int slot) {
                     if (mat && IsTranslucentBlendMode(mat->blendMode) && !skinned &&
                         m_pipeline->GetTranslucentPipeline(1) != VK_NULL_HANDLE) {
                         if (m_motionVectorsReady && !m_recordingCameraView) {
@@ -7127,12 +6859,12 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     drawWithMaterial(mat, offset, count, entityName, si, slot);
                 };
                 if (drawnSubmeshes.empty()) {
-                    drawOrDefer(resolveMaterialForSlot(entity, renderer, 0), 0, mesh.indexCount, 0, 0);
+                    drawOrDefer(resolveMaterialForSlot(frameMesh, 0), 0, mesh.indexCount, 0, 0);
                 } else {
                     for (size_t si = 0; si < drawnSubmeshes.size(); ++si) {
                         const auto& submesh = drawnSubmeshes[si];
                         if (submesh.indexCount == 0) continue;
-                        drawOrDefer(resolveMaterialForSlot(entity, renderer, submesh.materialSlot),
+                        drawOrDefer(resolveMaterialForSlot(frameMesh, submesh.materialSlot),
                                     submesh.indexOffset, submesh.indexCount, static_cast<int>(si),
                                     submesh.materialSlot);
                     }
@@ -7149,8 +6881,9 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
         if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0) {
             MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
-            static const MaterialComponent cameraMaterial(Vec3(0.6f, 0.6f, 0.7f));
-            for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
+            static const RenderMaterial cameraMaterial(Vec3(0.6f, 0.6f, 0.7f));
+            for (const FrameCameraMesh* cameraMesh : EditorCameraMeshes(*frame, config)) {
+                const Mat4& model = cameraMesh->model;
                 VkPipeline pipeline = m_pipeline->GetPipeline(false, config.shadingMode == ViewShadingMode::Wireframe);
                 if (pipeline == VK_NULL_HANDLE) break;
                 if (pipeline != currentPipeline) {
@@ -7186,7 +6919,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         }
 
         // Particles: camera-facing quads of the built-in plane, coloured and faded over each particle's life.
-        std::deque<MaterialComponent> particleMaterials;
+        std::deque<RenderMaterial> particleMaterials;
         const size_t planeHandle = GetMeshHandle("builtin://plane");
         if (planeHandle < m_meshLibrary.size() && m_meshLibrary[planeHandle].indexCount > 0) {
             const MeshGPU& plane = m_meshLibrary[planeHandle];
@@ -7197,18 +6930,16 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
             constexpr float kPlaneSize = 1.5f; // BuildPlane is 1.5 m across
             constexpr size_t kMaxParticleDraws = 768; // leaves material slots for everything else
             size_t particleDraws = 0;
-            auto emitters = scene->GetEntitiesWith<ParticleEmitterComponent>();
-            for (auto handle : emitters) {
-                if (!IsEditorEntityVisible(static_cast<uint32_t>(handle), config)) continue;
-                const auto& emitter = emitters.get<ParticleEmitterComponent>(handle);
-                if (emitter.particles.empty() || emitter.materialPath.empty()) continue;
-                const MaterialComponent* base = resolveMaterialFromPath(emitter.materialPath);
+            for (const FrameParticleEmitter& emitter : frame->particleEmitters) {
+                if (!IsEditorEntityVisible(emitter.id, config)) continue;
+                if (emitter.particles.empty() || emitter.materialPath->empty()) continue;
+                const RenderMaterial* base = resolveMaterialFromPath(*emitter.materialPath);
                 if (!base) continue;
                 for (const Particle& particle : emitter.particles) {
                     if (particleDraws >= kMaxParticleDraws) break;
                     const float t = std::clamp(particle.age / particle.lifetime, 0.0f, 1.0f);
                     auto mix = [t](float a, float b) { return a + (b - a) * t; };
-                    MaterialComponent& material = particleMaterials.emplace_back(*base);
+                    RenderMaterial& material = particleMaterials.emplace_back(*base);
                     material.albedo = Vec3(base->albedo.x * mix(emitter.colorStart.x, emitter.colorEnd.x),
                                            base->albedo.y * mix(emitter.colorStart.y, emitter.colorEnd.y),
                                            base->albedo.z * mix(emitter.colorStart.z, emitter.colorEnd.z));
@@ -7336,7 +7067,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     } else {
         m_lastFrameStats = {};
         if (debugPrint) {
-            std::cout << "[EngineFrameRenderer] No scene or empty mesh library: scene=" << (void*)scene 
+            std::cout << "[EngineFrameRenderer] No scene or empty mesh library: scene=" << static_cast<const void*>(frame)
                       << " meshLibrary.size=" << m_meshLibrary.size() << "\n";
         }
     }
@@ -7358,17 +7089,17 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::Scene);
     bool resetHistory = m_resetHistoryNextFrame;
     m_resetHistoryNextFrame = false;
-    if (scene) {
-        const std::pair<uint64_t, uint64_t> sceneKey{scene->GetIdentity(), scene->GetRuntimeGeneration()};
+    if (frame) {
+        const std::pair<uint64_t, uint64_t> sceneKey = frame->key;
         resetHistory = resetHistory || sceneKey != m_temporalScene;
         m_temporalScene = sceneKey;
         // A camera cut (another camera, or the view jumping) starts the picture afresh rather than smearing the last
         // shot into the next.
-        if (const auto view = Hephaestus::TryReadActiveCameraView(*scene); view && !m_recordingCameraView) {
-            const bool otherCamera = view->entity != m_lastViewCamera;
+        if (const auto& view = frame->viewCamera; view && !m_recordingCameraView) {
+            const bool otherCamera = view->id != m_lastViewCamera;
             const bool jumped = vlen(vsub(view->position, m_lastViewPosition)) > 5.0f;
-            resetHistory = resetHistory || ((otherCamera || jumped) && m_lastViewCamera != entt::null);
-            m_lastViewCamera = view->entity;
+            resetHistory = resetHistory || ((otherCamera || jumped) && m_lastViewCamera != kNoRenderId);
+            m_lastViewCamera = view->id;
             m_lastViewPosition = view->position;
         }
     }
@@ -7395,9 +7126,9 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     m_temporal.Record(cmd, m_viewProj, m_cameraDepth, resetHistory, internal, m_jitter, withMotion, fromUpscaled);
     // Depth of field and motion blur, from the active camera's lens (Play and games).
     m_postThisFrame = false;
-    if (m_postReady && scene && config.isPlaying && !m_recordingCameraView) {
-        if (const auto view = Hephaestus::TryReadActiveCameraView(*scene)) {
-            const auto* lens = scene->GetRegistry().try_get<CameraComponent>(view->entity);
+    if (m_postReady && frame && config.isPlaying && !m_recordingCameraView) {
+        if (frame->viewCamera) {
+            const std::optional<RenderLens>& lens = frame->viewCamera->lens;
             if (lens && (lens->depthOfField || lens->motionBlur)) {
                 const float height = static_cast<float>(m_swapchain->extent.height);
                 PostEffects::Settings post;
@@ -7420,8 +7151,8 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     }
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::Temporal);
     if (m_toneMap.bloomThisFrame) {
-        const EnvironmentComponent* env = scene ? findEnvironment(scene) : nullptr;
-        recordBloom(cmd, env ? env->post : EnvironmentComponent::PostProcess{});
+        const RenderEnvironment* env = frame ? frame->environment : nullptr;
+        recordBloom(cmd, env ? env->post : RenderEnvironment::PostProcess{});
     }
     renderPassInfo.renderPass = m_swapchain->renderPass;
     renderPassInfo.clearValueCount = 0;
@@ -7429,7 +7160,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    recordToneMap(cmd, scene);
+    recordToneMap(cmd, frame);
 
     // Render editor grid (after opaque meshes, before transparent) — not in play/pause or shipped game
     if (config.isEditorMode && config.renderGrid && !config.isPlaying) {
@@ -7441,12 +7172,12 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     
     // Render billboard icons for lights and other editor icons (before outlines/gizmo)  
     if (config.isEditorMode && config.renderBillboards && !config.isPlaying) {
-        recordBillboards(cmd, imageIndex, scene);
+        recordBillboards(cmd, imageIndex, frame);
     }
 
     // Render directional light direction gizmos (editor only)
-    if (config.isEditorMode && !config.isPlaying) {
-        recordLightGizmos(cmd, imageIndex, scene, config);
+    if (config.isEditorMode && config.renderBillboards && !config.isPlaying) {
+        recordLightGizmos(cmd, imageIndex, frame, config);
     }
 
     // Render selection outlines and hidden-object outlines (editor mode)
@@ -7497,25 +7228,14 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     if (timed) m_gpuTimer.Mark(cmd, imageIndex, GpuFrameTimer::End);
 }
 
-void EngineFrameRenderer::recordGizmo(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene)
+void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame)
 {
-    // Gizmo is rendered directly in recordMainPass when target entity is set
-    // This method is kept for future use if separate pass is needed
-}
+    if (!m_billboardPipeline.initialized || !frame) return;
 
-void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene)
-{
-    if (!m_billboardPipeline.initialized || !scene) return;
-
-    auto& registry = scene->GetRegistry();
-
-    auto iconView = registry.view<TransformComponent>();
     bool anyDrawn = false;
 
-    for (auto entityHandle : iconView) {
-        const std::optional<Hephaestus::EditorIcon> icon = Hephaestus::EditorIconFor(registry, entityHandle);
-        if (!icon) continue;
-        auto& iconSets = m_editorIconSets[static_cast<size_t>(*icon)];
+    for (const FrameEditorIcon& icon : frame->editorIcons) {
+        auto& iconSets = m_editorIconSets[static_cast<size_t>(icon.kind)];
         if (iconSets.size() <= imageIndex) continue;
         VkDescriptorSet* dsPtr = &iconSets[imageIndex];
 
@@ -7538,19 +7258,17 @@ void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIn
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 m_billboardPipeline.layout, 0, 1, dsPtr, 0, nullptr);
 
-        // Compute world position — use the entity's world transform translation
-        Mat4 worldMat = scene->GetWorldTransform(Entity(entityHandle, scene));
         struct {
             float x, y, z, size;
             float r, g, b, a;
         } pc;
-        pc.x    = worldMat.m[12];
-        pc.y    = worldMat.m[13];
-        pc.z    = worldMat.m[14];
+        pc.x    = icon.position.x;
+        pc.y    = icon.position.y;
+        pc.z    = icon.position.z;
         pc.size = kLightIconHalfExtent;
 
         // A light's icon takes its hue at full brightness, lifted towards white so dim colours stay legible.
-        const LightComponent* light = registry.try_get<LightComponent>(entityHandle);
+        const RenderLight* light = icon.light;
         const float peak = light ? std::max({light->color.x, light->color.y, light->color.z}) : 0.0f;
         const Vec3 hue = peak > 1e-4f ? vscale(light->color, 1.0f / peak) : Vec3(1.0f, 1.0f, 1.0f);
         pc.r = 0.3f + 0.7f * hue.x;
@@ -7567,23 +7285,11 @@ void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIn
     }
 }
 
-bool EngineFrameRenderer::recordOutlineMask(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+bool EngineFrameRenderer::recordOutlineMask(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame,
                                             const FrameRenderConfig& config)
 {
     OutlineRenderer& outline = m_outlineRenderer;
-    if (!outline.initialized || !scene) return false;
-
-    auto& registry = scene->GetRegistry();
-    // Selecting a parent (e.g. a prefab instance root) outlines the meshes under it too.
-    auto isSelected = [&](entt::entity ent) {
-        for (int depth = 0; ent != entt::null && depth < 256; ++depth) {
-            const uint32_t rawId = static_cast<uint32_t>(ent);
-            if (rawId == config.selectedEntity || ContainsEntityId(config.selectedEntities, rawId)) return true;
-            const auto* transform = registry.try_get<TransformComponent>(ent);
-            ent = transform ? transform->parent : entt::null;
-        }
-        return false;
-    };
+    if (!outline.initialized || !frame) return false;
 
     struct OutlineDraw {
         const MeshGPU* mesh = nullptr;
@@ -7591,33 +7297,31 @@ bool EngineFrameRenderer::recordOutlineMask(VkCommandBuffer cmd, uint32_t imageI
         VkDescriptorSet boneSet = VK_NULL_HANDLE;
         uint32_t indexOffset = 0;
         uint32_t indexCount = 0;
-        const MaterialComponent* cutout = nullptr;
+        const RenderMaterial* cutout = nullptr;
     };
     std::vector<OutlineDraw> draws;
 
-    auto meshView = registry.view<TransformComponent, MeshRendererComponent>();
-    for (auto ent : meshView) {
-        if (!IsEditorEntityVisible(static_cast<uint32_t>(ent), config)) continue;
-        const auto& meshComp = meshView.get<MeshRendererComponent>(ent);
+    for (const FrameMesh& frameMesh : frame->meshes) {
+        const RenderId ent = frameMesh.id;
+        if (!IsEditorEntityVisible(ent, config)) continue;
+        const RenderMesh& meshComp = *frameMesh.mesh;
         if (!meshComp.HasValidMesh()) continue;
-        if (!MeshAllowsHiddenEditorOutline(meshComp, config) && !(meshComp.visible && isSelected(ent))) continue;
-        Entity entity(ent, scene);
-        const Mat4 model = CharacterAwareModelMatrix(scene, entity, meshComp);
-        const CharacterComponent* character = registry.try_get<CharacterComponent>(ent);
+        if (!MeshAllowsHiddenEditorOutline(meshComp, config) && !(meshComp.visible && frameMesh.outlined)) continue;
+        const Mat4& model = frameMesh.model;
         for (size_t handle : MeshHandlesForDraw(meshComp)) {
             if (handle >= m_meshLibrary.size()) continue;
             const MeshGPU& mesh = m_meshLibrary[handle];
             if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
                 mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
             if (mesh.skinned) {
-                const VkDescriptorSet boneSet = resolveSkinnedBoneSet(ent, character, mesh);
+                const VkDescriptorSet boneSet = resolveSkinnedBoneSet(ent, frameMesh.bonePalette, mesh);
                 if (boneSet != VK_NULL_HANDLE && m_skinned.outlineMaskPipeline != VK_NULL_HANDLE) {
                     draws.push_back({&mesh, model, boneSet, 0, mesh.indexCount, nullptr});
                 }
                 continue;
             }
             auto addRange = [&](uint32_t indexOffset, uint32_t indexCount, uint32_t slot) {
-                const MaterialComponent* material = resolveMaterialForSlot(entity, meshComp, slot);
+                const RenderMaterial* material = resolveMaterialForSlot(frameMesh, slot);
                 const bool cutout = material && material->blendMode == MaterialBlendMode::Masked;
                 draws.push_back({&mesh, model, VK_NULL_HANDLE, indexOffset, indexCount, cutout ? material : nullptr});
             };
@@ -7633,8 +7337,10 @@ bool EngineFrameRenderer::recordOutlineMask(VkCommandBuffer cmd, uint32_t imageI
     const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
     if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0) {
         const MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
-        for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
-            if (isSelected(handle)) draws.push_back({&mesh, model, VK_NULL_HANDLE, 0, mesh.indexCount, nullptr});
+        for (const FrameCameraMesh* cameraMesh : EditorCameraMeshes(*frame, config)) {
+            if (cameraMesh->outlined) {
+                draws.push_back({&mesh, cameraMesh->model, VK_NULL_HANDLE, 0, mesh.indexCount, nullptr});
+            }
         }
     }
     if (draws.empty()) return false;
@@ -7669,7 +7375,7 @@ bool EngineFrameRenderer::recordOutlineMask(VkCommandBuffer cmd, uint32_t imageI
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outline.maskPipeline);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, outline.maskLayout, 0, 1,
                                     &m_descriptorSets[imageIndex], 1, &dynamicOffset);
-            const MaterialComponent* cutout = draw.cutout;
+            const RenderMaterial* cutout = draw.cutout;
             const uint32_t albedo = cutout && cutout->useAlbedoTexture && !cutout->albedoTexturePath.empty()
                 ? ensureMaterialTextureSlot(cutout->albedoTexturePath)
                 : m_defaultMaterialTextureSlot;
@@ -7756,27 +7462,18 @@ void EngineFrameRenderer::cleanupLightGizmoResources()
 }
 
 void EngineFrameRenderer::recordLightGizmos(VkCommandBuffer cmd, uint32_t imageIndex,
-                                             Scene* scene, const FrameRenderConfig& config)
+                                             const FrameScene* frame, const FrameRenderConfig& config)
 {
-    if (!m_lightGizmoInitialized || !scene) return;
+    if (!m_lightGizmoInitialized || !frame) return;
 
-    auto& registry = scene->GetRegistry();
+    for (const FrameLight& frameLight : frame->lights) {
+        if (frameLight.light->type != LightType::Directional) continue;
 
-    // Query all entities with both LightComponent and TransformComponent
-    auto lightView = registry.view<TransformComponent, LightComponent>();
-
-    for (auto entityHandle : lightView) {
-        auto& light = registry.get<LightComponent>(entityHandle);
-        if (light.type != LightType::Directional) continue;
-
-        bool isSelected = (static_cast<uint32_t>(entityHandle) == config.selectedEntity);
+        bool isSelected = (frameLight.id == config.selectedEntity);
         bool isHovered  = false; // Could wire up hover detection later
 
-        // Build world transform for this entity
-        Mat4 worldMat = scene->GetWorldTransform(Entity(entityHandle, scene));
-
         m_lightGizmo.Draw(cmd, m_descriptorSets[imageIndex],
-                          worldMat, m_frameViewMatrix, m_frameProjectionMatrix,
+                          frameLight.world, m_frameViewMatrix, m_frameProjectionMatrix,
                           m_frameCameraPos, isSelected, isHovered);
     }
 }
@@ -7845,6 +7542,24 @@ bool EngineFrameRenderer::CheckGizmoHover(float screenX, float screenY, const Ma
 // Private: Cleanup
 // ============================================================================
 
+void EngineFrameRenderer::cleanupDebugOverlayResources()
+{
+    if (m_debugOverlay.pipeline) {
+        vkDestroyPipeline(m_device->device, m_debugOverlay.pipeline, nullptr);
+        m_debugOverlay.pipeline = VK_NULL_HANDLE;
+    }
+    if (m_debugOverlay.pipelineLayout) {
+        vkDestroyPipelineLayout(m_device->device, m_debugOverlay.pipelineLayout, nullptr);
+        m_debugOverlay.pipelineLayout = VK_NULL_HANDLE;
+    }
+    for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+        m_debugOverlay.vertexBuffers[frame].Destroy(m_device->allocator);
+        m_debugOverlay.vertexCapacity[frame] = 0;
+    }
+    m_debugOverlay.initialized = false;
+    m_debugOverlay.vertexCount = 0;
+}
+
 void EngineFrameRenderer::cleanupSwapchainResources()
 {
     if (!m_device || !m_device->device) return;
@@ -7867,20 +7582,7 @@ void EngineFrameRenderer::cleanupSwapchainResources()
     cleanupIdPickerResources();
     cleanupOutlineResources();
     m_editorGrid.Cleanup(m_device->device);
-    if (m_debugOverlay.pipeline) {
-        vkDestroyPipeline(m_device->device, m_debugOverlay.pipeline, nullptr);
-        m_debugOverlay.pipeline = VK_NULL_HANDLE;
-    }
-    if (m_debugOverlay.pipelineLayout) {
-        vkDestroyPipelineLayout(m_device->device, m_debugOverlay.pipelineLayout, nullptr);
-        m_debugOverlay.pipelineLayout = VK_NULL_HANDLE;
-    }
-    for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
-        m_debugOverlay.vertexBuffers[frame].Destroy(m_device->allocator);
-        m_debugOverlay.vertexCapacity[frame] = 0;
-    }
-    m_debugOverlay.initialized = false;
-    m_debugOverlay.vertexCount = 0;
+    cleanupDebugOverlayResources();
 
     // Destroy swapchain-dependent HUI overlay resources (pipeline + per-image
     // buffers); textures and font atlases survive.
@@ -8081,8 +7783,9 @@ void EngineFrameRenderer::destroyAllResources()
     }
     m_retiredMeshes.clear();
     m_freeDynamicMeshSlots.clear();
-    
+
     cleanupBillboardResources();
+    cleanupDebugOverlayResources();
 
     // Cleanup editor grid
     m_editorGrid.Cleanup(m_device->device);
@@ -8095,8 +7798,6 @@ void EngineFrameRenderer::destroyAllResources()
         m_uiOverlay->Shutdown();
         m_uiOverlay.reset();
     }
-    m_uiCommands = nullptr;
-    m_uiCommandsSubmitted = false;
     
     // Cleanup outline renderer
     cleanupOutlineResources();
@@ -8396,58 +8097,14 @@ void EngineFrameRenderer::Skybox::CreateDescriptorSetLayout(VkDevice device)
     }
 }
 
-std::vector<char> EngineFrameRenderer::Skybox::ReadShaderFile(const std::string& name)
-{
-    const std::string candidates[] = {
-        "shaders/" + name,
-        "../shaders/" + name,
-        "build/Release/shaders/" + name,
-        "../build/Release/shaders/" + name
-    };
-    for (const auto& path : candidates) {
-        std::ifstream file(path, std::ios::ate | std::ios::binary);
-        if (!file.is_open()) continue;
-        size_t fileSize = static_cast<size_t>(file.tellg());
-        std::vector<char> buffer(fileSize);
-        file.seekg(0);
-        file.read(buffer.data(), fileSize);
-        file.close();
-        return buffer;
-    }
-    return {};
-}
-
-VkShaderModule EngineFrameRenderer::Skybox::CreateShaderModule(VkDevice device, const std::vector<char>& code)
-{
-    if (code.empty()) return VK_NULL_HANDLE;
-
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = code.size();
-    createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-
-    VkShaderModule shaderModule;
-    if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-        return VK_NULL_HANDLE;
-    }
-    return shaderModule;
-}
-
 void EngineFrameRenderer::Skybox::CreatePipeline(VkDevice device, VkRenderPass renderPass, VkExtent2D extent)
 {
-    auto vertCode = ReadShaderFile("skybox.vert.spv");
-    auto fragCode = ReadShaderFile("skybox.frag.spv");
-    if (vertCode.empty() || fragCode.empty()) {
-        std::cerr << "[Skybox] Failed to load skybox shaders\n";
-        return;
-    }
-
-    VkShaderModule vertShader = CreateShaderModule(device, vertCode);
-    VkShaderModule fragShader = CreateShaderModule(device, fragCode);
+    VkShaderModule vertShader = LoadShaderModule(device, "skybox.vert.spv");
+    VkShaderModule fragShader = LoadShaderModule(device, "skybox.frag.spv");
     if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
         if (vertShader) vkDestroyShaderModule(device, vertShader, nullptr);
         if (fragShader) vkDestroyShaderModule(device, fragShader, nullptr);
-        std::cerr << "[Skybox] Failed to create shader modules\n";
+        std::cerr << "[Skybox] Failed to load skybox shaders\n";
         return;
     }
 
@@ -8675,39 +8332,9 @@ void EngineFrameRenderer::EditorGrid::Init(VkDevice device, VkRenderPass renderP
         return;
     }
     
-    // Load shaders
-    auto loadShader = [device](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) continue;
-            size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), fileSize);
-            file.close();
-            
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            
-            VkShaderModule shaderModule;
-            if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-                return VK_NULL_HANDLE;
-            }
-            return shaderModule;
-        }
-        return VK_NULL_HANDLE;
-    };
     
-    VkShaderModule vertShader = loadShader("grid.vert.spv");
-    VkShaderModule fragShader = loadShader("grid.frag.spv");
+    VkShaderModule vertShader = LoadShaderModule(device, "grid.vert.spv");
+    VkShaderModule fragShader = LoadShaderModule(device, "grid.frag.spv");
     
     if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
         std::cerr << "[EditorGrid] Failed to load grid shaders\n";
@@ -8986,8 +8613,8 @@ bool EngineFrameRenderer::createToneMapResources()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(device, "tonemap.vert.spv");
-    VkShaderModule frag = LoadSpvModule(device, "tonemap.frag.spv");
+    VkShaderModule vert = LoadShaderModule(device, "tonemap.vert.spv");
+    VkShaderModule frag = LoadShaderModule(device, "tonemap.frag.spv");
     if (!vert || !frag) {
         std::cerr << "[EngineFrameRenderer] Missing tonemap.vert.spv or tonemap.frag.spv\n";
         if (vert) vkDestroyShaderModule(device, vert, nullptr);
@@ -9192,7 +8819,7 @@ bool EngineFrameRenderer::createBloomResources()
         cleanupBloomResources();
         return false;
     }
-    VkShaderModule module = LoadSpvModule(device, "bloom.comp.spv");
+    VkShaderModule module = LoadShaderModule(device, "bloom.comp.spv");
     if (!module) {
         std::cerr << "[EngineFrameRenderer] Missing bloom.comp.spv\n";
         cleanupBloomResources();
@@ -9248,16 +8875,16 @@ void EngineFrameRenderer::cleanupBloomResources()
     m_bloom.layoutReady = false;
 }
 
-bool EngineFrameRenderer::bloomEnabled(Scene* scene)
+bool EngineFrameRenderer::bloomEnabled(const FrameScene* frame)
 {
-    if (!m_bloom.pipeline || !scene) {
+    if (!m_bloom.pipeline || !frame) {
         return false;
     }
-    const EnvironmentComponent* env = findEnvironment(scene);
+    const RenderEnvironment* env = frame->environment;
     return env && env->post.bloomIntensity > 0.0f;
 }
 
-void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComponent::PostProcess& post)
+void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const RenderEnvironment::PostProcess& post)
 {
     const uint32_t mips = static_cast<uint32_t>(m_bloom.mipSizes.size());
     const VkImageSubresourceRange allMips{VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
@@ -9314,10 +8941,10 @@ void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComp
     }
 }
 
-void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, Scene* scene)
+void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, const FrameScene* frame)
 {
-    const EnvironmentComponent* env = scene ? findEnvironment(scene) : nullptr;
-    const EnvironmentComponent::PostProcess post = env ? env->post : EnvironmentComponent::PostProcess{};
+    const RenderEnvironment* env = frame ? frame->environment : nullptr;
+    const RenderEnvironment::PostProcess post = env ? env->post : RenderEnvironment::PostProcess{};
     vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_toneMap.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_toneMap.pipelineLayout,
@@ -9358,36 +8985,9 @@ bool EngineFrameRenderer::createDebugOverlayResources()
         return false;
     }
 
-    auto loadShader = [this](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) {
-                continue;
-            }
-            const size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), static_cast<std::streamsize>(fileSize));
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            VkShaderModule module = VK_NULL_HANDLE;
-            if (vkCreateShaderModule(m_device->device, &createInfo, nullptr, &module) == VK_SUCCESS) {
-                return module;
-            }
-        }
-        return VK_NULL_HANDLE;
-    };
 
-    VkShaderModule vert = loadShader("gizmo.vert.spv");
-    VkShaderModule frag = loadShader("gizmo.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "gizmo.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "gizmo.frag.spv");
     if (!vert || !frag) {
         if (vert) {
             vkDestroyShaderModule(m_device->device, vert, nullptr);
@@ -9709,8 +9309,8 @@ bool EngineFrameRenderer::createOutlineResources()
                               const VkPipelineVertexInputStateCreateInfo& input,
                               const VkPipelineDepthStencilStateCreateInfo& depth,
                               const VkPipelineColorBlendStateCreateInfo& blend, VkPipeline& out) {
-        VkShaderModule vert = LoadSpvModule(device, vertName);
-        VkShaderModule frag = LoadSpvModule(device, fragName);
+        VkShaderModule vert = LoadShaderModule(device, vertName);
+        VkShaderModule frag = LoadShaderModule(device, fragName);
         VkResult result = VK_ERROR_INITIALIZATION_FAILED;
         if (vert && frag) {
             VkPipelineShaderStageCreateInfo stages[2]{};
@@ -10041,39 +9641,9 @@ bool EngineFrameRenderer::createIdPickerResources()
         return false;
     }
     
-    // Load shaders
-    auto loadShader = [device](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) continue;
-            size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), fileSize);
-            file.close();
-            
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            
-            VkShaderModule shaderModule;
-            if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-                return VK_NULL_HANDLE;
-            }
-            return shaderModule;
-        }
-        return VK_NULL_HANDLE;
-    };
     
-    VkShaderModule vertShader = loadShader("entityid.vert.spv");
-    VkShaderModule fragShader = loadShader("entityid.frag.spv");
+    VkShaderModule vertShader = LoadShaderModule(device, "entityid.vert.spv");
+    VkShaderModule fragShader = LoadShaderModule(device, "entityid.frag.spv");
     
     if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
         std::cerr << "[IdPicker] Failed to load entity ID shaders\n";
@@ -10238,10 +9808,10 @@ bool EngineFrameRenderer::createIdPickerResources()
     return true;
 }
 
-void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame,
                                        const FrameRenderConfig& config)
 {
-    if (!m_idPicker.initialized || !scene) return;
+    if (!m_idPicker.initialized || !frame) return;
     
     VkClearValue clearValues[2];
     clearValues[0].color = {{1.0f, 1.0f, 1.0f, 1.0f}}; // Clear to max entity ID (no entity)
@@ -10275,24 +9845,17 @@ void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex,
                             0, 1, &m_descriptorSets[imageIndex], 1, &dynOffset);
     
     // Render all entities with their IDs
-    auto renderView = scene->GetEntitiesWith<TransformComponent, MeshRendererComponent>();
-    
     VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
     VkBuffer currentIndexBuffer = VK_NULL_HANDLE;
     VkPipeline currentPipeline = VK_NULL_HANDLE;
     
-    for (auto entityHandle : renderView) {
-        Entity entity(entityHandle, scene);
-        auto& transform = entity.GetComponent<TransformComponent>();
-        auto& renderer = entity.GetComponent<MeshRendererComponent>();
+    for (const FrameMesh& frameMesh : frame->meshes) {
+        const RenderId entityHandle = frameMesh.id;
+        const RenderMesh& renderer = *frameMesh.mesh;
         
-        if (!MeshIncludedInIdPick(renderer, config,
-                                  static_cast<uint32_t>(entityHandle))) continue;
+        if (!MeshIncludedInIdPick(renderer, config, entityHandle)) continue;
         if (!renderer.HasValidMesh()) continue;
 
-        const CharacterComponent* character = entity.HasComponent<CharacterComponent>()
-            ? &entity.GetComponent<CharacterComponent>()
-            : nullptr;
         const std::vector<size_t> handles = MeshHandlesForDraw(renderer);
         for (size_t handle : handles) {
             if (handle >= m_meshLibrary.size()) continue;
@@ -10300,7 +9863,7 @@ void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex,
             if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
                 mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
 
-            VkDescriptorSet boneSet = resolveSkinnedBoneSet(entityHandle, character, mesh);
+            VkDescriptorSet boneSet = resolveSkinnedBoneSet(entityHandle, frameMesh.bonePalette, mesh);
             const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
                                  m_skinned.idPipeline != VK_NULL_HANDLE;
             VkPipeline desiredPipeline = skinned
@@ -10336,8 +9899,8 @@ void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex,
             }
 
             IdPicker::IdPushConstants pc;
-            pc.model = CharacterAwareModelMatrix(scene, entity, renderer);
-            pc.entityId = static_cast<uint32_t>(entityHandle);
+            pc.model = frameMesh.model;
+            pc.entityId = entityHandle;
 
             vkCmdPushConstants(cmd, idLayout,
                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -10351,8 +9914,8 @@ void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex,
     if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0 &&
         m_idPicker.pipeline != VK_NULL_HANDLE) {
         MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
-        for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
-            if (ContainsEntityId(config.editorLockedEntities, static_cast<uint32_t>(handle))) continue;
+        for (const FrameCameraMesh* cameraMesh : EditorCameraMeshes(*frame, config)) {
+            if (ContainsEntityId(config.editorLockedEntities, cameraMesh->id)) continue;
             if (currentPipeline != m_idPicker.pipeline) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_idPicker.pipeline);
                 currentPipeline = m_idPicker.pipeline;
@@ -10370,8 +9933,8 @@ void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex,
                 currentIndexBuffer = mesh.indexBuffer.buffer;
             }
             IdPicker::IdPushConstants pc;
-            pc.model = model;
-            pc.entityId = static_cast<uint32_t>(handle);
+            pc.model = cameraMesh->model;
+            pc.entityId = cameraMesh->id;
             vkCmdPushConstants(cmd, m_idPicker.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(IdPicker::IdPushConstants), &pc);
             vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
@@ -10388,23 +9951,18 @@ void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex,
                                 m_billboardIdPipeline.layout, 0, 1,
                                 &m_descriptorSets[imageIndex], 1, &dynOff);
 
-        auto& reg = scene->GetRegistry();
-        auto iconView = reg.view<TransformComponent>();
-        for (auto ent : iconView) {
-            const std::optional<Hephaestus::EditorIcon> icon = Hephaestus::EditorIconFor(reg, ent);
-            if (!icon || m_editorIconSets[static_cast<size_t>(*icon)].empty()) continue;
-            const uint32_t entityId = static_cast<uint32_t>(ent);
+        for (const FrameEditorIcon& icon : frame->editorIcons) {
+            if (m_editorIconSets[static_cast<size_t>(icon.kind)].empty()) continue;
+            const uint32_t entityId = icon.id;
             if (!IsEditorEntityVisible(entityId, config) ||
                 ContainsEntityId(config.editorLockedEntities, entityId)) continue;
 
-            Mat4 worldMat = scene->GetWorldTransform(Entity(ent, scene));
-
             BillboardIdPipeline::PushConstants bpc{};
-            bpc.posX     = worldMat.m[12];
-            bpc.posY     = worldMat.m[13];
-            bpc.posZ     = worldMat.m[14];
+            bpc.posX     = icon.position.x;
+            bpc.posY     = icon.position.y;
+            bpc.posZ     = icon.position.z;
             bpc.size     = kLightIconHalfExtent;
-            bpc.entityId = static_cast<uint32_t>(ent);
+            bpc.entityId = entityId;
 
             vkCmdPushConstants(cmd, m_billboardIdPipeline.layout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -10684,10 +10242,10 @@ void EngineFrameRenderer::prepareCameraViews()
     }
 }
 
-void EngineFrameRenderer::recordCameraViews(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+void EngineFrameRenderer::recordCameraViews(VkCommandBuffer cmd, uint32_t imageIndex, const FrameScene* frame,
                                             const FrameRenderConfig& config)
 {
-    if (!scene) return;
+    if (!frame) return;
     const uint32_t imageCount = static_cast<uint32_t>(m_swapchain->images.size());
     // The main view's results stay as they were: stats, and the camera other code reads after the frame.
     const FrameStats stats = m_lastFrameStats;
@@ -10710,7 +10268,7 @@ void EngineFrameRenderer::recordCameraViews(VkCommandBuffer cmd, uint32_t imageI
         swapCameraViewState(view);
         m_recordingCameraView = true;
         updateCameraUBO(slot, request.camera, viewConfig);
-        recordMainPass(cmd, imageIndex, slot, scene, viewConfig);
+        recordMainPass(cmd, imageIndex, slot, frame, viewConfig);
         m_recordingCameraView = false;
         swapCameraViewState(view);
 

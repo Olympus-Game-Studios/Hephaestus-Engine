@@ -87,7 +87,7 @@ void RegisterPlayAutomation(AutomationService& service)
             if (!(fromHere ? context.Backend().StartPlayModeFromHere(error) : context.Backend().StartPlayMode(error))) {
                 return Failure(ErrorCode::ToolUnavailable, std::move(error));
             }
-            return ToolResult::Success({{"state", "playing"}});
+            return ToolResult::Success({{"state", PlayStateName(context.Backend().GetPlayState())}});
         }, PlayRequirement::EditorOnly));
 
     registerTool(Definition(
@@ -97,7 +97,8 @@ void RegisterPlayAutomation(AutomationService& service)
             if (!context.Backend().StopPlayMode(error)) {
                 return Failure(ErrorCode::ToolUnavailable, std::move(error));
             }
-            return ToolResult::Success({{"state", "editor"}});
+            const PlayState state = context.Backend().GetPlayState();
+            return ToolResult::Success({{"state", PlayStateName(state)}, {"stopPending", state != PlayState::Editor}});
         }, PlayRequirement::PlayModeActive));
 
     registerTool(Definition(
@@ -110,7 +111,7 @@ void RegisterPlayAutomation(AutomationService& service)
             if (!context.Backend().TogglePause(error)) {
                 return Failure(ErrorCode::ToolUnavailable, std::move(error));
             }
-            return ToolResult::Success({{"state", "paused"}});
+            return ToolResult::Success({{"state", PlayStateName(context.Backend().GetPlayState())}});
         }, PlayRequirement::PlayModeActive));
 
     registerTool(Definition(
@@ -123,7 +124,7 @@ void RegisterPlayAutomation(AutomationService& service)
             if (!context.Backend().TogglePause(error)) {
                 return Failure(ErrorCode::ToolUnavailable, std::move(error));
             }
-            return ToolResult::Success({{"state", "playing"}});
+            return ToolResult::Success({{"state", PlayStateName(context.Backend().GetPlayState())}});
         }, PlayRequirement::PlayModeActive));
 
     registerTool(Definition(
