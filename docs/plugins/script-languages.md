@@ -162,6 +162,8 @@ HP_GetGameModules(uint32_t hostApiVersion, uint32_t* count) {
 
 Game modules, like scripts, can mount read only ZIP or PK3 archives with `archiveMount` and read their files with `archiveReadFile`. Mounted files share one namespace that ignores case, a later mount wins for the same path, and every mount is removed when play stops. A game that reads content the player owns (an install folder outside the project) mounts it this way at runtime, so it is never packaged.
 
+`imageDecode` (appended; check `structSize`) decodes an image file held in memory to RGBA8, for a module that reads a game's own texture formats: CRN (crunch), DDS (BC1 to BC5, BC7, 32-bit RGBA or BGRA) and what `stb_image` reads (PNG, JPEG, TGA, BMP, PSD, GIF). Only the top level is decoded and channels come out as stored, so a module unswizzles formats such as DXT5 xGxR itself. A module that wants the image on a mesh writes it out (a TGA or PNG in its cache) and names it in a `.hematerial`. The decoder is `Hephaestus::DecodeImageToRgba8` (`engine/Assets/ImageDecode.h`), with crunch's `crn_decomp.h` vendored in `extern/crunch`.
+
 `meshCreate` builds an entity from triangle sections (`HPMeshSection`, one material slot each, counter-clockwise front faces, positions in metres). Its GPU buffers are freed when play stops, together with the session's archives.
 
 `meshUpdate` replaces that mesh's geometry, for animation: pass the same number of sections (their vertex and index counts may change); a section with a material changes that slot's material (a NULL one keeps it), and its bounds follow the new vertices. Uploads go to host visible buffers and never wait on the GPU, so a module can pose a model each frame.

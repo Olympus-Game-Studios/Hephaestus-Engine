@@ -35,6 +35,8 @@ typedef struct GameModuleTestStats {
     int animPropertyRegistered;
     int animBuiltInRejected;
     float warpFactor;
+    int imageDecoded;
+    int badImageRejected;
 } GameModuleTestStats;
 
 GameModuleTestStats* TestGameModule_Stats(void);

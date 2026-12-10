@@ -277,6 +277,8 @@ int main(int argc, char** argv)
                       "replaces its slot's, and a NULL one keeps it");
         pass &= Check(stats.meshUpdateCountRejected == 1 && replaced.size() == 2,
                       "meshUpdate refuses a different section count and uploads nothing");
+        pass &= Check(stats.imageDecoded == 1 && stats.badImageRejected == 1,
+                      "imageDecode decodes an image for a module and rejects bytes that are not one");
         pass &= Check(stats.badMeshRejected == 1 && uploads.size() == 3, "a mesh with an index past its vertices is rejected");
         const auto gunEntity = static_cast<entt::entity>(static_cast<uint32_t>(stats.gunEntity - 1));
         const auto clearedEntity = static_cast<entt::entity>(static_cast<uint32_t>(stats.clearedEntity - 1));

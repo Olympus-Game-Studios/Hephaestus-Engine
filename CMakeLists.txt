@@ -416,6 +416,7 @@ add_library(HephaestusFoundation STATIC
     engine/Scene/MaterialLayers.cpp
     engine/Assets/DerivedDataCache.cpp
     engine/Assets/TextureFormat.cpp
+    engine/Assets/ImageDecode.cpp
     engine/Assets/NativeAssets.cpp
     engine/Assets/MeshLod.cpp
     engine/Assets/DetailBake.cpp
@@ -434,6 +435,10 @@ target_include_directories(HephaestusFoundation PUBLIC
 target_link_libraries(HephaestusFoundation PUBLIC HephaestusPluginCore Vulkan::Vulkan glfw ufbx meshoptimizer xatlas)
 # Its block decoders only: a GPU without block-compressed sampling gets prepared textures decompressed (TextureFormat).
 target_link_libraries(HephaestusFoundation PRIVATE CMP_Core)
+# crn_decomp.h (included by ImageDecode) relies on type punning that strict aliasing would break.
+if(NOT MSVC)
+    set_source_files_properties(engine/Assets/ImageDecode.cpp PROPERTIES COMPILE_OPTIONS -fno-strict-aliasing)
+endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(HephaestusFoundation PUBLIC ${CMAKE_DL_LIBS} m pthread)
 endif()
@@ -1802,6 +1807,16 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     add_test(
         NAME IniFile
         COMMAND IniFileTests
+    )
+
+    add_executable(ImageDecodeTests
+        engine/Tests/ImageDecodeTests.cpp
+    )
+    target_link_libraries(ImageDecodeTests PRIVATE HephaestusRuntime)
+    target_include_directories(ImageDecodeTests PRIVATE engine extern)
+    add_test(
+        NAME ImageDecode
+        COMMAND ImageDecodeTests
     )
 
     add_executable(TextureDownscaleTests

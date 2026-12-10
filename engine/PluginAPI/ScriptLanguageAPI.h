@@ -575,6 +575,14 @@ typedef struct HPScriptHostAPI {
        upscaler) over the game; the player closes it with Close, Escape or a pad's B. Does nothing where the host
        has no such screen (the editor). */
     void (*graphicsOpenSettings)(void* host);
+    /* Appended; check structSize. Decodes an image file held in memory to RGBA8 (rows top to bottom) and hands the
+       pixels to `sink` once, valid only during the call: CRN (crunch), DDS (BC1 to BC5, BC7, 32-bit RGBA or BGRA) or
+       PNG, JPEG, TGA, BMP, PSD and GIF, recognised by signature. Only the top level of a mipmapped or cube file is
+       decoded, and channels come out as stored (a swizzled format is not unswizzled; BC4 is grey, BC5 has blue 0).
+       Returns 1, or 0 with a message for an unsupported or damaged file. */
+    int32_t (*imageDecode)(void* host, const void* data, size_t size,
+                           void (*sink)(void* user, uint32_t width, uint32_t height, const uint8_t* rgba), void* user,
+                           char* error, size_t errorSize);
 } HPScriptHostAPI;
 
 typedef enum HPTimelineAction {

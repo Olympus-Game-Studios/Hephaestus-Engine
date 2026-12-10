@@ -21,6 +21,31 @@ static void CountBytes(void* user, const void* data, size_t size) {
     *(size_t*)user = size;
 }
 
+static void CheckPixels(void* user, uint32_t width, uint32_t height, const uint8_t* rgba) {
+    /* The 2x1 BGRA image below, as RGBA. */
+    *(int*)user = width == 2 && height == 1 && rgba[0] == 30 && rgba[2] == 10 && rgba[7] == 80;
+}
+
+static void DecodeImages(const HPScriptHostAPI* host) {
+    /* A 2x1 32-bit BGRA DDS: a 128-byte header, then the pixels. */
+    uint8_t dds[136] = {'D', 'D', 'S', ' ', 124};
+    char error[256] = "";
+    const uint8_t pixels[8] = {10, 20, 30, 40, 50, 60, 70, 80};
+    dds[12] = 1;   /* height */
+    dds[16] = 2;   /* width */
+    dds[76] = 32;  /* pixel format size */
+    dds[80] = 0x41; /* RGB with alpha */
+    dds[88] = 32;  /* bits */
+    dds[94] = 0xff; /* red mask 0x00ff0000 */
+    dds[97] = 0xff; /* green mask 0x0000ff00 */
+    dds[100] = 0xff; /* blue mask 0x000000ff */
+    dds[107] = 0xff; /* alpha mask 0xff000000 */
+    memcpy(dds + 128, pixels, sizeof pixels);
+    host->imageDecode(host->host, dds, sizeof dds, CheckPixels, &g_Stats.imageDecoded, error, sizeof error);
+    g_Stats.badImageRejected = host->imageDecode(host->host, "not an image", 12, CheckPixels, NULL, error, sizeof error) == 0 &&
+                               error[0] != 0;
+}
+
 static int32_t GetWarp(void* user, HPEntityId entity, float values[4]) {
     (void)user;
     (void)entity;
@@ -55,6 +80,7 @@ static void* BeginPlay(const HPScriptHostAPI* host) {
         position.path = "position";
         g_Stats.animBuiltInRejected = host->animationRegisterProperty(host->host, &position) == 0;
     }
+    DecodeImages(host);
     snprintf(path, sizeof path, "%s/base.pk3", root);
     g_Stats.mounted = host->archiveMount(host->host, path, error, sizeof error);
     g_Stats.files = (int)host->archiveFileCount(host->host);

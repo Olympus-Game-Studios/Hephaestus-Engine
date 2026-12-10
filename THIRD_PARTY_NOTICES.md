@@ -5324,6 +5324,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## Crunch (crn_decomp.h)
+
+Crunch's CRN transcoder (`extern/crunch`, commit 36479bc697be19168daafbf15f47f3c60ccec004): decodes CRN (crunch)
+textures to DXT blocks for `engine/Assets/ImageDecode.cpp`. https://github.com/BinomialLLC/crunch
+
+Released to the public domain (see `extern/crunch/license.txt`); no attribution is required.
+
 ## AMD FidelityFX SDK
 
 AMD FidelityFX SDK 1.1.4 (`extern/FidelityFX-SDK`): the FSR 1 shader header (`ffx_fsr1.h`, compiled into the engine's

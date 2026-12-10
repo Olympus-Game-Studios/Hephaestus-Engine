@@ -6,6 +6,7 @@
 #include "../Animation/AnimatableProperties.h"
 #include "../Animation/CharacterPlayback.h"
 #include "../Animation/Timeline.h"
+#include "../Assets/ImageDecode.h"
 #include "../Assets/MeshAsset.h"
 #include "../Audio/AudioEngine.h"
 #include "../Core/EngineLog.h"
@@ -984,6 +985,7 @@ struct PluginScriptHost::HostApi {
         api.archiveFileCount = &ArchiveFileCount;
         api.archiveFileName = &ArchiveFileName;
         api.archiveReadFile = &ArchiveReadFile;
+        api.imageDecode = &ImageDecode;
         api.meshCreate = &MeshCreate;
         api.colliderAddConvexHulls = &ColliderAddConvexHulls;
         api.meshUpdate = &MeshUpdate;
@@ -1173,6 +1175,23 @@ struct PluginScriptHost::HostApi {
             return 0;
         }
         sink(user, bytes.data(), bytes.size());
+        return 1;
+    }
+
+    static int32_t ImageDecode(void*, const void* data, size_t size,
+                               void (*sink)(void* user, uint32_t width, uint32_t height, const uint8_t* rgba),
+                               void* user, char* error, size_t errorSize) {
+        if (!data || !sink) {
+            WriteError("imageDecode needs data and a sink", error, errorSize);
+            return 0;
+        }
+        Hephaestus::DecodedImage image;
+        std::string message;
+        if (!Hephaestus::DecodeImageToRgba8(static_cast<const uint8_t*>(data), size, image, message)) {
+            WriteError(message, error, errorSize);
+            return 0;
+        }
+        sink(user, image.width, image.height, image.rgba.data());
         return 1;
     }
 
