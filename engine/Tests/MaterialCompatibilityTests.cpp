@@ -405,6 +405,42 @@ bool TestMaskedBlendModeRoundtrip(const fs::path& outDir) {
     return ok;
 }
 
+bool TestEmissiveTextureRoundtrip(const fs::path& outDir) {
+    MaterialComponent material;
+    material.emissive = Vec3(1.0f, 1.0f, 1.0f);
+    material.emissiveStrength = 2.0f;
+    material.useEmissiveTexture = true;
+    material.emissiveTexturePath = "assets/textures/glow.png";
+    Graph graph;
+    BuildMinimalGraphFromLegacyPbr(material, graph);
+    const fs::path output = outDir / "emissive.saved.hematerial";
+    std::string error;
+    bool ok = Check(SaveMaterialAssetCompat(output, material, "Glow", graph, {}, error), "save emissive: " + error);
+    const json saved = LoadJson(output);
+    ok &= Check(saved.value("useEmissiveTexture", false) && saved.value("emissiveTexturePath", std::string()) ==
+                                                                  "assets/textures/glow.png",
+                "an emissive texture is saved");
+    MaterialComponent loaded;
+    std::string displayName;
+    Graph loadedGraph;
+    ok &= Check(LoadMaterialAssetCompat(output, loaded, displayName, loadedGraph, error) && loaded.useEmissiveTexture &&
+                    loaded.emissiveTexturePath == "assets/textures/glow.png",
+                "an emissive texture loads back");
+    // Evaluating the material's graph (what the editor does on compile) keeps it, since no node drives it.
+    MaterialComponent evaluated = loaded;
+    ok &= Check(EvaluateGraph(loadedGraph, evaluated, error) && evaluated.useEmissiveTexture &&
+                    evaluated.emissiveTexturePath == "assets/textures/glow.png",
+                "graph evaluation keeps the emissive texture: " + error);
+    MaterialComponent plain;
+    Graph plainGraph;
+    BuildMinimalGraphFromLegacyPbr(plain, plainGraph);
+    const fs::path plainOutput = outDir / "plain.saved.hematerial";
+    ok &= Check(SaveMaterialAssetCompat(plainOutput, plain, "Plain", plainGraph, {}, error) &&
+                    !LoadJson(plainOutput).contains("emissiveTexturePath"),
+                "a material without one writes no emissive texture keys");
+    return ok;
+}
+
 bool TestProjectMaterialsMigrate(const fs::path& folder) {
     bool ok = true;
     int checked = 0;
@@ -580,6 +616,7 @@ int main(int argc, char** argv) {
     ok &= TestExpandedNodesAndShaderGeneration();
     ok &= TestDefaultGraphIsLossless();
     ok &= TestMaskedBlendModeRoundtrip(outDir);
+    ok &= TestEmissiveTextureRoundtrip(outDir);
     ok &= TestCompiledMaterialShaders(root, outDir);
     if (argc > 2) {
         ok &= TestProjectMaterialsMigrate(fs::path(argv[2]));

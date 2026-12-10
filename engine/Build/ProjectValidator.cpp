@@ -87,7 +87,7 @@ bool ReadJson(const std::filesystem::path& path, json& out, std::string& error) 
 bool IsKnownReferenceKey(const std::string& key) {
     static const std::set<std::string> keys = {
         "meshSource", "appliedMaterialPaths", "albedoTexturePath", "normalTexturePath",
-        "roughnessTexturePath", "metallicTexturePath", "aoTexturePath", "scriptPath",
+        "roughnessTexturePath", "metallicTexturePath", "aoTexturePath", "emissiveTexturePath", "scriptPath",
         "clipPath", "hdriPath", "hdrPath", "environmentPath", "skyboxPath", "skybox",
         "prefabPath", "blueprintPath", "resourcePath", "imageId", "backgroundImageId",
         "controller", "defaultScene", "lastScene", "defaultInputProfile",

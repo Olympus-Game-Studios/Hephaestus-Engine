@@ -88,7 +88,9 @@ struct alignas(16) MaterialUBO {
     uint32_t lightmapTextureIndex;
     uint32_t graphTextureSlots[16]; // shaders/triangle.frag graphTextureSlots, read by compiled material graphs
     uint32_t layerCount;
-    uint32_t layerPadding[3];
+    uint32_t useEmissiveTexture;   // shaders/triangle.frag layerInfo.y
+    uint32_t emissiveTextureIndex; // layerInfo.z
+    uint32_t layerPadding;
     // shaders/triangle.frag MaterialLayerData
     struct Layer {
         uint32_t config[4];
@@ -5215,6 +5217,8 @@ const RenderMaterial* EngineFrameRenderer::loadMaterialFromPath(const std::strin
         if (j.contains("metallicTexturePath")) loadedMaterial.metallicTexturePath = j["metallicTexturePath"].get<std::string>();
         if (j.contains("useAoTexture")) loadedMaterial.useAoTexture = j["useAoTexture"].get<bool>();
         if (j.contains("aoTexturePath")) loadedMaterial.aoTexturePath = j["aoTexturePath"].get<std::string>();
+        loadedMaterial.useEmissiveTexture = j.value("useEmissiveTexture", false);
+        loadedMaterial.emissiveTexturePath = j.value("emissiveTexturePath", std::string());
         loadedMaterial.useLightmap = j.value("useLightmap", false);
         loadedMaterial.lightmapTexturePath = j.value("lightmapTexturePath", std::string());
         if (j.contains("deform") && j["deform"].is_object()) {
@@ -5682,6 +5686,7 @@ void ForEachMaterialTexture(const RenderMaterial& mat, Fn&& fn)
     if (mat.useRoughnessTexture && !mat.roughnessTexturePath.empty()) fn(mat.roughnessTexturePath, U::Mask);
     if (mat.useMetallicTexture && !mat.metallicTexturePath.empty()) fn(mat.metallicTexturePath, U::Mask);
     if (mat.useAoTexture && !mat.aoTexturePath.empty()) fn(mat.aoTexturePath, U::Mask);
+    if (mat.useEmissiveTexture && !mat.emissiveTexturePath.empty()) fn(mat.emissiveTexturePath, U::Colour);
     if (mat.useLightmap && !mat.lightmapTexturePath.empty()) fn(mat.lightmapTexturePath, U::Colour);
     for (size_t i = 0; i < std::min(mat.layers.size(), kMaxMaterialLayers); ++i) {
         const MaterialLayer& layer = mat.layers[i];
@@ -6407,6 +6412,11 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                     matUBO.lightmapTextureIndex = ensureMaterialTextureSlot(mat.lightmapTexturePath);
                 }
                 matUBO.useLightmap = matUBO.lightmapTextureIndex != m_defaultMaterialTextureSlot ? 1u : 0u;
+                matUBO.emissiveTextureIndex = m_defaultMaterialTextureSlot;
+                if (mat.useEmissiveTexture && !mat.emissiveTexturePath.empty()) {
+                    matUBO.emissiveTextureIndex = ensureMaterialTextureSlot(mat.emissiveTexturePath);
+                }
+                matUBO.useEmissiveTexture = matUBO.emissiveTextureIndex != m_defaultMaterialTextureSlot ? 1u : 0u;
                 matUBO.layerCount = static_cast<uint32_t>(std::min(mat.layers.size(), kMaxMaterialLayers));
                 matUBO.deformWave[0] = mat.deformWave.base;
                 matUBO.deformWave[1] = mat.deformWave.amplitude;
@@ -6680,6 +6690,9 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                             }
                             if (mat->useAoTexture && !mat->aoTexturePath.empty()) {
                                 ensureMaterialTextureSlot(mat->aoTexturePath, Hephaestus::TextureUsage::Mask);
+                            }
+                            if (mat->useEmissiveTexture && !mat->emissiveTexturePath.empty()) {
+                                ensureMaterialTextureSlot(mat->emissiveTexturePath);
                             }
                         }
                     }

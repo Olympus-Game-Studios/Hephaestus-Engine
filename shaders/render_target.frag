@@ -72,7 +72,7 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     uint useLightmap;         // offset 136: baked lighting from lightmapTextureIndex at the second UV set
     uint lightmapTextureIndex; // offset 140
     uvec4 graphTextureSlots[4]; // offset 144: texture slots a compiled material graph samples
-    uvec4 layerInfo;            // offset 208: x layer count
+    uvec4 layerInfo;            // offset 208: x layer count, y use the emissive texture, z its slot
     MaterialLayerData layers[4]; // offset 224
 } material;
 

@@ -128,6 +128,8 @@ bool LoadMaterialAssetCompat(const std::filesystem::path& path,
     if (root.contains("aoTexturePath") && root["aoTexturePath"].is_string()) outMaterial.aoTexturePath = root["aoTexturePath"].get<std::string>();
     if (root.contains("useLightmap") && root["useLightmap"].is_boolean()) outMaterial.useLightmap = root["useLightmap"].get<bool>();
     if (root.contains("lightmapTexturePath") && root["lightmapTexturePath"].is_string()) outMaterial.lightmapTexturePath = root["lightmapTexturePath"].get<std::string>();
+    if (root.contains("useEmissiveTexture") && root["useEmissiveTexture"].is_boolean()) outMaterial.useEmissiveTexture = root["useEmissiveTexture"].get<bool>();
+    if (root.contains("emissiveTexturePath") && root["emissiveTexturePath"].is_string()) outMaterial.emissiveTexturePath = root["emissiveTexturePath"].get<std::string>();
     if (root.contains("layers")) {
         std::string layerError;
         if (!ParseMaterialLayers(root["layers"], outMaterial.layers, layerError)) {
@@ -373,6 +375,13 @@ bool SaveMaterialAssetCompat(const std::filesystem::path& path,
     } else {
         root.erase("useLightmap");
         root.erase("lightmapTexturePath");
+    }
+    if (material.useEmissiveTexture || !material.emissiveTexturePath.empty()) {
+        root["useEmissiveTexture"] = material.useEmissiveTexture;
+        root["emissiveTexturePath"] = Hephaestus::AssetPathPolicy::ToPortableKey({}, material.emissiveTexturePath);
+    } else {
+        root.erase("useEmissiveTexture");
+        root.erase("emissiveTexturePath");
     }
     if (!material.layers.empty()) {
         root["layers"] = MaterialLayersToJson(material.layers);

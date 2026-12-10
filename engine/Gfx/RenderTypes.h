@@ -183,6 +183,10 @@ struct RenderMaterial {
     std::string aoTexturePath;
     bool useAoTexture = false;
 
+    // Glow colour: multiplies emissive * emissiveStrength, so set emissive (white for the map as it is) to see it
+    std::string emissiveTexturePath;
+    bool useEmissiveTexture = false;
+
     // Baked lighting sampled at the mesh's second UV set; replaces dynamic lighting when used
     std::string lightmapTexturePath;
     bool useLightmap = false;

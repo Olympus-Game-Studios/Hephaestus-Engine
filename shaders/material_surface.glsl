@@ -17,6 +17,9 @@ Surface evaluateSurfaceCoverage(vec3 N) {
     surface.opacity = material.opacity;
     surface.clipThreshold = material.opacityMask;
     surface.emissive = material.emissive * material.emissiveStrength;
+    if (material.layerInfo.y != 0u) {
+        surface.emissive *= texture(materialTextures[material.layerInfo.z % MAX_TEXTURE_SLOTS], surface.texCoord, ubo.mipBias).rgb;
+    }
     surface.normal = N;
     surface.roughness = material.roughness;
     surface.metallic = material.metallic;
