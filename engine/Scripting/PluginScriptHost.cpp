@@ -109,11 +109,12 @@ std::filesystem::file_time_type WriteTime(const std::filesystem::path& path) {
 
 } // namespace
 
-static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::ImageTint) == HP_UI_IMAGE_TINT &&
+static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::LetterSpacing) == HP_UI_LETTER_SPACING &&
+              static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::ImageTint) == HP_UI_IMAGE_TINT &&
               static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::Text) == HP_UI_TEXT_CONTENT &&
               static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::ChildAlignment) == HP_UI_CHILD_ALIGNMENT,
               "HPUIProperty must list LuaScriptEngine::UIWidgetProperty in the same order");
-static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetKind::Grid) == HP_UI_GRID,
+static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetKind::Path) == HP_UI_PATH,
               "HPUIWidgetKind must list LuaScriptEngine::UIWidgetKind in the same order");
 static_assert(static_cast<uint32_t>(Hephaestus::AnimValueKind::Colour4) == HP_ANIM_COLOUR4 &&
                   static_cast<uint32_t>(Hephaestus::AnimValueKind::Int) == HP_ANIM_INT,
@@ -792,7 +793,7 @@ struct PluginScriptHost::HostApi {
 
     static int32_t UISet(void* host, uint32_t widget, uint32_t property, const HPValue* value) {
         LuaScriptEngine* lua = Lua(host);
-        if (!lua || !value || property > HP_UI_IMAGE_TINT) {
+        if (!lua || !value || property > HP_UI_LETTER_SPACING) {
             return 0;
         }
         return lua->UISet(widget, static_cast<LuaScriptEngine::UIWidgetProperty>(property), ToPropertyValue(*value));
@@ -863,7 +864,7 @@ struct PluginScriptHost::HostApi {
         api.uiCreateSimpleMenu = [](void* host) -> uint32_t { return Lua(host) ? Lua(host)->UICreateSimpleMenu() : 0; };
         api.uiGetRoot = [](void* host, uint32_t screen) -> uint32_t { return Lua(host) ? Lua(host)->UIGetRoot(screen) : 0; };
         api.uiCreateWidget = [](void* host, uint32_t parent, uint32_t kind, const char* text) -> uint32_t {
-            if (!Lua(host) || kind > HP_UI_GRID) {
+            if (!Lua(host) || kind > HP_UI_PATH) {
                 return 0;
             }
             return Lua(host)->UICreateWidget(parent, static_cast<LuaScriptEngine::UIWidgetKind>(kind), text ? text : "");
@@ -898,6 +899,44 @@ struct PluginScriptHost::HostApi {
         };
         api.uiSetOnClick = &UISetOnClick;
         api.uiSetOnHover = &UISetOnHover;
+        api.uiSetPathContours = [](void* host, uint32_t widget, const float* points, const uint32_t* contourSizes,
+                                   uint32_t contourCount) -> int32_t {
+            if (!Lua(host) || (contourCount > 0 && !contourSizes)) return 0;
+            std::vector<std::vector<Vec2>> contours(contourCount);
+            size_t read = 0;
+            for (uint32_t c = 0; c < contourCount; ++c) {
+                if (contourSizes[c] > 0 && !points) return 0;
+                contours[c].reserve(contourSizes[c]);
+                for (uint32_t k = 0; k < contourSizes[c]; ++k, read += 2) {
+                    contours[c].emplace_back(points[read], points[read + 1]);
+                }
+            }
+            return Lua(host)->UISetPathContours(widget, std::move(contours));
+        };
+        api.uiScreenSetRenderTarget = [](void* host, uint32_t screen, const char* imageId, uint32_t width,
+                                         uint32_t height, int32_t everyFrame) -> int32_t {
+            return Lua(host) && Lua(host)->UISetScreenRenderTarget(screen, imageId ? imageId : "", width, height,
+                                                                   everyFrame != 0);
+        };
+        api.renderTargetSave = [](void*, const char* imageId, const char* path) -> int32_t {
+            if (!imageId || !*imageId || !path || !*path) return 0;
+            return Hephaestus::RenderTargetRequests::Instance().RequestReadback(imageId, path);
+        };
+        api.renderTargetReadPixels = [](void*, const char* imageId, uint8_t* rgba, size_t rgbaSize, uint32_t* width,
+                                        uint32_t* height) -> int32_t {
+            if (!imageId || !*imageId) return -1;
+            Hephaestus::RenderTargetRequests& targets = Hephaestus::RenderTargetRequests::Instance();
+            Hephaestus::RenderTargetPixels pixels;
+            if (!targets.TakePixels(imageId, pixels)) return targets.RequestReadback(imageId, "") ? 0 : -1;
+            if (width) *width = pixels.width;
+            if (height) *height = pixels.height;
+            if (!rgba || rgbaSize < pixels.rgba.size()) {
+                targets.StorePixels(imageId, std::move(pixels));
+                return -1;
+            }
+            std::copy(pixels.rgba.begin(), pixels.rgba.end(), rgba);
+            return 1;
+        };
         api.callControllerFunction = [](void* host, HPEntityId entity, const char* function, const HPValue* args,
                                         uint32_t argCount) -> int32_t {
             return entity != 0 &&

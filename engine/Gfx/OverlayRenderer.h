@@ -30,6 +30,15 @@ public:
     virtual void SetExternalImage(const std::string& imageId, VkImage image, VkImageView view, VkSampler sampler,
                                   uint32_t width, uint32_t height) = 0;
     virtual void RemoveExternalImage(const std::string& imageId) = 0;
+
+    /// Draws the new picture of the off-screen UI render target `imageId` (a `ui` RenderTargetRequest) into
+    /// `framebuffer`: a pass of `renderPass` (colour cleared to transparent, plus depth) begun and ended here, outside
+    /// any other pass. Prepared by PrepareFrame, which runs whenever HasDrawCommands is true (it is while a UI target
+    /// exists). Returns false, recording nothing, when the target has nothing new since it was last drawn.
+    /// `redraw`: the image was (re)made and lost its picture, so the last one is drawn again from the next frame.
+    virtual bool RecordTarget(VkCommandBuffer cmd, uint32_t imageIndex, const std::string& imageId,
+                              VkRenderPass renderPass, VkFramebuffer framebuffer, uint32_t width, uint32_t height,
+                              bool redraw) = 0;
 };
 
 } // namespace Hephaestus

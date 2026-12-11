@@ -397,7 +397,7 @@ float UIFontAtlas::MeasureWordWidth(const std::vector<uint32_t>& codepoints) {
     return width;
 }
 
-UITextLayoutResult UIFontAtlas::LayoutText(const std::string& text, float maxWidth, bool wordWrap) {
+UITextLayoutResult UIFontAtlas::LayoutText(const std::string& text, float maxWidth, bool wordWrap, float letterSpacing) {
     UITextLayoutResult result;
     if (!m_Loaded || text.empty()) {
         result.ok = m_Loaded;
@@ -430,7 +430,7 @@ UITextLayoutResult UIFontAtlas::LayoutText(const std::string& text, float maxWid
             Token t;
             t.isSpace = true;
             t.codepoints.push_back(cp);
-            t.width = GetGlyph(cp) ? GetGlyph(cp)->advance : 0.0f;
+            t.width = (GetGlyph(cp) ? GetGlyph(cp)->advance : 0.0f) + letterSpacing;
             tokens.push_back(std::move(t));
             continue;
         }
@@ -444,7 +444,7 @@ UITextLayoutResult UIFontAtlas::LayoutText(const std::string& text, float maxWid
             const uint32_t next = DecodeUTF8(view, index);
             t.codepoints.push_back(next);
         }
-        t.width = MeasureWordWidth(t.codepoints);
+        t.width = MeasureWordWidth(t.codepoints) + letterSpacing * static_cast<float>(t.codepoints.size());
         tokens.push_back(std::move(t));
     }
 
@@ -470,12 +470,12 @@ UITextLayoutResult UIFontAtlas::LayoutText(const std::string& text, float maxWid
                 laid.width = glyph->width;
                 laid.height = glyph->height;
                 line.glyphs.push_back(laid);
-                penX += glyph->advance;
+                penX += glyph->advance + letterSpacing;
                 previous = cp;
                 hasPrevious = true;
             }
         }
-        line.width = penX;
+        line.width = hasPrevious ? penX - letterSpacing : penX;
         result.lines.push_back(std::move(line));
     };
 

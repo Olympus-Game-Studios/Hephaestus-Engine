@@ -3,6 +3,7 @@
 #include "ScriptLanguageAPI.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <exception>
 #include <optional>
@@ -629,7 +630,7 @@ inline std::vector<HPNamedValue> Fields(const UIStyle& style) {
 }
 } // namespace detail
 
-/// A UI widget: a panel, text, button, image, box or grid. Setters return
+/// A UI widget: a panel, text, button, image, box, grid or path. Setters return
 /// false when the widget is gone or is the wrong kind for that property.
 class Widget {
 public:
@@ -676,6 +677,9 @@ public:
     bool SetFontSize(float size) const { return Set(HP_UI_FONT_SIZE, Value(size)); }
     bool SetFontBold(bool bold) const { return Set(HP_UI_FONT_BOLD, Value(bold)); }
     bool SetFontItalic(bool italic) const { return Set(HP_UI_FONT_ITALIC, Value(italic)); }
+    /// A family name, or a .ttf/.otf file in the project (as `fonts/Panel.ttf` under assets).
+    bool SetFontFamily(std::string_view family) const { return Set(HP_UI_FONT_FAMILY, Value(std::string(family))); }
+    bool SetLetterSpacing(float spacing) const { return Set(HP_UI_LETTER_SPACING, Value(spacing)); }
     bool SetTextAlignment(UIAlign alignment) const { return Set(HP_UI_TEXT_ALIGNMENT, Value(detail::Name(alignment))); }
     bool SetWordWrap(bool wrap) const { return Set(HP_UI_WORD_WRAP, Value(wrap)); }
     bool SetTextShadow(bool enabled) const { return Set(HP_UI_TEXT_SHADOW, Value(enabled)); }
@@ -712,6 +716,29 @@ public:
     Widget AddVerticalBox() const { return Add(HP_UI_VERTICAL_BOX, ""); }
     Widget AddHorizontalBox() const { return Add(HP_UI_HORIZONTAL_BOX, ""); }
     Widget AddGrid() const { return Add(HP_UI_GRID, ""); }
+    /// Filled outlines: give them with SetPathContours and a colour with SetBackgroundColor.
+    Widget AddPath() const { return Add(HP_UI_PATH, ""); }
+
+    /// A path's outlines, each a closed simple polygon (concave allowed, either winding) in the widget's local
+    /// layout units. False when this is not a path or the engine is older than paths.
+    bool SetPathContours(const std::vector<std::vector<Vec2>>& contours) const {
+        const HPScriptHostAPI& host = detail::Host();
+        if (host.structSize < offsetof(HPScriptHostAPI, uiSetPathContours) + sizeof(host.uiSetPathContours) ||
+            !host.uiSetPathContours) {
+            return false;
+        }
+        std::vector<float> points;
+        std::vector<uint32_t> sizes;
+        for (const auto& contour : contours) {
+            sizes.push_back(static_cast<uint32_t>(contour.size()));
+            for (const Vec2& point : contour) {
+                points.push_back(point.x);
+                points.push_back(point.y);
+            }
+        }
+        return host.uiSetPathContours(host.host, m_Handle, points.data(), sizes.data(),
+                                      static_cast<uint32_t>(sizes.size())) != 0;
+    }
 
 private:
     bool Set(uint32_t property, const Value& value) const {
@@ -737,6 +764,19 @@ public:
     /// A widget of a .hui layout by its ID.
     Widget GetWidget(std::string_view id) const {
         return Widget(detail::Host().uiGetWidget(detail::Host().host, m_Handle, std::string(id).c_str()));
+    }
+    /// Draws this screen off-screen into the render target `imageId` (width x height pixels, one layout unit per
+    /// pixel, no mouse input) instead of onto the view. Image widgets and material base colour or emissive texture
+    /// paths equal to `imageId` show it. everyFrame redraws it every frame; otherwise it is drawn at the next update
+    /// and again after each call. An empty id puts it back on the view. False when the engine is older than this.
+    bool SetRenderTarget(std::string_view imageId, uint32_t width, uint32_t height, bool everyFrame) const {
+        const HPScriptHostAPI& host = detail::Host();
+        if (host.structSize < offsetof(HPScriptHostAPI, uiScreenSetRenderTarget) + sizeof(host.uiScreenSetRenderTarget) ||
+            !host.uiScreenSetRenderTarget) {
+            return false;
+        }
+        return host.uiScreenSetRenderTarget(host.host, m_Handle, std::string(imageId).c_str(), width, height,
+                                            everyFrame ? 1 : 0) != 0;
     }
 
 private:
@@ -797,6 +837,34 @@ inline bool SetCursorMode(CursorMode mode) {
     return detail::Host().uiSetCursorMode(detail::Host().host, static_cast<uint32_t>(mode)) != 0;
 }
 inline CursorMode GetCursorMode() { return static_cast<CursorMode>(detail::Host().uiGetCursorMode(detail::Host().host)); }
+/// Writes the render target `imageId` as a PNG with transparency at `path` a frame or two later.
+inline bool SaveRenderTarget(std::string_view imageId, std::string_view path) {
+    const HPScriptHostAPI& host = detail::Host();
+    if (host.structSize < offsetof(HPScriptHostAPI, renderTargetSave) + sizeof(host.renderTargetSave) ||
+        !host.renderTargetSave) {
+        return false;
+    }
+    return host.renderTargetSave(host.host, std::string(imageId).c_str(), std::string(path).c_str()) != 0;
+}
+/// The render target `imageId`'s pixels (RGBA8, top row first, straight alpha, sRGB): 0 until they are back (call
+/// again on a later frame), then 1 with `rgba`, `width` and `height` filled; -1 for no such target.
+inline int ReadRenderTargetPixels(std::string_view imageId, std::vector<uint8_t>& rgba, uint32_t& width,
+                                  uint32_t& height) {
+    const HPScriptHostAPI& host = detail::Host();
+    if (host.structSize < offsetof(HPScriptHostAPI, renderTargetReadPixels) + sizeof(host.renderTargetReadPixels) ||
+        !host.renderTargetReadPixels) {
+        return -1;
+    }
+    const std::string id(imageId);
+    width = height = 0;
+    int result = host.renderTargetReadPixels(host.host, id.c_str(), rgba.data(), rgba.size(), &width, &height);
+    if (result < 0 && static_cast<size_t>(width) * height * 4 > rgba.size()) {
+        rgba.resize(static_cast<size_t>(width) * height * 4);
+        result = host.renderTargetReadPixels(host.host, id.c_str(), rgba.data(), rgba.size(), &width, &height);
+    }
+    if (result == 1) rgba.resize(static_cast<size_t>(width) * height * 4);
+    return result;
+}
 } // namespace UI
 
 /// Contact details for collision and trigger callbacks.

@@ -67,7 +67,8 @@ public:
     void SetDrawCommands(const std::vector<UIDrawCommand>& commands) override;
     void ClearDrawCommands() override;
     void PrepareFrame() override;
-    bool HasDrawCommands() const override { return m_Commands != nullptr; }
+    /** True while there is a command list to draw or a UI render target (UICanvasTargets) to keep up to date. */
+    bool HasDrawCommands() const override;
 
     // ── IFontAtlasProvider ───────────────────────────────────────────────────
     UIFontAtlas* GetOrCreateAtlas(const UIFontKey& key) override;
@@ -92,6 +93,9 @@ public:
     void SetExternalImage(const std::string& imageId, VkImage image, VkImageView view, VkSampler sampler,
                           uint32_t width, uint32_t height) override;
     void RemoveExternalImage(const std::string& imageId) override;
+
+    bool RecordTarget(VkCommandBuffer cmd, uint32_t imageIndex, const std::string& imageId, VkRenderPass renderPass,
+                      VkFramebuffer framebuffer, uint32_t width, uint32_t height, bool redraw) override;
 
 private:
     struct UITextureEntry {
@@ -137,8 +141,18 @@ private:
         float pad = 0.0f;
     };
 
+    /** An off-screen UI render target's newest content, built into geometry by PrepareFrame and drawn by
+     *  RecordTarget; `buffers` are per swapchain image, as m_FrameBuffers. */
+    struct TargetState {
+        uint64_t version = 0;
+        bool pending = false;
+        UIVec2 size{};
+        UIBatchData data;
+        std::vector<FrameBuffers> buffers;
+    };
+
     // Resource creation
-    bool createPipeline(VkRenderPass renderPass);
+    bool createPipeline(VkRenderPass renderPass, uint32_t subpass, VkPipeline& pipeline);
     bool createFrameBuffers();
     bool createDescriptorResources();
     void destroyFrameBuffers();
@@ -164,7 +178,10 @@ private:
     UITextureInfo ResolveDynamicTexture(const std::string& imageId);
 
     // Recording helpers
-    bool EnsureFrameBuffers(uint32_t imageIndex, uint32_t vertexCount, uint32_t indexCount);
+    bool EnsureFrameBuffers(FrameBuffers& fb, uint32_t vertexCount, uint32_t indexCount);
+    void RecordBatches(VkCommandBuffer cmd, VkPipeline pipeline, const UIBatchData& data, FrameBuffers& fb,
+                       const UIVec2& viewport);
+    void PrepareTargets(const UITextureResolver& resolver);
 
     VulkanDevice* m_Device = nullptr;
     VmaAllocator m_Allocator = VK_NULL_HANDLE;
@@ -187,6 +204,9 @@ private:
     VkDescriptorPool m_DescriptorPool = VK_NULL_HANDLE;
     VkPipelineLayout m_PipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_Pipeline = VK_NULL_HANDLE;
+    VkPipeline m_TargetPipeline = VK_NULL_HANDLE; // for the frame renderer's render target pass
+    VkRenderPass m_TargetPass = VK_NULL_HANDLE;
+    std::unordered_map<std::string, TargetState> m_Targets;
     VkRenderPass m_RenderPass = VK_NULL_HANDLE;
     uint32_t m_Subpass = 0;
     bool m_SrgbOutput = false;

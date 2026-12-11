@@ -5,10 +5,12 @@
 #include "../../Assets/AssetManager.h"
 #include "../HephaestusUI/Rendering/HUIGeometryBuilder.h"
 #include "../HephaestusUI/UIDynamicImages.h"
+#include "../HephaestusUI/UIPath.h"
 
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QMouseEvent>
 #include <algorithm>
@@ -216,6 +218,7 @@ void RuntimeUIOverlayWidget::paintEvent(QPaintEvent* event)
             font.setPointSizeF(emPixels * 72.0 / std::max(1, painter.device()->logicalDpiY()));
             font.setBold(drawText.bold);
             font.setItalic(drawText.italic);
+            font.setLetterSpacing(QFont::AbsoluteSpacing, drawText.letterSpacing);
             painter.setFont(font);
 
             QRectF rect = toQRectF(drawText.rect);
@@ -262,6 +265,26 @@ void RuntimeUIOverlayWidget::paintEvent(QPaintEvent* event)
             painter.setPen(Qt::NoPen);
             painter.setBrush(placeholder);
             painter.drawRect(toQRectF(drawImage.rect));
+            continue;
+        }
+
+        if (const auto* drawPath = std::get_if<Hephaestus::HephaestusUI::UIDrawPathCommand>(&command)) {
+            const auto* geometry = drawPath->geometry.get();
+            if (!geometry) continue;
+            QColor fill = toQColor(drawPath->color);
+            fill.setAlphaF(clamp01(fill.alphaF() * drawPath->opacity));
+            // Each contour is its own filled shape, as the game renderer draws it (overlaps never cut holes).
+            for (std::size_t c = 0; c < geometry->contourStarts.size(); ++c) {
+                QPolygonF polygon;
+                for (uint32_t k = 0; k < geometry->contourSizes[c]; ++k) {
+                    const auto& p = geometry->points[geometry->contourStarts[c] + k];
+                    polygon << QPointF(drawPath->origin.x + p.x * drawPath->scale, drawPath->origin.y + p.y * drawPath->scale);
+                }
+                QPainterPath path;
+                path.addPolygon(polygon);
+                path.closeSubpath();
+                painter.fillPath(path, fill);
+            }
             continue;
         }
 

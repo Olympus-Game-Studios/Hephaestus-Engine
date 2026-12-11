@@ -380,14 +380,14 @@ public:
 
     // Game UI, shared by Lua's UI, display and destroy tables and plugin languages.
     // Screens and widgets are handles; 0 means none.
-    enum class UIWidgetKind : uint32_t { Panel, Text, Button, Image, VerticalBox, HorizontalBox, Grid };
+    enum class UIWidgetKind : uint32_t { Panel, Text, Button, Image, VerticalBox, HorizontalBox, Grid, Path };
     /// One per Lua UI.set* function. Enums are the Lua strings ("topCenter", "fit", ...).
     enum class UIWidgetProperty : uint32_t {
         Position, Size, Visible, Opacity, ZOrder, Text, Image, Spacing, GridColumns, GridSpacing,
         Enabled, Padding, Margin, MinSize, MaxSize, Anchor, HAlignment, VAlignment, BackgroundColor,
         BorderColor, BorderWidth, CornerRadius, TextColor, FontSize, FontBold, FontItalic,
         TextAlignment, TextShadow, TextShadowColor, TextShadowOffset, WordWrap, Focused,
-        ChildAlignment, ImageScaleMode, ImageTint
+        ChildAlignment, ImageScaleMode, ImageTint, FontFamily, LetterSpacing
     };
     bool UIIsAvailable() const;
     uint32_t UICreateSimpleMenu();
@@ -418,6 +418,11 @@ public:
     bool UIIsButton(uint32_t handle) const;
     bool UISetOnClick(uint32_t handle, std::function<void()> callback);
     bool UISetOnHover(uint32_t handle, std::function<void(bool)> callback);
+    /// A Path widget's outlines (points in its local layout units), triangulated now; false for another widget.
+    bool UISetPathContours(uint32_t handle, std::vector<std::vector<Vec2>> contours);
+    /// UIScreen::SetRenderTarget for a screen handle; false for no screen or a size outside 1 to 4096.
+    bool UISetScreenRenderTarget(uint32_t screenHandle, const std::string& imageId, uint32_t width, uint32_t height,
+                                 bool everyFrame);
     uint32_t UILoadHUI(const std::string& filePath, std::string& outError);
     uint32_t UIGetWidget(uint32_t screenHandle, const std::string& widgetId) const;
     uint32_t UIDisplay(const std::string& filePath, std::string& outError);
@@ -766,6 +771,9 @@ private:
     static int Lua_UI_setOnClick(lua_State* L);
     static int Lua_UI_setOnHover(lua_State* L);
     static int Lua_UI_createGrid(lua_State* L);
+    static int Lua_UI_createPath(lua_State* L);
+    static int Lua_UI_setPathContours(lua_State* L);
+    static int Lua_UI_setScreenRenderTarget(lua_State* L);
     static int Lua_UI_setGridColumns(lua_State* L);
     static int Lua_UI_setGridSpacing(lua_State* L);
     static int Lua_UI_setEnabled(lua_State* L);
@@ -781,6 +789,8 @@ private:
     static int Lua_UI_setCornerRadius(lua_State* L);
     static int Lua_UI_setTextColor(lua_State* L);
     static int Lua_UI_setFontSize(lua_State* L);
+    static int Lua_UI_setFontFamily(lua_State* L);
+    static int Lua_UI_setLetterSpacing(lua_State* L);
     static int Lua_UI_setFontBold(lua_State* L);
     static int Lua_UI_setFontItalic(lua_State* L);
     static int Lua_UI_setTextAlignment(lua_State* L);

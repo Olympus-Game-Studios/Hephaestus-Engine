@@ -110,6 +110,26 @@ Widgets do not render directly. They emit commands into `UIRenderer`:
 - `UIDrawImageCommand` (image + tint + scale mode)
 - `UIDrawTextCommand` (text, font family/size/weight, alignment, wrap, shadow)
 - `UIPushClipRectCommand` / `UIPopClipRectCommand` (nested clipping)
+- `UIDrawPathCommand` (`UIPath`: filled outlines). It points at the element's
+  `UIPathGeometry`, triangulated by ear clipping when the contours are set and
+  shared by every frame's command; the command adds only the origin, scale,
+  colour and opacity. The Vulkan backend insets the fill half a pixel and adds a
+  one-pixel fringe fading to transparent (per-vertex alpha, no shader change),
+  the same edge ramp as the rounded-rect SDF.
+
+A screen can be drawn off-screen instead (`UIScreen::SetRenderTarget(imageId,
+width, height, everyFrame)`): `UISystem::Render` skips it, and its `Update`
+lays it out at the target size (one unit per pixel, no mouse routing) and
+publishes its commands to `UICanvasTargets` every frame or only when asked. The
+screen also registers a `ui` request in `RenderTargetRequests`, so the frame
+renderer owns the image like any render target (an Image widget's id, and a
+material texture path equal to the id, sample it). The Vulkan overlay builds
+each new picture into geometry in `PrepareFrame` and draws it in
+`IOverlayRenderer::RecordTarget`, after the main pass, into a pass that clears
+to transparent; a recreated image (swapchain change, resize) is drawn again from
+the last picture. `RenderTargetRequests::RequestReadback` copies a drawn target
+back (one-shot copy and queue wait before the next frame is recorded), undoes
+the premultiplication, and writes a PNG or keeps the pixels for `TakePixels`.
 
 The command stream is already in paint order (parent before children, siblings
 sorted by ascending z-order). Backend responsibility:
@@ -178,7 +198,7 @@ Cursor mode resets to `Game` when play mode stops or `UISystem::ClearScreens()` 
 - `backgroundColor`
 - `backgroundImageId`, `imageScaleMode`, `imageTint`
 - `borderColor`, `borderWidth`, `cornerRadius`
-- `textColor`, `fontFamily`, `fontSize`, `fontBold`, `fontItalic`, `textAlignment`
+- `textColor`, `fontFamily`, `fontSize`, `fontBold`, `fontItalic`, `letterSpacing`, `textAlignment`
 - `textShadow`, `textShadowColor`, `textShadowOffset`
 - `padding`, `opacity`, `scale`
 
@@ -189,8 +209,16 @@ Runtime text is rendered with a glyph atlas:
 - **Atlas:** one RGBA8 atlas per (family, size, bold, italic) combination, packed
   lazily as glyphs are requested (`UIFontAtlas`)
 - **Metrics:** advance, bearing, baseline, line height, basic kerning, UTF-8 decoding
-- **Font discovery:** bundled fonts in `assets/fonts/` (Roboto is shipped with the
-  engine), falling back to platform system font directories
+- **Font discovery:** a family can name a `.ttf`/`.otf` file, absolute or under the
+  project root, its `assets/` or `assets/fonts/` (`UIFontAtlas::ResolveFontFile`), so
+  each element can use a project font (`UIFont` family, or a style's `fontFamily`);
+  otherwise bundled fonts in `assets/fonts/` (Roboto is shipped with the engine),
+  falling back to platform system font directories
+- **Letter spacing:** `UIFont::SetLetterSpacing` or a style's `letterSpacing` (layout
+  units, scaled with the UI into `UIDrawTextCommand::letterSpacing` pixels) adds a step
+  after every character but the last of a line in `UIFontAtlas::LayoutText`, which word
+  wrap and `MeasureHUIText` count too; the editor's Qt overlay uses
+  `QFont::AbsoluteSpacing`
 - Glyphs are cached; the atlas is only re-uploaded when new glyphs are rasterized
 
 ## 9. Renderer Backends

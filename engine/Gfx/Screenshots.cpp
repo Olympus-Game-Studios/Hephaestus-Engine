@@ -45,7 +45,7 @@ void ScreenshotRequests::Clear() {
 }
 
 bool WriteScaledPng(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t maxWidth, const std::string& path,
-                    std::string& error) {
+                    std::string& error, bool keepAlpha) {
     if (!rgba || width == 0 || height == 0) {
         error = "no pixels";
         return false;
@@ -59,17 +59,17 @@ bool WriteScaledPng(const uint8_t* rgba, uint32_t width, uint32_t height, uint32
         for (uint32_t x = 0; x < outW; ++x) {
             const uint32_t x0 = static_cast<uint32_t>(static_cast<uint64_t>(x) * width / outW);
             const uint32_t x1 = std::max(x0 + 1, static_cast<uint32_t>(static_cast<uint64_t>(x + 1) * width / outW));
-            uint64_t sum[3] = {0, 0, 0};
+            uint64_t sum[4] = {0, 0, 0, 0};
             for (uint32_t sy = y0; sy < y1; ++sy) {
                 for (uint32_t sx = x0; sx < x1; ++sx) {
                     const uint8_t* p = rgba + (static_cast<size_t>(sy) * width + sx) * 4;
-                    for (int c = 0; c < 3; ++c) sum[c] += p[c];
+                    for (int c = 0; c < 4; ++c) sum[c] += p[c];
                 }
             }
             const uint64_t count = static_cast<uint64_t>(x1 - x0) * (y1 - y0);
             uint8_t* o = out.data() + (static_cast<size_t>(y) * outW + x) * 4;
             for (int c = 0; c < 3; ++c) o[c] = static_cast<uint8_t>(sum[c] / count);
-            o[3] = 255;
+            o[3] = keepAlpha ? static_cast<uint8_t>(sum[3] / count) : 255;
         }
     }
     std::error_code ec;

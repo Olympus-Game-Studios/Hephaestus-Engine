@@ -520,6 +520,8 @@ add_library(HephaestusRuntime STATIC
     engine/UI/HephaestusUI/UIInputRouter.cpp
     engine/UI/HephaestusUI/UILayout.cpp
     engine/UI/HephaestusUI/UIPanel.cpp
+    engine/UI/HephaestusUI/UIPath.cpp
+    engine/UI/HephaestusUI/UICanvasTargets.cpp
     engine/UI/HephaestusUI/UIRenderer.cpp
     engine/UI/HephaestusUI/UIScreen.cpp
     engine/UI/HephaestusUI/UISimpleMenuExample.cpp
@@ -2316,6 +2318,12 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     add_test(NAME RenderRegression COMMAND RenderRegressionTests ${CMAKE_CURRENT_SOURCE_DIR}
              WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
     set_tests_properties(RenderRegression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    add_executable(UIRenderTargetTests engine/Tests/UIRenderTargetTests.cpp)
+    target_link_libraries(UIRenderTargetTests PRIVATE HephaestusRuntime)
+    target_include_directories(UIRenderTargetTests PRIVATE engine extern extern/entt/single_include)
+    add_test(NAME UIRenderTarget COMMAND UIRenderTargetTests WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
+    set_tests_properties(UIRenderTarget PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
     add_executable(AnimationCurveTests
         engine/Tests/AnimationCurveTests.cpp

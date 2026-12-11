@@ -102,6 +102,7 @@ struct UIStyle {
     float fontSize = 0.0f;
     bool fontBold = false;
     bool fontItalic = false;
+    float letterSpacing = 0.0f; // extra space after each character in layout units; 0 keeps the font's
     UITextAlignment textAlignment = UITextAlignment::Left;
 
     UISpacing padding = {};

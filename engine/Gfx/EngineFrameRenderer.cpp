@@ -926,6 +926,8 @@ bool EngineFrameRenderer::RenderFrame(const FrameScene* frame, const RenderCamer
     m_pacedFrameSeconds = m_hasPacedTime ? std::chrono::duration<double>(pacedNow - m_lastPacedTime).count() : 0.0;
     m_lastPacedTime = pacedNow;
     m_hasPacedTime = true;
+    syncRenderTargets();
+    readBackRenderTargets();
     flushPendingTextureDescriptorUpdates(imageIndex);
     if (frame && frame->key != m_warmedHiddenScene) {
         m_warmedHiddenMeshes.clear();
@@ -2855,6 +2857,11 @@ void EngineFrameRenderer::destroyRenderTargetPipeline()
     m_renderTargetSampler = VK_NULL_HANDLE;
 }
 
+namespace {
+// A render target's material texture slot key: no texture file's key starts with it.
+const std::string kRenderTargetTextureKey = "<render target>";
+} // namespace
+
 bool EngineFrameRenderer::createRenderTarget(const std::string& imageId, uint32_t width, uint32_t height)
 {
     RenderTargetGpu target;
@@ -2870,9 +2877,13 @@ bool EngineFrameRenderer::createRenderTarget(const std::string& imageId, uint32_
     image.samples = VK_SAMPLE_COUNT_1_BIT;
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
     image.format = m_renderTargetFormat;
-    image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    // Drawn sRGB encoded into a UNORM image when the swapchain is UNORM: materials sample it through an sRGB view.
+    const bool srgbView = m_renderTargetFormat == VK_FORMAT_R8G8B8A8_UNORM;
+    if (srgbView) image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     bool ok = vmaCreateImage(m_device->allocator, &image, &alloc, &target.colour, &target.colourAllocation, nullptr) ==
               VK_SUCCESS;
+    image.flags = 0;
     image.format = VK_FORMAT_D32_SFLOAT;
     image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     ok = ok && vmaCreateImage(m_device->allocator, &image, &alloc, &target.depth, &target.depthAllocation, nullptr) ==
@@ -2884,6 +2895,11 @@ bool EngineFrameRenderer::createRenderTarget(const std::string& imageId, uint32_
         view.format = m_renderTargetFormat;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         ok = vkCreateImageView(m_device->device, &view, nullptr, &target.colourView) == VK_SUCCESS;
+        target.materialView = target.colourView;
+        if (ok && srgbView) {
+            view.format = VK_FORMAT_R8G8B8A8_SRGB;
+            ok = vkCreateImageView(m_device->device, &view, nullptr, &target.materialView) == VK_SUCCESS;
+        }
     }
     if (ok) {
         view.image = target.depth;
@@ -2953,8 +2969,22 @@ void EngineFrameRenderer::destroyRenderTarget(const std::string& imageId)
     if (found == m_renderTargets.end()) return;
     vkDeviceWaitIdle(m_device->device); // the UI or a frame in flight may still use it
     if (m_uiOverlay) m_uiOverlay->RemoveExternalImage(imageId);
+    // A material slot sampling it samples the blank texture instead, written before any frame binds its set again.
+    if (const auto slot = m_materialTextureLookup.find(kRenderTargetTextureKey + imageId);
+        slot != m_materialTextureLookup.end()) {
+        MaterialTextureSlot& material = m_materialTextureSlots[slot->second];
+        material.descriptor.sampler = m_dummyTexture.sampler;
+        material.descriptor.imageView = m_dummyTexture.imageView;
+        material.key.clear();
+        material.lastUsedFrame = 0; // free for the next texture
+        for (auto& pending : m_pendingTextureSlotUpdates) pending.push_back(slot->second);
+        m_materialTextureLookup.erase(slot);
+    }
     RenderTargetGpu& target = found->second;
     if (target.framebuffer) vkDestroyFramebuffer(m_device->device, target.framebuffer, nullptr);
+    if (target.materialView && target.materialView != target.colourView) {
+        vkDestroyImageView(m_device->device, target.materialView, nullptr);
+    }
     if (target.colourView) vkDestroyImageView(m_device->device, target.colourView, nullptr);
     if (target.depthView) vkDestroyImageView(m_device->device, target.depthView, nullptr);
     if (target.colour) vmaDestroyImage(m_device->allocator, target.colour, target.colourAllocation);
@@ -3010,14 +3040,165 @@ void EngineFrameRenderer::syncRenderTargets()
     }
 }
 
+uint32_t EngineFrameRenderer::renderTargetMaterialSlot(const std::string& imageId)
+{
+    const auto target = m_renderTargets.find(imageId);
+    if (target == m_renderTargets.end() || !m_renderTargetSampler) return kNoMaterialTextureSlot;
+    const std::string key = kRenderTargetTextureKey + imageId;
+    if (const auto found = m_materialTextureLookup.find(key); found != m_materialTextureLookup.end()) {
+        m_materialTextureSlots[found->second].lastUsedFrame = m_frameSerial;
+        return found->second;
+    }
+    uint32_t slotIndex = static_cast<uint32_t>(m_materialTextureSlots.size());
+    if (m_materialTextureSlots.size() >= kMaxMaterialTextureSlots) {
+        std::vector<uint64_t> lastUsed;
+        lastUsed.reserve(m_materialTextureSlots.size());
+        for (const auto& slot : m_materialTextureSlots) lastUsed.push_back(slot.lastUsedFrame);
+        slotIndex = PickIdleMaterialTextureSlot(lastUsed, m_defaultMaterialTextureSlot, m_frameSerial, MAX_FRAMES_IN_FLIGHT);
+        if (slotIndex == kNoMaterialTextureSlot) return m_defaultMaterialTextureSlot;
+        // As commitTexture: the idle texture lives until every descriptor set has been rewritten.
+        MaterialTextureSlot& old = m_materialTextureSlots[slotIndex];
+        m_materialTextureLookup.erase(old.key);
+        m_retiredTextures.emplace(m_nextRetiredTexture++, RetiredTexture{old.texture, m_frameSerial});
+        old = MaterialTextureSlot{};
+    } else {
+        m_materialTextureSlots.emplace_back();
+    }
+    MaterialTextureSlot& slot = m_materialTextureSlots[slotIndex];
+    slot.valid = true;
+    slot.descriptor = {m_renderTargetSampler, target->second.materialView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    slot.key = key;
+    slot.prepared = true; // nothing for the asset pipeline to prepare
+    slot.lastUsedFrame = m_frameSerial;
+    m_materialTextureLookup.emplace(key, slotIndex);
+    for (auto& pending : m_pendingTextureSlotUpdates) pending.push_back(slotIndex);
+    return slotIndex;
+}
+
+namespace {
+// The UI blends premultiplied colour into a transparent target: undone here, in linear light for an sRGB image.
+void UnpremultiplyRgba(std::vector<uint8_t>& rgba, bool srgb)
+{
+    float toLinear[256];
+    for (int i = 0; i < 256; ++i) {
+        const float c = static_cast<float>(i) / 255.0f;
+        toLinear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        const uint8_t a = rgba[i + 3];
+        if (a == 0 || a == 255) continue;
+        const float alpha = static_cast<float>(a) / 255.0f;
+        for (size_t k = 0; k < 3; ++k) {
+            float c = srgb ? toLinear[rgba[i + k]] : static_cast<float>(rgba[i + k]) / 255.0f;
+            c = std::min(1.0f, c / alpha);
+            if (srgb) c = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+            rgba[i + k] = static_cast<uint8_t>(std::lround(c * 255.0f));
+        }
+    }
+}
+} // namespace
+
+void EngineFrameRenderer::readBackRenderTargets()
+{
+    std::vector<std::pair<std::string, std::string>> requests = RenderTargetRequests::Instance().TakeReadbackRequests();
+    for (const auto& [id, path] : requests) {
+        const auto found = m_renderTargets.find(id);
+        if (found == m_renderTargets.end() || !found->second.drawn) {
+            RenderTargetRequests::Instance().RequestReadback(id, path); // not drawn yet: a later frame
+            continue;
+        }
+        const RenderTargetGpu& target = found->second;
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(target.width) * target.height * 4;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = bytes;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        if (vmaCreateBuffer(m_device->allocator, &info, &alloc, &buffer, &allocation, nullptr) != VK_SUCCESS) {
+            std::cerr << "[EngineFrameRenderer] Render target '" << id << "' readback: no buffer\n";
+            continue;
+        }
+        VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cmdAlloc.commandPool = m_device->commandPool;
+        cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cmdAlloc.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        vkAllocateCommandBuffers(m_device->device, &cmdAlloc, &cmd);
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &begin);
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = target.colour;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &barrier);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {target.width, target.height, 1};
+        vkCmdCopyImageToBuffer(cmd, target.colour, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &barrier);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        const bool copied = vkQueueSubmit(m_device->graphicsQueue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+                            vkQueueWaitIdle(m_device->graphicsQueue) == VK_SUCCESS;
+        vkFreeCommandBuffers(m_device->device, m_device->commandPool, 1, &cmd);
+        RenderTargetPixels pixels;
+        void* mapped = nullptr;
+        if (copied && vmaMapMemory(m_device->allocator, allocation, &mapped) == VK_SUCCESS) {
+            vmaInvalidateAllocation(m_device->allocator, allocation, 0, VK_WHOLE_SIZE);
+            const auto* source = static_cast<const uint8_t*>(mapped);
+            pixels.rgba.assign(source, source + bytes);
+            pixels.width = target.width;
+            pixels.height = target.height;
+            vmaUnmapMemory(m_device->allocator, allocation);
+        }
+        vmaDestroyBuffer(m_device->allocator, buffer, allocation);
+        if (pixels.rgba.empty()) {
+            std::cerr << "[EngineFrameRenderer] Render target '" << id << "' readback failed\n";
+            continue;
+        }
+        UnpremultiplyRgba(pixels.rgba, m_renderTargetFormat == VK_FORMAT_R8G8B8A8_SRGB);
+        if (path.empty()) {
+            RenderTargetRequests::Instance().StorePixels(id, std::move(pixels));
+            continue;
+        }
+        std::string error;
+        if (!WriteScaledPng(pixels.rgba.data(), pixels.width, pixels.height, 0, path, error, true)) {
+            std::cerr << "[EngineFrameRenderer] Render target '" << id << "' to " << path << ": " << error << "\n";
+        }
+    }
+}
+
 void EngineFrameRenderer::recordRenderTargets(VkCommandBuffer cmd, uint32_t imageIndex)
 {
     if (m_renderTargets.empty() || !m_renderTargetPipeline) return;
     const std::map<std::string, RenderTargetRequest> requests = RenderTargetRequests::Instance().Snapshot();
     constexpr float kDegreesToRadians = 3.14159265f / 180.0f;
-    for (const auto& [id, target] : m_renderTargets) {
+    for (auto& [id, target] : m_renderTargets) {
         const auto request = requests.find(id);
         if (request == requests.end()) continue;
+        if (request->second.ui) {
+            if (m_uiOverlay && m_uiOverlay->RecordTarget(cmd, imageIndex, id, m_renderTargetPass, target.framebuffer,
+                                                         target.width, target.height, !target.drawn)) {
+                target.drawn = true;
+            }
+            continue;
+        }
+        target.drawn = true;
         VkClearValue clears[2]{};
         clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
         clears[1].depthStencil = {1.0f, 0};
@@ -5327,6 +5508,8 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
     if (rawPath.empty()) return m_defaultMaterialTextureSlot;
 
     namespace fs = std::filesystem;
+    // shortcut: a render target is sampled sRGB decoded whatever the usage; fine for colour and emissive.
+    if (const uint32_t target = renderTargetMaterialSlot(rawPath); target != kNoMaterialTextureSlot) return target;
     const std::string key = textureKey(rawPath, usage);
 
     // Check if already loaded
@@ -6136,7 +6319,6 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
                                           const FrameScene* frame, const FrameRenderConfig& config)
 {
     if (!m_recordingCameraView) {
-        syncRenderTargets();
         serviceScreenshots();
     } else if (frameSlot < m_instanceCursor.size()) {
         m_instanceCursor[frameSlot] = 1;
