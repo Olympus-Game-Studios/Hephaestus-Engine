@@ -231,6 +231,7 @@ void VulkanHUIRenderer::Shutdown() {
     }
     m_Textures.clear();
     m_TextureLookup.clear();
+    m_TextureLastUsed.clear();
     for (auto& [id, entry] : m_DynamicTextures) DestroyDynamicStaging(entry);
     m_DynamicTextures.clear();
     m_ExternalImages.clear();
@@ -295,6 +296,7 @@ void VulkanHUIRenderer::PrepareFrame() {
     PrepareTargets(resolver);
     UploadDirtyAtlases();
     EvictIdleAtlases();
+    EvictFileImages();
     m_GeometryReady = hasCommands;
 }
 
@@ -464,6 +466,23 @@ void VulkanHUIRenderer::EvictIdleAtlases() {
     }
 }
 
+void VulkanHUIRenderer::EvictFileImages() {
+    if (m_TextureLookup.size() <= kMaxFileImages) return;
+    std::vector<std::pair<uint32_t, std::string>> idle; // last drawn frame, file
+    for (const auto& [path, slot] : m_TextureLookup) {
+        const uint32_t used = m_TextureLastUsed[path];
+        if (used != m_FrameCounter) idle.emplace_back(used, path);
+    }
+    std::sort(idle.begin(), idle.end());
+    for (const auto& [used, path] : idle) {
+        if (m_TextureLookup.size() <= kMaxFileImages) break;
+        const uint32_t slot = m_TextureLookup[path];
+        if (slot < m_Textures.size() && m_Textures[slot].valid) RetireSlotTexture(slot);
+        m_TextureLookup.erase(path);
+        m_TextureLastUsed.erase(path);
+    }
+}
+
 void VulkanHUIRenderer::ReapRetiredTextures() {
     if (!m_Device) return;
     for (auto it = m_RetiredTextures.begin(); it != m_RetiredTextures.end();) {
@@ -557,6 +576,7 @@ UITextureInfo VulkanHUIRenderer::ResolveTexture(const std::string& imageId) {
 
     const auto lookup = m_TextureLookup.find(absPath);
     if (lookup != m_TextureLookup.end()) {
+        m_TextureLastUsed[absPath] = m_FrameCounter;
         const UITextureEntry& entry = m_Textures[lookup->second];
         return {static_cast<int32_t>(lookup->second), entry.width, entry.height};
     }
@@ -580,6 +600,7 @@ UITextureInfo VulkanHUIRenderer::ResolveTexture(const std::string& imageId) {
     m_Textures[slot].valid = true;
     WriteDescriptorSet(slot);
     m_TextureLookup[absPath] = slot;
+    m_TextureLastUsed[absPath] = m_FrameCounter;
 
     std::cout << "[HUI] UI texture loaded: " << absPath << " (slot " << slot << ")\n";
     return {static_cast<int32_t>(slot), m_Textures[slot].width, m_Textures[slot].height};

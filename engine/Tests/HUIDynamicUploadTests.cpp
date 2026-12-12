@@ -1,14 +1,18 @@
 // HUI dynamic images (video frames) on a real Vulkan device: each frame's new picture is staged by PrepareFrame,
 // copied by RecordUploads in that frame's command buffer and drawn by RecordDraw. Checks the drawn colour every
-// frame with two frames in flight, a size change, an image removed and set again, and Shutdown with an upload
-// staged but never recorded. Runs the Khronos validation layer when it is installed and fails on its errors.
+// frame with two frames in flight, a size change, an image removed and set again, 700 image files drawn in turn (more
+// than the descriptor pool holds) and Shutdown with an upload staged but never recorded. Runs the Khronos validation layer when it is installed and fails on its errors.
 #include "Gfx/VulkanBuffer.h"
 #include "Gfx/VulkanDevice.h"
 #include "UI/HephaestusUI/Rendering/VulkanHUIRenderer.h"
 #include "UI/HephaestusUI/UIDynamicImages.h"
 #include "UI/HephaestusUI/UIRenderer.h"
 
+#include <array>
 #include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <string>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -58,6 +62,20 @@ std::vector<uint8_t> Solid(uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t
         pixels[i + 3] = 255;
     }
     return pixels;
+}
+
+// A w x h uncompressed 32-bit TGA of one colour, which the UI loads as an image file.
+void WriteTga(const std::filesystem::path& path, std::array<uint8_t, 3> rgb, uint16_t w = 8, uint16_t h = 8) {
+    uint8_t header[18]{};
+    header[2] = 2; // uncompressed true colour
+    header[12] = uint8_t(w), header[13] = uint8_t(w >> 8), header[14] = uint8_t(h), header[15] = uint8_t(h >> 8);
+    header[16] = 32, header[17] = 0x28; // 8 alpha bits, rows top to bottom
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(header), sizeof(header));
+    for (uint32_t p = 0; p < uint32_t(w) * h; ++p) {
+        const uint8_t bgra[4] = {rgb[2], rgb[1], rgb[0], 255};
+        out.write(reinterpret_cast<const char*>(bgra), 4);
+    }
 }
 
 } // namespace
@@ -213,12 +231,11 @@ int main() {
             pass &= Check(same, "each frame draws the picture set for it");
             submitted[i] = false;
         };
-        auto frame = [&](uint32_t n, uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, const char* when) {
+        // Draws frame n with the commands set and expects colour r, g, b at its centre.
+        auto draw = [&](uint32_t n, uint8_t r, uint8_t g, uint8_t b, const char* when) {
             const uint32_t i = n % kFrames;
             verify(i, when);
             vkResetFences(dev, 1, &fences[i]);
-            const std::vector<uint8_t> pixels = Solid(w, h, r, g, b);
-            store.Set(image.imageId, pixels.data(), w, h);
             hui.PrepareFrame();
             VkCommandBuffer cmd = commands[i];
             vkResetCommandBuffer(cmd, 0);
@@ -249,6 +266,11 @@ int main() {
             expected[i][2] = b;
             submitted[i] = true;
         };
+        auto frame = [&](uint32_t n, uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b, const char* when) {
+            const std::vector<uint8_t> pixels = Solid(w, h, r, g, b);
+            store.Set(image.imageId, pixels.data(), w, h);
+            draw(n, r, g, b, when);
+        };
 
         uint32_t n = 0;
         for (; n < 40; ++n) frame(n, 32, 32, static_cast<uint8_t>(n * 6), static_cast<uint8_t>(250 - n * 6), 40, "same size");
@@ -257,6 +279,35 @@ int main() {
         store.Remove(image.imageId);
         for (int k = 0; k < 10; ++k, ++n) frame(n, 48, 16, 10, 20, static_cast<uint8_t>(30 + k * 20), "set again after removal");
         for (uint32_t i = 0; i < kFrames; ++i) verify(i, "last frames");
+
+        // More image files than the descriptor pool holds, each drawn once in turn (a scrolled list of thumbnails):
+        // the least recently drawn are freed, so every one still draws, and drawn again after eviction it loads again.
+        {
+            const std::filesystem::path folder = std::filesystem::temp_directory_path() / "HUIDynamicUploadTests";
+            std::filesystem::create_directories(folder);
+            constexpr uint32_t kFiles = 700; // past the pool's 512 sets
+            auto colour = [](uint32_t k) {
+                return std::array<uint8_t, 3>{uint8_t(k % 251), uint8_t((k * 7) % 253), uint8_t(255 - k % 200)};
+            };
+            for (uint32_t k = 0; k < kFiles; ++k) WriteTga(folder / ("image" + std::to_string(k) + ".tga"), colour(k));
+            for (uint32_t i = 0; i < kFrames; ++i) verify(i, "before the image files");
+            std::vector<HUI::UIDrawCommand> files(1);
+            for (uint32_t k = 0; k <= kFiles; ++k, ++n) {
+                const uint32_t which = k == kFiles ? 0 : k; // the first file again, long since evicted
+                HUI::UIDrawImageCommand fileImage = image;
+                fileImage.imageId = (folder / ("image" + std::to_string(which) + ".tga")).string();
+                files[0] = fileImage;
+                hui.SetDrawCommands(files);
+                const auto c = colour(which);
+                draw(n, c[0], c[1], c[2], "an image file");
+            }
+            for (uint32_t i = 0; i < kFrames; ++i) verify(i, "after the image files");
+            pass &= Check(hui.GetLoadedFileImageCount() <= HUI::VulkanHUIRenderer::kMaxFileImages,
+                          "image files past the limit are freed");
+            hui.SetDrawCommands(commandList);
+            std::error_code ec;
+            std::filesystem::remove_all(folder, ec);
+        }
 
         // Staged but never recorded: Shutdown must release it cleanly.
         const std::vector<uint8_t> last = Solid(48, 16, 1, 2, 3);

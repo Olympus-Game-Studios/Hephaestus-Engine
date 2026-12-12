@@ -126,6 +126,7 @@ private:
     static constexpr uint32_t kAtlasIdleFrames = 600;
     void RetireSlotTexture(uint32_t slot);
     void EvictIdleAtlases();
+    void EvictFileImages();
 
     struct FrameBuffers {
         VulkanBuffer vertex;
@@ -227,7 +228,8 @@ private:
     };
     void DestroyDynamicStaging(DynamicTextureEntry& entry);
     std::unordered_map<std::string, DynamicTextureEntry> m_DynamicTextures;
-    std::unordered_map<std::string, uint32_t> m_TextureLookup;
+    std::unordered_map<std::string, uint32_t> m_TextureLookup;   // image file -> slot
+    std::unordered_map<std::string, uint32_t> m_TextureLastUsed; // image file -> frame it was last drawn
     std::unordered_map<std::string, uint32_t> m_ExternalImages; // imageId -> slot
     std::unordered_map<std::string, bool> m_MissingAssetsLogged;
 
@@ -238,6 +240,14 @@ private:
     uint32_t m_FrameCounter = 0;
 
     bool m_Initialized = false;
+
+public:
+    /// Image files kept loaded at once. Past this the least recently drawn ones not drawn this frame are freed and
+    /// loaded again when next drawn, so a UI that pages through more images than the descriptor pool holds (a library
+    /// of thumbnails) keeps working.
+    static constexpr std::size_t kMaxFileImages = 256;
+    /// Image files loaded now (for tests).
+    std::size_t GetLoadedFileImageCount() const { return m_TextureLookup.size(); }
 };
 
 } // namespace Hephaestus::HephaestusUI

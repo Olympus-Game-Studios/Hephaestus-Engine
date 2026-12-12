@@ -103,4 +103,6 @@ Remember to free the mouse with `UI.setCursorMode(CursorMode.UI)` when a menu op
 
 ## What's not there yet
 
+An Image widget's image can be an image file (under `assets`, under the project, or an absolute path). The game keeps up to 256 image files loaded at once; past that the ones drawn longest ago are dropped and read from disk again when they are next shown, so a long list of pictures works but scrolling back to one costs a load.
+
 HephaestusUI covers panels, text, buttons, images, filled shapes, stacks and grids. Shapes and screens drawn into images are set up from scripts only: the UI Editor and `.hui` files don't have them yet, and a screen drawn into an image can't be clicked. It doesn't have text input fields, sliders, checkboxes, scrolling lists or keyboard and gamepad navigation between buttons yet, so menus are mouse driven for now.
