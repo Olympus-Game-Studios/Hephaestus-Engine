@@ -1,4 +1,5 @@
 #include "VulkanGizmo.h"
+#include "RenderProfiling.h"
 #include "VulkanBuffer.h"
 #include "VulkanSwapchain.h"
 #include "GizmoGeometry.h"
@@ -446,7 +447,7 @@ void VulkanGizmo::CreatePipeline(VkDevice device, VkRenderPass renderPass,
     dynamicStateInfo.pDynamicStates = dynamicStates;
     pci.pDynamicState = &dynamicStateInfo;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_Pipeline) != VK_SUCCESS)
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_Pipeline) != VK_SUCCESS)
         throw std::runtime_error("Failed to create gizmo graphics pipeline");
 
     vkDestroyShaderModule(device, vertShader, nullptr);
@@ -501,6 +502,7 @@ void VulkanGizmo::DrawRange(VkCommandBuffer cmd, const GeometryBuffers& geo, Ind
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &geo.vertexBuffer->buffer, &offset);
     vkCmdBindIndexBuffer(cmd, geo.indexBuffer->buffer, 0, VK_INDEX_TYPE_UINT16);
+    Hephaestus::CountIndexedDraw(range.count, 1);
     vkCmdDrawIndexed(cmd, range.count, 1, range.first, 0, 0);
 }
 

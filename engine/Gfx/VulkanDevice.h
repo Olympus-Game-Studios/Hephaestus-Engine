@@ -3,6 +3,7 @@
 #include <GLFW/glfw3.h>
 #include <vector>
 #include <cstdint>
+#include <string>
 #include "vk_mem_alloc.h"
 #include "NativeSurface.h"
 
@@ -19,6 +20,15 @@ public:
     
     uint32_t graphicsFamily = UINT32_MAX;
     uint32_t presentFamily  = UINT32_MAX;
+
+    /** What createLogicalDevice actually enabled, for diagnostics (supported features are queried separately). */
+    std::vector<std::string> enabledExtensions;
+    VkPhysicalDeviceFeatures enabledFeatures{};
+
+    /** Persistent pipeline cache, loaded at init and saved by Cleanup(); every pipeline creation uses it. */
+    VkPipelineCache pipelineCache{};
+    /** How the cache started, for diagnostics: "loaded N bytes", "empty: <reason>" or "disabled". */
+    std::string pipelineCacheStatus;
 
     /** True when the logical device enabled fillModeNonSolid (wireframe rasterization). */
     bool SupportsFillModeNonSolid() const { return m_fillModeNonSolid; }
@@ -61,6 +71,8 @@ private:
     void createLogicalDevice();
     void createCommandPool();
     void createAllocator();
+    void createPipelineCache();
+    void savePipelineCache();
 
     bool m_fillModeNonSolid = false;
     bool m_rayQuery = false;

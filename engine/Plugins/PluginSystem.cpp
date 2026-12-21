@@ -4,16 +4,40 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <fstream>
+#include <iterator>
 #include <unordered_set>
 
 #ifdef _WIN32
 #  define NOMINMAX
 #  include <windows.h>
+#  include <psapi.h>
+#  include <cwchar>
 #else
 #  include <dlfcn.h>
 #endif
 
 namespace Hephaestus::Plugins {
+
+#ifdef _WIN32
+namespace {
+// Qt libraries keep cleanup hooks and application-owned objects until QApplication is destroyed, so one a plugin
+// brought in (Qt Network for the store plugins) must not unload with the plugin: ~QApplication would call into it.
+void PinQtModules() {
+    HMODULE modules[1024];
+    DWORD bytes = 0;
+    if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes)) return;
+    const DWORD count = std::min<DWORD>(bytes / sizeof(HMODULE), DWORD(std::size(modules)));
+    for (DWORD i = 0; i < count; ++i) {
+        wchar_t name[MAX_PATH];
+        if (!GetModuleBaseNameW(GetCurrentProcess(), modules[i], name, MAX_PATH) || std::wcsncmp(name, L"Qt6", 3) != 0)
+            continue;
+        HMODULE pinned = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(modules[i]), &pinned);
+    }
+}
+} // namespace
+#endif
 
 struct PluginSystem::LoadedPlugin {
     std::size_t recordIndex = 0;
@@ -178,6 +202,7 @@ void PluginSystem::LoadEnabled() {
             const auto nativePath = std::filesystem::absolute(libraryPath).lexically_normal().make_preferred();
             candidate->module = LoadLibraryExW(nativePath.wstring().c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
             if (!candidate->module) throw std::runtime_error("LoadLibrary failed (error " + std::to_string(GetLastError()) + ")");
+            PinQtModules();
             auto getExports = reinterpret_cast<GetPluginExportsFn>(GetProcAddress(candidate->module, "HP_GetPluginExports"));
 #else
             candidate->module = dlopen(libraryPath.c_str(), RTLD_NOW | RTLD_LOCAL);

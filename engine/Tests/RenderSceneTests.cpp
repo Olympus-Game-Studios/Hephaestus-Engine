@@ -1,0 +1,651 @@
+// Shared render scene: extraction, stable identity, incremental synchronization and lifetime. No GPU needed.
+//
+// HEPHAESTUS_RENDER_SCENE_COUNTS="1000,25000" overrides the scalability ladder.
+// HEPHAESTUS_RENDER_SCENE_BENCH=1 also prints steady-state and dynamic synchronization timings.
+#include "Render/RenderScene.h"
+#include "Scene/Components.h"
+#include "Scene/Scene.h"
+#include "Scene/SceneSerializer.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using Hephaestus::RenderObject;
+using Hephaestus::RenderObjectId;
+using Hephaestus::RenderScene;
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond)                                                                    \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            std::cerr << "[FAIL] " << __func__ << ":" << __LINE__ << ": " #cond "\n"; \
+            ++g_failures;                                                              \
+        }                                                                              \
+    } while (0)
+
+bool SameMatrix(const Mat4& a, const Mat4& b) { return std::memcmp(a.m, b.m, sizeof(a.m)) == 0; }
+
+double MsSince(std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+}
+
+Entity AddMesh(Scene& scene, const std::string& name, const Vec3& position, size_t meshHandle = 3)
+{
+    Entity entity = scene.CreateEntity(name);
+    entity.GetComponent<TransformComponent>().position = position;
+    auto& mesh = entity.AddComponent<MeshRendererComponent>();
+    mesh.meshHandle = meshHandle;
+    mesh.meshAssetPath = "builtin://cube";
+    mesh.localBounds = AABB(Vec3(-0.5f, -0.5f, -0.5f), Vec3(0.5f, 0.5f, 0.5f));
+    return entity;
+}
+
+void ExpectMatchesFresh(RenderScene& renderScene, Scene& scene, const char* where)
+{
+    const std::string difference = renderScene.CompareWithFreshExtraction(scene, {true});
+    if (!difference.empty()) {
+        std::cerr << "[FAIL] " << where << ": incremental state differs from a fresh extraction: " << difference << "\n";
+        ++g_failures;
+    }
+}
+
+void InitialExtraction()
+{
+    Scene scene("Initial");
+    Entity parent = scene.CreateEntity("Parent");
+    parent.GetComponent<TransformComponent>().position = Vec3(1, 2, 3);
+    parent.GetComponent<TransformComponent>().rotation = Vec3(0.1f, 0.2f, 0.3f);
+    Entity a = AddMesh(scene, "A", Vec3(0, 1, 0));
+    Entity b = AddMesh(scene, "B", Vec3(2, 0, 0));
+    scene.SetParent(b, parent);
+    Entity light = scene.CreateEntity("Sun");
+    light.AddComponent<LightComponent>(LightComponent::CreateDirectional(Vec3(0, -1, 0)));
+    light.GetComponent<TransformComponent>().rotation = Vec3(-0.7f, 0.3f, 0.0f);
+    Entity env = scene.CreateEntity("Environment");
+    env.AddComponent<EnvironmentComponent>().post.bloomIntensity = 0.5f;
+    Entity camera = scene.CreateEntity("Camera");
+    camera.AddComponent<CameraComponent>(CameraComponent::CreateActive());
+
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, {true});
+    CHECK(renderScene.Objects().size() == 2);
+    CHECK(renderScene.Stats().fullRebuild);
+    CHECK(renderScene.Stats().created == 2);
+
+    // Same order as the registry view the passes used to walk, and bit-identical world matrices.
+    size_t i = 0;
+    for (entt::entity handle : scene.GetRegistry().view<TransformComponent, MeshRendererComponent>()) {
+        CHECK(i < renderScene.Objects().size() && renderScene.Objects()[i]->entity == handle);
+        const RenderObject* object = renderScene.FindByEntity(handle);
+        CHECK(object && SameMatrix(object->world, scene.GetWorldTransform(Entity(handle, &scene))));
+        CHECK(object && SameMatrix(object->model, object->world));
+        ++i;
+    }
+    const RenderObject* objectA = renderScene.FindByEntity(a);
+    CHECK(objectA && objectA->name == "A" && objectA->meshParts.size() == 1 && objectA->meshParts[0] == 3);
+    CHECK(objectA && renderScene.Path(objectA->meshAsset) == "builtin://cube");
+    CHECK(objectA && objectA->worldBounds.min.y == 0.5f && objectA->worldBounds.max.y == 1.5f);
+    CHECK(objectA && !objectA->historyValid);
+
+    CHECK(renderScene.Lights().size() == 1);
+    CHECK(renderScene.Lights().size() == 1 && renderScene.Lights()[0].hasTransform &&
+          SameMatrix(renderScene.Lights()[0].world, scene.GetWorldTransform(light)));
+    CHECK(renderScene.Environment() && renderScene.Environment()->post.bloomIntensity == 0.5f);
+    CHECK(renderScene.ActiveCamera().has_value() &&
+          renderScene.ActiveCamera()->view.entity == static_cast<entt::entity>(camera));
+    CHECK(renderScene.Cameras().size() == 1);
+    // Editor icons: the light and the environment (cameras show a mesh instead).
+    CHECK(renderScene.EditorIcons().size() == 2);
+    ExpectMatchesFresh(renderScene, scene, __func__);
+}
+
+void StableIdentityAndNoOp()
+{
+    Scene scene("Stable");
+    for (int i = 0; i < 50; ++i) AddMesh(scene, "M" + std::to_string(i), Vec3(float(i), 0, 0));
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    std::vector<RenderObjectId> ids;
+    for (const RenderObject* object : renderScene.Objects()) ids.push_back(object->id);
+    renderScene.Synchronize(scene); // first steady sync may still grow scratch capacity
+    const size_t memory = renderScene.Stats().memoryBytes;
+
+    renderScene.Synchronize(scene);
+    const auto& stats = renderScene.Stats();
+    CHECK(!stats.fullRebuild);
+    CHECK(stats.created == 0 && stats.destroyed == 0);
+    CHECK(stats.transformChanged == 0 && stats.contentChanged == 0 && stats.posesChanged == 0);
+    CHECK(stats.worldMatricesEvaluated == 0);
+    CHECK(stats.memoryBytes == memory);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        CHECK(renderScene.Objects()[i]->id == ids[i]);
+        CHECK(renderScene.Objects()[i]->historyValid);
+        CHECK(renderScene.IsValid(ids[i]));
+    }
+}
+
+void DeletionAndRecreation()
+{
+    Scene scene("Delete");
+    Entity a = AddMesh(scene, "A", Vec3(0, 0, 0));
+    AddMesh(scene, "B", Vec3(1, 0, 0));
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    const RenderObjectId oldId = renderScene.FindByEntity(a)->id;
+    const entt::entity oldHandle = a;
+
+    scene.DestroyEntity(a);
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Stats().destroyed == 1);
+    CHECK(renderScene.Objects().size() == 1);
+    CHECK(!renderScene.IsValid(oldId));
+    CHECK(renderScene.Find(oldId) == nullptr);
+    CHECK(renderScene.FindByEntity(oldHandle) == nullptr);
+
+    // EnTT reuses the slot with a new version: a new record, never the stale one.
+    Entity reused = AddMesh(scene, "A2", Vec3(5, 0, 0));
+    CHECK(entt::to_entity(static_cast<entt::entity>(reused)) == entt::to_entity(oldHandle));
+    renderScene.Synchronize(scene);
+    const RenderObject* object = renderScene.FindByEntity(reused);
+    CHECK(object && object->id != oldId && !object->historyValid);
+    CHECK(!renderScene.IsValid(oldId));
+    CHECK(renderScene.FindByEntity(oldHandle) == nullptr);
+    ExpectMatchesFresh(renderScene, scene, __func__);
+}
+
+void ComponentAddAndRemove()
+{
+    Scene scene("Components");
+    Entity e = scene.CreateEntity("E");
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Objects().empty());
+
+    auto& mesh = e.AddComponent<MeshRendererComponent>();
+    mesh.meshHandle = 1;
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Stats().created == 1);
+    const RenderObjectId id = renderScene.FindByEntity(e)->id;
+    CHECK(!renderScene.FindByEntity(e)->material);
+
+    e.AddComponent<MaterialComponent>(Vec3(0.2f, 0.4f, 0.6f));
+    renderScene.Synchronize(scene);
+    const RenderObject* object = renderScene.FindByEntity(e);
+    CHECK(object && object->id == id && object->material && object->material->albedo.y == 0.4f);
+    CHECK(renderScene.Stats().contentChanged == 1);
+    const MaterialComponent* copy = object ? object->material.get() : nullptr;
+
+    e.GetComponent<MaterialComponent>().roughness = 0.9f;
+    renderScene.Synchronize(scene);
+    object = renderScene.FindByEntity(e);
+    CHECK(object && object->material.get() == copy); // updated in place: stable address for renderer keys
+    CHECK(object && object->material && object->material->roughness == 0.9f);
+
+    e.RemoveComponent<MaterialComponent>();
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.FindByEntity(e) && !renderScene.FindByEntity(e)->material);
+
+    e.AddComponent<CharacterControllerComponent>();
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.FindByEntity(e) && renderScene.FindByEntity(e)->Has(Hephaestus::kRenderCharacterController));
+
+    e.RemoveComponent<MeshRendererComponent>();
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Objects().empty() && !renderScene.IsValid(id));
+
+    e.AddComponent<LightComponent>(LightComponent::CreatePoint());
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Lights().size() == 1);
+    e.RemoveComponent<LightComponent>();
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Lights().empty());
+}
+
+void TransformSynchronization()
+{
+    Scene scene("Transforms");
+    Entity e = AddMesh(scene, "E", Vec3(0, 0, 0));
+    AddMesh(scene, "Still", Vec3(3, 0, 0));
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    const Mat4 before = renderScene.FindByEntity(e)->world;
+
+    e.GetComponent<TransformComponent>().position = Vec3(4, 5, 6);
+    renderScene.Synchronize(scene);
+    const RenderObject* object = renderScene.FindByEntity(e);
+    CHECK(renderScene.Stats().transformChanged == 1);
+    CHECK(object && SameMatrix(object->world, scene.GetWorldTransform(e)));
+    CHECK(object && SameMatrix(object->previousWorld, before));
+    CHECK(object && object->worldBounds.min.x == 3.5f);
+
+    renderScene.Synchronize(scene); // no motion: previous catches up
+    object = renderScene.FindByEntity(e);
+    CHECK(renderScene.Stats().transformChanged == 0);
+    CHECK(object && SameMatrix(object->previousWorld, object->world));
+}
+
+void HierarchyUpdates()
+{
+    Scene scene("Hierarchy");
+    Entity root = scene.CreateEntity("Root");
+    Entity middle = scene.CreateEntity("Middle"); // no mesh: transforms only
+    Entity leaf = AddMesh(scene, "Leaf", Vec3(0, 1, 0));
+    scene.SetParent(middle, root);
+    scene.SetParent(leaf, middle);
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+
+    root.GetComponent<TransformComponent>().position = Vec3(10, 0, 0);
+    middle.GetComponent<TransformComponent>().rotation = Vec3(0, 1.0f, 0);
+    renderScene.Synchronize(scene);
+    CHECK(SameMatrix(renderScene.FindByEntity(leaf)->world, scene.GetWorldTransform(leaf)));
+    CHECK(renderScene.Stats().transformChanged == 1);
+
+    scene.RemoveParent(leaf);
+    renderScene.Synchronize(scene);
+    CHECK(SameMatrix(renderScene.FindByEntity(leaf)->world, scene.GetWorldTransform(leaf)));
+
+    scene.SetParent(leaf, root, true);
+    renderScene.Synchronize(scene);
+    CHECK(SameMatrix(renderScene.FindByEntity(leaf)->world, scene.GetWorldTransform(leaf)));
+
+    // Destroying a parent reparents its children to the root.
+    scene.DestroyEntity(root);
+    renderScene.Synchronize(scene);
+    CHECK(SameMatrix(renderScene.FindByEntity(leaf)->world, scene.GetWorldTransform(leaf)));
+    ExpectMatchesFresh(renderScene, scene, __func__);
+}
+
+void MaterialOverridesAndMeshReplacement()
+{
+    Scene scene("Materials");
+    Entity e = AddMesh(scene, "E", Vec3(0, 0, 0));
+    auto& mesh = e.GetComponent<MeshRendererComponent>();
+    mesh.submeshCount = 2;
+    mesh.appliedMaterialPaths = {"materials/Red.hematerial", ""};
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    const RenderObject* object = renderScene.FindByEntity(e);
+    CHECK(object && object->materialPaths.size() == 2);
+    CHECK(object && renderScene.Path(object->materialPaths[0]) == "materials/Red.hematerial");
+    CHECK(object && object->materialPaths[1] == 0);
+
+    e.GetComponent<MeshRendererComponent>().appliedMaterialPaths[1] = "materials/Blue.hematerial";
+    renderScene.Synchronize(scene);
+    object = renderScene.FindByEntity(e);
+    CHECK(renderScene.Stats().contentChanged == 1);
+    CHECK(object && renderScene.Path(object->materialPaths[1]) == "materials/Blue.hematerial");
+    // Identical paths share one id: a grouping key for batching.
+    Entity other = AddMesh(scene, "Other", Vec3(1, 0, 0));
+    other.GetComponent<MeshRendererComponent>().appliedMaterialPaths = {"materials/Red.hematerial"};
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.FindByEntity(other)->materialPaths[0] == renderScene.FindByEntity(e)->materialPaths[0]);
+
+    // Mesh replacement (re-import or a different asset): new handle, parts and bounds.
+    auto& replaced = e.GetComponent<MeshRendererComponent>();
+    replaced.SetMesh(9, AABB(Vec3(-2, -2, -2), Vec3(2, 2, 2)), "assets/meshes/Rock.glb", true, 1);
+    renderScene.Synchronize(scene);
+    object = renderScene.FindByEntity(e);
+    CHECK(object && object->meshHandle == 9 && object->meshParts == std::vector<size_t>{9});
+    CHECK(object && renderScene.Path(object->meshAsset) == "assets/meshes/Rock.glb");
+    CHECK(object && object->worldBounds.max.x == 2.0f);
+
+    // Asset reload that keeps the handle changes nothing in the scene (the renderer swaps the GPU data).
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Stats().contentChanged == 0);
+
+    // Skinned parts uploaded again by a reload.
+    e.GetComponent<MeshRendererComponent>().meshPartHandles = {11, 12};
+    renderScene.Synchronize(scene);
+    object = renderScene.FindByEntity(e);
+    CHECK(object && (object->meshParts == std::vector<size_t>{11, 12}));
+    ExpectMatchesFresh(renderScene, scene, __func__);
+}
+
+void AnimationAndSkinning()
+{
+    Scene scene("Skinning");
+    Entity e = AddMesh(scene, "Character", Vec3(0, 0, 0));
+    auto& mesh = e.GetComponent<MeshRendererComponent>();
+    mesh.runtimeGenerated = true;
+    mesh.meshPartHandles = {4, 5};
+    auto& character = e.AddComponent<CharacterComponent>();
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    const RenderObject* object = renderScene.FindByEntity(e);
+    CHECK(object && object->Has(Hephaestus::kRenderCharacter) && !object->pose);
+    CHECK(object && !object->RayTraceEligible() && !object->ProbeStatic());
+
+    character.runtimeReady = true;
+    character.bonePalette.assign(3, Mat4::Identity());
+    character.worldPose.assign(3, Mat4::Identity());
+    character.worldPose[1].m[13] = -0.9f; // a foot below the origin lifts the draw matrix
+    renderScene.Synchronize(scene);
+    object = renderScene.FindByEntity(e);
+    CHECK(object && object->pose && object->pose->bonePalette.size() == 3);
+    const uint64_t version = object && object->pose ? object->pose->version : 0;
+    CHECK(version > 0);
+    CHECK(object && object->model.m[13] == 0.9f && object->world.m[13] == 0.0f);
+    CHECK(renderScene.Stats().posesChanged == 1);
+
+    renderScene.Synchronize(scene); // unchanged pose: same version, nothing to upload
+    CHECK(renderScene.FindByEntity(e)->pose->version == version);
+    CHECK(renderScene.Stats().posesChanged == 0);
+
+    character.bonePalette[2].m[12] = 0.25f;
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.FindByEntity(e)->pose->version == version + 1);
+    CHECK(renderScene.FindByEntity(e)->pose->bonePalette[2].m[12] == 0.25f);
+
+    character.runtimeReady = false;
+    renderScene.Synchronize(scene);
+    CHECK(!renderScene.FindByEntity(e)->pose);
+    ExpectMatchesFresh(renderScene, scene, __func__);
+}
+
+void VisibilityAndEligibility()
+{
+    Scene scene("Eligibility");
+    Entity hidden = AddMesh(scene, "Hidden", Vec3(0, 0, 0));
+    hidden.GetComponent<MeshRendererComponent>().visible = false;
+    Entity noShadow = AddMesh(scene, "NoShadow", Vec3(1, 0, 0));
+    noShadow.GetComponent<MeshRendererComponent>().castShadows = false;
+    Entity viewModel = AddMesh(scene, "ViewModel", Vec3(2, 0, 0));
+    viewModel.GetComponent<MeshRendererComponent>().viewModel = true;
+    Entity editorOnly = AddMesh(scene, "EditorOnly", Vec3(3, 0, 0));
+    editorOnly.GetComponent<MeshRendererComponent>().hideInGame = true;
+    Entity dynamic = AddMesh(scene, "Dynamic", Vec3(4, 0, 0));
+    auto& body = dynamic.AddComponent<RigidBodyComponent>();
+    body.isStatic = false;
+    body.mass = 1.0f;
+    Entity noMesh = AddMesh(scene, "NoMesh", Vec3(5, 0, 0), MeshRendererComponent::InvalidMesh);
+    Entity plain = AddMesh(scene, "Plain", Vec3(6, 0, 0));
+
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    auto get = [&](Entity e) { return renderScene.FindByEntity(e); };
+    CHECK(!get(hidden)->ShadowEligible() && !get(hidden)->RayTraceEligible());
+    CHECK(!get(noShadow)->ShadowEligible() && get(noShadow)->RayTraceEligible());
+    CHECK(!get(viewModel)->ShadowEligible() && !get(viewModel)->RayTraceEligible());
+    CHECK(get(editorOnly)->ShadowEligible() && !get(editorOnly)->RayTraceEligible());
+    CHECK(get(dynamic)->RayTraceEligible() && !get(dynamic)->ProbeStatic());
+    CHECK(!get(noMesh)->Has(Hephaestus::kRenderHasMesh) && !get(noMesh)->ShadowEligible());
+    CHECK(get(plain)->ShadowEligible() && get(plain)->RayTraceEligible() && get(plain)->ProbeStatic());
+
+    hidden.GetComponent<MeshRendererComponent>().visible = true;
+    renderScene.Synchronize(scene);
+    CHECK(get(hidden)->ShadowEligible());
+    CHECK(renderScene.Stats().contentChanged == 1);
+}
+
+void SceneSwitchingAndUnloading()
+{
+    Scene first("First");
+    AddMesh(first, "A", Vec3(0, 0, 0));
+    Scene second("Second");
+    AddMesh(second, "B", Vec3(0, 0, 0));
+    AddMesh(second, "C", Vec3(1, 0, 0));
+
+    RenderScene renderScene;
+    renderScene.Synchronize(first);
+    const RenderObjectId firstId = renderScene.Objects()[0]->id;
+    renderScene.Synchronize(second);
+    CHECK(renderScene.Stats().fullRebuild);
+    CHECK(renderScene.Objects().size() == 2);
+    CHECK(!renderScene.IsValid(firstId)); // same slot index, newer generation
+    CHECK(renderScene.SceneName() == "Second");
+
+    // A scene reconstructed from its source starts over too.
+    const RenderObjectId secondId = renderScene.Objects()[0]->id;
+    second.MarkReconstructedFromSource();
+    renderScene.Synchronize(second);
+    CHECK(renderScene.Stats().fullRebuild && !renderScene.IsValid(secondId));
+
+    second.Clear(); // unload
+    renderScene.Synchronize(second);
+    CHECK(renderScene.Objects().empty() && renderScene.Lights().empty());
+
+    renderScene.Reset();
+    CHECK(renderScene.Objects().empty() && renderScene.Stats().objects == 0);
+
+    // Switching from a large scene to a small one must not keep the large scene's storage.
+    Scene large("Large");
+    for (int i = 0; i < 2000; ++i) AddMesh(large, "L", Vec3(float(i), 0, 0));
+    renderScene.Synchronize(large);
+    const size_t largeMemory = renderScene.Stats().memoryBytes;
+    Scene small("Small");
+    AddMesh(small, "S", Vec3(0, 0, 0));
+    renderScene.Synchronize(small);
+    CHECK(renderScene.Stats().memoryBytes * 20 < largeMemory);
+}
+
+void PlayModeTransitions()
+{
+    Scene scene("Play");
+    Entity e = AddMesh(scene, "Hero", Vec3(0, 0, 0));
+    Entity light = scene.CreateEntity("Lamp");
+    light.AddComponent<LightComponent>(LightComponent::CreatePoint());
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, {true});
+
+    // Enter: snapshot, then gameplay moves and spawns things.
+    const std::string snapshot = SceneSerializer(scene).SerializeToString();
+    e.GetComponent<TransformComponent>().position = Vec3(3, 0, 0);
+    AddMesh(scene, "Spawned", Vec3(0, 2, 0));
+    renderScene.Synchronize(scene, {true});
+    CHECK(renderScene.Objects().size() == 2);
+    ExpectMatchesFresh(renderScene, scene, "PlayModeTransitions (playing)");
+
+    // Leave: restore from the snapshot in place, as PlayModeManager does, with the host's reset.
+    scene.Clear();
+    CHECK(SceneSerializer::DeserializeFromString(scene, snapshot));
+    renderScene.Reset();
+    renderScene.Synchronize(scene, {true});
+    CHECK(renderScene.Objects().size() == 1);
+    CHECK(renderScene.Objects().size() == 1 && renderScene.Objects()[0]->world.m[12] == 0.0f);
+    ExpectMatchesFresh(renderScene, scene, "PlayModeTransitions (restored)");
+
+    // Repeated transitions without a host reset are still consistent (diffed against the registry).
+    for (int round = 0; round < 3; ++round) {
+        const std::string again = SceneSerializer(scene).SerializeToString();
+        AddMesh(scene, "Temp", Vec3(float(round), 0, 0));
+        renderScene.Synchronize(scene, {true});
+        scene.Clear();
+        CHECK(SceneSerializer::DeserializeFromString(scene, again));
+        renderScene.Synchronize(scene, {true});
+        ExpectMatchesFresh(renderScene, scene, "PlayModeTransitions (repeated)");
+    }
+}
+
+void ParticlesAndProbeVolumes()
+{
+    Scene scene("Particles");
+    Entity emitter = scene.CreateEntity("Sparks");
+    auto& component = emitter.AddComponent<ParticleEmitterComponent>();
+    component.materialPath = "materials/Spark.hematerial";
+    Entity volume = scene.CreateEntity("Probes");
+    volume.AddComponent<ProbeVolumeComponent>().bakePath = "probes.hpprobes";
+    volume.GetComponent<TransformComponent>().position = Vec3(1, 2, 3);
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.ParticleEmitters().empty()); // nothing alive to draw
+    CHECK(renderScene.ProbeVolumes().size() == 1 && renderScene.ProbeVolumes()[0].world.m[13] == 2.0f);
+
+    component.particles.resize(4);
+    component.particles[2].position = Vec3(0, 7, 0);
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.ParticleEmitters().size() == 1);
+    CHECK(renderScene.ParticleEmitters().size() == 1 && renderScene.ParticleEmitters()[0].particles.size() == 4 &&
+          renderScene.ParticleEmitters()[0].particles[2].position.y == 7.0f &&
+          renderScene.Path(renderScene.ParticleEmitters()[0].materialPath) == "materials/Spark.hematerial");
+}
+
+// Deterministic random edits, each followed by a comparison with a fresh full extraction.
+void RandomEditsMatchFreshExtraction()
+{
+    Scene scene("Random");
+    std::vector<entt::entity> live;
+    for (int i = 0; i < 64; ++i) live.push_back(AddMesh(scene, "R" + std::to_string(i), Vec3(float(i), 0, 0)));
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, {true});
+    uint32_t rng = 12345;
+    auto next = [&]() { return rng = rng * 1664525u + 1013904223u, rng >> 8; };
+    for (int step = 0; step < 300; ++step) {
+        const uint32_t op = next() % 7;
+        if (live.empty()) live.push_back(AddMesh(scene, "N", Vec3(0, 0, 0)));
+        Entity target(live[next() % live.size()], &scene);
+        switch (op) {
+        case 0: target.GetComponent<TransformComponent>().position.x += 0.5f; break;
+        case 1: target.GetComponent<MeshRendererComponent>().visible ^= true; break;
+        case 2: {
+            Entity parent(live[next() % live.size()], &scene);
+            scene.SetParent(target, parent);
+            break;
+        }
+        case 3:
+            scene.DestroyEntity(target);
+            live.erase(std::find(live.begin(), live.end(), static_cast<entt::entity>(target)));
+            break;
+        case 4: live.push_back(AddMesh(scene, "S" + std::to_string(step), Vec3(0, float(step), 0))); break;
+        case 5: target.GetComponent<MeshRendererComponent>().meshHandle = next() % 5; break;
+        case 6: target.AddComponent<MaterialComponent>().metallic = float(next() % 3) * 0.5f; break;
+        }
+        renderScene.Synchronize(scene, {true});
+        if (step % 10 == 0) ExpectMatchesFresh(renderScene, scene, "RandomEdits");
+    }
+    ExpectMatchesFresh(renderScene, scene, "RandomEdits (final)");
+}
+
+std::vector<int> LadderCounts()
+{
+    std::vector<int> counts = {1000, 5000, 10000, 25000};
+    if (const char* text = std::getenv("HEPHAESTUS_RENDER_SCENE_COUNTS")) {
+        counts.clear();
+        std::stringstream in(text);
+        for (std::string item; std::getline(in, item, ',');) counts.push_back(std::stoi(item));
+    }
+    return counts;
+}
+
+// Same shape as the load ladder (tools/rendering_baseline.py, SceneLoadScaling): every 10th entity parented.
+void BuildLadderScene(Scene& scene, int count)
+{
+    std::vector<Entity> entities;
+    entities.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        Entity e = AddMesh(scene, "Sphere_" + std::to_string(i), Vec3(float(i % 100), 0.5f, float(i / 100)));
+        e.GetComponent<TransformComponent>().scale = Vec3(0.9f, 0.9f, 0.9f);
+        e.AddComponent<MaterialComponent>(Vec3(0.7f, 0.3f, 0.6f));
+        if (i % 10 == 9) scene.SetParent(e, entities[i - 1]);
+        entities.push_back(e);
+    }
+}
+
+void LargeSceneScalability()
+{
+    const bool bench = std::getenv("HEPHAESTUS_RENDER_SCENE_BENCH") != nullptr;
+    double firstPerObject = 0.0;
+    for (int count : LadderCounts()) {
+        Scene scene("Ladder");
+        BuildLadderScene(scene, count);
+        RenderScene renderScene;
+        auto start = std::chrono::steady_clock::now();
+        renderScene.Synchronize(scene);
+        const double extractMs = MsSince(start);
+        CHECK(renderScene.Objects().size() == static_cast<size_t>(count));
+        const double perObjectUs = extractMs * 1000.0 / count;
+
+        // Steady state: nothing changed.
+        constexpr int kFrames = 20;
+        start = std::chrono::steady_clock::now();
+        for (int f = 0; f < kFrames; ++f) renderScene.Synchronize(scene);
+        const double noOpMs = MsSince(start) / kFrames;
+        CHECK(renderScene.Stats().transformChanged == 0 && renderScene.Stats().worldMatricesEvaluated == 0);
+
+        std::cout << "[RenderSceneScale] " << count << " objects: extract " << extractMs << " ms ("
+                  << perObjectUs << " us/object), no-op sync " << noOpMs << " ms, memory "
+                  << renderScene.Stats().memoryBytes / 1024 << " KiB\n";
+        if (bench) {
+            auto& registry = scene.GetRegistry();
+            std::vector<entt::entity> handles;
+            for (entt::entity h : registry.view<MeshRendererComponent>()) handles.push_back(h);
+            // 10% of transforms change every frame.
+            start = std::chrono::steady_clock::now();
+            for (int f = 0; f < kFrames; ++f) {
+                for (size_t i = f % 10; i < handles.size(); i += 10) {
+                    registry.get<TransformComponent>(handles[i]).position.y += 0.01f;
+                }
+                renderScene.Synchronize(scene);
+            }
+            const double movingMs = MsSince(start) / kFrames;
+            const uint32_t moved = renderScene.Stats().transformChanged;
+            // All transforms change every frame.
+            start = std::chrono::steady_clock::now();
+            for (int f = 0; f < kFrames; ++f) {
+                for (entt::entity h : handles) registry.get<TransformComponent>(h).rotation.y += 0.01f;
+                renderScene.Synchronize(scene);
+            }
+            const double allMovingMs = MsSince(start) / kFrames;
+            // 100 entities created and 100 destroyed every frame.
+            start = std::chrono::steady_clock::now();
+            uint32_t churnCreated = 0;
+            for (int f = 0; f < kFrames; ++f) {
+                for (int k = 0; k < 100; ++k) {
+                    scene.DestroyEntity(Entity(handles.back(), &scene));
+                    handles.pop_back();
+                }
+                for (int k = 0; k < 100; ++k) handles.insert(handles.begin(), AddMesh(scene, "Churn", Vec3(0, 0, 0)));
+                renderScene.Synchronize(scene);
+                churnCreated += renderScene.Stats().created;
+            }
+            const double churnMs = MsSince(start) / kFrames;
+            std::cout << "[RenderSceneBench] " << count << " objects: 10% moving " << movingMs << " ms/frame ("
+                      << moved << " changed), all moving " << allMovingMs << " ms/frame, churn 100+100 "
+                      << churnMs << " ms/frame (" << churnCreated / kFrames << " created per sync, includes ECS edits)\n";
+            ExpectMatchesFresh(renderScene, scene, "LargeSceneScalability (after churn)");
+        }
+        if (firstPerObject == 0.0) {
+            firstPerObject = perObjectUs;
+        } else if (perObjectUs > firstPerObject * 4.0 && extractMs > 20.0) {
+            std::cerr << "[FAIL] extraction per-object cost grew from " << firstPerObject << " to " << perObjectUs
+                      << " us at " << count << " objects\n";
+            ++g_failures;
+        }
+    }
+}
+
+} // namespace
+
+int main()
+{
+    InitialExtraction();
+    StableIdentityAndNoOp();
+    DeletionAndRecreation();
+    ComponentAddAndRemove();
+    TransformSynchronization();
+    HierarchyUpdates();
+    MaterialOverridesAndMeshReplacement();
+    AnimationAndSkinning();
+    VisibilityAndEligibility();
+    SceneSwitchingAndUnloading();
+    PlayModeTransitions();
+    ParticlesAndProbeVolumes();
+    RandomEditsMatchFreshExtraction();
+    LargeSceneScalability();
+    if (g_failures) {
+        std::cerr << g_failures << " render scene check(s) failed\n";
+        return 1;
+    }
+    std::cout << "Render scene tests passed\n";
+    return 0;
+}

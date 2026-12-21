@@ -63,6 +63,7 @@
 #include "../../Core/EngineLog.h"
 #include "../../Core/ProjectContext.h"
 #include "../../Scene/SceneSerializer.h"
+#include "../../Scene/SceneLifecycleTrace.h"
 #include "../../Scene/PrefabSerializer.h"
 #include "../../Scene/PrefabInstantiator.h"
 #include "../../Scene/PrefabOverrideSystem.h"
@@ -82,6 +83,7 @@
 #include "../../Scene/Entity.h"
 #include "../../Scene/SceneAuthoring.h"
 #include "../../Gfx/VulkanSwapchain.h"
+#include "../../Gfx/RendererDiagnostics.h"
 #include "../../Scripting/ScriptComponent.h"
 #include "../../Scripting/LuaScriptComponent.h"
 #include "../../Scripting/ScriptLanguageRegistry.h"
@@ -738,6 +740,8 @@ public:
         if (values.contains("yawDeg")) cam->yawDeg = values["yawDeg"].get<float>();
         if (values.contains("pitchDeg")) cam->pitchDeg = values["pitchDeg"].get<float>();
         if (values.contains("fovDeg")) cam->fovDeg = values["fovDeg"].get<float>();
+        if (values.contains("projection")) cam->orthographic = values["projection"] == "orthographic";
+        if (values.contains("orthoHalfExtent")) cam->orthoHalfExtent = values["orthoHalfExtent"].get<float>();
         m_owner->m_viewportWindow->requestUpdate();
         return true;
     }
@@ -787,6 +791,73 @@ public:
             return false;
         }
         return m_owner->m_engine->GetFrameRenderer()->RequestFrameCapture(outError);
+    }
+
+    Automation::Json GetRendererDiagnostics(bool detailed) const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? DescribeRendererState(*renderer, detailed) : Automation::Json{{"available", false}};
+    }
+    std::uint64_t RenderedFrameCount() const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? renderer->RenderedFrameCount() : 0;
+    }
+    Automation::Json GetRendererProfile(std::uint64_t firstFrame, std::uint64_t frameCount) const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? SummarizeRendererProfile(*renderer, firstFrame, frameCount)
+                        : Automation::Json{{"available", false}};
+    }
+    bool SetRendererVisibilityMode(std::string_view mode, std::string& outError) override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        if (!renderer) {
+            outError = "RendererUnavailable: no initialized renderer";
+            return false;
+        }
+        Hephaestus::VisibilityMode parsed;
+        if (!Hephaestus::ParseVisibilityMode(std::string(mode).c_str(), parsed)) {
+            outError = "mode must be off, linear or spatial";
+            return false;
+        }
+        renderer->SetVisibilityMode(parsed);
+        return true;
+    }
+    bool SetRendererInstancing(bool enabled, std::string& outError) override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        if (!renderer) {
+            outError = "RendererUnavailable: no initialized renderer";
+            return false;
+        }
+        renderer->SetInstancingEnabled(enabled);
+        return true;
+    }
+    bool SetRendererMaterialCache(bool enabled, std::string& outError) override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        if (!renderer) {
+            outError = "RendererUnavailable: no initialized renderer";
+            return false;
+        }
+        renderer->SetMaterialCacheEnabled(enabled);
+        return true;
+    }
+    bool SetRendererShadowCulling(std::string_view mode, std::string& outError) override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        if (!renderer) {
+            outError = "RendererUnavailable: no initialized renderer";
+            return false;
+        }
+        Hephaestus::VisibilityMode parsed;
+        if (!Hephaestus::ParseVisibilityMode(std::string(mode).c_str(), parsed)) {
+            outError = "mode must be off, linear or spatial";
+            return false;
+        }
+        renderer->SetShadowCullingMode(parsed);
+        return true;
     }
 
     bool PollViewportCapture(ViewportPixels& pixels, std::string& outError) override
@@ -1305,6 +1376,7 @@ void EditorMainWindow::SetupAutomation()
     Automation::RegisterPhysicsAutomation(*m_automationService);
     Automation::RegisterConstructionAutomation(*m_automationService);
     Automation::RegisterRuntimeCapture(*m_automationService);
+    Automation::RegisterRendererDiagnostics(*m_automationService);
     Automation::RegisterBuildAutomation(*m_automationService);
     Automation::RegisterTestAutomation(*m_automationService);
     m_firstPartyContext = std::make_unique<FirstPartyContext>(this);
@@ -3753,10 +3825,12 @@ void EditorMainWindow::setupEditorCallbacks()
 
     // When scene changes, rebuild outliner
     ctx->SetSceneChangedCallback([this]() {
-        rebuildOutliner();
         clearDetailsPanel();
         updateWindowTitle();
+        // Hidden/locked state first, so the outliner is built once with it (it used to be built twice per open).
         loadEditorViewState();
+        Hephaestus::SceneLifecycleStage stage("outliner");
+        rebuildOutliner();
     });
 
     // When selection changes, refresh details
@@ -3781,8 +3855,7 @@ void EditorMainWindow::setupEditorCallbacks()
             this, [this]() {
                 rebuildOutliner();
                 refreshDetailsPanel();
-            },
-            Qt::UniqueConnection);
+            });
     connect(m_engine.get(), &QtEditorEngine::deleteSelectionRequested,
             this, &EditorMainWindow::deleteSelectedEntities,
             Qt::UniqueConnection);
@@ -3820,8 +3893,7 @@ void EditorMainWindow::setupEditorCallbacks()
                     m_measureReadout->setText(summary);
                     m_measureReadout->setVisible(!summary.isEmpty());
                 }
-            },
-            Qt::UniqueConnection);
+            });
     connect(m_engine.get(), &QtEditorEngine::viewportContextMenuRequested,
             this, &EditorMainWindow::showViewportContextMenu,
             Qt::UniqueConnection);
@@ -3830,8 +3902,7 @@ void EditorMainWindow::setupEditorCallbacks()
                 statusBar()->showMessage(
                     tr("Viewport camera speed: %1").arg(speed, 0, 'f', 2),
                     1500);
-            },
-            Qt::UniqueConnection);
+            });
 }
 
 void EditorMainWindow::setupViewportRenderingToggles()
@@ -3998,8 +4069,15 @@ void EditorMainWindow::onFrameRendered(float dt)
     // Update FPS display every 30 frames
     if (m_frameCount % 30 == 0) {
         float fps = (dt > 0.0f) ? (1.0f / dt) : 0.0f;
+        auto* frameRenderer = m_engine ? m_engine->GetFrameRenderer() : nullptr;
+        const FrameSample* gpuSample =
+            frameRenderer ? frameRenderer->FrameHistory().Find(frameRenderer->LatestGpuFrame()) : nullptr;
         if (m_statusFps) {
-            m_statusFps->setText(QStringLiteral("%1 fps \u00B7 %2 ms").arg(fps, 0, 'f', 0).arg(dt * 1000.0f, 0, 'f', 1));
+            QString text = QStringLiteral("%1 fps \u00B7 %2 ms").arg(fps, 0, 'f', 0).arg(dt * 1000.0f, 0, 'f', 1);
+            if (gpuSample && gpuSample->gpuFrameMs >= 0.0f) {
+                text += QStringLiteral(" \u00B7 GPU %1 ms").arg(gpuSample->gpuFrameMs, 0, 'f', 2);
+            }
+            m_statusFps->setText(text);
         }
         if (m_overlayBottomLeft && m_overlayBottomLeft->isVisible()) {
             if (m_overlayFpsLabel) {
@@ -4007,11 +4085,8 @@ void EditorMainWindow::onFrameRendered(float dt)
             }
         }
 
-        int drawCalls = 0;
-        if (m_engine) {
-            if (auto* renderer = m_engine->GetFrameRenderer())
-                drawCalls = renderer->GetLastFrameStats().drawCalls;
-        }
+        // Every draw the frame recorded: shadows, picking, post-processing and overlays as well as meshes.
+        const uint32_t drawCalls = frameRenderer ? frameRenderer->GetLastFrameStats().sample.draws : 0;
 
         const double ramMB = getProcessMemoryMB();
         const QString ramUsage = (ramMB >= 0.0)
@@ -4047,7 +4122,29 @@ void EditorMainWindow::onFrameRendered(float dt)
             }
         }
         if (m_overlayBottomLeft && m_overlayBottomLeft->isVisible()) {
-            if (m_overlayDrawCallsLabel) m_overlayDrawCallsLabel->setText(QString("Draw %1").arg(drawCalls));
+            if (m_overlayDrawCallsLabel) {
+                QString text = QString("Draw %1").arg(drawCalls);
+                // Main-view frustum culling: objects that passed out of those the main pass could draw.
+                if (frameRenderer) {
+                    const FrameSample& sample = frameRenderer->GetLastFrameStats().sample;
+                    if (sample.visibilityEligible > 0) {
+                        text += QString(" \u00B7 Visible %1/%2")
+                                    .arg(sample.visibilityEligible - sample.visibilityCulled)
+                                    .arg(sample.visibilityEligible);
+                    }
+                    // Automatic instancing: instances the main pass drew in how many draws.
+                    if (sample.mainInstances > sample.mainBatches) {
+                        text += QString(" \u00B7 Instances %1 in %2").arg(sample.mainInstances).arg(sample.mainBatches);
+                    }
+                    // Shadow caster culling: caster records the shadow views kept out of those they could have drawn.
+                    if (sample.shadowEligibleRecords > 0) {
+                        text += QString(" \u00B7 Shadow casters %1/%2")
+                                    .arg(sample.shadowKeptRecords)
+                                    .arg(sample.shadowEligibleRecords);
+                    }
+                }
+                m_overlayDrawCallsLabel->setText(text);
+            }
             if (m_overlayRamLabel) m_overlayRamLabel->setText(ramUsage);
             if (m_overlaySceneLabel && m_engine) {
                 auto* ctx = m_engine->GetEditorContext();
@@ -5475,7 +5572,6 @@ void EditorMainWindow::loadEditorViewState()
     m_editorViewState.Load(m_editorViewStatePath);
     ctx->SetEditorStateIds(m_editorViewState.hiddenEntities,
                            m_editorViewState.lockedEntities);
-    rebuildOutliner();
 }
 
 void EditorMainWindow::saveEditorViewState()

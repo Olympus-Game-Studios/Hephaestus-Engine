@@ -4,8 +4,8 @@
 #define MAX_TEXTURE_SLOTS 128
 
 layout(push_constant) uniform MaskedShadowPush {
-    mat4 lightModelViewProj;
-    vec4 modelRows[3];
+    mat4 lightViewProj;
+    vec4 reserved[3];
     uint albedoTextureIndex;
     float opacity;
     float clipThreshold;

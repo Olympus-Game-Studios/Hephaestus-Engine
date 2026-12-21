@@ -1,4 +1,5 @@
 ﻿#include "VulkanPipeline.h"
+#include "RenderProfiling.h"
 #include "VulkanSwapchain.h"
 #include <fstream>
 #include <stdexcept>
@@ -52,14 +53,17 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
 
     constexpr uint32_t kTextureArraySize = 128; // Keep in sync with main texture slot count
 
-    // Create descriptor set layout with 6 bindings:
+    // Create descriptor set layout with 9 bindings:
     // - binding 0: UBO (view/proj matrices + camera position)
     // - binding 1: Material UBO
     // - binding 2: Lighting UBO
     // - binding 3: Combined image sampler array for material textures
     // - binding 4: Directional shadow map sampler
     // - binding 5: Environment reflection texture
-    VkDescriptorSetLayoutBinding bindings[7] = {};
+    // - binding 6: Point/spot light shadow atlas
+    // - binding 7: Instance rows (storage buffer, shaders/instance_common.glsl)
+    // - binding 8: Instance stream (storage buffer)
+    VkDescriptorSetLayoutBinding bindings[9] = {};
     
     // Binding 0: Camera/View UBO
     bindings[0].binding = 0;
@@ -103,8 +107,16 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     bindings[6].descriptorCount = 1;
     bindings[6].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    // Bindings 7-8: per-instance rows and the stream an instanced draw's gl_InstanceIndex reads
+    for (uint32_t binding = 7; binding <= 8; ++binding) {
+        bindings[binding].binding = binding;
+        bindings[binding].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[binding].descriptorCount = 1;
+        bindings[binding].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    }
+
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    setInfo.bindingCount = 7;
+    setInfo.bindingCount = 9;
     setInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &descriptorSetLayout) != VK_SUCCESS)
         throw std::runtime_error("Failed to create descriptor set layout");
@@ -143,7 +155,7 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
 
     m_vertexCode = vertCode;
 
-    // Push constant for model matrix (64 bytes = 4x4 float matrix)
+    // Push constant: the depth-layer transform applied after each instance's model matrix (64 bytes)
     VkPushConstantRange pushConstantRange{};
     pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushConstantRange.offset = 0;
@@ -280,7 +292,7 @@ bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wiref
         pipelineCI.pRasterizationState = &raster;
 
         VkPipeline handle = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &handle) != VK_SUCCESS) {
+        if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &handle) != VK_SUCCESS) {
             ok = false;
         }
         return handle;
@@ -450,7 +462,7 @@ void VulkanPipeline::CreateOutlinePipeline()
     pipelineCI.renderPass = renderPass;
     pipelineCI.subpass = VulkanSwapchain::kOverlaySubpass;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &outlinePipeline) != VK_SUCCESS) {
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &outlinePipeline) != VK_SUCCESS) {
         throw std::runtime_error("Failed to create outline graphics pipeline");
     }
 
@@ -670,7 +682,7 @@ void VulkanPipeline::CreateBillboardPipeline(VkDevice dev, VkRenderPass rp, VkEx
     pci.renderPass = renderPass;
     pci.subpass = VulkanSwapchain::kOverlaySubpass;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline) != VK_SUCCESS)
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline) != VK_SUCCESS)
         throw std::runtime_error("Failed to create billboard graphics pipeline");
 
     vkDestroyShaderModule(device, vertShader, nullptr);

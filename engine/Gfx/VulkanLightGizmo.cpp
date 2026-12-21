@@ -1,4 +1,5 @@
 #include "VulkanLightGizmo.h"
+#include "RenderProfiling.h"
 #include "VulkanGizmo.h"
 #include "GizmoGeometry.h"
 #include "VulkanBuffer.h"
@@ -173,7 +174,7 @@ void VulkanLightGizmo::CreatePipeline(VkDevice device, VkRenderPass renderPass,
     pci.renderPass          = renderPass;
     pci.subpass             = VulkanSwapchain::kOverlaySubpass;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_pipeline) != VK_SUCCESS)
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_pipeline) != VK_SUCCESS)
         throw std::runtime_error("VulkanLightGizmo: failed to create pipeline");
 
     vkDestroyShaderModule(device, vertShader, nullptr);
@@ -190,6 +191,7 @@ void VulkanLightGizmo::DrawRange(VkCommandBuffer cmd, uint32_t firstIndex, uint3
     vkCmdPushConstants(cmd, m_pipelineLayout,
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(pc), &pc);
+    Hephaestus::CountIndexedDraw(indexCount, 1);
     vkCmdDrawIndexed(cmd, indexCount, 1, firstIndex, 0, 0);
 }
 

@@ -6,6 +6,7 @@
 #include "EditorContext.h"
 #include "../Scene/Scene.h"
 #include "../Scene/SceneSerializer.h"
+#include "../Scene/SceneLifecycleTrace.h"
 #include "../Scene/PrefabOverrideSystem.h"
 #include <algorithm>
 #include <iostream>
@@ -92,6 +93,7 @@ bool EditorContext::LoadScene(const std::string& filepath)
         std::cerr << "[EditorContext] Scene file not found: " << filepath << "\n";
         return false;
     }
+    Hephaestus::SceneLifecycleTrace trace("open", filepath.substr(filepath.find_last_of("/\\") + 1));
     
     // Clear selection
     ClearSelection();
@@ -106,8 +108,11 @@ bool EditorContext::LoadScene(const std::string& filepath)
         return false;
     }
     
-    // Success - swap in the new scene
-    m_activeScene = std::move(newScene);
+    // Success - swap in the new scene; the previous one is destroyed here.
+    {
+        Hephaestus::SceneLifecycleStage stage("destroyPrevious");
+        m_activeScene = std::move(newScene);
+    }
     m_editorHidden.clear();
     m_editorLocked.clear();
     m_isolated.clear();

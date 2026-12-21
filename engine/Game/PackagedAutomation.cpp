@@ -15,6 +15,7 @@
 #include "../Automation/ViewportAutomation.h"
 #include "../Core/SimulationExecutionMode.h"
 #include "../Gfx/EngineFrameRenderer.h"
+#include "../Gfx/RendererDiagnostics.h"
 #include "../Physics/CharacterControllerSystem.h"
 #include "../Physics/JoltPhysicsEngine.h"
 #include "../Physics/JoltPhysicsSystem.h"
@@ -164,6 +165,46 @@ public:
     }
     void CancelViewportCapture() override { m_frameRenderer.CancelFrameCapture(); }
 
+    Automation::Json GetRendererDiagnostics(bool detailed) const override
+    {
+        return DescribeRendererState(m_frameRenderer, detailed);
+    }
+    std::uint64_t RenderedFrameCount() const override { return m_frameRenderer.RenderedFrameCount(); }
+    Automation::Json GetRendererProfile(std::uint64_t firstFrame, std::uint64_t frameCount) const override
+    {
+        return SummarizeRendererProfile(m_frameRenderer, firstFrame, frameCount);
+    }
+    bool SetRendererVisibilityMode(std::string_view mode, std::string& outError) override
+    {
+        VisibilityMode parsed;
+        if (!ParseVisibilityMode(std::string(mode).c_str(), parsed)) {
+            outError = "mode must be off, linear or spatial";
+            return false;
+        }
+        m_frameRenderer.SetVisibilityMode(parsed);
+        return true;
+    }
+    bool SetRendererInstancing(bool enabled, std::string&) override
+    {
+        m_frameRenderer.SetInstancingEnabled(enabled);
+        return true;
+    }
+    bool SetRendererMaterialCache(bool enabled, std::string&) override
+    {
+        m_frameRenderer.SetMaterialCacheEnabled(enabled);
+        return true;
+    }
+    bool SetRendererShadowCulling(std::string_view mode, std::string& outError) override
+    {
+        VisibilityMode parsed;
+        if (!ParseVisibilityMode(std::string(mode).c_str(), parsed)) {
+            outError = "mode must be off, linear or spatial";
+            return false;
+        }
+        m_frameRenderer.SetShadowCullingMode(parsed);
+        return true;
+    }
+
     void NoteUIUpdated() { ++m_uiSerial; }
 
 private:
@@ -205,6 +246,7 @@ bool PackagedAutomation::Start(int port)
     Automation::RegisterUIAutomation(*m_service);
     Automation::RegisterPhysicsAutomation(*m_service);
     Automation::RegisterRuntimeCapture(*m_service);
+    Automation::RegisterRendererDiagnostics(*m_service);
     m_server = std::make_unique<Automation::Mcp::McpServer>(*m_service);
     if (!m_server->Start(port)) {
         m_server.reset();

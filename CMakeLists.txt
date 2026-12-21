@@ -251,7 +251,8 @@ if(HEPHAESTUS_USE_QT)
             find_package(Qt6 COMPONENTS Concurrent QUIET)
             find_package(Qt6 COMPONENTS Network QUIET)
             find_package(Qt6 COMPONENTS Sql QUIET)
-            find_package(Qt6 COMPONENTS WebEngineWidgets QUIET)
+            # Optional: a failed required component would reset Qt6_FOUND and disable the whole editor UI.
+            find_package(Qt6 OPTIONAL_COMPONENTS WebEngineWidgets QUIET)
         endif()
     endif()
 
@@ -392,6 +393,15 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/ProbeGI.cpp
     engine/Gfx/ProbeRayTracer.cpp
     engine/Gfx/EngineFrameRenderer.cpp
+    engine/Gfx/RenderProfiling.cpp
+    engine/Gfx/RendererDiagnostics.cpp
+    engine/Render/RenderScene.cpp
+    engine/Render/RenderVisibility.cpp
+    engine/Render/RenderBatching.cpp
+    engine/Render/RenderMaterialRegistry.cpp
+    engine/Material/MaterialAsset.cpp
+    engine/Material/MaterialAssetLibrary.cpp
+    engine/Material/MaterialStore.cpp
     engine/Physics/MeshCollisionSystem.cpp
     engine/Physics/PhysicsLayerConfig.cpp
     engine/Physics/JoltPhysicsEngine.cpp
@@ -421,6 +431,7 @@ add_library(HephaestusRuntime STATIC
     engine/Construction/ConstructionSystem.cpp
     engine/Scene/PrefabOverrideSystem.cpp
     engine/Scene/SceneSerializer.cpp
+    engine/Scene/SceneLifecycleTrace.cpp
     engine/Scripting/ScriptBase.cpp
     engine/Scripting/ScriptEngine.cpp
     engine/Scripting/LuaScriptEngine.cpp
@@ -1332,6 +1343,7 @@ if (GLSLC_EXECUTABLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/probe_common.glsl
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/material_common.glsl
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/material_surface.glsl
+        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/instance_common.glsl
     )
 
     set(SHADER_OUTPUT_DIR ${CMAKE_BINARY_DIR}/$<CONFIG>/shaders)
@@ -1669,6 +1681,76 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         NAME SceneAuthoringWorkflow
         COMMAND SceneAuthoringTests ${CMAKE_CURRENT_SOURCE_DIR}
     )
+
+    add_executable(SceneLoadScalingTests
+        engine/Tests/SceneLoadScalingTests.cpp
+        engine/Assets/AssetPathPolicy.cpp
+    )
+    target_link_libraries(SceneLoadScalingTests PRIVATE HephaestusEditorCore)
+    target_include_directories(SceneLoadScalingTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(
+        NAME SceneLoadScaling
+        COMMAND SceneLoadScalingTests ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+
+    add_executable(RenderSceneTests
+        engine/Tests/RenderSceneTests.cpp
+    )
+    target_link_libraries(RenderSceneTests PRIVATE HephaestusEditorCore)
+    target_include_directories(RenderSceneTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME RenderScene COMMAND RenderSceneTests)
+
+    add_executable(RenderVisibilityTests
+        engine/Tests/RenderVisibilityTests.cpp
+    )
+    target_link_libraries(RenderVisibilityTests PRIVATE HephaestusEditorCore)
+    target_include_directories(RenderVisibilityTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME RenderVisibility COMMAND RenderVisibilityTests)
+
+    add_executable(RenderBatchingTests
+        engine/Tests/RenderBatchingTests.cpp
+    )
+    target_link_libraries(RenderBatchingTests PRIVATE HephaestusEditorCore)
+    target_include_directories(RenderBatchingTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME RenderBatching COMMAND RenderBatchingTests)
+
+    add_executable(RenderMaterialRegistryTests
+        engine/Tests/RenderMaterialRegistryTests.cpp
+    )
+    target_link_libraries(RenderMaterialRegistryTests PRIVATE HephaestusEditorCore)
+    target_include_directories(RenderMaterialRegistryTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME RenderMaterialRegistry COMMAND RenderMaterialRegistryTests)
+
+    add_executable(UniversalMaterialTests
+        engine/Tests/UniversalMaterialTests.cpp
+    )
+    target_link_libraries(UniversalMaterialTests PRIVATE HephaestusEditorCore)
+    target_include_directories(UniversalMaterialTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME UniversalMaterial COMMAND UniversalMaterialTests ${CMAKE_CURRENT_SOURCE_DIR})
 
     add_executable(RuntimeSceneLifecycleTests
         engine/Tests/RuntimeSceneLifecycleTests.cpp
@@ -2118,6 +2200,18 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         extern/entt/single_include
     )
     add_test(NAME AutomationRuntimeCapture COMMAND AutomationRuntimeCaptureTests)
+
+    add_executable(RenderProfilingTests
+        engine/Tests/RenderProfilingTests.cpp
+        engine/Gfx/RenderProfiling.cpp
+    )
+    target_link_libraries(RenderProfilingTests PRIVATE HephaestusAutomationCore Vulkan::Vulkan)
+    target_include_directories(RenderProfilingTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME RenderProfiling COMMAND RenderProfilingTests)
 
     add_executable(AutomationAssetTests
         engine/Tests/AutomationAssetTests.cpp

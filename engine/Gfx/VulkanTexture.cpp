@@ -1,4 +1,5 @@
 #include "VulkanTexture.h"
+#include "RenderProfiling.h"
 #include "../Gfx/VulkanBuffer.h"
 
 // STB Image for texture loading
@@ -102,6 +103,7 @@ bool VulkanTexture::LoadFromFile(
     bool srgb,
     uint32_t maxDimension)
 {
+    Hephaestus::ScopedRenderCost cost(Hephaestus::Costs().textureLoads);
     const VkFormat format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     // Load image using stb_image
     int texWidth, texHeight, texChannels;
@@ -213,6 +215,7 @@ bool VulkanTexture::LoadHDRFromFile(
     std::vector<float>* outPixels,
     bool generateMipmaps)
 {
+    Hephaestus::ScopedRenderCost cost(Hephaestus::Costs().textureLoads);
     // Load HDR image using stbi_loadf (returns float data)
     int texWidth, texHeight, texChannels;
     stbi_set_flip_vertically_on_load(true);

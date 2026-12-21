@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec3 inColor;
@@ -11,9 +12,12 @@ layout(std140, set = 0, binding = 0) uniform UBO {
     float padding1;
 } ubo;
 
+// Depth-layer transform applied after the instance's own (view-model rebase in play, otherwise identity).
 layout(push_constant) uniform PushConstants {
-    mat4 model;
+    mat4 layer;
 } pc;
+
+#include "instance_common.glsl"
 
 layout(std140, set = 0, binding = 2) uniform LightingUBO {
     mat4 dirLightViewProj;
@@ -45,15 +49,16 @@ layout(location = 4) out vec4 fragLightSpacePos;
 layout(location = 5) flat out vec3 fragObjectPos;
 
 void main() {
-    vec4 worldPos = pc.model * vec4(inPosition, 1.0);
+    mat4 model = pc.layer * instanceRows.rows[currentInstanceRow()].model;
+    vec4 worldPos = model * vec4(inPosition, 1.0);
     gl_Position = ubo.proj * ubo.view * worldPos;
     
     fragWorldPos = worldPos.xyz;
     fragLightSpacePos = lighting.dirLightViewProj * worldPos;
-    fragObjectPos = pc.model[3].xyz;
+    fragObjectPos = model[3].xyz;
     
     // Transform normal to world space
-    mat3 normalMatrix = mat3(transpose(inverse(mat3(pc.model))));
+    mat3 normalMatrix = mat3(transpose(inverse(mat3(model))));
     fragNormal = normalize(normalMatrix * inNormal);
     
     fragColor = inColor;

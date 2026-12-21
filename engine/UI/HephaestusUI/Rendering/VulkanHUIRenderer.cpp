@@ -1,4 +1,5 @@
 #include "VulkanHUIRenderer.h"
+#include "../../../Gfx/RenderProfiling.h"
 
 #include "../../../Gfx/VulkanDevice.h"
 
@@ -757,7 +758,7 @@ bool VulkanHUIRenderer::createPipeline(VkRenderPass renderPass) {
     pipelineInfo.renderPass = renderPass;
     pipelineInfo.subpass = m_Subpass;
 
-    const VkResult result = vkCreateGraphicsPipelines(m_Device->device, VK_NULL_HANDLE, 1,
+    const VkResult result = Hephaestus::CreateGraphicsPipelinesCounted(m_Device->device, VK_NULL_HANDLE, 1,
                                                       &pipelineInfo, nullptr, &m_Pipeline);
     vkDestroyShaderModule(m_Device->device, vertModule, nullptr);
     vkDestroyShaderModule(m_Device->device, fragModule, nullptr);
@@ -954,6 +955,7 @@ void VulkanHUIRenderer::RecordDraw(VkCommandBuffer cmd, uint32_t imageIndex) {
         }
 
         if (batch.indexCount > 0) {
+            Hephaestus::CountIndexedDraw(batch.indexCount, 1);
             vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexOffset, 0, 0);
             ++drawCalls;
         }

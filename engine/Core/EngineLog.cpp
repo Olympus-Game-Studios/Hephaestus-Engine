@@ -198,6 +198,19 @@ void NotifySubscribers(const EngineLogEntry& entry,
 }
 
 #ifdef _WIN32
+// "module.dll+0x1a2b" for a code address, so a crash line can be symbolized offline against the module's PDB.
+void AppendCodeAddress(std::ostringstream& oss, uintptr_t address)
+{
+    HMODULE module = nullptr;
+    char path[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(address), &module) && module) {
+        GetModuleFileNameA(module, path, MAX_PATH);
+    }
+    const char* name = std::strrchr(path, '\\');
+    oss << (name ? name + 1 : path) << "+0x" << std::hex << (address - reinterpret_cast<uintptr_t>(module));
+}
+
 LONG WINAPI UnhandledExceptionFilter(EXCEPTION_POINTERS* info)
 {
     DWORD code = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionCode : 0;
@@ -207,8 +220,34 @@ LONG WINAPI UnhandledExceptionFilter(EXCEPTION_POINTERS* info)
 
     std::ostringstream oss;
     oss << "Unhandled SEH exception 0x" << std::hex << code
-        << " at 0x" << reinterpret_cast<uintptr_t>(address);
+        << " at 0x" << reinterpret_cast<uintptr_t>(address) << " (";
+    AppendCodeAddress(oss, reinterpret_cast<uintptr_t>(address));
+    oss << ")";
     EngineLog::Fatal(oss.str());
+#if defined(_M_X64)
+    // Faulting thread's stack, unwound from the exception context with the modules' unwind tables.
+    if (info && info->ContextRecord) {
+        oss.str(std::string());
+        oss << "Faulting thread stack:";
+        CONTEXT context = *info->ContextRecord;
+        for (int frame = 0; frame < 24 && context.Rip; ++frame) {
+            oss << "\n    #" << std::dec << frame << ' ';
+            AppendCodeAddress(oss, context.Rip);
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+            if (!function) {
+                context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);  // leaf function: return address on top
+                context.Rsp += 8;
+                continue;
+            }
+            void* handlerData = nullptr;
+            DWORD64 establisherFrame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData,
+                             &establisherFrame, nullptr);
+        }
+        EngineLog::Fatal(oss.str());
+    }
+#endif
     EngineLog::Shutdown();
 
     if (g_PreviousExceptionFilter) {

@@ -1,4 +1,5 @@
 #include "ProbeRayTracer.h"
+#include "RenderProfiling.h"
 
 #include "VulkanDevice.h"
 #include "../Assets/MeshAsset.h"
@@ -97,7 +98,7 @@ bool ProbeRayTracer::Init(VulkanDevice* device) {
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                   module, "main", nullptr};
     info.layout = m_pipelineLayout;
-    const VkResult result = vkCreateComputePipelines(device->device, VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline);
+    const VkResult result = Hephaestus::CreateComputePipelinesCounted(device->device, VK_NULL_HANDLE, 1, &info, nullptr, &m_pipeline);
     vkDestroyShaderModule(device->device, module, nullptr);
     if (result != VK_SUCCESS) {
         m_pipeline = VK_NULL_HANDLE;
@@ -235,6 +236,7 @@ bool ProbeRayTracer::buildMeshStructure(const MeshGPU& mesh) {
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &begin);
+    Hephaestus::CountAccelerationStructureBuild();
     rt.cmdBuildAccelerationStructures(cmd, 1, &build, &ranges);
     vkEndCommandBuffer(cmd);
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -405,6 +407,7 @@ void ProbeRayTracer::RecordScene(VkCommandBuffer cmd, uint32_t imageIndex) {
     build.scratchData.deviceAddress = AlignUp(bufferAddress(frame.scratch.buffer), m_scratchAlignment);
     VkAccelerationStructureBuildRangeInfoKHR range{frame.count, 0, 0, 0};
     const VkAccelerationStructureBuildRangeInfoKHR* ranges = &range;
+    Hephaestus::CountAccelerationStructureBuild();
     m_device->RayTracing().cmdBuildAccelerationStructures(cmd, 1, &build, &ranges);
 
     VkMemoryBarrier built{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -419,6 +422,7 @@ void ProbeRayTracer::Record(VkCommandBuffer cmd, uint32_t imageIndex, uint32_t t
     FrameResources& frame = m_frames[imageIndex];
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, 1, &frame.set, 0, nullptr);
+    Hephaestus::CountDispatch();
     vkCmdDispatch(cmd, tilesX, tilesY, 1);
 
     VkMemoryBarrier traced{VK_STRUCTURE_TYPE_MEMORY_BARRIER};

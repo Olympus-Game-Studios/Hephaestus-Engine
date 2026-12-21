@@ -80,6 +80,20 @@ int main() {
     ok &= Check(located.artifacts.executable == developer / "build" / "Debug" / kPlayerExecutable,
                 "a normal request never uses the automation build tree");
 
+    // Multi-config preset layout: tools in build/<preset>/Release, Debug player in the sibling folder.
+    const fs::path preset = root / "preset";
+    Write(preset / "CMakeLists.txt");
+    WriteRuntime(preset / "build" / "windows" / "Release");
+    WriteRuntime(preset / "build" / "windows" / "Debug");
+    located = locator.locate(preset, preset / "build" / "windows" / "Release", BuildConfiguration::Development);
+    ok &= Check(located.artifacts.executable == preset / "build" / "windows" / "Debug" / kPlayerExecutable,
+                "Development finds the Debug player beside the Release tools of a multi-config build");
+    ok &= Check(!HasProblem(located, "BUILD_RUNTIME_RELEASE_FALLBACK"),
+                "a sibling Debug player is not reported as a Release fallback");
+    located = locator.locate(preset, preset / "build" / "windows" / "Release", BuildConfiguration::Release);
+    ok &= Check(located.artifacts.executable == preset / "build" / "windows" / "Release" / kPlayerExecutable,
+                "Release still uses the Release player beside the tools");
+
     const fs::path incomplete = root / "incomplete";
     Write(incomplete / kPlayerExecutable);
     located = locator.locate(incomplete, incomplete, BuildConfiguration::Release);

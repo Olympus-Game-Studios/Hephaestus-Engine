@@ -90,7 +90,9 @@ void RegisterViewportAutomation(AutomationService& service)
     Add(service, "viewport.set_camera", {{"type", "object"}, {"properties", {
         {"position", {{"type", "array"}, {"minItems", 3}, {"maxItems", 3}}},
         {"yawDeg", {{"type", "number"}}}, {"pitchDeg", {{"type", "number"}}},
-        {"fovDeg", {{"type", "number"}}}}}, {"additionalProperties", false}},
+        {"fovDeg", {{"type", "number"}}},
+        {"projection", {{"type", "string"}, {"enum", Json::array({"perspective", "orthographic"})}}},
+        {"orthoHalfExtent", {{"type", "number"}}}}}, {"additionalProperties", false}},
         [](ToolContext& ctx, const Json& args) -> ToolOutcome {
             if (!Available(ctx)) return Unavailable();
             if (args.contains("position")) {
@@ -108,6 +110,12 @@ void RegisterViewportAutomation(AutomationService& service)
                 (args.contains("pitchDeg") && std::abs(args["pitchDeg"].get<double>()) > 89) ||
                 (args.contains("yawDeg") && std::abs(args["yawDeg"].get<double>()) > 360))
                 return ToolResult::Failure(ErrorCode::InvalidArguments, "FOV or orientation is outside the camera range");
+            if (args.contains("projection") && (!args["projection"].is_string() ||
+                (args["projection"] != "perspective" && args["projection"] != "orthographic")))
+                return ToolResult::Failure(ErrorCode::InvalidArguments, "projection must be perspective or orthographic");
+            if (args.contains("orthoHalfExtent") && (!args["orthoHalfExtent"].is_number() ||
+                !(args["orthoHalfExtent"].get<double>() >= 0.05 && args["orthoHalfExtent"].get<double>() <= 5000.0)))
+                return ToolResult::Failure(ErrorCode::InvalidArguments, "orthoHalfExtent must be between 0.05 and 5000");
             std::string error;
             if (!ctx.Backend().SetViewportCamera(args, error)) return ToolResult::Failure(ErrorCode::ToolUnavailable, std::move(error));
             return ToolResult::Success(ctx.Backend().GetViewportCamera());
@@ -161,5 +169,182 @@ void RegisterRuntimeCapture(AutomationService& service)
     };
     std::string error;
     if (!service.Registry().Register(std::move(tool), error)) throw std::runtime_error(error);
+}
+
+namespace {
+// GPU timestamps for a frame are read when its swapchain image is reused, a few frames after it renders.
+constexpr std::uint64_t kGpuResultLatencyFrames = 4;
+// The MCP request deadline is 30 seconds; keep a profile well inside it at 60 frames per second.
+constexpr std::uint64_t kMaxProfileFrames = 1200;
+constexpr std::uint64_t kMaxWarmupFrames = 600;
+
+class ProfileOperation final : public DeferredOperation {
+public:
+    ProfileOperation(std::uint64_t warmup, std::uint64_t frames) : m_Warmup(warmup), m_Frames(frames) {}
+
+    std::optional<ToolResult> Poll(ToolContext& ctx) override
+    {
+        const std::uint64_t rendered = ctx.Backend().RenderedFrameCount();
+        if (m_First == 0) {
+            m_First = rendered + m_Warmup + 1;
+            m_LastProgress = rendered;
+            m_StalledTicks = 0;
+        }
+        if (rendered >= m_First + m_Frames - 1 + kGpuResultLatencyFrames) {
+            Json summary = ctx.Backend().GetRendererProfile(m_First, m_Frames);
+            summary["warmupFrames"] = m_Warmup;
+            return ToolResult::Success(std::move(summary));
+        }
+        if (rendered != m_LastProgress) {
+            m_LastProgress = rendered;
+            m_StalledTicks = 0;
+        } else if (++m_StalledTicks > 300) {
+            return ToolResult::Failure(ErrorCode::ToolUnavailable,
+                                       "NoRenderedFrame: no frame rendered within 300 ticks");
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::uint64_t m_Warmup;
+    std::uint64_t m_Frames;
+    std::uint64_t m_First = 0;
+    std::uint64_t m_LastProgress = 0;
+    std::uint64_t m_StalledTicks = 0;
+};
+
+bool ReadFrameCount(const Json& args, const char* key, std::uint64_t fallback, std::uint64_t min,
+                    std::uint64_t max, std::uint64_t& out)
+{
+    if (!args.contains(key)) {
+        out = fallback;
+        return true;
+    }
+    if (!args[key].is_number_integer() || args[key].get<std::int64_t>() < static_cast<std::int64_t>(min) ||
+        args[key].get<std::int64_t>() > static_cast<std::int64_t>(max))
+        return false;
+    out = args[key].get<std::uint64_t>();
+    return true;
+}
+} // namespace
+
+void RegisterRendererDiagnostics(AutomationService& service)
+{
+    auto add = [&](std::string name, std::string description, Json schema, ToolHandler handler) {
+        ToolDefinition tool;
+        tool.name = std::move(name);
+        tool.description = std::move(description);
+        tool.inputSchema = std::move(schema);
+        tool.hostMask = HostMask::Editor | HostMask::Runtime;
+        tool.mutatesProject = false;
+        tool.handler = std::move(handler);
+        std::string error;
+        if (!service.Registry().Register(std::move(tool), error)) throw std::runtime_error(error);
+    };
+    add("renderer.get_stats",
+        "Report the GPU, its supported and enabled Vulkan capabilities, renderer memory, the latest frame's CPU and "
+        "GPU timings and cumulative pipeline, texture and mesh costs. detailed also lists every extension and splits "
+        "allocations into textures and buffers.",
+        {{"type", "object"},
+         {"properties", {{"detailed", {{"type", "boolean"}}}}},
+         {"additionalProperties", false}},
+        [](ToolContext& ctx, const Json& args) -> ToolOutcome {
+            if (args.contains("detailed") && !args["detailed"].is_boolean())
+                return ToolResult::Failure(ErrorCode::InvalidArguments, "detailed must be a boolean");
+            Json state = ctx.Backend().GetRendererDiagnostics(args.value("detailed", false));
+            if (!state.value("available", false))
+                return ToolResult::Failure(ErrorCode::ToolUnavailable, "RendererUnavailable: no initialized renderer");
+            return ToolResult::Success(std::move(state));
+        });
+    add("renderer.profile",
+        "Wait for warmupFrames, then summarize the next frames rendered: CPU phase and GPU pass time percentiles, "
+        "draw and dispatch counts and peak VMA memory.",
+        {{"type", "object"},
+         {"properties",
+          {{"frames", {{"type", "integer"}, {"minimum", 1}, {"maximum", kMaxProfileFrames}}},
+           {"warmupFrames", {{"type", "integer"}, {"minimum", 0}, {"maximum", kMaxWarmupFrames}}}}},
+         {"additionalProperties", false}},
+        [](ToolContext& ctx, const Json& args) -> ToolOutcome {
+            std::uint64_t frames = 0;
+            std::uint64_t warmup = 0;
+            if (!ReadFrameCount(args, "frames", 300, 1, kMaxProfileFrames, frames) ||
+                !ReadFrameCount(args, "warmupFrames", 0, 0, kMaxWarmupFrames, warmup))
+                return ToolResult::Failure(ErrorCode::InvalidArguments,
+                                           "frames must be 1-1200 and warmupFrames 0-600");
+            if (!ctx.Backend().GetRendererDiagnostics(false).value("available", false))
+                return ToolResult::Failure(ErrorCode::ToolUnavailable, "RendererUnavailable: no initialized renderer");
+            return std::make_unique<ProfileOperation>(warmup, frames);
+        });
+    add("renderer.set_visibility",
+        "Set main-view camera culling: spatial (default), linear (every record's bounds tested, the reference) or off "
+        "(every eligible object drawn), to compare the same scene and camera. Shadows, probes, reflections and ray "
+        "tracing never use camera culling.",
+        {{"type", "object"},
+         {"properties", {{"mode", {{"type", "string"}, {"enum", {"off", "linear", "spatial"}}}}}},
+         {"required", {"mode"}},
+         {"additionalProperties", false}},
+        [](ToolContext& ctx, const Json& args) -> ToolOutcome {
+            if (!args.contains("mode") || !args["mode"].is_string())
+                return ToolResult::Failure(ErrorCode::InvalidArguments, "mode must be off, linear or spatial");
+            const std::string mode = args["mode"].get<std::string>();
+            std::string error;
+            if (!ctx.Backend().SetRendererVisibilityMode(mode, error))
+                return ToolResult::Failure(error.rfind("RendererUnavailable", 0) == 0 ? ErrorCode::ToolUnavailable
+                                                                                   : ErrorCode::InvalidArguments,
+                                           error);
+            return ToolResult::Success({{"mode", mode}});
+        });
+    add("renderer.set_instancing",
+        "Turn automatic instancing on (default) or off. Off issues one draw per instance from the same instance rows, "
+        "order and shaders, so images must match exactly; use it to compare draw counts and CPU cost.",
+        {{"type", "object"},
+         {"properties", {{"enabled", {{"type", "boolean"}}}}},
+         {"required", {"enabled"}},
+         {"additionalProperties", false}},
+        [](ToolContext& ctx, const Json& args) -> ToolOutcome {
+            if (!args.contains("enabled") || !args["enabled"].is_boolean())
+                return ToolResult::Failure(ErrorCode::InvalidArguments, "enabled must be true or false");
+            const bool enabled = args["enabled"].get<bool>();
+            std::string error;
+            if (!ctx.Backend().SetRendererInstancing(enabled, error))
+                return ToolResult::Failure(ErrorCode::ToolUnavailable, error);
+            return ToolResult::Success({{"enabled", enabled}});
+        });
+    add("renderer.set_material_cache",
+        "Turn the persistent material cache on (default) or off. Off resolves every object's materials and rebuilds "
+        "their data every frame, as before the material registry; images must match exactly. Use it to compare "
+        "material resolution cost.",
+        {{"type", "object"},
+         {"properties", {{"enabled", {{"type", "boolean"}}}}},
+         {"required", {"enabled"}},
+         {"additionalProperties", false}},
+        [](ToolContext& ctx, const Json& args) -> ToolOutcome {
+            if (!args.contains("enabled") || !args["enabled"].is_boolean())
+                return ToolResult::Failure(ErrorCode::InvalidArguments, "enabled must be true or false");
+            const bool enabled = args["enabled"].get<bool>();
+            std::string error;
+            if (!ctx.Backend().SetRendererMaterialCache(enabled, error))
+                return ToolResult::Failure(ErrorCode::ToolUnavailable, error);
+            return ToolResult::Success({{"enabled", enabled}});
+        });
+    add("renderer.set_shadow_culling",
+        "Set per-view shadow caster culling: spatial (default), linear (every record's bounds tested, the reference) "
+        "or off (every caster in every cascade, every caster within a local light's range, as before culling). "
+        "Independent of renderer.set_visibility and renderer.set_instancing; shadow maps must match exactly.",
+        {{"type", "object"},
+         {"properties", {{"mode", {{"type", "string"}, {"enum", {"off", "linear", "spatial"}}}}}},
+         {"required", {"mode"}},
+         {"additionalProperties", false}},
+        [](ToolContext& ctx, const Json& args) -> ToolOutcome {
+            if (!args.contains("mode") || !args["mode"].is_string())
+                return ToolResult::Failure(ErrorCode::InvalidArguments, "mode must be off, linear or spatial");
+            const std::string mode = args["mode"].get<std::string>();
+            std::string error;
+            if (!ctx.Backend().SetRendererShadowCulling(mode, error))
+                return ToolResult::Failure(error.rfind("RendererUnavailable", 0) == 0 ? ErrorCode::ToolUnavailable
+                                                                                   : ErrorCode::InvalidArguments,
+                                           error);
+            return ToolResult::Success({{"mode", mode}});
+        });
 }
 } // namespace Hephaestus::Automation

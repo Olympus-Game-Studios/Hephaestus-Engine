@@ -36,4 +36,14 @@ Plugin assets use `plugin://<id>/path` (also accepted as `/plugin/<id>/path`). C
 
 See `Plugins/PrimitiveTools` for a complete example that registers commands, a dock, a menu/toolbar/context action, scene edits with undo, a setting, and `.hptestasset` creation/editor support.
 
+### Rendering changes for code that includes engine headers (2026-12)
+
+`PluginAPI.h` does not expose the renderer, so plugins that use only the API above are unaffected by the Shared Render Scene work. Code that includes engine headers directly (C++ scripts through `ScriptBase.h`, or plugins that reach into `engine/`) must migrate:
+
+- `EngineFrameRenderer::RenderFrame` takes a `const RenderScene*` instead of a `Scene*`. Keep a `RenderScene` (`engine/Render/RenderScene.h`) and call `Synchronize(scene)` once per frame before rendering (see `docs/universal-rendering/SHARED_RENDER_SCENE_ARCHITECTURE.md`); the renderer no longer reads ECS components.
+- `EngineFrameRenderer::SetMaterialShaderOverride` takes the `entt::entity` that owns the material instead of a `const MaterialComponent*`.
+- `MeshRendererComponent::texturesWarmed` is removed. The renderer tracks texture warm-up itself; drop any reads or writes.
+- `MeshRendererComponent::meshHandle`/`meshPartHandles` are still runtime-only renderer handles, valid only for the current session and never authored. Keep using `meshAssetPath` as the persistent reference.
+- A Qt library a plugin loads (for example Qt Network) stays loaded until the editor exits, even after the plugin unloads, because Qt calls into its libraries while the application shuts down.
+
 Scripting languages use a separate plain C interface so they can run in packaged games and be written in any language. See [script-languages.md](script-languages.md).

@@ -9,6 +9,7 @@
 #include "../Scene/Components.h"
 #include "../Scene/Entity.h"
 #include "../Scene/SceneSerializer.h"
+#include "../Scene/SceneLifecycleTrace.h"
 #include "../Scripting/LuaScriptEngine.h"
 #include "../Scripting/PluginScriptHost.h"
 #include "../Scripting/ScriptEngine.h"
@@ -112,6 +113,7 @@ bool PlayModeManager::StartPlayMode(const std::function<void(Scene&)>& afterSnap
     InitializeRuntimeCameraFromScene();
 
     // ── 4. Notify script engines ───────────────────────────────────────────
+    Hephaestus::SceneLifecycleStage scriptStage("scriptsStart");
     if (m_luaEngine) {
         m_luaEngine->OnSimulationStarted();
     }
@@ -151,14 +153,17 @@ void PlayModeManager::StopPlayMode() {
     m_pendingScenePath.clear();
 
     // ── 1. Tear down scripts ───────────────────────────────────────────────
-    if (m_luaEngine) {
-        m_luaEngine->OnSimulationStopped();
-    }
-    if (m_pluginScripts) {
-        m_pluginScripts->OnSimulationStopped();
-    }
-    if (m_cppEngine) {
-        m_cppEngine->DestroyScripts();
+    {
+        Hephaestus::SceneLifecycleStage stage("scriptsStop");
+        if (m_luaEngine) {
+            m_luaEngine->OnSimulationStopped();
+        }
+        if (m_pluginScripts) {
+            m_pluginScripts->OnSimulationStopped();
+        }
+        if (m_cppEngine) {
+            m_cppEngine->DestroyScripts();
+        }
     }
 
     // ── 2. Force camera back to editor ─────────────────────────────────────
@@ -166,7 +171,10 @@ void PlayModeManager::StopPlayMode() {
 
     // ── 3. Restore scene from snapshot ─────────────────────────────────────
     if (m_scene && !m_sceneSnapshot.empty()) {
-        m_scene->Clear();
+        {
+            Hephaestus::SceneLifecycleStage stage("clear");
+            m_scene->Clear();
+        }
         bool ok = SceneSerializer::DeserializeFromString(*m_scene, m_sceneSnapshot);
         if (!ok) {
             Log("Error: Failed to restore scene from snapshot!");

@@ -3,9 +3,9 @@
 #include "MaterialNodeDefinitions.h"
 #include "MaterialShaderCompiler.h"
 #include "../../Assets/AssetPathPolicy.h"
+#include "../../Material/MaterialAsset.h"
 
 #include <algorithm>
-#include <fstream>
 #include <unordered_set>
 
 #include <nlohmann/json.hpp>
@@ -21,15 +21,6 @@ std::string NodeTypeToString(NodeType type) {
 
 bool TryNodeTypeFromString(const std::string& str, NodeType& outType) {
     return TryNodeTypeName(str, outType);
-}
-
-void ParseVec3(const json& value, Vec3& out) {
-    if (!value.is_array() || value.size() < 3) {
-        return;
-    }
-    if (value[0].is_number()) out.x = value[0].get<float>();
-    if (value[1].is_number()) out.y = value[1].get<float>();
-    if (value[2].is_number()) out.z = value[2].get<float>();
 }
 
 void ParseFloat3(const json& value, Float3& out) {
@@ -74,67 +65,17 @@ bool LoadMaterialAssetCompat(const std::filesystem::path& path,
     outDisplayName = path.stem().string();
     outGraph.Clear();
 
-    std::ifstream in(path);
-    if (!in) {
-        outError = "Unable to open material file for reading.";
+    Hephaestus::MaterialAssetDocument document;
+    if (!Hephaestus::ReadMaterialAsset(path, document, outError)) {
         return false;
     }
+    outMaterial = document.material;
+    outDisplayName = document.name;
+    std::vector<std::string> warnings = std::move(document.warnings);
+    const bool hasGraph = document.Graph() != nullptr;
+    outGraph.SetOriginalRootJson(std::move(document.root));
 
-    json root;
-    try {
-        in >> root;
-    } catch (const std::exception& ex) {
-        outError = std::string("Failed to parse material JSON: ") + ex.what();
-        return false;
-    }
-
-    if (!root.is_object()) {
-        outError = "Material file root must be an object.";
-        return false;
-    }
-
-    outGraph.SetOriginalRootJson(root);
-
-    if (root.contains("name") && root["name"].is_string()) {
-        outDisplayName = root["name"].get<std::string>();
-    }
-
-    if (root.contains("albedo")) ParseVec3(root["albedo"], outMaterial.albedo);
-    if (root.contains("metallic") && root["metallic"].is_number()) outMaterial.metallic = root["metallic"].get<float>();
-    if (root.contains("roughness") && root["roughness"].is_number()) outMaterial.roughness = root["roughness"].get<float>();
-    if (root.contains("ao") && root["ao"].is_number()) outMaterial.ao = root["ao"].get<float>();
-    if (root.contains("emissive")) ParseVec3(root["emissive"], outMaterial.emissive);
-    if (root.contains("emissiveStrength") && root["emissiveStrength"].is_number()) outMaterial.emissiveStrength = root["emissiveStrength"].get<float>();
-    if (root.contains("reflectionStrength") && root["reflectionStrength"].is_number()) outMaterial.reflectionStrength = root["reflectionStrength"].get<float>();
-    if (root.contains("specular") && root["specular"].is_number()) outMaterial.specular = root["specular"].get<float>();
-    if (root.contains("opacity") && root["opacity"].is_number()) outMaterial.opacity = root["opacity"].get<float>();
-    if (root.contains("opacityMask") && root["opacityMask"].is_number()) outMaterial.opacityMask = root["opacityMask"].get<float>();
-    if (root.contains("refraction") && root["refraction"].is_number()) outMaterial.refraction = root["refraction"].get<float>();
-    if (root.contains("blendMode") && root["blendMode"].is_string()) {
-        outMaterial.blendMode = MaterialBlendModeFromName(root["blendMode"].get<std::string>());
-    }
-
-    if (root.contains("useAlbedoTexture") && root["useAlbedoTexture"].is_boolean()) outMaterial.useAlbedoTexture = root["useAlbedoTexture"].get<bool>();
-    if (root.contains("albedoTexturePath") && root["albedoTexturePath"].is_string()) outMaterial.albedoTexturePath = root["albedoTexturePath"].get<std::string>();
-    if (root.contains("useNormalTexture") && root["useNormalTexture"].is_boolean()) outMaterial.useNormalTexture = root["useNormalTexture"].get<bool>();
-    if (root.contains("normalTexturePath") && root["normalTexturePath"].is_string()) outMaterial.normalTexturePath = root["normalTexturePath"].get<std::string>();
-    if (root.contains("useRoughnessTexture") && root["useRoughnessTexture"].is_boolean()) outMaterial.useRoughnessTexture = root["useRoughnessTexture"].get<bool>();
-    if (root.contains("roughnessTexturePath") && root["roughnessTexturePath"].is_string()) outMaterial.roughnessTexturePath = root["roughnessTexturePath"].get<std::string>();
-    if (root.contains("useMetallicTexture") && root["useMetallicTexture"].is_boolean()) outMaterial.useMetallicTexture = root["useMetallicTexture"].get<bool>();
-    if (root.contains("metallicTexturePath") && root["metallicTexturePath"].is_string()) outMaterial.metallicTexturePath = root["metallicTexturePath"].get<std::string>();
-    if (root.contains("useAoTexture") && root["useAoTexture"].is_boolean()) outMaterial.useAoTexture = root["useAoTexture"].get<bool>();
-    if (root.contains("aoTexturePath") && root["aoTexturePath"].is_string()) outMaterial.aoTexturePath = root["aoTexturePath"].get<std::string>();
-    if (root.contains("useWorldAlignedTexture") && root["useWorldAlignedTexture"].is_boolean()) outMaterial.useWorldAlignedTexture = root["useWorldAlignedTexture"].get<bool>();
-    for (auto [key, channel] : {std::pair{"roughnessChannel", &outMaterial.roughnessChannel},
-                                std::pair{"metallicChannel", &outMaterial.metallicChannel},
-                                std::pair{"aoChannel", &outMaterial.aoChannel}}) {
-        if (root.contains(key) && root[key].is_number_unsigned()) *channel = root[key].get<uint32_t>() & 3u;
-    }
-    if (root.contains("worldTextureScale") && root["worldTextureScale"].is_number()) outMaterial.worldTextureScale = root["worldTextureScale"].get<float>();
-
-    std::vector<std::string> warnings;
-
-    if (!root.contains("graph") || !root["graph"].is_object()) {
+    if (!hasGraph) {
         outGraph.SetHasSourceGraph(false);
         outGraph.SetLegacyMode(true);
         outGraph.SetGraphEditingEnabled(false);
@@ -144,7 +85,7 @@ bool LoadMaterialAssetCompat(const std::filesystem::path& path,
     }
 
     outGraph.SetHasSourceGraph(true);
-    const json& graphObj = root["graph"];
+    const json& graphObj = outGraph.GetOriginalRootJson()["graph"];
 
     static const std::unordered_set<std::string> graphKeys = {"nodes", "links"};
     outGraph.SetGraphUnknownFields(ExtractUnknownObjectKeys(graphObj, graphKeys));
@@ -323,46 +264,7 @@ bool SaveMaterialAssetCompat(const std::filesystem::path& path,
         root = json::object();
     }
 
-    root["name"] = displayName;
-    root["albedo"] = { material.albedo.x, material.albedo.y, material.albedo.z };
-    root["metallic"] = material.metallic;
-    root["roughness"] = material.roughness;
-    root["ao"] = material.ao;
-    root["emissive"] = { material.emissive.x, material.emissive.y, material.emissive.z };
-    root["emissiveStrength"] = material.emissiveStrength;
-    root["specular"] = material.specular;
-    root["opacity"] = material.opacity;
-    root["opacityMask"] = material.opacityMask;
-    root["refraction"] = material.refraction;
-    if (material.blendMode != MaterialBlendMode::Opaque) {
-        root["blendMode"] = MaterialBlendModeName(material.blendMode);
-    } else {
-        root.erase("blendMode");
-    }
-    if (root.contains("reflectionStrength") || material.reflectionStrength != 1.0f) {
-        root["reflectionStrength"] = material.reflectionStrength;
-    }
-    root["useAlbedoTexture"] = material.useAlbedoTexture;
-    root["albedoTexturePath"] = Hephaestus::AssetPathPolicy::ToPortableKey({}, material.albedoTexturePath);
-    root["useNormalTexture"] = material.useNormalTexture;
-    root["normalTexturePath"] = Hephaestus::AssetPathPolicy::ToPortableKey({}, material.normalTexturePath);
-    root["useRoughnessTexture"] = material.useRoughnessTexture;
-    root["roughnessTexturePath"] = Hephaestus::AssetPathPolicy::ToPortableKey({}, material.roughnessTexturePath);
-    root["useMetallicTexture"] = material.useMetallicTexture;
-    root["metallicTexturePath"] = Hephaestus::AssetPathPolicy::ToPortableKey({}, material.metallicTexturePath);
-    root["useAoTexture"] = material.useAoTexture;
-    root["aoTexturePath"] = Hephaestus::AssetPathPolicy::ToPortableKey({}, material.aoTexturePath);
-    for (const auto& [key, channel] : {std::pair{"roughnessChannel", material.roughnessChannel},
-                                       std::pair{"metallicChannel", material.metallicChannel},
-                                       std::pair{"aoChannel", material.aoChannel}}) {
-        if (channel != 0) {
-            root[key] = channel;
-        } else {
-            root.erase(key);
-        }
-    }
-    root["useWorldAlignedTexture"] = material.useWorldAlignedTexture;
-    root["worldTextureScale"] = material.worldTextureScale;
+    Hephaestus::StoreMaterialAssetValues(material, displayName, root);
 
     if (!(graph.IsLegacyMode() && !graph.IsGraphEditingEnabled())) {
         json graphJson = (root.contains("graph") && root["graph"].is_object()) ? root["graph"] : json::object();
@@ -440,18 +342,9 @@ bool SaveMaterialAssetCompat(const std::filesystem::path& path,
         root["graph"] = std::move(graphJson);
     }
 
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
-        outError = "Unable to open material file for writing.";
+    if (!Hephaestus::WriteMaterialAssetFile(path, root, outError)) {
         return false;
     }
-
-    out << root.dump(2) << "\n";
-    if (!out.good()) {
-        outError = "Failed to write material data.";
-        return false;
-    }
-    out.close();
 
     std::vector<std::string> diagnostics;
     const std::filesystem::path shaderPath = Hephaestus::CompiledMaterialShaderPath(path);

@@ -7,9 +7,12 @@
 #include "Scene/Components.h"
 #include "Scene/Entity.h"
 #include "Scene/Scene.h"
+#include "Scene/PrefabOverrideSystem.h"
 #include "Scene/SceneSerializer.h"
 #include "Scripting/LuaScriptEngine.h"
 #include "Scripting/PluginScriptHost.h"
+#include "Scripting/LuaScriptComponent.h"
+#include "Scripting/ScriptComponent.h"
 #include "Scripting/ScriptEngine.h"
 
 #include <filesystem>
@@ -58,6 +61,136 @@ void ScriptEngine::DestroyScripts() {}
 void ScriptEngine::UpdateScripts(float) {}
 void ScriptEngine::LateUpdateScripts(float) {}
 void Hephaestus::CharacterAnimationSystem::Tick(Scene&, float) {}
+
+namespace {
+
+// Entity ids in scene text are document keys that every load renumbers, so equality compares canonical text:
+// the snapshot loaded into a fresh scene and written again.
+std::string Canonical(const Scene& scene)
+{
+    Scene fresh;
+    return SceneSerializer::DeserializeFromString(fresh, SceneSerializer(scene).SerializeToString())
+        ? SceneSerializer(fresh).SerializeToString()
+        : std::string();
+}
+
+std::size_t EntityStorageSize(Scene& scene)
+{
+    return scene.GetRegistry().storage<entt::entity>().size();
+}
+
+// Editor Play: everything the game changes is discarded on Stop, and the authored scene, including components
+// the snapshot once dropped (C++ script names), comes back.
+bool PlaySnapshotRestoresAuthoredScene()
+{
+    bool ok = true;
+    Scene scene("Snapshot");
+    Entity root = scene.CreateEntity("Root");
+    Entity child = scene.CreateEntity("Child");
+    Entity grandchild = scene.CreateEntity("Grandchild");
+    scene.SetParent(child, root);
+    scene.SetParent(grandchild, child);
+    child.GetComponent<TransformComponent>().position = Vec3(0.0f, 2.0f, 0.0f);
+
+    Entity crate = scene.CreateEntity("Crate");
+    auto& renderer = crate.AddComponent<MeshRendererComponent>();
+    renderer.meshAssetPath = "assets/meshes/Crate.glb";
+    renderer.meshImported = true;
+    renderer.appliedMaterialPaths = {"assets/materials/Wood.hpmat", "assets/materials/Metal.hpmat"};
+    renderer.materialIndices = {0, 1};
+    auto& material = crate.AddComponent<MaterialComponent>();
+    material.albedo = Vec3(0.25f, 0.5f, 0.75f);
+    material.roughness = 0.3f;
+
+    Entity scripted = scene.CreateEntity("Scripted");
+    scripted.AddComponent<ScriptComponent>().scriptNames = {"Spin", "Bob"};
+    scripted.AddComponent<LuaScriptComponent>().scriptPath = "assets/scripts/Door.lua";
+
+    Entity body = scene.CreateEntity("Body");
+    body.AddComponent<RigidBodyComponent>().mass = 4.0f;
+    body.AddComponent<PhysicsShapeComponent>().radius = 0.75f;
+    Entity lamp = scene.CreateEntity("Lamp");
+    lamp.AddComponent<LightComponent>().intensity = 7.0f;
+
+    // A prefab instance whose asset is unavailable, created the way the loader creates it.
+    PrefabInstanceComponent instance;
+    instance.prefabPath = "assets/prefabs/Missing.hpprefab";
+    instance.instanceId = "instance-1";
+    PrefabOverrideSystem::CreateMissingStub(scene, instance, "kept for the test");
+    scene.SetSelectedEntity(crate);
+
+    const std::string authored = Canonical(scene);
+    ok &= Check(!authored.empty() && authored.find("\"Scripts\"") != std::string::npos,
+                "authored snapshot includes the C++ script names");
+
+    Hephaestus::PlayModeManager play;
+    play.SetScene(&scene);
+    const entt::entity editHandle = static_cast<entt::entity>(scene.FindEntityByName("Crate"));
+    const std::size_t entities = EntityCount(scene);
+    std::size_t storageAfterFirstCycle = 0;
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        ok &= Check(play.StartPlayMode(), "start Play for snapshot cycle");
+        // Gameplay edits of every kind: transforms, components, hierarchy, creation and destruction.
+        scene.FindEntityByName("Root").GetComponent<TransformComponent>().position = Vec3(50.0f, 0.0f, 0.0f);
+        Entity playCrate = scene.FindEntityByName("Crate");
+        playCrate.RemoveComponent<MaterialComponent>();
+        playCrate.GetComponent<MeshRendererComponent>().appliedMaterialPaths.clear();
+        scene.FindEntityByName("Scripted").GetComponent<ScriptComponent>().scriptNames.push_back("Runtime");
+        scene.FindEntityByName("Body").GetComponent<RigidBodyComponent>().linearVelocity = Vec3(1.0f, 2.0f, 3.0f);
+        scene.FindEntityByName("Lamp").AddComponent<CameraComponent>();
+        scene.RemoveParent(scene.FindEntityByName("Grandchild"));
+        scene.DestroyEntity(scene.FindEntityByName("Child"));
+        for (int spawned = 0; spawned < 10; ++spawned) scene.CreateEntity("Spawned");
+        for (auto handle : scene.GetEntitiesWith<PrefabInstanceComponent>()) {
+            scene.GetRegistry().get<PrefabInstanceComponent>(handle).instanceId = "changed";
+        }
+        play.StopPlayMode();
+
+        ok &= Check(Canonical(scene) == authored, "Stop restores the authored scene exactly");
+        ok &= Check(EntityCount(scene) == entities, "Stop removes spawned entities and restores destroyed ones");
+        if (cycle == 0) {
+            storageAfterFirstCycle = EntityStorageSize(scene);
+        } else {
+            ok &= Check(EntityStorageSize(scene) == storageAfterFirstCycle,
+                        "repeated Play cycles reuse entity slots instead of growing the registry");
+        }
+    }
+
+    Entity restored = scene.FindEntityByName("Crate");
+    ok &= Check(!scene.GetRegistry().valid(editHandle), "pre-Play entity handles stay invalid after Stop");
+    ok &= Check(scene.GetSelectedEntity() == restored, "the editor selection is restored");
+    ok &= Check(restored.GetComponent<MeshRendererComponent>().meshAssetPath == "assets/meshes/Crate.glb" &&
+                    restored.GetComponent<MeshRendererComponent>().appliedMaterialPaths.size() == 2 &&
+                    !restored.GetComponent<MeshRendererComponent>().HasValidMesh() &&
+                    restored.GetComponent<MaterialComponent>().albedo.y == 0.5f,
+                "asset references and material overrides are restored; renderer handles are not");
+    const auto& names = scene.FindEntityByName("Scripted").GetComponent<ScriptComponent>().scriptNames;
+    ok &= Check(names == std::vector<std::string>{"Spin", "Bob"}, "C++ script names survive Play");
+    Entity restoredChild = scene.FindEntityByName("Child");
+    Entity restoredGrandchild = scene.FindEntityByName("Grandchild");
+    ok &= Check(scene.GetParent(restoredChild) == scene.FindEntityByName("Root") &&
+                    scene.GetParent(restoredGrandchild) == restoredChild &&
+                    scene.GetChildren(restoredChild).size() == 1,
+                "hierarchy is restored with consistent parent and child links");
+    auto links = scene.GetEntitiesWith<PrefabInstanceComponent>();
+    ok &= Check(links.size() == 1, "one prefab instance after Stop");
+    for (auto handle : links) {
+        const auto& link = scene.GetRegistry().get<PrefabInstanceComponent>(handle);
+        ok &= Check(link.prefabPath == "assets/prefabs/Missing.hpprefab" && link.instanceId == "instance-1" &&
+                        link.missingPrefab,
+                    "prefab instance links are restored");
+    }
+
+    // A snapshot that cannot be read leaves the scene untouched: parsing finishes before the scene is cleared.
+    const std::size_t before = EntityCount(scene);
+    ok &= Check(!SceneSerializer::DeserializeFromString(scene, "{\"entities\": [ {\"id\": 1, "),
+                "a truncated snapshot is rejected");
+    ok &= Check(EntityCount(scene) == before && Canonical(scene) == authored,
+                "a rejected snapshot does not modify the scene");
+    return ok;
+}
+
+} // namespace
 
 int main()
 {
@@ -174,6 +307,8 @@ int main()
                     missingPlay.IsPaused() && EntityCount(missingSource) == 2,
                 "missing source fails before teardown and freezes gameplay safely");
     missingPlay.StopPlayMode();
+
+    ok &= PlaySnapshotRestoresAuthoredScene();
 
     // A script camera's roll must not stay on the editor view once the fly camera takes over again.
     Hephaestus::RenderCamera rendered;

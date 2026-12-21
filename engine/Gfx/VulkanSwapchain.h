@@ -18,6 +18,7 @@ struct VulkanSwapchain {
     VkSurfaceKHR surface{};
     VkExtent2D extent{};
     VkFormat format{};
+    VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR; ///< chosen at creation, for diagnostics
     bool supportsCapture = false; // Surface permits TRANSFER_SRC on presentable images.
     VkSwapchainKHR swapchain{};
     std::vector<VkImage> images;
@@ -47,7 +48,8 @@ struct VulkanSwapchain {
     // Native surface initialization for Qt editor (no GLFW dependency)
     void InitFromNativeSurface(VkPhysicalDevice phys, VkDevice dev, VkSurfaceKHR surf, 
                                uint32_t width, uint32_t height, VmaAllocator alloc);
-    void RecreateFromNativeSurface(uint32_t width, uint32_t height);
+    /// False when nothing was recreated (zero size, or a surface that reports no extent while its window hides).
+    bool RecreateFromNativeSurface(uint32_t width, uint32_t height);
     
     void Cleanup();
     

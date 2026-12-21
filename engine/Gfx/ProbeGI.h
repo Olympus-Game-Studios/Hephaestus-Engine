@@ -15,10 +15,11 @@
 #include <string>
 #include <vector>
 
-class Scene;
 class VulkanDevice;
 
 namespace Hephaestus {
+
+class RenderScene;
 
 // Only the first enabled ProbeVolumeComponent that is baked, or that asks for hardware ray tracing on a GPU
 // that supports it, is lit.
@@ -44,7 +45,7 @@ public:
 
     // Before command recording for imageIndex: (re)loads the bake, fills the parameters and descriptor sets.
     // collectInstances is called only when the volume traces with hardware ray tracing or traceShadows is set.
-    void Prepare(Scene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
+    void Prepare(const RenderScene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
                  const Vec3* sunDirection, bool traceShadows,
                  const std::function<std::vector<ProbeTraceInstance>()>& collectInstances);
     bool Active() const { return m_active; }
@@ -74,7 +75,7 @@ private:
     bool createPlaceholders();
     bool loadBake(const std::filesystem::path& file, std::string& outError);
     bool createHardwareVolume(const int counts[3], std::string& outError);
-    void prepareVolume(Scene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
+    void prepareVolume(const RenderScene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
                        const Vec3* sunDirection);
     bool createAtlases(const int counts[3]);
     void destroyBake();

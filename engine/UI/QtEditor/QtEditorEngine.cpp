@@ -10,6 +10,8 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "QtEditorEngine.h"
+#include "../../Scene/SceneLifecycleTrace.h"
+#include <optional>
 #include "../../Scripting/LuaDebugger.h"
 #include "ToolsCommon/PathUtils.h"
 #include "../../Automation/PhysicsHostAdapter.h"
@@ -59,6 +61,7 @@
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <iostream>
 #include <vector>
 #include <stdexcept>
@@ -2155,8 +2158,7 @@ void QtEditorEngine::onTick()
             return;
         }
         vkDeviceWaitIdle(m_device->device);
-        m_swapchain->RecreateFromNativeSurface(m_pendingWidth, m_pendingHeight);
-        if (m_frameRenderer) {
+        if (m_swapchain->RecreateFromNativeSurface(m_pendingWidth, m_pendingHeight) && m_frameRenderer) {
             m_frameRenderer->OnResize(m_pendingWidth, m_pendingHeight);
         }
         m_swapchainNeedsRecreation = false;
@@ -2530,9 +2532,19 @@ void QtEditorEngine::renderFrame()
         m_frameRenderer->SubmitHUICommands(GetRuntimeUIDrawCommands());
     }
 
+    // Synchronization point: simulation, animation, physics interpolation and camera updates for this frame are
+    // done, so the render scene takes its copy now and every pass of the frame reads that copy.
+    Scene* activeScene = m_editorContext.GetActiveScene();
+    if (activeScene) {
+        m_renderScene.Synchronize(*activeScene, {/*editorData=*/true, /*meshBounds=*/m_frameRenderer.get(),
+                                                 /*materials=*/m_frameRenderer->Materials()});
+    } else {
+        m_renderScene.Reset();
+    }
+
     // Render frame using shared renderer
     bool success = m_frameRenderer->RenderFrame(
-        m_editorContext.GetActiveScene(), 
+        activeScene ? &m_renderScene : nullptr,
         m_camera, 
         m_renderConfig,
         deltaTime
@@ -2852,8 +2864,6 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
             int subCount = existing->submeshes.empty()
                 ? 1 : static_cast<int>(existing->submeshes.size());
             syncMaterialSlots(renderer, subCount);
-            std::cout << "[QtEditorEngine]   -> Keeping existing handle "
-                      << renderer.meshHandle << "\n";
             return;
         }
     }
@@ -2872,7 +2882,6 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
             int subCount = mesh->submeshes.empty() ? 1 : static_cast<int>(mesh->submeshes.size());
             renderer.SetMesh(existingHandle, mesh->bounds, mesh->sourceKey, mesh->imported, subCount);
             syncMaterialSlots(renderer, subCount);
-            std::cout << "[QtEditorEngine]   -> Found in library: handle " << existingHandle << "\n";
             return;
         }
     }
@@ -2886,7 +2895,6 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
                 int subCount = mesh->submeshes.empty() ? 1 : static_cast<int>(mesh->submeshes.size());
                 renderer.SetMesh(handle, mesh->bounds, mesh->sourceKey, mesh->imported, subCount);
                 syncMaterialSlots(renderer, subCount);
-                std::cout << "[QtEditorEngine]   -> Builtin mesh: handle " << handle << "\n";
             }
         } else {
             std::cerr << "[QtEditorEngine]   -> Unknown builtin: " << renderer.meshAssetPath << "\n";
@@ -2972,6 +2980,11 @@ void QtEditorEngine::RebuildSceneMeshes()
         return;
     }
 
+    Hephaestus::SceneLifecycleTrace trace("registerMeshes", m_editorContext.GetActiveScene()->GetName());
+    const auto rebuildStart = std::chrono::steady_clock::now();
+    const auto msSince = [](std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    };
     // Ensure builtin meshes exist
     createBuiltinMeshes();
 
@@ -3024,7 +3037,10 @@ void QtEditorEngine::RebuildSceneMeshes()
     }
 
     loadEditorCameraMesh(projectRoot);
-    Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot, m_frameRenderer.get());
+    {
+        Hephaestus::SceneLifecycleStage stage("characterBind");
+        Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot, m_frameRenderer.get());
+    }
 
     // -----------------------------------------------------------------
     // Helper: resolve a mesh asset path (relative key) to an absolute
@@ -3131,6 +3147,7 @@ void QtEditorEngine::RebuildSceneMeshes()
     }
     std::cout << "[QtEditorEngine] Found " << meshEntityCount << " entities with MeshRendererComponent\n";
     
+    const auto registrationStart = std::chrono::steady_clock::now();
     for (auto entityHandle : renderView) {
         Entity entity(entityHandle, scene);
         auto& renderer = entity.GetComponent<MeshRendererComponent>();
@@ -3138,41 +3155,18 @@ void QtEditorEngine::RebuildSceneMeshes()
             continue;
         }
 
-        std::string entityName = entity.HasComponent<TagComponent>()
-                                     ? entity.GetComponent<TagComponent>().tag
-                                     : std::string("Entity");
-
-        std::cout << "[QtEditorEngine] Entity '" << entityName 
-                  << "' meshAssetPath='" << renderer.meshAssetPath << "'\n";
-
+        // No per-entity logging here: std::cout is unit-buffered and tee'd to the log
+        // file, so a line per renderer dominated activation time in large scenes.
         loadRendererMesh(renderer);
     }
 
+    const double registrationMs = msSince(registrationStart);
+    Hephaestus::SceneLifecycleTrace::AddStage("meshRegister", registrationMs);
     std::cout << "[QtEditorEngine] Mesh rebuild complete. Library size: " 
               << m_frameRenderer->GetMeshCount() << "\n";
 
-    // Debug: list all meshes in library
-    std::cout << "[QtEditorEngine] === Mesh Library Contents ===\n";
-    for (size_t i = 0; i < m_frameRenderer->GetMeshCount(); i++) {
-        MeshGPU* mesh = m_frameRenderer->GetMesh(i);
-        if (mesh) {
-            std::cout << "  [" << i << "] " << mesh->sourceKey << " - vertices=" << mesh->vertexCount 
-                      << " indices=" << mesh->indexCount << "\n";
-        }
-    }
-
-    // Debug: check what mesh handles entities have
-    std::cout << "[QtEditorEngine] === Entity Mesh Assignments ===\n";
-    auto debugView = scene->GetEntitiesWith<MeshRendererComponent>();
-    for (auto entityHandle : debugView) {
-        Entity entity(entityHandle, scene);
-        auto& renderer = entity.GetComponent<MeshRendererComponent>();
-        std::string entityName = entity.HasComponent<TagComponent>()
-                                     ? entity.GetComponent<TagComponent>().tag
-                                     : std::string("Entity");
-        std::cout << "  " << entityName << " - meshHandle=" << renderer.meshHandle 
-                  << " visible=" << renderer.visible << "\n";
-    }
+    // No per-mesh listing: the library spans every scene opened this session and each unit-buffered log line
+    // flushes, so the listing grew to hundreds of milliseconds per open and Play stop.
 
     // Auto-frame the camera to the scene bounds so the loaded scene is visible.
     bool hasBounds = false;
@@ -3238,6 +3232,8 @@ void QtEditorEngine::RebuildSceneMeshes()
         std::cout << "[QtEditorEngine] Framed scene: center(" << center.x << ", "
                   << center.y << ", " << center.z << ") radius=" << radius << "\n";
     }
+    std::cout << "[SceneActivation] Mesh rebuild took " << msSince(rebuildStart) << " ms (mesh resolve/register "
+              << registrationMs << " ms, " << meshEntityCount << " renderers)\n";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3317,6 +3313,7 @@ void QtEditorEngine::StartPlayMode()
     }
 
     Scene* scene = m_editorContext.GetActiveScene();
+    Hephaestus::SceneLifecycleTrace trace("playStart", scene->GetName());
 
     // Resolve project root once and share it across subsystems (physics, Lua, renderer).
     std::filesystem::path projectRootPath;
@@ -3373,6 +3370,7 @@ void QtEditorEngine::StartPlayMode()
     }
 
     if (m_physicsInitialized && m_joltPhysicsEngine) {
+        Hephaestus::SceneLifecycleStage stage("physics");
         Physics::PhysicsLayerConfig layerConfig;
         const Physics::PhysicsLayerLoadResult loaded = Physics::PhysicsLayerConfig::LoadFromFile(
             Physics::PhysicsLayerConfig::ProjectFile(projectRootPath), layerConfig);
@@ -3425,6 +3423,7 @@ void QtEditorEngine::StartPlayMode()
     m_gameplayInput.Reset();
 
     // ── Initialize Lua script engine if not yet created ────────────────────
+    std::optional<Hephaestus::SceneLifecycleStage> scriptSetupStage(std::in_place, "scriptSetup");
     if (!m_luaScriptEngine) {
         m_luaScriptEngine = std::make_unique<LuaScriptEngine>();
         m_luaScriptEngine->SetDevelopment(true);
@@ -3546,6 +3545,7 @@ void QtEditorEngine::StartPlayMode()
         std::cout << msg << std::endl;
     });
 
+    scriptSetupStage.reset();
     // Prefab JSON edits are otherwise stuck in LoadAsset cache from the last Play.
     PrefabOverrideSystem::InvalidateAssetCache();
 
@@ -3578,6 +3578,9 @@ void QtEditorEngine::StopPlayMode()
         m_playModeManager.RequestStop();
         return;
     }
+    Hephaestus::SceneLifecycleTrace trace("playStop",
+        m_editorContext.HasActiveScene() ? m_editorContext.GetActiveScene()->GetName() : std::string());
+    std::optional<Hephaestus::SceneLifecycleStage> physicsStage(std::in_place, "physics");
 
     if (m_joltPhysicsSystem && m_joltPhysicsEngine && m_joltPhysicsEngine->GetPhysicsSystem()) {
         Hephaestus::EngineLog::Write(
@@ -3597,7 +3600,10 @@ void QtEditorEngine::StopPlayMode()
         m_joltPhysicsEngine->EndPlayWorld();
     }
 
+    physicsStage.reset();
     m_playModeManager.StopPlayMode();
+    // The scene was rebuilt from the edit snapshot: render records and their history start over.
+    m_renderScene.Reset();
     LuaDebugger::Instance().StopFinished();
     if (m_frameRenderer) {
         // Play's texture quality setting and scope are the game's; the editor shows textures at full size.
@@ -3653,6 +3659,7 @@ void QtEditorEngine::StopPlayMode()
     // Rebuild scene meshes since the scene was restored from snapshot
     RebuildSceneMeshes();
 
+    Hephaestus::SceneLifecycleStage notifyStage("editorNotify");
     emit playStateChanged(false, false);
     std::cout << "[QtEditorEngine] Play Mode stopped\n";
 }

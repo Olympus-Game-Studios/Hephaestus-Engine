@@ -83,6 +83,7 @@
 #include "../Scene/Entity.h"
 #include "../Scene/ActiveCameraSync.h"
 #include "../Scene/Scene.h"
+#include "../Scene/SceneLifecycleTrace.h"
 #include "../Scene/SceneSerializer.h"
 #include "../Scene/PrefabOverrideSystem.h"
 #include "../Scene/Transform.h"
@@ -640,6 +641,8 @@ int main(int argc, char* argv[]) {
     Bootstrap::BeginStage(InitStage::SceneLoad);
     
     Scene scene;
+    // Render-relevant state extracted from the scene once per frame, just before RenderFrame.
+    Hephaestus::RenderScene renderScene;
     
     // Resolve scene path (relative to runtime root if not absolute)
     fs::path scenePath = g_Config.scenePath;
@@ -648,6 +651,10 @@ int main(int argc, char* argv[]) {
     }
 
     HP_LOG(Info, "Loading scene: " + scenePath.string());
+    // Ends when the runtime is ready; logs one [SceneLifecycle] line with the stage breakdown.
+    const std::u8string sceneFileName = scenePath.filename().u8string();
+    std::optional<Hephaestus::SceneLifecycleTrace> openTrace(std::in_place, "open",
+                                                             std::string(sceneFileName.begin(), sceneFileName.end()));
 
     // Resolve portable prefab paths (assets/prefabs/...) against the project root
     // before scene deserialize, otherwise instances become Missing Prefab stubs.
@@ -683,7 +690,10 @@ int main(int argc, char* argv[]) {
         sink.release = [&frameRenderer](size_t handle) { frameRenderer.ReleaseDynamicMesh(handle); };
         construction.SetMeshSink(std::move(sink));
     }
-    if (const int built = construction.Update(scene); built > 0) {
+    if (const int built = [&] {
+            Hephaestus::SceneLifecycleStage stage("construction");
+            return construction.Update(scene);
+        }(); built > 0) {
         HP_LOG(Info, "Built " + std::to_string(built) + " construction shapes");
     }
     
@@ -715,6 +725,7 @@ int main(int argc, char* argv[]) {
 
     // ── Physics ───────────────────────────────────
     Bootstrap::BeginStage(InitStage::Physics);
+    std::optional<Hephaestus::SceneLifecycleStage> physicsStage(std::in_place, "physics");
     
     Physics::JoltPhysicsEngine joltPhysicsEngine;
     joltPhysicsEngine.Initialize();
@@ -731,6 +742,7 @@ int main(int argc, char* argv[]) {
     physicsSystem.SetCharacterController(&characterControllers);
     physicsSystem.SetProjectRoot(!g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot);
     
+    physicsStage.reset();
     Bootstrap::EndStage(InitStage::Physics, true);
 
     AudioEngine audioEngine;
@@ -876,11 +888,15 @@ int main(int argc, char* argv[]) {
     luaEngine.SetCameraBinding(std::move(cameraBinding));
     
     // Hydrate script components
+    std::optional<Hephaestus::SceneLifecycleStage> scriptsStartStage(std::in_place, "scriptsStart");
     luaEngine.OnSimulationStarted();
+#else
+    std::optional<Hephaestus::SceneLifecycleStage> scriptsStartStage(std::in_place, "scriptsStart");
 #endif
     ScriptEngine cppScripts;
     cppScripts.Initialize(&scene);
     cppScripts.AwakeScripts();
+    scriptsStartStage.reset();
 
     // ── Generate Builtin Primitive Meshes ─────────────────────────
     Hephaestus::AddBuiltinMeshes(frameRenderer);
@@ -890,6 +906,7 @@ int main(int argc, char* argv[]) {
     HP_LOG(Info, "Loading scene meshes...");
     {
         const fs::path characterRoot = !g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot;
+        Hephaestus::SceneLifecycleStage stage("characterBind");
         Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer);
     }
     
@@ -916,7 +933,6 @@ int main(int argc, char* argv[]) {
             size_t builtinHandle = frameRenderer.GetMeshHandle(builtinKey);
             if (builtinHandle != SIZE_MAX) {
                 renderer.meshHandle = builtinHandle;
-                HP_LOG(Info, "  " + entityName + " using builtin mesh: " + renderer.meshAssetPath + " (handle " + std::to_string(renderer.meshHandle) + ")");
                 loaded = true;
             } else {
                 HP_LOG(Warning, "  " + entityName + " references unknown builtin mesh: " + renderer.meshAssetPath);
@@ -930,8 +946,9 @@ int main(int argc, char* argv[]) {
             return loaded;
         }
 
+        // Shared-mesh hits are not logged per entity: each log line is flushed, which
+        // dominated activation time in large scenes.
         std::string meshKey = renderer.meshAssetPath;
-        HP_LOG(Info, "  Processing " + entityName + " -> " + meshKey);
 
         // Check if already loaded
         size_t cachedIdx = frameRenderer.GetMeshHandle(meshKey);
@@ -945,13 +962,11 @@ int main(int argc, char* argv[]) {
                 HP_LOG(Info, "    Syncing submeshCount from cached mesh: " + std::to_string(renderer.submeshCount) + " -> " + std::to_string(cachedSubmeshCount));
                 renderer.submeshCount = cachedSubmeshCount;
             }
-
-            HP_LOG(Info, "    Reusing cached mesh (submeshes=" + std::to_string(cachedMesh.submeshes.size()) +
-                ", materialSlots=" + std::to_string(renderer.appliedMaterialPaths.size()) + ")");
             loaded = true;
             return loaded;
         }
 
+        HP_LOG(Info, "  Processing " + entityName + " -> " + meshKey);
         // Load mesh from file – try multiple resolution strategies
         // so that scenes created on another device still work.
         fs::path meshPath;
@@ -1146,6 +1161,8 @@ int main(int argc, char* argv[]) {
     });
 
     auto loadSceneMeshes = [&]() {
+        Hephaestus::SceneLifecycleStage stage("meshRegister");
+        const auto meshLoadStart = std::chrono::steady_clock::now();
         try {
             auto meshView = scene.GetEntitiesWith<MeshRendererComponent>();
             int meshEntityCount = 0;
@@ -1174,7 +1191,8 @@ int main(int argc, char* argv[]) {
                 }
             }
             
-            HP_LOG(Info, "Mesh loading complete. Processed " + std::to_string(meshEntityCount) + " entities, loaded " + std::to_string(loadedCount) + " meshes");
+            HP_LOG(Info, "Mesh loading complete. Processed " + std::to_string(meshEntityCount) + " entities, loaded " + std::to_string(loadedCount) + " meshes in " +
+                std::to_string(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - meshLoadStart).count()) + " ms");
         } catch (const std::exception& e) {
             HP_LOG(Error, "Exception during mesh loading: " + std::string(e.what()));
         } catch (...) {
@@ -1208,6 +1226,7 @@ int main(int argc, char* argv[]) {
         HP_LOG(Error, "Unknown exception finding camera");
     }
 
+    openTrace.reset();
     Bootstrap::BeginStage(InitStage::Ready);
     HP_LOG(Info, "Game runtime ready!");
     Bootstrap::EndStage(InitStage::Ready, true);
@@ -1306,6 +1325,7 @@ int main(int argc, char* argv[]) {
         if (!sceneReloadRequested) return false;
         sceneReloadRequested = false;
         sceneReloadProcessing = true;
+        Hephaestus::SceneLifecycleTrace trace("reload", scene.GetName());
         // Scene.load names a project path; Scene.reload rebuilds the current scene from its file.
         fs::path sourcePath = fs::u8path(scene.GetSourceAssetPath());
         if (!pendingScenePath.empty()) {
@@ -1339,6 +1359,7 @@ int main(int argc, char* argv[]) {
         uiContext.ClearQueuedMouseEvents();
         uiRenderer.Reset();
         inputSystem.ResetTransientState();
+        renderScene.Reset(); // the scene is rebuilt below: render records and their history start over
 
         if (!SceneSerializer::Deserialize(scene, sourcePath, reloadError)) {
             sceneReloadFailed = true;
@@ -1512,7 +1533,10 @@ int main(int argc, char* argv[]) {
         // backend; the frame renderer consumes it during RenderFrame().
         frameRenderer.SubmitHUICommands(uiRenderer.GetDrawCommands());
 
-        const bool rendered = frameRenderer.RenderFrame(&scene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
+        // Synchronization point: gameplay, animation and render interpolation are done for this frame.
+        renderScene.Synchronize(scene, {/*editorData=*/false, /*meshBounds=*/&frameRenderer,
+                                        /*materials=*/frameRenderer.Materials()});
+        const bool rendered = frameRenderer.RenderFrame(&renderScene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
         physicsSystem.RestoreSimulationPoses(scene);
         if (!rendered) {
             if (frameRenderer.HasDeviceLost()) {

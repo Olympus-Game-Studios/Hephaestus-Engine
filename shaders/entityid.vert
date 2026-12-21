@@ -1,6 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
-// Entity ID picking vertex shader - render entities with their ID encoded in color
+// Entity ID picking vertex shader: the instance row supplies the transform and the ID.
 
 layout(set = 0, binding = 0) uniform CameraUBO {
     mat4 view;
@@ -9,18 +10,14 @@ layout(set = 0, binding = 0) uniform CameraUBO {
     float padding;
 } camera;
 
-layout(push_constant) uniform PushConstants {
-    mat4 model;
-    uint entityId;
-    uint padding1;
-    uint padding2;
-    uint padding3;
-} pc;
+#include "instance_common.glsl"
 
 layout(location = 0) in vec3 inPosition;
-layout(location = 1) in vec3 inNormal;
-layout(location = 2) in vec2 inTexCoord;
+
+layout(location = 0) flat out uint fragEntityId;
 
 void main() {
-    gl_Position = camera.projection * camera.view * pc.model * vec4(inPosition, 1.0);
+    InstanceRow row = instanceRows.rows[currentInstanceRow()];
+    gl_Position = camera.projection * camera.view * row.model * vec4(inPosition, 1.0);
+    fragEntityId = row.entityId;
 }

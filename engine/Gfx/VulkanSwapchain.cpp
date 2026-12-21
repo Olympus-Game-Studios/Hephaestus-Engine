@@ -2,6 +2,8 @@
 #include <stdexcept>
 #include <iostream>
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 
 VkSurfaceFormatKHR ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& available)
 {
@@ -173,6 +175,18 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
             presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
     }
+    // Benchmark override so frame timing can be measured without display pacing.
+    if (const char* forced = std::getenv("HEPHAESTUS_PRESENT_MODE")) {
+        const std::string_view name(forced);
+        const VkPresentModeKHR wanted = name == "immediate" ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                        : name == "mailbox" ? VK_PRESENT_MODE_MAILBOX_KHR
+                                                            : VK_PRESENT_MODE_FIFO_KHR;
+        if (std::find(presentModes.begin(), presentModes.end(), wanted) != presentModes.end()) {
+            presentMode = wanted;
+        } else {
+            std::cerr << "[VulkanSwapchain] HEPHAESTUS_PRESENT_MODE=" << name << " is not supported; using default\n";
+        }
+    }
 
     // ── Create swapchain ───────────────────────────────────────────────
     VkSwapchainCreateInfoKHR swapInfo{};
@@ -198,6 +212,7 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     }
     swapInfo.compositeAlpha = compositeAlpha;
     swapInfo.presentMode = presentMode;
+    this->presentMode = presentMode;
     swapInfo.clipped = VK_TRUE;
     swapInfo.oldSwapchain = VK_NULL_HANDLE;
 
@@ -431,15 +446,25 @@ void VulkanSwapchain::Recreate(GLFWwindow* window)
     Init(physicalDevice, device, surface, window, allocator, m_vsync);
 }
 
-void VulkanSwapchain::RecreateFromNativeSurface(uint32_t width, uint32_t height)
+bool VulkanSwapchain::RecreateFromNativeSurface(uint32_t width, uint32_t height)
 {
     // Skip recreation if zero size (minimized window)
     if (width == 0 || height == 0) {
         std::cout << "[Swapchain] Skipping recreation for zero-size surface\n";
-        return;
+        return false;
+    }
+    // A window being hidden or destroyed (a dialog's viewport while the editor closes) can still report a size
+    // while its surface reports 0x0; a swapchain cannot be created then, so keep the old one until a real resize.
+    VkSurfaceCapabilitiesKHR caps{};
+    if (swapchain != VK_NULL_HANDLE &&
+        (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &caps) != VK_SUCCESS ||
+         caps.currentExtent.width == 0 || caps.currentExtent.height == 0)) {
+        std::cout << "[Swapchain] Skipping recreation: the surface has no extent\n";
+        return false;
     }
 
     Cleanup();
     // Re-init with same device/surface/allocator but new dimensions
     initInternal(width, height);
+    return true;
 }

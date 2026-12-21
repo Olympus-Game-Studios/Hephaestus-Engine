@@ -462,6 +462,8 @@ private:
     
     // Shared frame renderer
     std::unique_ptr<Hephaestus::EngineFrameRenderer> m_frameRenderer;
+    // Render-relevant state extracted from the active scene once per frame, just before RenderFrame.
+    Hephaestus::RenderScene m_renderScene;
     std::function<void(float dt)> m_preRenderCallback;
     std::vector<EditorDebugLine> m_debugLines;
     std::vector<EditorDebugPoint> m_debugPoints;

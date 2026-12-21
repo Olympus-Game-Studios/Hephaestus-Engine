@@ -7,6 +7,7 @@
 #include "../Core/Math.h"
 #include "../Gfx/Vertex.h"
 #include "../Gfx/VulkanBuffer.h"
+#include "../Render/RenderVisibility.h"
 
 struct MeshData {
     std::vector<Vertex> vertices;
@@ -42,6 +43,9 @@ struct MeshGPU {
     bool imported = false;
     bool skinned = false;
     uint32_t boneCount = 0;
+    /// Skinned: per-bone bind-space bounds and the bounds under the palette in boneBuffer, for culling.
+    Hephaestus::SkinBounds skinBounds;
+    AABB restPoseBounds = Hephaestus::EmptyAabb();
     VulkanBuffer boneBuffer;
     VkDescriptorSet boneDescriptorSet = VK_NULL_HANDLE;
     // Editor only: object-space triangles for probe baking.
@@ -56,6 +60,8 @@ struct MeshGPU {
         indexCount = 0;
         boneCount = 0;
         skinned = false;
+        skinBounds = {};
+        restPoseBounds = Hephaestus::EmptyAabb();
         boneDescriptorSet = VK_NULL_HANDLE;
         submeshes.clear();
         cpuPositions.clear();

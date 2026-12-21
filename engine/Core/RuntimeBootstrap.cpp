@@ -501,14 +501,21 @@ void Bootstrap::Log(LogLevel level, InitStage stage, const std::string& message)
     Log(level, "[" + stageStr + "] " + message);
 }
 
+namespace {
+std::chrono::steady_clock::time_point s_StageStart;
+}
+
 void Bootstrap::BeginStage(InitStage stage) {
     s_CurrentStage = stage;
+    s_StageStart = std::chrono::steady_clock::now();
     Log(LogLevel::Info, stage, "Starting...");
 }
 
 void Bootstrap::EndStage(InitStage stage, bool success) {
     if (success) {
-        Log(LogLevel::Info, stage, "Completed successfully");
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_StageStart).count();
+        Log(LogLevel::Info, stage, "Completed successfully in " + std::to_string(ms) + " ms");
     } else {
         Log(LogLevel::Error, stage, "Failed!");
     }

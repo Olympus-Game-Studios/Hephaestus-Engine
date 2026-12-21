@@ -4,22 +4,23 @@
  */
 
 #include "EngineFrameRenderer.h"
+#include "RenderProfiling.h"
+#include "RendererDiagnostics.h"
 #include "../Assets/MeshSettings.h"
 #include "VulkanDevice.h"
 #include "VulkanSwapchain.h"
 #include "VulkanPipeline.h"
 #include "Vertex.h"
 #include "../Assets/MeshAsset.h"
-#include "../Scene/Scene.h"
 #include "../Scene/Components.h"
-#include "../Scene/ActiveCameraSync.h"
-#include "../Scene/EditorIcons.h"
+#include "../Render/RenderScene.h"
 #include "../UI/HephaestusUI/Rendering/VulkanHUIRenderer.h"
 
 #include <nlohmann/json.hpp>
 
 #include <iostream>
 #include <cstring>
+#include <cstdlib>
 #include <cmath>
 #include <fstream>
 #include <array>
@@ -83,34 +84,11 @@ static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144);
 constexpr VkDeviceSize kBoneUboSize = 128 * sizeof(Mat4);
 constexpr float kLightIconHalfExtent = 0.045f; // fraction of the viewport half-height
 
-// Mixamo-style characters often have the pivot at the hips. Lift the mesh so
-// feet sit on the entity origin without moving the physics capsule. Use the
-// current pose (Idle/Walk) because bind-pose bounds miss planted feet.
-static Mat4 CharacterAwareModelMatrix(Scene* scene, Entity entity, const MeshRendererComponent& mesh)
-{
-    Mat4 model = scene->GetWorldTransform(entity);
-    if (!mesh.runtimeGenerated) {
-        return model;
-    }
-    float minY = mesh.localBounds.min.y;
-    if (entity.HasComponent<CharacterComponent>()) {
-        const CharacterComponent& character = entity.GetComponent<CharacterComponent>();
-        if (character.runtimeReady) {
-            for (const Mat4& pose : character.worldPose) {
-                minY = std::min(minY, pose.m[13]);
-            }
-        }
-    }
-    if (minY >= -1.0e-3f) {
-        return model;
-    }
-    return Mat4::Multiply(model, Mat4::Translation(Vec3(0.0f, -minY, 0.0f)));
-}
-
 // Layout must match shaders/shadowmap_masked.vert:MaskedShadowPush (128 bytes, the guaranteed push constant size).
+// The instance row supplies the model matrix.
 struct MaskedShadowPushConstants {
-    Mat4 lightModelViewProj;
-    float modelRows[12];
+    Mat4 lightViewProj;
+    float reserved[12];
     uint32_t albedoTextureIndex;
     float opacity;
     float clipThreshold;
@@ -231,11 +209,11 @@ struct LightingUBO {
     Vec4 spotShadowParams[16];     // x = tile, -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
 };
 
-static bool MeshAllowsHiddenEditorOutline(const MeshRendererComponent& renderer,
+static bool MeshAllowsHiddenEditorOutline(const RenderObject& object,
                                           const FrameRenderConfig& config)
 {
-    return !renderer.visible
-        && renderer.showHiddenOutline
+    return !object.Has(kRenderVisible)
+        && object.Has(kRenderShowHiddenOutline)
         && config.isEditorMode
         && !config.isPlaying;
 }
@@ -249,11 +227,6 @@ static bool ContainsEntityId(const std::vector<uint32_t>& ids, uint32_t id)
 static bool ContainsSortedEntityId(const std::vector<uint32_t>& ids, uint32_t id)
 {
     return std::binary_search(ids.begin(), ids.end(), id);
-}
-
-static std::vector<size_t> MeshHandlesForDraw(const MeshRendererComponent& renderer)
-{
-    return RuntimeMeshPartHandles(renderer);
 }
 
 static bool IsEditorEntityVisible(uint32_t entityId,
@@ -274,48 +247,39 @@ constexpr float kEditorCameraMeshScale = 0.3f; // Camera.glb is about a metre lo
 
 // Cameras that show the built-in camera mesh in the editor, posed by their view (the mesh's lens is +X). Cameras
 // made before this carry the mesh as their own hidden-in-game MeshRenderer and are left to draw it themselves.
-static std::vector<std::pair<entt::entity, Mat4>> EditorCameraMeshes(Scene& scene, const FrameRenderConfig& config)
+static std::vector<std::pair<uint32_t, Mat4>> EditorCameraMeshes(const RenderScene& scene, const FrameRenderConfig& config)
 {
-    std::vector<std::pair<entt::entity, Mat4>> out;
+    std::vector<std::pair<uint32_t, Mat4>> out;
     if (!config.isEditorMode || config.isPlaying || !config.renderBillboards) {
         return out;
     }
-    auto view = scene.GetRegistry().view<TransformComponent, CameraComponent>();
-    for (auto handle : view) {
-        if (!view.get<CameraComponent>(handle).showEditorMesh ||
-            !IsEditorEntityVisible(static_cast<uint32_t>(handle), config)) {
+    for (const RenderCameraEntity& camera : scene.Cameras()) {
+        if (!camera.camera.showEditorMesh || !IsEditorEntityVisible(camera.entityId, config) ||
+            camera.hasOwnEditorMesh || !camera.viewValid) {
             continue;
         }
-        if (const auto* own = scene.GetRegistry().try_get<MeshRendererComponent>(handle);
-            own && own->meshAssetPath == kEditorCameraMeshKey) {
-            continue;
-        }
-        Hephaestus::ActiveCameraView cameraView;
-        if (Hephaestus::TryMakeCameraView(scene, Entity(handle, &scene), cameraView)) {
-            const Mat4 frame = Hephaestus::MakeCameraViewFrame(cameraView.position, cameraView.yawRadians,
-                                                               cameraView.pitchRadians, cameraView.rollRadians);
-            out.emplace_back(handle, Mat4::Multiply(frame, Mat4::Scale(Vec3(kEditorCameraMeshScale, kEditorCameraMeshScale,
-                                                                            kEditorCameraMeshScale))));
-        }
+        const ActiveCameraView& cameraView = camera.view;
+        const Mat4 frame = Hephaestus::MakeCameraViewFrame(cameraView.position, cameraView.yawRadians,
+                                                           cameraView.pitchRadians, cameraView.rollRadians);
+        out.emplace_back(camera.entityId, Mat4::Multiply(frame, Mat4::Scale(Vec3(kEditorCameraMeshScale, kEditorCameraMeshScale,
+                                                                                kEditorCameraMeshScale))));
     }
     return out;
 }
 
-static bool MeshIncludedInIdPick(const MeshRendererComponent& renderer,
-                                 const FrameRenderConfig& config,
-                                 uint32_t entityId)
+static bool MeshIncludedInIdPick(const RenderObject& object, const FrameRenderConfig& config)
 {
-    if (!IsEditorEntityVisible(entityId, config) ||
-        ContainsEntityId(config.editorLockedEntities, entityId)) {
+    if (!IsEditorEntityVisible(object.entityId, config) ||
+        ContainsEntityId(config.editorLockedEntities, object.entityId)) {
         return false;
     }
-    if (config.isPlaying && renderer.hideInGame) {
+    if (config.isPlaying && object.Has(kRenderHideInGame)) {
         return false;
     }
-    if (renderer.visible) {
+    if (object.Has(kRenderVisible)) {
         return true;
     }
-    return MeshAllowsHiddenEditorOutline(renderer, config);
+    return MeshAllowsHiddenEditorOutline(object, config);
 }
 
 // ============================================================================
@@ -348,7 +312,7 @@ EngineFrameRenderer::~EngineFrameRenderer()
     Shutdown();
 }
 
-static bool FindShadowCastingSun(Scene* scene, Vec3& outDirection);
+static bool FindShadowCastingSun(const RenderScene* scene, Vec3& outDirection);
 
 bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain, bool editorOverlays)
 {
@@ -416,6 +380,7 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
         m_materialTextureSlots.push_back(std::move(defaultSlot));
         m_defaultMaterialTextureSlot = 0;
     }
+    resetMaterialRegistry();
     
     // Create shadow map resources (before descriptor sets so binding 4 gets the real shadow map)
     if (!createShadowResources()) {
@@ -533,6 +498,38 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
         std::cerr << "[EngineFrameRenderer] Warning: Failed to create HUI overlay resources (runtime UI will be disabled)\n";
     }
     
+    LogDeviceCapabilities(*m_device);
+    // HEPHAESTUS_GPU_TIMESTAMPS=0 turns pass timing off, to measure its overhead.
+    const char* timestamps = std::getenv("HEPHAESTUS_GPU_TIMESTAMPS");
+    if (!(timestamps && std::strcmp(timestamps, "0") == 0) &&
+        !m_gpuTimer.Init(m_device->physicalDevice, m_device->device, m_device->graphicsFamily)) {
+        std::cout << "[EngineFrameRenderer] GPU pass timing unavailable (no timestamp support on the graphics queue)\n";
+    }
+    if (const char* interval = std::getenv("HEPHAESTUS_RENDER_STATS_LOG")) {
+        m_statsLogInterval = static_cast<uint32_t>(std::clamp(std::atoi(interval), 0,
+                                                              static_cast<int>(FrameSampleHistory::kCapacity)));
+    }
+    if (const char* visibility = std::getenv("HEPHAESTUS_VISIBILITY")) {
+        if (!ParseVisibilityMode(visibility, m_visibilityMode)) {
+            std::cerr << "[EngineFrameRenderer] HEPHAESTUS_VISIBILITY must be off, linear or spatial\n";
+        }
+        std::cout << "[EngineFrameRenderer] Main-view visibility: " << VisibilityModeName(m_visibilityMode) << "\n";
+    }
+    if (const char* shadowCulling = std::getenv("HEPHAESTUS_SHADOW_CULLING")) {
+        if (!ParseVisibilityMode(shadowCulling, m_shadowCullingMode)) {
+            std::cerr << "[EngineFrameRenderer] HEPHAESTUS_SHADOW_CULLING must be off, linear or spatial\n";
+        }
+        std::cout << "[EngineFrameRenderer] Shadow caster culling: " << VisibilityModeName(m_shadowCullingMode) << "\n";
+    }
+    if (const char* materialCache = std::getenv("HEPHAESTUS_MATERIAL_CACHE")) {
+        m_materialCacheEnabled = std::strcmp(materialCache, "0") != 0;
+        std::cout << "[EngineFrameRenderer] Persistent material cache: " << (m_materialCacheEnabled ? "on" : "off") << "\n";
+    }
+    if (const char* instancing = std::getenv("HEPHAESTUS_INSTANCING")) {
+        m_instancingEnabled = std::strcmp(instancing, "0") != 0;
+        std::cout << "[EngineFrameRenderer] Automatic instancing: " << (m_instancingEnabled ? "on" : "off") << "\n";
+    }
+
     m_initialized = true;
     std::cout << "[EngineFrameRenderer] Initialized successfully\n";
     return true;
@@ -651,7 +648,9 @@ void EngineFrameRenderer::CancelFrameCapture()
 
 void EngineFrameRenderer::SetProjectRoot(const std::string& root)
 {
+    if (root != m_projectRoot) m_materialCache.Invalidate(); // relative material paths may resolve elsewhere
     m_projectRoot = root;
+    m_materialAssets.SetProjectRoot(root);
     if (m_uiOverlay) {
         m_uiOverlay->SetProjectRoot(root);
     }
@@ -701,7 +700,15 @@ void EngineFrameRenderer::recordHUIOverlay(VkCommandBuffer cmd, uint32_t imageIn
     m_uiOverlay->RecordDraw(cmd, imageIndex);
 }
 
-bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera, 
+bool EngineFrameRenderer::mainViewCulls(const RenderObject& object) const
+{
+    // View models are drawn in the camera's own frame (and over-world meshes in its depth slice), so their world
+    // bounds do not describe where they appear: never cull them.
+    return m_mainVisibilityCulls && !object.Has(kRenderViewModel) && !object.Has(kRenderDrawOverWorld) &&
+           !m_mainVisibility.IsVisible(object.id.index);
+}
+
+bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCamera& camera, 
                                        const FrameRenderConfig& config, float deltaTime)
 {
     m_pacedFrameSeconds = 0.0;
@@ -709,6 +716,15 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     if (m_deviceLost) {
         return false;
     }
+    using ProfileClock = std::chrono::steady_clock;
+    const auto frameStart = ProfileClock::now();
+    auto msSince = [](ProfileClock::time_point start) {
+        return std::chrono::duration<float, std::milli>(ProfileClock::now() - start).count();
+    };
+    FrameSample sample;
+    float waitMs = 0.0f;
+    RenderCommandCounters& counters = CommandCounters();
+    counters = {};
     
     // Handle pending resize
     if (m_swapchainDirty) {
@@ -816,7 +832,9 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     }
     
     // Wait for previous frame
+    auto waitStart = ProfileClock::now();
     vkWaitForFences(m_device->device, 1, &m_inFlightFences[m_currentFrame], VK_TRUE, UINT64_MAX);
+    waitMs += msSince(waitStart);
     finishCapture(); // Before a completed frame's fence can be reset for reuse.
     ++m_frameSerial;
     RetireIdleEntries(m_characterBonePalettes, m_frameSerial, MAX_FRAMES_IN_FLIGHT,
@@ -837,6 +855,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     
     // Acquire next image
     uint32_t imageIndex;
+    waitStart = ProfileClock::now();
     VkResult result = vkAcquireNextImageKHR(
         m_device->device,
         m_swapchain->swapchain,
@@ -845,6 +864,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         VK_NULL_HANDLE,
         &imageIndex
     );
+    waitMs += msSince(waitStart);
     
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         m_swapchainDirty = true;
@@ -861,7 +881,9 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     // Per-image synchronization: if this swapchain image is already in flight,
     // wait for the fence that owns it before reusing its command buffer/resources.
     if (imageIndex < m_imagesInFlight.size() && m_imagesInFlight[imageIndex] != VK_NULL_HANDLE) {
+        waitStart = ProfileClock::now();
         vkWaitForFences(m_device->device, 1, &m_imagesInFlight[imageIndex], VK_TRUE, UINT64_MAX);
+        waitMs += msSince(waitStart);
     }
     if (imageIndex < m_imagesInFlight.size()) {
         m_imagesInFlight[imageIndex] = m_inFlightFences[m_currentFrame];
@@ -873,11 +895,38 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
     flushPendingTextureDescriptorUpdates(imageIndex);
     
     vkResetFences(m_device->device, 1, &m_inFlightFences[m_currentFrame]);
+    const auto prepareStart = ProfileClock::now();
     
+    // Shader overrides of entity materials follow the entity's material copy in this frame's render scene.
+    m_frameMaterialOverrides.clear();
+    if (scene) {
+        for (const auto& [entityId, program] : m_materialShaderOverrides) {
+            const RenderObject* object = scene->FindByEntity(static_cast<entt::entity>(entityId));
+            if (object && object->materialId) {
+                m_frameMaterialOverrides[object->materialId] = program.get();
+            }
+        }
+    }
+    beginMaterialFrame(scene);
+
     // Update uniform buffers
     updateCameraUBO(imageIndex, camera, config);
     if (scene) {
         updateLightingUBO(imageIndex, scene, camera);
+    }
+    m_hasShadowCascades = scene && computeShadowCascades(*scene, camera);
+
+    // Main-view visibility from the matrices the camera uniforms now hold. Only the main and ID passes use it:
+    // shadows, probe GI, reflections and ray-traced instances keep every eligible record.
+    m_frameVisibility = {};
+    m_mainVisibilityCulls = false;
+    if (scene) {
+        // Bounds from a sync that predates the current mesh library may be stale: draw everything this frame.
+        m_frameVisibility.mode =
+            scene->SyncedMeshBoundsRevision() == m_meshBoundsRevision ? m_visibilityMode : VisibilityMode::Off;
+        const Frustum frustum = Frustum::FromViewProjection(m_frameViewMatrix, m_frameProjectionMatrix);
+        m_frameVisibility.query = QueryVisibility(*scene, frustum, m_frameVisibility.mode, m_mainVisibility);
+        m_mainVisibilityCulls = m_frameVisibility.mode != VisibilityMode::Off && frustum.valid;
     }
     prepareEnvironment(scene, config, imageIndex);
     {
@@ -886,21 +935,16 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         // Hardware tracing sees every visible, non-skinned mesh, so moving objects block and bounce light too.
         auto collectInstances = [&]() {
             std::vector<ProbeTraceInstance> instances;
-            auto view = scene->GetRegistry().view<MeshRendererComponent>();
-            for (entt::entity handle : view) {
-                auto& renderer = view.get<MeshRendererComponent>(handle);
-                if (!renderer.visible || renderer.hideInGame || renderer.viewModel || !renderer.HasValidMesh() ||
-                    scene->GetRegistry().all_of<CharacterComponent>(handle)) {
+            for (const RenderObject* object : scene->Objects()) {
+                if (!object->RayTraceEligible()) {
                     continue;
                 }
-                Entity entity(handle, scene);
-                const Mat4 world = scene->GetWorldTransform(entity);
-                const MaterialComponent* material = resolveMaterialForSlot(entity, renderer, 0);
-                for (size_t meshHandle : MeshHandlesForDraw(renderer)) {
+                const MaterialComponent* material = resolvedMaterial(*scene, *object, 0).material;
+                for (size_t meshHandle : object->meshParts) {
                     if (meshHandle >= m_meshLibrary.size() || m_meshLibrary[meshHandle].skinned) continue;
                     ProbeTraceInstance instance;
                     instance.mesh = &m_meshLibrary[meshHandle];
-                    instance.world = world;
+                    instance.world = object->world;
                     if (material) {
                         instance.albedo = material->albedo;
                         instance.emissive = vscale(material->emissive, material->emissiveStrength);
@@ -920,20 +964,37 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         m_uiOverlay->PrepareFrame();
     }
 
+    // Every pass's instances and batches, and the buffers they read, before anything is recorded.
+    prepareDrawLists(scene, config, imageIndex);
+
     // Record command buffer
+    sample.cpuPrepareMs = msSince(prepareStart);
+    const auto recordStart = ProfileClock::now();
     VkCommandBuffer cmd = m_commandBuffers[imageIndex];
     vkResetCommandBuffer(cmd, 0);
     
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     vkBeginCommandBuffer(cmd, &beginInfo);
+
+    // This image's previous timestamps completed before its fence signalled (waited above).
+    GpuPassTimer::Result gpuResult;
+    if (m_gpuTimer.Begin(cmd, imageIndex, m_renderedFrameCount + 1, gpuResult)) {
+        if (FrameSample* completed = m_frameHistory.Find(gpuResult.frame)) {
+            completed->gpuFrameMs = gpuResult.totalMs;
+            completed->gpuPassMs = gpuResult.passMs;
+            m_latestGpuFrame = std::max(m_latestGpuFrame, gpuResult.frame);
+        }
+    }
     
-    // Record ID pass for entity picking (editor only)
-    if (config.isEditorMode && m_idPicker.initialized) {
+    // Record the ID pass only for a pending pick (editor only). Its sole consumer is the
+    // pick readback below, so other frames skip it; each pick renders the current camera,
+    // scene and viewport, leaving nothing cached to invalidate.
+    if (config.isEditorMode && m_idPicker.initialized && m_idPicker.pickCopyRequested) {
         recordIdPass(cmd, imageIndex, scene, config);
         
         // Copy a small region around the click to staging for multi-pixel sampling.
-        if (m_idPicker.pickCopyRequested && m_idPicker.pickX < m_idPicker.width &&
+        if (m_idPicker.pickX < m_idPicker.width &&
             m_idPicker.pickY < m_idPicker.height) {
             const uint32_t R = IdPicker::SAMPLE_RADIUS;
             uint32_t x0 = (m_idPicker.pickX > R) ? (m_idPicker.pickX - R) : 0;
@@ -964,30 +1025,56 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
                                    m_idPicker.stagingBuffer, 1, &region);
             m_idPicker.pickCopyRequested = false;
             m_idPicker.pickReadPending = true;
+        } else {
+            m_idPicker.pickCopyRequested = false; // target shrank since the request; drop it
         }
+        m_gpuTimer.Mark(cmd, GpuPass::IdPicking);
     } else if (m_idPicker.pickCopyRequested) {
         // No ID pass this frame — drop the request so the UI does not wait forever.
         m_idPicker.pickCopyRequested = false;
     }
     
     // Record shadow pass (before main pass)
+    const uint32_t drawsBeforeShadows = counters.draws;
+    const uint64_t trianglesBeforeShadows = counters.indexedTriangles;
+    float shadowRecordMs = 0.0f;
     if (config.renderShadows && m_directionalShadow.IsValid() && !(scene && m_sunRayTraced)) {
+        const auto shadowStart = ProfileClock::now();
         recordShadowPass(cmd, imageIndex, scene, camera, config);
+        shadowRecordMs += msSince(shadowStart);
+        m_gpuTimer.Mark(cmd, GpuPass::DirectionalShadow);
     }
-    m_probeGI.RecordScene(cmd, imageIndex);
+    if (m_probeGI.SceneTraced()) {
+        m_probeGI.RecordScene(cmd, imageIndex);
+        m_gpuTimer.Mark(cmd, GpuPass::ProbeScene);
+    }
+    uint32_t shadowDraws = counters.draws - drawsBeforeShadows;
+    uint64_t shadowTriangles = counters.indexedTriangles - trianglesBeforeShadows;
     if (config.renderShadows && m_localShadow.IsValid() && !m_localShadowJobs.empty()) {
+        const uint32_t drawsBefore = counters.draws;
+        const uint64_t trianglesBefore = counters.indexedTriangles;
+        const auto shadowStart = ProfileClock::now();
         recordLocalShadowPass(cmd, imageIndex, scene, config);
+        shadowRecordMs += msSince(shadowStart);
+        shadowDraws += counters.draws - drawsBefore;
+        shadowTriangles += counters.indexedTriangles - trianglesBefore;
+        m_gpuTimer.Mark(cmd, GpuPass::LocalShadows);
     }
     if (m_probeGI.Active()) {
         m_probeGI.BeginTiming(cmd, imageIndex);
         if (m_probeGI.HasSunMap()) {
-            recordProbeGISunPass(cmd, scene);
+            recordProbeGISunPass(cmd, imageIndex);
         }
         m_probeGI.RecordUpdate(cmd, imageIndex);
+        m_gpuTimer.Mark(cmd, GpuPass::ProbeGI);
     }
     
 // Record main render pass
+    const uint32_t drawsBeforeMain = counters.draws;
+    const uint64_t trianglesBeforeMain = counters.indexedTriangles;
     recordMainPass(cmd, imageIndex, scene, config);
+    m_frameVisibility.mainDraws = counters.draws - drawsBeforeMain;
+    m_frameVisibility.mainTriangles = counters.indexedTriangles - trianglesBeforeMain;
     m_lastFrameStats.probeGIGpuMs = m_probeGI.Active() ? m_probeGI.LastGpuMilliseconds() : -1.0f;
     if (m_lastFrameStats.probeGIGpuMs >= 0.0f && m_renderedFrameCount % 600 == 0) {
         std::cout << "[ProbeGI] " << m_probeGI.ProbeCount() << " probes updated in "
@@ -1019,6 +1106,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         after.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &after);
+        m_gpuTimer.Mark(cmd, GpuPass::Capture);
     }
 
     VkResult endResult = vkEndCommandBuffer(cmd);
@@ -1026,6 +1114,8 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         std::cerr << "[EngineFrameRenderer] Failed to end command buffer (VkResult: " << endResult << ")\n";
         return false;
     }
+    sample.cpuRecordMs = msSince(recordStart);
+    const auto submitStart = ProfileClock::now();
 
     // Drop the HUI command reference now that the frame has consumed it.
     if (m_uiOverlay) {
@@ -1059,6 +1149,7 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         std::cerr << "[EngineFrameRenderer] Failed to submit draw command buffer (VkResult: " << submitResult << ")\n";
         return false;
     }
+    m_gpuTimer.Submitted();
     if (m_capture.requested) {
         m_capture.requested = false;
         m_capture.submitted = true;
@@ -1087,17 +1178,134 @@ bool EngineFrameRenderer::RenderFrame(Scene* scene, const RenderCamera& camera,
         return false;
     }
 
+    sample.cpuSubmitMs = msSince(submitStart);
+
     // Immediate pick readback: wait on the fence we just submitted so the
     // staging buffer is safe to read, then resolve the result this frame.
     // Only stalls the CPU on frames where the user actually clicked.
     if (m_idPicker.pickReadPending && m_idPicker.mappedStagingBuffer) {
+        waitStart = ProfileClock::now();
         vkWaitForFences(m_device->device, 1, &m_inFlightFences[m_currentFrame], VK_TRUE, UINT64_MAX);
+        waitMs += msSince(waitStart);
         m_idPicker.lastPickedEntity = resolvePickRegion();
         m_idPicker.pickReadPending = false;
         m_idPicker.pickJustCompleted = true;
     }
 
     m_currentFrame = (m_currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+
+    sample.frame = m_renderedFrameCount;
+    sample.cpuWaitMs = waitMs;
+    sample.frameIntervalMs = static_cast<float>(m_pacedFrameSeconds * 1000.0);
+    sample.draws = counters.draws;
+    sample.dispatches = counters.dispatches;
+    sample.accelerationStructureBuilds = counters.accelerationStructureBuilds;
+    sample.indexedTriangles = counters.indexedTriangles;
+    sample.uploadBytes = counters.uploadBytes;
+    if (scene) {
+        const RenderSceneStats& sceneStats = scene->Stats();
+        sample.sceneSyncMs = sceneStats.syncMs;
+        sample.sceneObjects = sceneStats.objects;
+        sample.sceneCreated = sceneStats.created;
+        sample.sceneDestroyed = sceneStats.destroyed;
+        sample.sceneTransformChanged = sceneStats.transformChanged;
+        sample.sceneContentChanged = sceneStats.contentChanged;
+        sample.scenePosesChanged = sceneStats.posesChanged;
+        sample.sceneMemoryBytes = sceneStats.memoryBytes;
+        m_lastFrameStats.renderScene = sceneStats;
+        const RenderSpatialIndex::Stats& spatial = scene->Spatial().GetStats();
+        sample.visibilityMode = static_cast<uint8_t>(m_frameVisibility.mode);
+        sample.visibilityCandidates = m_frameVisibility.query.candidates;
+        sample.visibilityEligible = m_frameVisibility.eligible;
+        sample.visibilityCulled = m_frameVisibility.culled;
+        sample.visibilityFallback = m_frameVisibility.query.fallback;
+        sample.visibilityBoxesTested = m_frameVisibility.query.boxesTested;
+        sample.visibilityQueryMs = m_frameVisibility.query.ms;
+        sample.spatialUpdateMs = spatial.updateMs;
+        sample.spatialBuildMs = spatial.rebuiltThisSync ? spatial.lastBuildMs : 0.0f;
+        sample.spatialTreeObjects = spatial.treeObjects;
+        sample.spatialListObjects = spatial.listObjects;
+        sample.spatialMemoryBytes = spatial.memoryBytes + m_mainVisibility.MemoryBytes();
+        sample.mainDraws = m_frameVisibility.mainDraws;
+        sample.mainTriangles = m_frameVisibility.mainTriangles;
+        sample.mainCulledDraws = m_frameVisibility.culledDraws;
+        sample.mainCulledTriangles = m_frameVisibility.culledTriangles;
+    }
+    sample.instancing = m_instancingEnabled;
+    sample.mainInstances = m_drawLists.mainStats.items;
+    sample.mainBatches = m_drawLists.mainStats.batches;
+    sample.mainInstancedBatches = m_drawLists.mainStats.instancedBatches;
+    sample.mainLargestBatch = m_drawLists.mainStats.largestBatch;
+    sample.translucentDraws = static_cast<uint32_t>(m_drawLists.translucent.size());
+    sample.shadowInstances = m_drawLists.shadowInstances;
+    sample.shadowBatches = m_drawLists.shadowBatches;
+    sample.shadowCullingMode = static_cast<uint8_t>(m_drawLists.shadowMode);
+    sample.shadowViews = m_drawLists.shadowViews;
+    sample.shadowCasters = m_drawLists.shadowCasterRecords;
+    sample.shadowEligibleRecords = m_drawLists.shadowEligible;
+    sample.shadowKeptRecords = m_drawLists.shadowKept;
+    sample.shadowCollectedRecords = m_drawLists.shadowCollectedRecords;
+    sample.shadowFallback = m_drawLists.shadowFallback;
+    sample.shadowDraws = shadowDraws;
+    sample.shadowTriangles = shadowTriangles;
+    sample.shadowCollectMs = m_drawLists.shadowCollectMs;
+    sample.shadowQueryMs = m_drawLists.shadowQueryMs;
+    sample.shadowBatchMs = m_drawLists.shadowBatchMs;
+    sample.shadowRecordMs = shadowRecordMs;
+    size_t shadowSetBytes = m_drawLists.shadowQueries.capacity() * sizeof(FrameDrawLists::ShadowViewQuery);
+    for (const auto& set : m_drawLists.shadowViewSets) shadowSetBytes += set.MemoryBytes();
+    sample.shadowCullMemoryBytes = m_drawLists.shadowCasters.capacity() * sizeof(Hephaestus::DrawItem) +
+                                   shadowSetBytes +
+                                   m_shadowViewStats.capacity() * sizeof(ShadowViewStats);
+    const RenderMaterialRegistry::Stats& registryStats = m_materialRegistry.GetStats();
+    sample.materialCache = m_materialCacheEnabled;
+    sample.uniqueMaterials = m_materialRegistry.LiveCount();
+    sample.materialIds = m_materialRegistry.Capacity();
+    sample.materialRecordHits = m_materialCache.Frame().recordHits;
+    sample.materialRecordMisses = m_materialCache.Frame().recordMisses;
+    sample.materialSharedMisses = m_materialCache.Frame().sharedMisses;
+    sample.materialEntriesUploaded = m_materialFrame.entriesUploaded;
+    sample.materialUploadBytes = m_materialFrame.uploadBytes;
+    sample.materialFullUpload = m_materialFrame.fullUpload;
+    sample.materialsCreated = registryStats.created;
+    sample.materialsFreed = registryStats.freed;
+    sample.materialResolveMs = m_materialFrame.sourcesMs + m_materialCache.Frame().resolveMs;
+    sample.materialSyncMs = m_materialFrame.syncMs;
+    sample.materialRegistryBytes = m_materialRegistry.MemoryBytes();
+    sample.materialCacheBytes = m_materialCache.MemoryBytes();
+    sample.materialIdentities = m_materialStore->LiveCount();
+    sample.materialIdentityBytes = m_materialStore->MemoryBytes();
+    sample.mainPrepareMs = m_drawLists.mainPrepareMs;
+    sample.mainBatchMs = m_drawLists.mainBatchMs;
+    sample.materialCapacity = imageIndex < m_instanceBuffers.size() ? m_instanceBuffers[imageIndex].materialCapacity : 0;
+    sample.materialOverflow = m_drawLists.materialOverflow;
+    sample.instanceOverflow = m_drawLists.streamOverflow;
+    sample.pipelineBinds = counters.pipelineBinds;
+    sample.descriptorBinds = counters.descriptorBinds;
+    sample.instanceRowsWritten = m_drawLists.rowsWritten;
+    sample.instanceUploadBytes = m_drawLists.uploadBytes;
+    sample.instanceBufferBytes = instanceBufferBytes();
+    sample.batchBuildMs = m_drawLists.buildMs;
+    sample.instanceUploadMs = m_drawLists.uploadMs;
+    if (m_drawLists.materialOverflow > 0 && !m_materialOverflowLogged) {
+        std::cerr << "[EngineFrameRenderer] Material table full: " << m_drawLists.materialOverflow
+                  << " draws used the default material (" << sample.uniqueMaterials << " materials, capacity "
+                  << sample.materialCapacity << ")\n";
+    }
+    m_materialOverflowLogged = m_drawLists.materialOverflow > 0;
+    const VkPhysicalDeviceMemoryProperties* memory = nullptr;
+    vmaGetMemoryProperties(m_device->allocator, &memory);
+    VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(m_device->allocator, budgets);
+    for (uint32_t heap = 0; heap < memory->memoryHeapCount; ++heap) sample.vmaBytes += budgets[heap].statistics.blockBytes;
+    sample.cpuFrameMs = msSince(frameStart);
+    m_lastFrameStats.sample = sample;
+    m_frameHistory.Push(sample);
+    if (m_statsLogInterval && sample.frame % m_statsLogInterval == 0 && sample.frame > m_statsLogInterval + 4) {
+        // GPU times arrive a few frames late, so summarize the interval that ended a few frames ago.
+        const uint64_t first = sample.frame - m_statsLogInterval - 4 + 1;
+        std::cout << "[RenderStats] " << SummarizeRendererProfile(*this, first, m_statsLogInterval).dump() << std::endl; // flushed: runs are often killed
+    }
     return true;
 }
 
@@ -1123,6 +1331,7 @@ void EngineFrameRenderer::Shutdown()
 
 size_t EngineFrameRenderer::AddMesh(MeshGPU mesh)
 {
+    ++m_meshBoundsRevision;
     m_meshLibrary.push_back(std::move(mesh));
     size_t handle = m_meshLibrary.size() - 1;
     allocateSkinnedBoneDescriptor(m_meshLibrary[handle]);
@@ -1137,6 +1346,7 @@ size_t EngineFrameRenderer::AddMesh(MeshGPU mesh)
 size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshData& data,
                                           const std::filesystem::path& sourcePath, bool imported)
 {
+    ScopedRenderCost uploadCost(Costs().meshUploads);
     if (!m_device || data.vertices.empty() || data.indices.empty()) {
         return MeshRendererComponent::InvalidMesh;
     }
@@ -1232,6 +1442,7 @@ void EngineFrameRenderer::retireMesh(MeshGPU&& mesh)
 
 size_t EngineFrameRenderer::UploadDynamicMesh(size_t handle, const std::string& name, const MeshData& data)
 {
+    ScopedRenderCost uploadCost(Costs().meshUploads);
     if (!m_device || data.vertices.empty() || data.indices.empty()) {
         ReleaseDynamicMesh(handle);
         return MeshRendererComponent::InvalidMesh;
@@ -1262,6 +1473,7 @@ size_t EngineFrameRenderer::UploadDynamicMesh(size_t handle, const std::string& 
                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT | rayTracingUsage, VMA_MEMORY_USAGE_CPU_TO_GPU,
                             const_cast<uint32_t*>(data.indices.data()));
 
+    ++m_meshBoundsRevision;
     if (handle < m_meshLibrary.size()) {
         retireMesh(std::move(m_meshLibrary[handle]));
         m_meshLibrary[handle] = std::move(mesh);
@@ -1284,6 +1496,7 @@ void EngineFrameRenderer::ReleaseDynamicMesh(size_t handle)
     }
     retireMesh(std::move(m_meshLibrary[handle]));
     m_meshLibrary[handle] = MeshGPU{};
+    ++m_meshBoundsRevision;
     m_freeDynamicMeshSlots.push_back(handle);
 }
 
@@ -1296,6 +1509,7 @@ size_t EngineFrameRenderer::AddSkinnedMesh(const std::string& name,
                                            const std::filesystem::path& sourcePath,
                                            bool imported)
 {
+    ScopedRenderCost uploadCost(Costs().meshUploads);
     if (!m_device || vertices.empty() || indices.empty()) {
         return SIZE_MAX;
     }
@@ -1336,6 +1550,10 @@ size_t EngineFrameRenderer::AddSkinnedMesh(const std::string& name,
     const size_t copyCount = std::min(bonePalette.size(), palette.size());
     for (size_t i = 0; i < copyCount; ++i) {
         palette[i] = bonePalette[i];
+    }
+    mesh.skinBounds = BuildSkinBounds(vertices, palette.size());
+    if (mesh.skinBounds.valid) {
+        mesh.restPoseBounds = PosedSkinBounds(mesh.skinBounds, palette.data(), palette.size());
     }
     mesh.boneBuffer.Create(m_device->allocator, kBoneUboSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
                            VMA_MEMORY_USAGE_CPU_TO_GPU);
@@ -1402,7 +1620,24 @@ void EngineFrameRenderer::InvalidateMesh(const std::string& sourceKey)
             mesh.boneDescriptorSet = VK_NULL_HANDLE;
         }
         mesh.Destroy(m_device->allocator);
+        ++m_meshBoundsRevision;
     }
+}
+
+bool EngineFrameRenderer::MeshBounds(size_t meshHandle, RenderMeshBounds& out) const
+{
+    if (meshHandle >= m_meshLibrary.size()) return false;
+    const MeshGPU& mesh = m_meshLibrary[meshHandle];
+    // Same test the passes use to skip a part.
+    if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
+        mesh.indexBuffer.buffer == VK_NULL_HANDLE) {
+        return false;
+    }
+    out.bounds = mesh.bounds;
+    out.skinned = mesh.skinned;
+    out.skin = mesh.skinned ? &mesh.skinBounds : nullptr;
+    out.restPoseBounds = mesh.restPoseBounds;
+    return true;
 }
 
 // ============================================================================
@@ -1479,17 +1714,14 @@ void EngineFrameRenderer::releaseCharacterBonePalette(CharacterBoneGpu& gpu)
     }
 }
 
-VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(entt::entity entity,
-                                                           const CharacterComponent* character,
-                                                           const MeshGPU& mesh)
+VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(const RenderObject& object, const MeshGPU& mesh)
 {
-    if (!character || !character->runtimeReady || character->bonePalette.empty() ||
-        !m_skinned.layoutReady || m_skinned.bonePool == VK_NULL_HANDLE || !m_device) {
+    const RenderPose* pose = object.pose.get();
+    if (!pose || !m_skinned.layoutReady || m_skinned.bonePool == VK_NULL_HANDLE || !m_device) {
         return mesh.boneDescriptorSet;
     }
 
-    const uint32_t id = static_cast<uint32_t>(entity);
-    CharacterBoneGpu& gpu = m_characterBonePalettes[id];
+    CharacterBoneGpu& gpu = m_characterBonePalettes[object.id.Key()];
     gpu.lastUsedFrame = m_frameSerial;
     const int slot = static_cast<int>(m_currentFrame);
     VulkanBuffer& buffer = gpu.buffers[slot];
@@ -1522,18 +1754,20 @@ VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(entt::entity entity,
         vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
     }
 
+    // This frame slot's buffer still holds an older pose (or none): rewrite it. An unchanged pose is not uploaded.
     void* mapped = nullptr;
-    if (gpu.writtenFrame[slot] != m_frameSerial &&
+    if (gpu.writtenVersion[slot] != pose->version &&
         vmaMapMemory(m_device->allocator, buffer.allocation, &mapped) == VK_SUCCESS) {
-        gpu.writtenFrame[slot] = m_frameSerial;
+        gpu.writtenVersion[slot] = pose->version;
         std::vector<Mat4> palette(128, Mat4::Identity());
-        const size_t copyCount = std::min(character->bonePalette.size(), palette.size());
+        const size_t copyCount = std::min(pose->bonePalette.size(), palette.size());
         for (size_t i = 0; i < copyCount; ++i) {
-            palette[i] = character->bonePalette[i];
+            palette[i] = pose->bonePalette[i];
         }
         std::memcpy(mapped, palette.data(), static_cast<size_t>(kBoneUboSize));
         vmaFlushAllocation(m_device->allocator, buffer.allocation, 0, VK_WHOLE_SIZE);
         vmaUnmapMemory(m_device->allocator, buffer.allocation);
+        Hephaestus::CountUpload(kBoneUboSize);
     }
     return set != VK_NULL_HANDLE ? set : mesh.boneDescriptorSet;
 }
@@ -1703,7 +1937,7 @@ bool EngineFrameRenderer::createSkinnedMainPipelines()
         raster.polygonMode = fill;
         pci.pRasterizationState = &raster;
         VkPipeline handle = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr, &handle) !=
+        if (Hephaestus::CreateGraphicsPipelinesCounted(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr, &handle) !=
             VK_SUCCESS) {
             return VK_NULL_HANDLE;
         }
@@ -1735,13 +1969,15 @@ bool EngineFrameRenderer::createSkinnedShadowPipeline()
     DestroyPipeline(m_device->device, m_skinned.shadowPipeline);
     DestroyPipelineLayout(m_device->device, m_skinned.shadowLayout);
 
+    // Set 0: the main set (instance rows), set 1: the bone palette. Push: light view-projection.
+    VkDescriptorSetLayout setLayouts[] = {m_pipeline->descriptorSetLayout, m_skinned.boneSetLayout};
     VkPushConstantRange push{};
     push.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    push.size = sizeof(Mat4) * 2;
+    push.size = sizeof(Mat4);
     VkPipelineLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.setLayoutCount = 1;
-    layoutInfo.pSetLayouts = &m_skinned.boneSetLayout;
+    layoutInfo.setLayoutCount = 2;
+    layoutInfo.pSetLayouts = setLayouts;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &push;
     if (vkCreatePipelineLayout(m_device->device, &layoutInfo, nullptr, &m_skinned.shadowLayout) !=
@@ -1842,7 +2078,7 @@ bool EngineFrameRenderer::createSkinnedShadowPipeline()
     pipelineInfo.layout = m_skinned.shadowLayout;
     pipelineInfo.renderPass = m_directionalShadow.renderPass;
 
-    const VkResult result = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1,
+    const VkResult result = Hephaestus::CreateGraphicsPipelinesCounted(m_device->device, VK_NULL_HANDLE, 1,
                                                       &pipelineInfo, nullptr, &m_skinned.shadowPipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -1946,7 +2182,7 @@ bool EngineFrameRenderer::createMaskedShadowPipeline()
     pipelineInfo.layout = m_maskedShadowLayout;
     pipelineInfo.renderPass = m_directionalShadow.renderPass;
 
-    const VkResult result = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr,
+    const VkResult result = Hephaestus::CreateGraphicsPipelinesCounted(m_device->device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr,
                                                       &m_maskedShadowPipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2072,7 +2308,7 @@ bool EngineFrameRenderer::createSkinnedOutlinePipelines()
     pci.renderPass = m_swapchain->renderPass;
     pci.subpass = VulkanSwapchain::kOverlaySubpass;
 
-    if (vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
+    if (Hephaestus::CreateGraphicsPipelinesCounted(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
                                   &m_skinned.outlinePipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(m_device->device, vert, nullptr);
         vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2087,7 +2323,7 @@ bool EngineFrameRenderer::createSkinnedOutlinePipelines()
     maskDepth.depthCompareOp = VK_COMPARE_OP_LESS;
     pci.pRasterizationState = &maskRaster;
     pci.pDepthStencilState = &maskDepth;
-    const VkResult maskResult = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci,
+    const VkResult maskResult = Hephaestus::CreateGraphicsPipelinesCounted(m_device->device, VK_NULL_HANDLE, 1, &pci,
                                                           nullptr, &m_skinned.outlineMaskPipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2213,7 +2449,7 @@ bool EngineFrameRenderer::createSkinnedIdPipelines()
     pci.layout = m_skinned.idLayout;
     pci.renderPass = m_idPicker.renderPass;
 
-    if (vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
+    if (Hephaestus::CreateGraphicsPipelinesCounted(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
                                   &m_skinned.idPipeline) != VK_SUCCESS) {
         vkDestroyShaderModule(m_device->device, vert, nullptr);
         vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2221,7 +2457,7 @@ bool EngineFrameRenderer::createSkinnedIdPipelines()
     }
     raster.cullMode = VK_CULL_MODE_FRONT_BIT;
     pci.pRasterizationState = &raster;
-    const VkResult backface = vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci,
+    const VkResult backface = Hephaestus::CreateGraphicsPipelinesCounted(m_device->device, VK_NULL_HANDLE, 1, &pci,
                                                         nullptr, &m_skinned.idPipelineBackface);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2328,7 +2564,7 @@ bool EngineFrameRenderer::createUniformBuffers()
                       VMA_MEMORY_USAGE_CPU_TO_GPU);
     }
     
-    // Material dynamic UBO
+    // Material table (dynamic UBO, one aligned entry per distinct material) and the instance buffers, per image.
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(m_device->physicalDevice, &props);
     VkDeviceSize minUboAlignment = props.limits.minUniformBufferOffsetAlignment;
@@ -2337,56 +2573,148 @@ bool EngineFrameRenderer::createUniformBuffers()
         ? ((materialUboSize + minUboAlignment - 1) & ~(minUboAlignment - 1))
         : materialUboSize;
     m_materialStride = materialStride; // Store for per-frame use
-    
-    VkDeviceSize totalMaterialSize = materialStride * kMaxMaterialsPerFrame;
-    
+
     m_materialBuffers.resize(imageCount);
-    for (auto& buffer : m_materialBuffers) {
-        buffer.Create(m_device->allocator, totalMaterialSize,
-                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                      VMA_MEMORY_USAGE_CPU_TO_GPU);
-        
-        // Initialize with a sensible default material (white, rough, non-metallic)
-        MaterialUBO defaultMaterial{};
-        defaultMaterial.albedo = Vec3(1.0f, 1.0f, 1.0f);  // White
-        defaultMaterial.albedoPadding = 0.0f;
-        defaultMaterial.metallic = 0.0f;
-        defaultMaterial.metallicPadding0 = 0.0f;
-        defaultMaterial.metallicPadding1 = 0.0f;
-        defaultMaterial.metallicPadding2 = 0.0f;
-        defaultMaterial.emissive = Vec3(0.0f, 0.0f, 0.0f);
-        defaultMaterial.emissivePadding = 0.0f;
-        defaultMaterial.roughness = 0.5f;
-        defaultMaterial.ao = 1.0f;
-        defaultMaterial.emissiveStrength = 0.0f;
-        defaultMaterial.useAlbedoTexture = 0;
-        defaultMaterial.albedoTextureIndex = 0;
-        defaultMaterial.useNormalTexture = 0;
-        defaultMaterial.normalTextureIndex = 0;
-        defaultMaterial.useRoughnessTexture = 0;
-        defaultMaterial.roughnessTextureIndex = 0;
-        defaultMaterial.useMetallicTexture = 0;
-        defaultMaterial.metallicTextureIndex = 0;
-        defaultMaterial.useAoTexture = 0;
-        defaultMaterial.aoTextureIndex = 0;
-        defaultMaterial.useWorldAlignedTexture = 0;
-        defaultMaterial.worldTextureScale = 1.0f;
-        defaultMaterial.reflectionStrength = 1.0f;
-        defaultMaterial.specular = 0.5f;
-        defaultMaterial.opacity = 1.0f;
-        defaultMaterial.opacityMask = 1.0f;
-        defaultMaterial.refraction = 0.0f;
-        
-        void* mapped = nullptr;
-        if (vmaMapMemory(m_device->allocator, buffer.allocation, &mapped) == VK_SUCCESS) {
-            // Fill first material slot with defaults
-            std::memcpy(mapped, &defaultMaterial, sizeof(defaultMaterial));
-            vmaFlushAllocation(m_device->allocator, buffer.allocation, 0, sizeof(defaultMaterial));
-            vmaUnmapMemory(m_device->allocator, buffer.allocation);
+    m_instanceBuffers.clear();
+    m_instanceBuffers.resize(imageCount);
+    for (uint32_t image = 0; image < static_cast<uint32_t>(imageCount); ++image) {
+        if (!growInstanceBuffers(image, kInitialInstanceCapacity, kInitialInstanceCapacity, kInitialMaterialCapacity)) {
+            std::cerr << "[EngineFrameRenderer] Failed to create the instance and material buffers\n";
+            return false;
         }
     }
-    
+
     return true;
+}
+
+namespace {
+// Doubling from the current (or initial) capacity until it holds needed, never above limit.
+uint32_t GrownCapacity(uint32_t current, uint32_t needed, uint32_t initial, uint64_t limit)
+{
+    uint64_t capacity = std::max<uint64_t>(current, initial);
+    while (capacity < needed) capacity *= 2;
+    return static_cast<uint32_t>(std::min<uint64_t>({capacity, limit, UINT32_MAX}));
+}
+
+template <typename Handle>
+uint64_t HandleKey(Handle handle)
+{
+    return reinterpret_cast<uint64_t>(handle);
+}
+
+template <typename Handle>
+Handle KeyHandle(uint64_t key)
+{
+    return reinterpret_cast<Handle>(key);
+}
+} // namespace
+
+bool EngineFrameRenderer::growInstanceBuffers(uint32_t imageIndex, uint32_t rows, uint32_t stream, uint32_t materials)
+{
+    InstanceBuffers& buffers = m_instanceBuffers[imageIndex];
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(m_device->physicalDevice, &props);
+    const uint64_t storageLimit = props.limits.maxStorageBufferRange;
+    // Replaces a buffer only once its successor exists and is mapped, so a failed growth keeps the old one.
+    auto replace = [this](VulkanBuffer& buffer, void*& mapped, VkDeviceSize bytes, VkBufferUsageFlags usage) {
+        VulkanBuffer fresh;
+        void* freshMapped = nullptr;
+        try {
+            fresh.Create(m_device->allocator, bytes, usage, VMA_MEMORY_USAGE_CPU_TO_GPU);
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (vmaMapMemory(m_device->allocator, fresh.allocation, &freshMapped) != VK_SUCCESS) {
+            fresh.Destroy(m_device->allocator);
+            return false;
+        }
+        if (mapped) vmaUnmapMemory(m_device->allocator, buffer.allocation);
+        buffer.Destroy(m_device->allocator);
+        buffer = fresh;
+        mapped = freshMapped;
+        return true;
+    };
+    bool ok = true;
+    if (rows > buffers.rowCapacity) {
+        const uint32_t capacity = GrownCapacity(buffers.rowCapacity, rows, kInitialInstanceCapacity,
+                                                storageLimit / sizeof(Hephaestus::RenderInstanceRow));
+        if (capacity > buffers.rowCapacity &&
+            replace(buffers.rows, buffers.rowsMapped, VkDeviceSize(capacity) * sizeof(Hephaestus::RenderInstanceRow),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+            buffers.rowCapacity = capacity;
+            buffers.tracker.Clear(); // a new buffer holds nothing
+        }
+        ok &= buffers.rowCapacity >= rows;
+    }
+    if (stream > buffers.streamCapacity) {
+        const uint32_t capacity =
+            GrownCapacity(buffers.streamCapacity, stream, kInitialInstanceCapacity, storageLimit / sizeof(uint32_t));
+        if (capacity > buffers.streamCapacity &&
+            replace(buffers.stream, buffers.streamMapped, VkDeviceSize(capacity) * sizeof(uint32_t),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+            buffers.streamCapacity = capacity;
+        }
+        ok &= buffers.streamCapacity >= stream;
+    }
+    if (materials > buffers.materialCapacity) {
+        // Dynamic offsets are 32-bit: the table can address 4 GiB of entries.
+        const uint32_t capacity = GrownCapacity(buffers.materialCapacity, materials, kInitialMaterialCapacity,
+                                                UINT32_MAX / m_materialStride);
+        if (capacity > buffers.materialCapacity &&
+            replace(m_materialBuffers[imageIndex], buffers.materialsMapped, VkDeviceSize(capacity) * m_materialStride,
+                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
+            buffers.materialCapacity = capacity;
+            buffers.materialsWritten = false;
+        }
+        ok &= buffers.materialCapacity >= materials;
+    }
+    return ok;
+}
+
+void EngineFrameRenderer::writeInstanceDescriptors(uint32_t imageIndex)
+{
+    if (imageIndex >= m_descriptorSets.size()) return;
+    const InstanceBuffers& buffers = m_instanceBuffers[imageIndex];
+    const VkDescriptorBufferInfo materialInfo{m_materialBuffers[imageIndex].buffer, 0, sizeof(MaterialUBO)};
+    const VkDescriptorBufferInfo rowsInfo{buffers.rows.buffer, 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo streamInfo{buffers.stream.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet writes[3] = {};
+    const VkDescriptorBufferInfo* infos[3] = {&materialInfo, &rowsInfo, &streamInfo};
+    const uint32_t bindings[3] = {1, 7, 8};
+    for (int i = 0; i < 3; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = m_descriptorSets[imageIndex];
+        writes[i].dstBinding = bindings[i];
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = infos[i];
+    }
+    vkUpdateDescriptorSets(m_device->device, 3, writes, 0, nullptr);
+}
+
+void EngineFrameRenderer::destroyInstanceBuffers()
+{
+    for (size_t image = 0; image < m_instanceBuffers.size(); ++image) {
+        InstanceBuffers& buffers = m_instanceBuffers[image];
+        if (buffers.rowsMapped) vmaUnmapMemory(m_device->allocator, buffers.rows.allocation);
+        if (buffers.streamMapped) vmaUnmapMemory(m_device->allocator, buffers.stream.allocation);
+        if (buffers.materialsMapped && image < m_materialBuffers.size()) {
+            vmaUnmapMemory(m_device->allocator, m_materialBuffers[image].allocation);
+        }
+        buffers.rows.Destroy(m_device->allocator);
+        buffers.stream.Destroy(m_device->allocator);
+    }
+    m_instanceBuffers.clear();
+}
+
+uint64_t EngineFrameRenderer::instanceBufferBytes() const
+{
+    uint64_t bytes = 0;
+    for (const InstanceBuffers& buffers : m_instanceBuffers) {
+        bytes += uint64_t(buffers.rowCapacity) * sizeof(Hephaestus::RenderInstanceRow) +
+                 uint64_t(buffers.streamCapacity) * sizeof(uint32_t) + uint64_t(buffers.materialCapacity) * m_materialStride;
+    }
+    return bytes;
 }
 
 bool EngineFrameRenderer::createDescriptorSets()
@@ -2399,12 +2727,13 @@ bool EngineFrameRenderer::createDescriptorSets()
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(imageCount) },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, static_cast<uint32_t>(imageCount) },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(imageCount) },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(imageCount) * (kTextureArraySize + 3) }
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(imageCount) * (kTextureArraySize + 3) },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(imageCount) * 2 }  // instance rows and stream
     };
     
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.poolSizeCount = 4;
+    poolInfo.poolSizeCount = 5;
     poolInfo.pPoolSizes = poolSizes;
     poolInfo.maxSets = static_cast<uint32_t>(imageCount);
     
@@ -2538,6 +2867,7 @@ bool EngineFrameRenderer::createDescriptorSets()
         descriptorWrites[6].pImageInfo = &localShadowInfo;
 
         vkUpdateDescriptorSets(m_device->device, 7, descriptorWrites, 0, nullptr);
+        writeInstanceDescriptors(static_cast<uint32_t>(i));
     }
     
     return true;
@@ -2680,19 +3010,16 @@ bool EngineFrameRenderer::createShadowResources()
     // Frames that skip the shadow pass (no scene, shadows off, ray-traced sun) still bind the map.
     transitionShadowMapForSampling(m_directionalShadow.image);
     
-    // Create pipeline layout with push constants
-    struct ShadowPushConstants {
-        Mat4 lightViewProj;
-        Mat4 model;
-    };
-    
+    // Set 0 is the main set (instance rows, shaders/shadowmap.vert); the push constant is the light view-projection.
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushRange.offset = 0;
-    pushRange.size = sizeof(ShadowPushConstants);
+    pushRange.size = sizeof(Mat4);
     
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipelineLayoutInfo.setLayoutCount = 1;
+    pipelineLayoutInfo.pSetLayouts = &m_pipeline->descriptorSetLayout;
     pipelineLayoutInfo.pushConstantRangeCount = 1;
     pipelineLayoutInfo.pPushConstantRanges = &pushRange;
     
@@ -2850,7 +3177,7 @@ bool EngineFrameRenderer::createShadowResources()
     pipelineInfo.renderPass = m_directionalShadow.renderPass;
     pipelineInfo.subpass = 0;
     
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &m_directionalShadow.pipeline) != VK_SUCCESS) {
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &m_directionalShadow.pipeline) != VK_SUCCESS) {
         std::cerr << "[ShadowMap] Failed to create graphics pipeline\n";
         vkDestroyShaderModule(device, vertShader, nullptr);
         vkDestroyShaderModule(device, fragShader, nullptr);
@@ -2894,7 +3221,8 @@ bool EngineFrameRenderer::createBillboardResources()
     size_t loadedIcons = 0;
     for (size_t i = 0; i < kIconCount; ++i) {
         const char* file = Hephaestus::EditorIconFileName(static_cast<Hephaestus::EditorIcon>(i));
-        iconLoaded[i] = loadTex(m_editorIconTextures[i], file);
+        // Kept across swapchain recreation, so only the first call reads the files.
+        iconLoaded[i] = m_editorIconTextures[i].image != VK_NULL_HANDLE || loadTex(m_editorIconTextures[i], file);
         if (iconLoaded[i]) {
             ++loadedIcons;
         } else {
@@ -3120,7 +3448,7 @@ bool EngineFrameRenderer::createBillboardResources()
                 pci.renderPass = m_idPicker.renderPass;
                 pci.subpass = 0;
 
-                if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr,
+                if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pci, nullptr,
                                               &m_billboardIdPipeline.pipeline) == VK_SUCCESS) {
                     m_billboardIdPipeline.initialized = true;
                     std::cout << "[Billboard] ID picking pipeline created\n";
@@ -3186,10 +3514,11 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderCamer
     void* mapped = nullptr;
     vmaMapMemory(m_device->allocator, m_uniformBuffers[imageIndex].allocation, &mapped);
     std::memcpy(mapped, &ubo, sizeof(ubo));
+    Hephaestus::CountUpload(sizeof(ubo));
     vmaUnmapMemory(m_device->allocator, m_uniformBuffers[imageIndex].allocation);
 }
 
-void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, const RenderCamera& camera)
+void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera)
 {
     LightingUBO lightUBO{};
     
@@ -3212,6 +3541,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
         lightUBO.spotShadowParams[i] = Vec4(-1.0f, 0.0f, 0.0f, 0.0f);
     }
     m_localShadowJobs.clear();
+    m_sampledCascadesValid = false;
     m_traceShadows = false;
     m_sunRayTraced = false;
     const bool canTrace = m_probeGI.HardwareRayTracingAvailable();
@@ -3219,20 +3549,18 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
     int shadowedPoints = 0;
     int shadowedSpots = 0;
     constexpr float kLocalShadowNear = 0.05f;
-    auto addShadowTile = [&](const Vec3& pos, const Vec3& forward, const Vec3& up, float fovY, float range) {
+    auto addShadowTile = [&](const Vec3& pos, const Vec3& forward, const Vec3& up, float fovY, float range, int face) {
         const Mat4 view = Mat4::LookAt(pos, vadd(pos, forward), up);
         const Mat4 proj = Mat4::Perspective(fovY, 1.0f, kLocalShadowNear, std::max(range, kLocalShadowNear * 2.0f));
         const uint32_t tile = nextShadowTile++;
         lightUBO.localShadowViewProj[tile] = Mat4::Multiply(proj, view);
-        m_localShadowJobs.push_back({lightUBO.localShadowViewProj[tile], pos, range, tile});
+        m_localShadowJobs.push_back({lightUBO.localShadowViewProj[tile], pos, range, tile, face});
     };
 
     // If scene is provided, gather lights from it
     if (scene) {
-        auto envView = scene->GetEntitiesWith<EnvironmentComponent>();
-        for (auto entityHandle : envView) {
-            Entity entity(entityHandle, scene);
-            const auto& env = entity.GetComponent<EnvironmentComponent>();
+        if (const EnvironmentComponent* firstEnvironment = scene->FirstEnvironment()) {
+            const auto& env = *firstEnvironment;
             const bool enableReflections =
                 env.type == EnvironmentComponent::BackgroundType::HDRI &&
                 env.useAsIBL &&
@@ -3246,36 +3574,23 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     lightUBO.skyIrradianceSH[i] = Vec4(c[0], c[1], c[2], 0.0f);
                 }
             }
-            break;
         }
 
-        auto lightView = scene->GetEntitiesWith<LightComponent>();
         int pointLightIndex = 0;
         int spotLightIndex = 0;
         
-        for (auto entityHandle : lightView) {
-            Entity entity(entityHandle, scene);
-            auto& light = entity.GetComponent<LightComponent>();
+        for (const RenderLight& renderLight : scene->Lights()) {
+            const LightComponent& light = renderLight.light;
             
             // Skip disabled lights
             if (!light.enabled) continue;
 
+            // Match runtime semantics: directional and spot lights point along transformed local -Z.
             Vec3 lightPos{0.0f, 0.0f, 0.0f};
             Vec3 lightDir{0.0f, -1.0f, 0.0f};
-            
-            if (entity.HasComponent<TransformComponent>()) {
-                auto& transform = entity.GetComponent<TransformComponent>();
-                lightPos = transform.position;
-                
-                // Match runtime semantics: directional and spot lights point
-                // along transformed local -Z.
-                if (light.type == LightType::Directional || light.type == LightType::Spot) {
-                    Mat4 rotation = Mat4::RotationZ(transform.rotation.z);
-                    rotation = Mat4::Multiply(Mat4::RotationY(transform.rotation.y), rotation);
-                    rotation = Mat4::Multiply(Mat4::RotationX(transform.rotation.x), rotation);
-                    lightDir = Mat4::TransformDirection(rotation, Vec3(0, 0, -1));
-                    lightDir = vnorm(lightDir);
-                }
+            if (renderLight.hasTransform) {
+                lightPos = renderLight.position;
+                lightDir = renderLight.direction;
             }
             
             if (light.type == LightType::Directional) {
@@ -3330,6 +3645,11 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                                                     m_sunRayTraced ? 1.0f : 0.0f);
                     lightUBO.cascadeSplits = Vec4(splits[1], splits[2], splits[3], splits[4]);
                     lightUBO.cascadeCount = CSM_CASCADE_COUNT;
+                    for (int c = 0; c < CSM_CASCADE_COUNT; ++c) {
+                        m_sampledCascadeVP[c] = lightUBO.cascadeViewProj[c];
+                        m_sampledCascadeSplits[c] = splits[c + 1];
+                    }
+                    m_sampledCascadesValid = true;
                     
                     // Set first cascade as the legacy dirLightViewProj (vertex shader backward compat)
                     lightUBO.dirLightViewProj = lightUBO.cascadeViewProj[0];
@@ -3353,7 +3673,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                                            Vec3(0, -1, 0), Vec3(0, 0, 1), Vec3(0, 0, -1)};
                     for (int f = 0; f < 6; ++f) {
                         const Vec3 up = (f == 2 || f == 3) ? Vec3(0, 0, 1) : Vec3(0, 1, 0);
-                        addShadowTile(lightPos, faces[f], up, 1.5707963f, light.range);
+                        addShadowTile(lightPos, faces[f], up, 1.5707963f, light.range, f);
                     }
                     lightUBO.pointShadowParams[pointLightIndex] = Vec4(base, light.shadowStrength, light.range, 1.0f);
                     ++shadowedPoints;
@@ -3374,7 +3694,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
                     const float fovY = std::min(light.outerConeAngle + 0.1f, 2.8f);
                     const Vec3 up = std::fabs(lightDir.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
                     const float tile = static_cast<float>(nextShadowTile);
-                    addShadowTile(lightPos, lightDir, up, fovY, light.range);
+                    addShadowTile(lightPos, lightDir, up, fovY, light.range, -1);
                     lightUBO.spotShadowParams[spotLightIndex] =
                         Vec4(tile, light.shadowStrength, light.range, std::tan(fovY * 0.5f));
                     ++shadowedSpots;
@@ -3390,11 +3710,47 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, Scene* scene, c
     void* mapped = nullptr;
     vmaMapMemory(m_device->allocator, m_lightingBuffers[imageIndex].allocation, &mapped);
     std::memcpy(mapped, &lightUBO, sizeof(lightUBO));
+    Hephaestus::CountUpload(sizeof(lightUBO));
     vmaFlushAllocation(m_device->allocator, m_lightingBuffers[imageIndex].allocation, 0, VK_WHOLE_SIZE);
     vmaUnmapMemory(m_device->allocator, m_lightingBuffers[imageIndex].allocation);
 }
 
-void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene, const RenderCamera& camera,
+bool EngineFrameRenderer::computeShadowCascades(const RenderScene& scene, const RenderCamera& camera)
+{
+    for (const RenderLight& renderLight : scene.Lights()) {
+        const LightComponent& light = renderLight.light;
+        if (renderLight.hasTransform && light.type == LightType::Directional && light.castShadows && light.enabled) {
+            const Vec3 lightDir = renderLight.direction;
+            
+            constexpr float D2R = 3.1415926535f / 180.0f;
+            uint32_t sw = std::max(m_swapchain->extent.width, 1u);
+            uint32_t sh = std::max(m_swapchain->extent.height, 1u);
+            float aspect = static_cast<float>(sw) / static_cast<float>(sh);
+            const float fovDeg = camera.fovDeg > 0.1f ? camera.fovDeg : 60.0f;
+            float fovY = fovDeg * D2R;
+            float maxRange = light.shadowAutoFit
+                ? std::max(10.0f, std::min(camera.farPlane, light.shadowMaxDistance))
+                : light.shadowDistance;
+            
+            float* splits = m_shadowCascadeSplits;
+            ComputeCascadeSplits(camera.nearPlane, maxRange, splits);
+            
+            for (int c = 0; c < CSM_CASCADE_COUNT; c++) {
+                m_shadowCascadeVP[c] = ComputeCascadeShadowVP(
+                    camera.positionX, camera.positionY, camera.positionZ,
+                    camera.yawDeg, camera.pitchDeg,
+                    splits[c], splits[c + 1],
+                    fovY, aspect, lightDir, &m_shadowCascadeRadius[c]);
+            }
+            m_shadowLightDirection = lightDir;
+            m_shadowNormalBias = std::max(0.0f, light.shadowNormalBias);
+            return true;
+        }
+    }
+    return false;
+}
+
+void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera,
                                            const FrameRenderConfig& config)
 {
     if (!m_directionalShadow.IsValid() || !scene) {
@@ -3407,51 +3763,7 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
         return;
     }
     
-    // Find the first directional light with castShadows enabled
-    auto& registry = scene->GetRegistry();
-    bool hasDirectionalLight = false;
-    Mat4 cascadeVPs[CSM_CASCADE_COUNT];
-    
-    auto lightView = registry.view<TransformComponent, LightComponent>();
-    for (auto entity : lightView) {
-        auto& light = lightView.get<LightComponent>(entity);
-        if (light.type == LightType::Directional && light.castShadows && light.enabled) {
-            auto& transform = lightView.get<TransformComponent>(entity);
-            
-            // Compute light direction from rotation
-            Mat4 rotation = Mat4::RotationZ(transform.rotation.z);
-            rotation = Mat4::Multiply(Mat4::RotationY(transform.rotation.y), rotation);
-            rotation = Mat4::Multiply(Mat4::RotationX(transform.rotation.x), rotation);
-            Vec3 lightDir = Mat4::TransformDirection(rotation, Vec3(0, 0, -1));
-            lightDir = vnorm(lightDir);
-            
-            constexpr float D2R = 3.1415926535f / 180.0f;
-            uint32_t sw = std::max(m_swapchain->extent.width, 1u);
-            uint32_t sh = std::max(m_swapchain->extent.height, 1u);
-            float aspect = static_cast<float>(sw) / static_cast<float>(sh);
-            const float fovDeg = camera.fovDeg > 0.1f ? camera.fovDeg : 60.0f;
-            float fovY = fovDeg * D2R;
-            float maxRange = light.shadowAutoFit
-                ? std::max(10.0f, std::min(camera.farPlane, light.shadowMaxDistance))
-                : light.shadowDistance;
-            
-            float splits[CSM_CASCADE_COUNT + 1];
-            ComputeCascadeSplits(camera.nearPlane, maxRange, splits);
-            
-            for (int c = 0; c < CSM_CASCADE_COUNT; c++) {
-                cascadeVPs[c] = ComputeCascadeShadowVP(
-                    camera.positionX, camera.positionY, camera.positionZ,
-                    camera.yawDeg, camera.pitchDeg,
-                    splits[c], splits[c + 1],
-                    fovY, aspect, lightDir);
-            }
-            
-            hasDirectionalLight = true;
-            break;
-        }
-    }
-    
-    if (!hasDirectionalLight) return;
+    if (!m_hasShadowCascades) return;
     
     // Begin shadow render pass (clears entire 4096x4096 atlas)
     VkClearValue clearValue{};
@@ -3467,7 +3779,6 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
     renderPassInfo.pClearValues = &clearValue;
     
     vkCmdBeginRenderPass(cmd, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_directionalShadow.pipeline);
     
     // 2x2 atlas offsets for 4 cascades
     uint32_t halfRes = m_directionalShadow.resolution / 2;
@@ -3492,7 +3803,8 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
         sc.extent = { halfRes, halfRes };
         vkCmdSetScissor(cmd, 0, 1, &sc);
         
-        drawShadowCasters(cmd, imageIndex, scene, config, cascadeVPs[cascade], nullptr, 0.0f);
+        // Each cascade draws the casters its own culling kept (prepareDrawLists).
+        drawShadowBatches(cmd, imageIndex, m_shadowCascadeVP[cascade], m_drawLists.cascades[cascade]);
     }
 
     static bool shadowPassDebugPrinted = false;
@@ -3504,149 +3816,147 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
     vkCmdEndRenderPass(cmd);
 }
 
-void EngineFrameRenderer::drawShadowCasters(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
-                                            const FrameRenderConfig& config, const Mat4& viewProj,
-                                            const Vec3* cullCenter, float cullRadius)
+void EngineFrameRenderer::collectShadowCasters(const RenderScene& scene, const FrameRenderConfig& config)
 {
-    auto& registry = scene->GetRegistry();
-    auto meshView = registry.view<TransformComponent, MeshRendererComponent>();
-    struct ShadowPushConstants {
-        Mat4 lightViewProj;
-        Mat4 model;
+    FrameDrawLists& lists = m_drawLists;
+    lists.shadowCasters.clear();
+    struct ShadowRange {
+        uint32_t indexOffset = 0;
+        uint32_t indexCount = 0;
+        ResolvedMaterial material;
     };
-    {
-        VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
-        VkBuffer currentIndexBuffer = VK_NULL_HANDLE;
-        enum class ShadowPipeline { Plain, Skinned, Masked };
-        ShadowPipeline boundPipeline = ShadowPipeline::Plain;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_directionalShadow.pipeline);
-        auto bindPipeline = [&](ShadowPipeline wanted) {
-            if (wanted == boundPipeline) return;
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              wanted == ShadowPipeline::Skinned  ? m_skinned.shadowPipeline
-                              : wanted == ShadowPipeline::Masked ? m_maskedShadowPipeline
-                                                                 : m_directionalShadow.pipeline);
-            if (wanted == ShadowPipeline::Masked) {
-                // Set 0 may hold a skinned bone set since the last masked draw.
-                const uint32_t dynamicOffset = 0;
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_maskedShadowLayout, 0, 1,
-                                        &m_descriptorSets[imageIndex], 1, &dynamicOffset);
+    std::vector<ShadowRange> ranges;
+
+    for (const RenderObject* object : scene.Objects()) {
+        if (!IsEditorEntityVisible(object->entityId, config)) continue;
+        if (!object->ShadowEligible()) continue;
+        if (config.isPlaying && object->Has(kRenderHideInGame)) continue;
+        ++lists.shadowCasterRecords;
+        bool kept = false;
+        for (size_t v = 0; v < lists.shadowQueries.size() && !kept; ++v) {
+            kept = lists.shadowViewSets[v].IsVisible(object->id.index);
+        }
+        if (!kept) continue;
+        ++lists.shadowCollectedRecords;
+        const std::vector<ResolvedMaterial>* materials = &m_materialCache.Record(scene, *object, m_materialSource);
+        auto slotMaterial = [&](int slot) {
+            slot = std::max(slot, 0);
+            if (static_cast<size_t>(slot) >= materials->size()) {
+                materials = &m_materialCache.Record(scene, *object, m_materialSource, static_cast<size_t>(slot) + 1);
             }
-            boundPipeline = wanted;
+            return (*materials)[slot];
         };
+        const ResolvedMaterial surface = slotMaterial(0);
 
-        struct ShadowRange {
-            uint32_t indexOffset = 0;
-            uint32_t indexCount = 0;
-            const MaterialComponent* material = nullptr;
-        };
-        std::vector<ShadowRange> ranges;
+        for (size_t handle : object->meshParts) {
+            if (handle >= m_meshLibrary.size()) continue;
+            const MeshGPU& mesh = m_meshLibrary[handle];
+            if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
+            VkDescriptorSet boneSet = resolveSkinnedBoneSet(*object, mesh);
+            const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
+                                 m_skinned.shadowPipeline != VK_NULL_HANDLE;
 
-        for (auto entity : meshView) {
-            auto& meshComp = meshView.get<MeshRendererComponent>(entity);
-            if (!IsEditorEntityVisible(static_cast<uint32_t>(entity), config)) continue;
-            if (!meshComp.HasValidMesh() || !meshComp.visible) continue;
-            if (config.isPlaying && meshComp.hideInGame) continue;
-            if (meshComp.viewModel || !meshComp.castShadows) continue;
-            Entity owner(entity, scene);
-            const MaterialComponent* surface = resolveMaterialForSlot(owner, meshComp, 0);
-
-            const CharacterComponent* character = registry.try_get<CharacterComponent>(entity);
-            const std::vector<size_t> handles = MeshHandlesForDraw(meshComp);
-            for (size_t handle : handles) {
-                if (handle >= m_meshLibrary.size()) continue;
-                const MeshGPU& mesh = m_meshLibrary[handle];
-                if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
-                VkDescriptorSet boneSet = resolveSkinnedBoneSet(entity, character, mesh);
-                const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
-                                     m_skinned.shadowPipeline != VK_NULL_HANDLE;
-
-                ranges.clear();
-                if (skinned || mesh.submeshes.empty()) {
-                    ranges.push_back({0, mesh.indexCount, surface});
-                } else {
-                    bool allOpaque = true;
-                    for (const auto& submesh : mesh.submeshes) {
-                        if (submesh.indexCount == 0) continue;
-                        const MaterialComponent* material =
-                            resolveMaterialForSlot(owner, meshComp, submesh.materialSlot);
-                        ranges.push_back({submesh.indexOffset, submesh.indexCount, material});
-                        allOpaque &= !material || material->blendMode == MaterialBlendMode::Opaque;
-                    }
-                    if (allOpaque) {
-                        ranges.assign(1, {0, mesh.indexCount, nullptr});
-                    }
+            ranges.clear();
+            if (skinned || mesh.submeshes.empty()) {
+                ranges.push_back({0, mesh.indexCount, surface});
+            } else {
+                bool allOpaque = true;
+                for (const auto& submesh : mesh.submeshes) {
+                    if (submesh.indexCount == 0) continue;
+                    const ResolvedMaterial material = slotMaterial(submesh.materialSlot);
+                    ranges.push_back({submesh.indexOffset, submesh.indexCount, material});
+                    allOpaque &= !material.material || material.material->blendMode == MaterialBlendMode::Opaque;
                 }
-
-                const Mat4 model = CharacterAwareModelMatrix(scene, owner, meshComp);
-                if (cullCenter) {
-                    // Bounding sphere of the mesh AABB against the light's range.
-                    const Vec3 lo = mesh.bounds.min, hi = mesh.bounds.max;
-                    const Vec3 local((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f);
-                    const float* m = model.m;
-                    const Vec3 center(m[0] * local.x + m[4] * local.y + m[8] * local.z + m[12],
-                                      m[1] * local.x + m[5] * local.y + m[9] * local.z + m[13],
-                                      m[2] * local.x + m[6] * local.y + m[10] * local.z + m[14]);
-                    const float scale = std::max({vlen(Vec3(m[0], m[1], m[2])), vlen(Vec3(m[4], m[5], m[6])),
-                                                  vlen(Vec3(m[8], m[9], m[10]))});
-                    const float radius = 0.5f * vlen(vsub(hi, lo)) * scale;
-                    if (vlen(vsub(center, *cullCenter)) > cullRadius + radius) continue;
+                if (allOpaque) {
+                    ranges.assign(1, {0, mesh.indexCount, ResolvedMaterial{}});
                 }
+            }
 
-                for (const ShadowRange& range : ranges) {
-                    const MaterialBlendMode mode = range.material ? range.material->blendMode : MaterialBlendMode::Opaque;
-                    if (IsTranslucentBlendMode(mode)) continue;
-                    const bool masked = !skinned && mode == MaterialBlendMode::Masked &&
-                                        m_maskedShadowPipeline != VK_NULL_HANDLE;
-                    const ShadowPipeline wanted = masked    ? ShadowPipeline::Masked
-                                                  : skinned ? ShadowPipeline::Skinned
-                                                            : ShadowPipeline::Plain;
-                    if (wanted != boundPipeline) {
-                        bindPipeline(wanted);
-                        currentVertexBuffer = VK_NULL_HANDLE;
-                        currentIndexBuffer = VK_NULL_HANDLE;
-                    }
-                    if (skinned) {
-                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_skinned.shadowLayout,
-                                                0, 1, &boneSet, 0, nullptr);
-                    }
-                    if (mesh.vertexBuffer.buffer != currentVertexBuffer) {
-                        VkDeviceSize offset = 0;
-                        vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer.buffer, &offset);
-                        currentVertexBuffer = mesh.vertexBuffer.buffer;
-                    }
-                    if (mesh.indexBuffer.buffer != currentIndexBuffer) {
-                        vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                        currentIndexBuffer = mesh.indexBuffer.buffer;
-                    }
-
-                    if (masked) {
-                        const MaterialComponent& material = *range.material;
-                        MaskedShadowPushConstants pc{};
-                        pc.lightModelViewProj = Mat4::Multiply(viewProj, model);
-                        for (int row = 0; row < 3; ++row) {
-                            for (int column = 0; column < 4; ++column) {
-                                pc.modelRows[row * 4 + column] = model.m[column * 4 + row];
-                            }
-                        }
-                        pc.albedoTextureIndex = material.useAlbedoTexture && !material.albedoTexturePath.empty()
-                            ? ensureMaterialTextureSlot(material.albedoTexturePath)
-                            : m_defaultMaterialTextureSlot;
-                        pc.opacity = material.opacity;
-                        pc.clipThreshold = material.opacityMask;
-                        pc.worldTextureScale = material.useWorldAlignedTexture ? material.worldTextureScale : 0.0f;
-                        vkCmdPushConstants(cmd, m_maskedShadowLayout,
-                                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                                           sizeof(pc), &pc);
-                    } else {
-                        const ShadowPushConstants pc{viewProj, model};
-                        vkCmdPushConstants(cmd, skinned ? m_skinned.shadowLayout : m_directionalShadow.pipelineLayout,
-                                           VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-                    }
-                    vkCmdDrawIndexed(cmd, range.indexCount, 1, range.indexOffset, 0, 0);
-                }
+            for (const ShadowRange& range : ranges) {
+                const MaterialBlendMode mode =
+                    range.material.material ? range.material.material->blendMode : MaterialBlendMode::Opaque;
+                if (IsTranslucentBlendMode(mode)) continue;
+                const bool masked = !skinned && mode == MaterialBlendMode::Masked &&
+                                    m_maskedShadowPipeline != VK_NULL_HANDLE;
+                Hephaestus::DrawItem item;
+                item.key.pipeline = HandleKey(masked    ? m_maskedShadowPipeline
+                                              : skinned ? m_skinned.shadowPipeline
+                                                        : m_directionalShadow.pipeline);
+                // Masked casters sample their material's albedo alpha: one batch per material.
+                item.key.material = masked ? range.material.entry : 0;
+                item.key.vertexBuffer = HandleKey(mesh.vertexBuffer.buffer);
+                item.key.indexBuffer = HandleKey(mesh.indexBuffer.buffer);
+                item.key.indexOffset = range.indexOffset;
+                item.key.indexCount = range.indexCount;
+                item.key.resourceSet = skinned ? HandleKey(boneSet) : 0;
+                item.row = object->id.index;
+                lists.shadowCasters.push_back(item);
             }
         }
+    }
+}
+
+void EngineFrameRenderer::drawShadowBatches(VkCommandBuffer cmd, uint32_t imageIndex, const Mat4& viewProj,
+                                            BatchRange range)
+{
+    VkPipeline boundPipeline = VK_NULL_HANDLE;
+    VkPipelineLayout boundLayout = VK_NULL_HANDLE;
+    VkPipelineLayout pushedLayout = VK_NULL_HANDLE;
+    uint64_t boundBones = 0;
+    VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
+    VkBuffer currentIndexBuffer = VK_NULL_HANDLE;
+    for (uint32_t i = range.first; i < range.first + range.count; ++i) {
+        const Hephaestus::DrawBatch& batch = m_drawLists.batches[i];
+        const VkPipeline pipeline = KeyHandle<VkPipeline>(batch.key.pipeline);
+        const bool masked = pipeline == m_maskedShadowPipeline;
+        const bool skinned = batch.key.resourceSet != 0;
+        const VkPipelineLayout layout = masked    ? m_maskedShadowLayout
+                                        : skinned ? m_skinned.shadowLayout
+                                                  : m_directionalShadow.pipelineLayout;
+        if (pipeline != boundPipeline) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            Hephaestus::CountPipelineBind();
+            boundPipeline = pipeline;
+        }
+        if (layout != boundLayout || (skinned && batch.key.resourceSet != boundBones)) {
+            const uint32_t dynamicOffset = 0;
+            const VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], KeyHandle<VkDescriptorSet>(batch.key.resourceSet)};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, skinned ? 2 : 1, sets, 1,
+                                    &dynamicOffset);
+            Hephaestus::CountDescriptorBind();
+            boundLayout = layout;
+            boundBones = batch.key.resourceSet;
+        }
+        if (masked) {
+            MaterialUBO material;
+            std::memcpy(&material, m_materialRegistry.Data(batch.key.material), sizeof(material));
+            MaskedShadowPushConstants pc{};
+            pc.lightViewProj = viewProj;
+            pc.albedoTextureIndex = material.albedoTextureIndex; // the default slot unless an albedo texture loaded
+            pc.opacity = material.opacity;
+            pc.clipThreshold = material.opacityMask;
+            pc.worldTextureScale = material.useWorldAlignedTexture ? material.worldTextureScale : 0.0f;
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc),
+                               &pc);
+            pushedLayout = layout;
+        } else if (layout != pushedLayout) {
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), viewProj.m);
+            pushedLayout = layout;
+        }
+        const VkBuffer vertexBuffer = KeyHandle<VkBuffer>(batch.key.vertexBuffer);
+        const VkBuffer indexBuffer = KeyHandle<VkBuffer>(batch.key.indexBuffer);
+        if (vertexBuffer != currentVertexBuffer) {
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &offset);
+            currentVertexBuffer = vertexBuffer;
+        }
+        if (indexBuffer != currentIndexBuffer) {
+            vkCmdBindIndexBuffer(cmd, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            currentIndexBuffer = indexBuffer;
+        }
+        Hephaestus::CountIndexedDraw(batch.key.indexCount, batch.instanceCount);
+        vkCmdDrawIndexed(cmd, batch.key.indexCount, batch.instanceCount, batch.key.indexOffset, 0,
+                         batch.firstInstance);
     }
 }
 
@@ -3721,7 +4031,7 @@ void EngineFrameRenderer::transitionShadowMapForSampling(VkImage image)
     vkFreeCommandBuffers(m_device->device, m_device->commandPool, 1, &cmd);
 }
 
-void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene,
                                                 const FrameRenderConfig& config)
 {
     if (!scene) return;
@@ -3734,7 +4044,8 @@ void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t im
     begin.clearValueCount = 1;
     begin.pClearValues = &clear;
     vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-    for (const LocalShadowJob& job : m_localShadowJobs) {
+    for (size_t jobIndex = 0; jobIndex < m_localShadowJobs.size(); ++jobIndex) {
+        const LocalShadowJob& job = m_localShadowJobs[jobIndex];
         const uint32_t x = (job.tile % kLocalShadowColumns) * kLocalShadowTile;
         const uint32_t y = (job.tile / kLocalShadowColumns) * kLocalShadowTile;
         const VkViewport viewport{static_cast<float>(x), static_cast<float>(y), static_cast<float>(kLocalShadowTile),
@@ -3742,7 +4053,9 @@ void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t im
         const VkRect2D scissor{{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {kLocalShadowTile, kLocalShadowTile}};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
-        drawShadowCasters(cmd, imageIndex, scene, config, job.viewProj, &job.lightPos, job.range);
+        if (jobIndex < m_drawLists.localShadows.size()) {
+            drawShadowBatches(cmd, imageIndex, job.viewProj, m_drawLists.localShadows[jobIndex]);
+        }
     }
     vkCmdEndRenderPass(cmd);
 }
@@ -3751,174 +4064,62 @@ void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t im
 // Material system helpers
 // ============================================================================
 
-const MaterialComponent* EngineFrameRenderer::resolveMaterialFromPath(const std::string& materialPath)
+Hephaestus::MaterialRef EngineFrameRenderer::resolveMaterialFromPath(const std::string& materialPath)
 {
-    if (materialPath.empty()) return nullptr;
+    if (materialPath.empty()) return {};
     const auto now = std::chrono::steady_clock::now();
     auto known = m_materialPathChecks.find(materialPath);
     if (known != m_materialPathChecks.end() && now - known->second.checkedAt < kMaterialRecheckInterval) {
         return known->second.material;
     }
-    const MaterialComponent* material = loadMaterialFromPath(materialPath);
+    const Hephaestus::MaterialRef material = loadMaterialFromPath(materialPath);
+    if (known != m_materialPathChecks.end() && known->second.material.id != material.id) m_materialCache.Invalidate();
     m_materialPathChecks[materialPath] = {material, now};
     return material;
 }
 
-const MaterialComponent* EngineFrameRenderer::loadMaterialFromPath(const std::string& materialPath)
+Hephaestus::MaterialRef EngineFrameRenderer::loadMaterialFromPath(const std::string& materialPath)
 {
-    namespace fs = std::filesystem;
-    fs::path resolvedPath = fs::path(materialPath);
+    using Load = Hephaestus::MaterialAssetLibrary::LoadResult;
+    Load result = Load::Missing;
+    const Hephaestus::MaterialAssetLibrary::Asset* asset = m_materialAssets.Load(materialPath, &result);
+    if (!asset) return {};
+    if (result == Load::Reloaded) m_materialCache.Invalidate(); // in place: every cache built from the old values rebuilds
+    if (result != Load::Unchanged) loadMaterialShaderProgram(*asset);
+    return {asset->id, &asset->values};
+}
 
-    // Resolve relative paths using project root
-    if (!resolvedPath.is_absolute()) {
-        if (!m_projectRoot.empty()) {
-            // Try: projectRoot/assets/<path>, then projectRoot/<path>
-            fs::path assetsCandidate = fs::path(m_projectRoot) / "assets" / resolvedPath;
-            fs::path rootCandidate = fs::path(m_projectRoot) / resolvedPath;
-            std::error_code ec;
-            if (fs::exists(assetsCandidate, ec)) {
-                resolvedPath = assetsCandidate.lexically_normal();
-            } else if (fs::exists(rootCandidate, ec)) {
-                resolvedPath = rootCandidate.lexically_normal();
-            } else {
-                resolvedPath = resolvedPath.lexically_normal();
-            }
-        } else {
-            resolvedPath = resolvedPath.lexically_normal();
-        }
-    } else {
-        resolvedPath = resolvedPath.lexically_normal();
-    }
-
-    std::string cacheKey = resolvedPath.generic_string();
-
-    std::error_code timeError;
-    auto timestamp = fs::exists(resolvedPath, timeError)
-        ? fs::last_write_time(resolvedPath, timeError)
-        : fs::file_time_type{};
-    if (timeError) return nullptr;
-
-    const fs::path shaderPath = CompiledMaterialShaderPath(resolvedPath);
-    std::error_code shaderTimeError;
-    const auto shaderTimestamp = fs::exists(shaderPath, shaderTimeError)
-        ? fs::last_write_time(shaderPath, shaderTimeError)
-        : fs::file_time_type{};
-
-    // Check cache
-    auto cached = m_materialAssetCache.find(cacheKey);
-    if (cached != m_materialAssetCache.end()) {
-        if (cached->second.lastWriteTime == timestamp && cached->second.shaderWriteTime == shaderTimestamp) {
-            return &cached->second.material;
-        }
-    }
-
-    // Check failed cache
-    auto failed = m_materialAssetCacheFailed.find(cacheKey);
-    if (failed != m_materialAssetCacheFailed.end()) {
-        if (failed->second == timestamp) return nullptr;
-        m_materialAssetCacheFailed.erase(failed);
-    }
-
-    // Load material from .hematerial JSON file (standalone, no MaterialEditor dependency)
-    MaterialComponent loadedMaterial;
-    {
-        std::ifstream inFile(resolvedPath);
-        if (!inFile.is_open()) {
-            std::cerr << "[EngineFrameRenderer] Cannot open material file: " << cacheKey << "\n";
-            m_materialAssetCacheFailed[cacheKey] = timestamp;
-            return nullptr;
-        }
-        nlohmann::json j;
-        try {
-            j = nlohmann::json::parse(inFile);
-        } catch (const std::exception& e) {
-            std::cerr << "[EngineFrameRenderer] JSON parse error for '" << cacheKey << "': " << e.what() << "\n";
-            m_materialAssetCacheFailed[cacheKey] = timestamp;
-            return nullptr;
-        }
-
-        // Read PBR properties
-        if (j.contains("albedo") && j["albedo"].is_array() && j["albedo"].size() >= 3) {
-            loadedMaterial.albedo.x = j["albedo"][0].get<float>();
-            loadedMaterial.albedo.y = j["albedo"][1].get<float>();
-            loadedMaterial.albedo.z = j["albedo"][2].get<float>();
-        }
-        if (j.contains("metallic")) loadedMaterial.metallic = j["metallic"].get<float>();
-        if (j.contains("roughness")) loadedMaterial.roughness = j["roughness"].get<float>();
-        if (j.contains("ao")) loadedMaterial.ao = j["ao"].get<float>();
-        if (j.contains("emissive") && j["emissive"].is_array() && j["emissive"].size() >= 3) {
-            loadedMaterial.emissive.x = j["emissive"][0].get<float>();
-            loadedMaterial.emissive.y = j["emissive"][1].get<float>();
-            loadedMaterial.emissive.z = j["emissive"][2].get<float>();
-        }
-        if (j.contains("emissiveStrength")) loadedMaterial.emissiveStrength = j["emissiveStrength"].get<float>();
-        if (j.contains("reflectionStrength")) loadedMaterial.reflectionStrength = j["reflectionStrength"].get<float>();
-        if (j.contains("specular")) loadedMaterial.specular = j["specular"].get<float>();
-        if (j.contains("opacity")) loadedMaterial.opacity = j["opacity"].get<float>();
-        if (j.contains("opacityMask")) loadedMaterial.opacityMask = j["opacityMask"].get<float>();
-        if (j.contains("refraction")) loadedMaterial.refraction = j["refraction"].get<float>();
-        if (j.contains("blendMode") && j["blendMode"].is_string()) {
-            loadedMaterial.blendMode = MaterialBlendModeFromName(j["blendMode"].get<std::string>());
-        }
-
-        // Texture paths and flags
-        if (j.contains("useAlbedoTexture")) loadedMaterial.useAlbedoTexture = j["useAlbedoTexture"].get<bool>();
-        if (j.contains("albedoTexturePath")) loadedMaterial.albedoTexturePath = j["albedoTexturePath"].get<std::string>();
-        if (j.contains("useNormalTexture")) loadedMaterial.useNormalTexture = j["useNormalTexture"].get<bool>();
-        if (j.contains("normalTexturePath")) loadedMaterial.normalTexturePath = j["normalTexturePath"].get<std::string>();
-        if (j.contains("useRoughnessTexture")) loadedMaterial.useRoughnessTexture = j["useRoughnessTexture"].get<bool>();
-        if (j.contains("roughnessTexturePath")) loadedMaterial.roughnessTexturePath = j["roughnessTexturePath"].get<std::string>();
-        if (j.contains("useMetallicTexture")) loadedMaterial.useMetallicTexture = j["useMetallicTexture"].get<bool>();
-        if (j.contains("metallicTexturePath")) loadedMaterial.metallicTexturePath = j["metallicTexturePath"].get<std::string>();
-        if (j.contains("useAoTexture")) loadedMaterial.useAoTexture = j["useAoTexture"].get<bool>();
-        if (j.contains("aoTexturePath")) loadedMaterial.aoTexturePath = j["aoTexturePath"].get<std::string>();
-        loadedMaterial.roughnessChannel = j.value("roughnessChannel", 0u) & 3u;
-        loadedMaterial.metallicChannel = j.value("metallicChannel", 0u) & 3u;
-        loadedMaterial.aoChannel = j.value("aoChannel", 0u) & 3u;
-        if (j.contains("useWorldAlignedTexture")) loadedMaterial.useWorldAlignedTexture = j["useWorldAlignedTexture"].get<bool>();
-        if (j.contains("worldTextureScale")) loadedMaterial.worldTextureScale = j["worldTextureScale"].get<float>();
-    }
-
+void EngineFrameRenderer::loadMaterialShaderProgram(const Hephaestus::MaterialAssetLibrary::Asset& asset)
+{
     std::unique_ptr<MaterialShaderProgram> program;
-    if (shaderTimestamp != fs::file_time_type{}) {
+    if (asset.shaderTime != std::filesystem::file_time_type{}) {
         program = std::make_unique<MaterialShaderProgram>();
         std::string shaderError;
-        if (!ReadCompiledMaterialShader(shaderPath, program->compiled, shaderError)) {
-            std::cerr << "[EngineFrameRenderer] " << shaderError << "; drawing " << cacheKey
+        if (!ReadCompiledMaterialShader(CompiledMaterialShaderPath(asset.path), program->compiled, shaderError)) {
+            std::cerr << "[EngineFrameRenderer] " << shaderError << "; drawing " << asset.path.generic_string()
                       << " with the standard surface shader\n";
             program.reset();
         }
     }
-
-    // Update or insert cache entry
-    if (cached == m_materialAssetCache.end()) {
-        cached = m_materialAssetCache.emplace(cacheKey, MaterialCacheEntry{}).first;
-    } else if (cached->second.shader && m_pipeline) {
-        if (cached->second.shader->pipelines.opaque != VK_NULL_HANDLE ||
-            cached->second.shader->pipelines.alphaBlend != VK_NULL_HANDLE) {
-            vkDeviceWaitIdle(m_device->device);
+    if (const auto existing = m_materialShaderPrograms.find(asset.id); existing != m_materialShaderPrograms.end()) {
+        if (m_pipeline) {
+            if (existing->second->pipelines.opaque != VK_NULL_HANDLE ||
+                existing->second->pipelines.alphaBlend != VK_NULL_HANDLE) {
+                vkDeviceWaitIdle(m_device->device);
+            }
+            m_pipeline->DestroySurfacePipelines(existing->second->pipelines);
         }
-        m_pipeline->DestroySurfacePipelines(cached->second.shader->pipelines);
+        m_materialShaderPrograms.erase(existing);
     }
-    MaterialCacheEntry& entry = cached->second;
-    entry.material = loadedMaterial;
-    entry.lastWriteTime = timestamp;
-    entry.shaderWriteTime = shaderTimestamp;
-    entry.shader = std::move(program);
-    if (entry.shader) {
-        m_materialShaderPrograms[&entry.material] = entry.shader.get();
-    } else {
-        m_materialShaderPrograms.erase(&entry.material);
-    }
-    return &entry.material;
+    if (program) m_materialShaderPrograms[asset.id] = std::move(program);
 }
 
-const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(const MaterialComponent* material)
+const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(Hephaestus::MaterialId material)
 {
-    if (!material || !m_pipeline) return nullptr;
-    const auto it = m_materialShaderPrograms.find(material);
-    if (it == m_materialShaderPrograms.end()) return nullptr;
-    MaterialShaderProgram& program = *it->second;
+    if (!m_pipeline) return nullptr;
+    MaterialShaderProgram* found = materialShaderProgram(material);
+    if (!found) return nullptr;
+    MaterialShaderProgram& program = *found;
     if (program.pipelines.opaque == VK_NULL_HANDLE && !program.pipelinesFailed) {
         const bool rayTraced = m_probeGI.HardwareRayTracingAvailable() && !program.compiled.spirvRayTraced.empty();
         if (!m_pipeline->CreateSurfacePipelines(rayTraced ? program.compiled.spirvRayTraced : program.compiled.spirv,
@@ -3931,11 +4132,11 @@ const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(const Mater
     return program.pipelinesFailed ? nullptr : &program.pipelines;
 }
 
-void EngineFrameRenderer::SetMaterialShaderOverride(const MaterialComponent* material,
-                                                    const CompiledMaterialShader* shader)
+void EngineFrameRenderer::SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader)
 {
-    if (!material) return;
-    if (const auto existing = m_materialShaderOverrides.find(material); existing != m_materialShaderOverrides.end()) {
+    if (entity == entt::null) return;
+    const uint32_t entityId = static_cast<uint32_t>(entity);
+    if (const auto existing = m_materialShaderOverrides.find(entityId); existing != m_materialShaderOverrides.end()) {
         if (m_pipeline) {
             if (existing->second->pipelines.opaque != VK_NULL_HANDLE ||
                 existing->second->pipelines.alphaBlend != VK_NULL_HANDLE) {
@@ -3944,20 +4145,35 @@ void EngineFrameRenderer::SetMaterialShaderOverride(const MaterialComponent* mat
             m_pipeline->DestroySurfacePipelines(existing->second->pipelines);
         }
         m_materialShaderOverrides.erase(existing);
-        m_materialShaderPrograms.erase(material);
+        m_frameMaterialOverrides.clear(); // rebuilt at the next frame
+        m_materialCache.Invalidate();
     }
     if (shader) {
+        m_materialCache.Invalidate(); // the entity's material gains the graph's texture slots and pipelines
         auto program = std::make_unique<MaterialShaderProgram>();
         program->compiled = *shader;
-        m_materialShaderPrograms[material] = program.get();
-        m_materialShaderOverrides[material] = std::move(program);
+        m_materialShaderOverrides[entityId] = std::move(program);
     }
+}
+
+EngineFrameRenderer::MaterialShaderProgram* EngineFrameRenderer::materialShaderProgram(Hephaestus::MaterialId material) const
+{
+    if (!material) return nullptr;
+    if (const auto own = m_frameMaterialOverrides.find(material); own != m_frameMaterialOverrides.end()) {
+        return own->second;
+    }
+    const auto it = m_materialShaderPrograms.find(material);
+    return it != m_materialShaderPrograms.end() ? it->second.get() : nullptr;
 }
 
 void EngineFrameRenderer::destroyMaterialShaderPipelines()
 {
     if (!m_pipeline) return;
     for (auto& [material, program] : m_materialShaderPrograms) {
+        m_pipeline->DestroySurfacePipelines(program->pipelines);
+        program->pipelinesFailed = false;
+    }
+    for (auto& [entityId, program] : m_materialShaderOverrides) {
         m_pipeline->DestroySurfacePipelines(program->pipelines);
         program->pipelinesFailed = false;
     }
@@ -4165,34 +4381,11 @@ void EngineFrameRenderer::flushPendingTextureDescriptorUpdates(uint32_t imageInd
     pending.clear();
 }
 
-EnvironmentComponent* EngineFrameRenderer::findEnvironment(Scene* scene)
-{
-    EnvironmentComponent* envComp = nullptr;
-    
-    // Prefer entity named "Environment"
-    auto envView = scene->GetEntitiesWith<EnvironmentComponent>();
-    for (auto ent : envView) {
-        auto* tagComp = scene->GetRegistry().try_get<TagComponent>(ent);
-        if (tagComp && tagComp->tag == "Environment") {
-            envComp = &scene->GetRegistry().get<EnvironmentComponent>(ent);
-            break;
-        }
-    }
-    // Fallback: first entity with EnvironmentComponent
-    if (!envComp) {
-        for (auto ent : envView) {
-            envComp = &scene->GetRegistry().get<EnvironmentComponent>(ent);
-            break;
-        }
-    }
-    return envComp;
-}
-
-void EngineFrameRenderer::prepareEnvironment(Scene* scene, const FrameRenderConfig& config,
+void EngineFrameRenderer::prepareEnvironment(const RenderScene* scene, const FrameRenderConfig& config,
                                              uint32_t imageIndex)
 {
-    EnvironmentComponent* envComp =
-        (config.renderSkybox && m_skybox.initialized && scene) ? findEnvironment(scene) : nullptr;
+    const EnvironmentComponent* envComp =
+        (config.renderSkybox && m_skybox.initialized && scene) ? scene->Environment() : nullptr;
     if (envComp && envComp->type == EnvironmentComponent::BackgroundType::HDRI &&
         !envComp->hdriPath.empty()) {
         if (envComp->hdriPath != m_lastSkyboxPath) {
@@ -4274,44 +4467,167 @@ void EngineFrameRenderer::prepareEnvironment(Scene* scene, const FrameRenderConf
     updateEnvironmentReflectionDescriptor(imageIndex);
 }
 
-const MaterialComponent* EngineFrameRenderer::resolveMaterialForSlot(Entity& entity,
-                                                                    const MeshRendererComponent& renderer,
-                                                                    int slot)
+bool EngineFrameRenderer::buildMaterialData(const Hephaestus::MaterialRef& ref, MaterialUBO& matUBO)
 {
-    if (renderer.previewGhost) {
+    std::memset(&matUBO, 0, sizeof(matUBO));
+    matUBO.albedo = Vec3(1.0f, 1.0f, 1.0f);
+    matUBO.roughness = 0.5f;
+    matUBO.ao = 1.0f;
+    matUBO.albedoTextureIndex = matUBO.normalTextureIndex = matUBO.roughnessTextureIndex =
+        matUBO.metallicTextureIndex = matUBO.aoTextureIndex = m_defaultMaterialTextureSlot;
+    matUBO.worldTextureScale = 1.0f;
+    matUBO.reflectionStrength = 1.0f;
+    matUBO.specular = 0.5f;
+    matUBO.opacity = 1.0f;
+    matUBO.opacityMask = 1.0f;
+    if (!ref.values) return true;
+    bool complete = true;
+    const MaterialComponent& mat = *ref.values;
+    matUBO.albedo = mat.albedo;
+    matUBO.metallic = mat.metallic;
+    matUBO.emissive = mat.emissive;
+    matUBO.roughness = mat.roughness;
+    matUBO.ao = mat.ao;
+    matUBO.emissiveStrength = mat.emissiveStrength;
+    auto texture = [&](bool use, const std::string& path, bool linear, uint32_t& useOut, uint32_t& slotOut) {
+        if (use && !path.empty()) {
+            slotOut = ensureMaterialTextureSlot(path, linear);
+            useOut = slotOut != m_defaultMaterialTextureSlot ? 1u : 0u;
+            complete &= useOut != 0;
+        }
+    };
+    texture(mat.useAlbedoTexture, mat.albedoTexturePath, false, matUBO.useAlbedoTexture, matUBO.albedoTextureIndex);
+    texture(mat.useNormalTexture, mat.normalTexturePath, true, matUBO.useNormalTexture, matUBO.normalTextureIndex);
+    texture(mat.useRoughnessTexture, mat.roughnessTexturePath, true, matUBO.useRoughnessTexture,
+            matUBO.roughnessTextureIndex);
+    texture(mat.useMetallicTexture, mat.metallicTexturePath, true, matUBO.useMetallicTexture,
+            matUBO.metallicTextureIndex);
+    texture(mat.useAoTexture, mat.aoTexturePath, true, matUBO.useAoTexture, matUBO.aoTextureIndex);
+    matUBO.useWorldAlignedTexture = mat.useWorldAlignedTexture ? 1u : 0u;
+    matUBO.worldTextureScale = mat.worldTextureScale;
+    matUBO.reflectionStrength = mat.reflectionStrength;
+    matUBO.specular = mat.specular;
+    matUBO.opacity = mat.opacity;
+    matUBO.opacityMask = mat.opacityMask;
+    matUBO.refraction = mat.refraction;
+    matUBO.blendMode = static_cast<uint32_t>(mat.blendMode);
+    if (const MaterialShaderProgram* program = materialShaderProgram(ref.id)) {
+        const auto& textures = program->compiled.textures;
+        for (size_t i = 0; i < textures.size() && i < std::size(matUBO.graphTextureSlots); ++i) {
+            matUBO.graphTextureSlots[i] = ensureMaterialTextureSlot(textures[i].path, textures[i].linear);
+            complete &= textures[i].path.empty() || matUBO.graphTextureSlots[i] != m_defaultMaterialTextureSlot;
+        }
+    }
+    matUBO.textureChannels = (mat.roughnessChannel & 3u) | ((mat.metallicChannel & 3u) << 2) |
+                             ((mat.aoChannel & 3u) << 4);
+    return complete;
+}
+
+size_t EngineFrameRenderer::MaterialSourceAdapter::SlotCount(const RenderObject& object)
+{
+    size_t slots = std::max({size_t(1), static_cast<size_t>(std::max(object.submeshCount, 0)), object.materialPaths.size()});
+    for (size_t handle : object.meshParts) {
+        if (handle >= renderer.m_meshLibrary.size()) continue;
+        for (const auto& submesh : renderer.m_meshLibrary[handle].submeshes) {
+            slots = std::max(slots, static_cast<size_t>(std::max(submesh.materialSlot, 0)) + 1);
+        }
+    }
+    return slots;
+}
+
+bool EngineFrameRenderer::MaterialSourceAdapter::BuildData(const Hephaestus::MaterialRef& material, void* data)
+{
+    return renderer.buildMaterialData(material, *static_cast<MaterialUBO*>(data));
+}
+
+EngineFrameRenderer::ResolvedMaterial EngineFrameRenderer::resolvedMaterial(const RenderScene& scene,
+                                                                            const RenderObject& object, int slot)
+{
+    slot = std::max(slot, 0);
+    return m_materialCache.Record(scene, object, m_materialSource, static_cast<size_t>(slot) + 1)[slot];
+}
+
+void EngineFrameRenderer::beginMaterialFrame(const RenderScene* scene)
+{
+    m_materialFrame = {};
+    const auto start = std::chrono::steady_clock::now();
+    if (!m_materialCacheEnabled) m_materialCache.Invalidate(); // diagnostic: resolve everything every frame
+    if (start >= m_materialRetryAt) {
+        m_materialCache.Retry();
+        m_materialRetryAt = start + kMaterialRecheckInterval;
+    }
+    // Material files and model defaults are rechecked on the interval draws used to recheck them, so edits on disk
+    // still reach every record; a changed result invalidates the cache.
+    std::vector<std::string> stale;
+    for (const auto& [path, check] : m_materialPathChecks) {
+        if (start - check.checkedAt >= kMaterialRecheckInterval) stale.push_back(path);
+    }
+    for (const std::string& path : stale) resolveMaterialFromPath(path);
+    stale.clear();
+    for (const auto& [path, check] : m_meshDefaultMaterials) {
+        if (start - check.checkedAt >= kMaterialRecheckInterval) stale.push_back(path);
+    }
+    for (const std::string& path : stale) meshDefaultMaterials(path);
+    m_materialFrame.sourcesMs =
+        std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
+    m_materialCache.BeginFrame(scene);
+}
+
+void EngineFrameRenderer::resetMaterialRegistry()
+{
+    MaterialUBO defaults;
+    buildMaterialData({}, defaults);
+    m_materialCache.Clear();
+    m_transientMaterialEntries.clear();
+    m_previousTransientEntries.clear();
+    m_materialRegistry.Reset(sizeof(MaterialUBO), &defaults);
+    for (InstanceBuffers& buffers : m_instanceBuffers) buffers.materialsWritten = false;
+}
+
+Hephaestus::MaterialRef EngineFrameRenderer::builtinMaterial(Hephaestus::MaterialId& id, const MaterialComponent& values)
+{
+    if (!m_materialStore->IsValid(id)) id = m_materialStore->Create(Hephaestus::MaterialKind::Runtime, &values);
+    return {id, &values};
+}
+
+Hephaestus::MaterialRef EngineFrameRenderer::resolveMaterialForSlot(const RenderScene& scene,
+                                                                   const RenderObject& object,
+                                                                   int slot)
+{
+    if (object.Has(kRenderPreviewGhost)) {
         static const MaterialComponent ghost = [] {
             MaterialComponent material(Vec3(0.45f, 0.7f, 1.0f));
             material.blendMode = MaterialBlendMode::AlphaBlend;
             material.opacity = 0.35f;
             return material;
         }();
-        return &ghost;
+        return builtinMaterial(m_ghostMaterial, ghost);
     }
     if (slot < 0) slot = 0;
     // 1) Check per-slot material path assignment (from ImGUI editor)
-    if (static_cast<size_t>(slot) < renderer.appliedMaterialPaths.size()) {
-        const std::string& slotPath = renderer.appliedMaterialPaths[slot];
+    if (static_cast<size_t>(slot) < object.materialPaths.size()) {
+        const std::string& slotPath = scene.Path(object.materialPaths[slot]);
         if (!slotPath.empty()) {
-            if (const MaterialComponent* mat = resolveMaterialFromPath(slotPath)) {
+            if (const Hephaestus::MaterialRef mat = resolveMaterialFromPath(slotPath); mat.values) {
                 return mat;
             }
         }
     }
     // 2) The model's default material for this slot
-    if (!renderer.meshAssetPath.empty()) {
-        const std::vector<std::string>& defaults = meshDefaultMaterials(renderer.meshAssetPath);
+    if (object.meshAsset != 0) {
+        const std::vector<std::string>& defaults = meshDefaultMaterials(scene.Path(object.meshAsset));
         if (static_cast<size_t>(slot) < defaults.size() && !defaults[slot].empty()) {
-            if (const MaterialComponent* mat = resolveMaterialFromPath(defaults[slot])) {
+            if (const Hephaestus::MaterialRef mat = resolveMaterialFromPath(defaults[slot]); mat.values) {
                 return mat;
             }
         }
     }
     // 3) Fallback: entity's own MaterialComponent (single material for all submeshes)
-    if (entity.HasComponent<MaterialComponent>()) {
-        return &entity.GetComponent<MaterialComponent>();
+    if (object.material) {
+        return {object.materialId, object.material.get()};
     }
     // 4) No material assigned
-    return nullptr;
+    return {};
 }
 
 const std::vector<std::string>& EngineFrameRenderer::meshDefaultMaterials(const std::string& meshAssetPath)
@@ -4321,6 +4637,7 @@ const std::vector<std::string>& EngineFrameRenderer::meshDefaultMaterials(const 
     if (entry.checkedAt != std::chrono::steady_clock::time_point{} && now - entry.checkedAt < kMaterialRecheckInterval) {
         return entry.materials;
     }
+    const bool checkedBefore = entry.checkedAt != std::chrono::steady_clock::time_point{};
     entry.checkedAt = now;
     std::filesystem::path model(meshAssetPath);
     if (meshAssetPath.rfind("builtin://", 0) == 0) {
@@ -4332,41 +4649,27 @@ const std::vector<std::string>& EngineFrameRenderer::meshDefaultMaterials(const 
         const std::filesystem::path rooted = std::filesystem::path(m_projectRoot) / model;
         model = std::filesystem::exists(rooted, ec) ? rooted : std::filesystem::path(m_projectRoot) / "assets" / model;
     }
-    entry.materials = Hephaestus::MeshSettings::LoadDefaultMaterials(model);
+    std::vector<std::string> materials = Hephaestus::MeshSettings::LoadDefaultMaterials(model);
+    if (checkedBefore && materials != entry.materials) m_materialCache.Invalidate();
+    entry.materials = std::move(materials);
     return entry.materials;
 }
 
-// Static geometry the probes bake against and the probe sun map draws.
-static bool IsProbeStaticMesh(Scene& scene, entt::entity handle, const MeshRendererComponent& renderer)
+static bool FindShadowCastingSun(const RenderScene* scene, Vec3& outDirection)
 {
-    if (!renderer.visible || renderer.hideInGame || renderer.viewModel || !renderer.HasValidMesh()) {
-        return false;
-    }
-    const auto& registry = scene.GetRegistry();
-    if (registry.all_of<CharacterComponent>(handle) || registry.all_of<CharacterControllerComponent>(handle)) {
-        return false;
-    }
-    const auto* body = registry.try_get<RigidBodyComponent>(handle);
-    return !body || body->IsStatic();
-}
-
-static bool FindShadowCastingSun(Scene* scene, Vec3& outDirection)
-{
-    auto view = scene->GetRegistry().view<TransformComponent, LightComponent>();
-    for (auto entity : view) {
-        const auto& light = view.get<LightComponent>(entity);
-        if (light.type != LightType::Directional || !light.castShadows || !light.enabled) continue;
-        const auto& transform = view.get<TransformComponent>(entity);
-        Mat4 rotation = Mat4::RotationZ(transform.rotation.z);
-        rotation = Mat4::Multiply(Mat4::RotationY(transform.rotation.y), rotation);
-        rotation = Mat4::Multiply(Mat4::RotationX(transform.rotation.x), rotation);
-        outDirection = vnorm(Mat4::TransformDirection(rotation, Vec3(0, 0, -1)));
+    for (const RenderLight& renderLight : scene->Lights()) {
+        const LightComponent& light = renderLight.light;
+        if (!renderLight.hasTransform || light.type != LightType::Directional || !light.castShadows ||
+            !light.enabled) {
+            continue;
+        }
+        outDirection = renderLight.direction;
         return true;
     }
     return false;
 }
 
-void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, Scene* scene)
+void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, uint32_t imageIndex)
 {
     // The previous frame's probe update sampled this map.
     VkMemoryBarrier reads{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -4388,29 +4691,7 @@ void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, Scene* scene
     VkRect2D scissor{{0, 0}, {ProbeGI::kSunMapResolution, ProbeGI::kSunMapResolution}};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_directionalShadow.pipeline);
-
-    struct ShadowPushConstants {
-        Mat4 lightViewProj;
-        Mat4 model;
-    } pc;
-    pc.lightViewProj = m_probeGI.SunViewProj();
-    auto view = scene->GetRegistry().view<MeshRendererComponent>();
-    for (entt::entity handle : view) {
-        const auto& renderer = view.get<MeshRendererComponent>(handle);
-        if (!IsProbeStaticMesh(*scene, handle, renderer)) continue;
-        pc.model = scene->GetWorldTransform(Entity(handle, scene));
-        for (size_t meshHandle : MeshHandlesForDraw(renderer)) {
-            if (meshHandle >= m_meshLibrary.size()) continue;
-            const MeshGPU& mesh = m_meshLibrary[meshHandle];
-            if (mesh.skinned || mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
-            VkDeviceSize offset = 0;
-            vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer.buffer, &offset);
-            vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-            vkCmdPushConstants(cmd, m_directionalShadow.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-            vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
-        }
-    }
+    drawShadowBatches(cmd, imageIndex, m_probeGI.SunViewProj(), m_drawLists.probeSun);
     vkCmdEndRenderPass(cmd);
 
     VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -4440,21 +4721,20 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
         return index;
     };
 
-    auto view = scene.GetRegistry().view<MeshRendererComponent>();
-    for (entt::entity handle : view) {
-        Entity entity(handle, &scene);
-        const MeshRendererComponent& renderer = view.get<MeshRendererComponent>(handle);
-        if (!IsProbeStaticMesh(scene, handle, renderer)) {
+    RenderScene extracted;
+    extracted.Synchronize(scene);
+    for (const RenderObject* object : extracted.Objects()) {
+        if (!object->ProbeStatic()) {
             continue;
         }
-        const Mat4 world = scene.GetWorldTransform(entity);
+        const Mat4& world = object->world;
         auto toWorld = [&](const Vec3& p) {
             const float* m = world.m;
             return Vec3(m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
                         m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
                         m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]);
         };
-        for (size_t meshHandle : MeshHandlesForDraw(renderer)) {
+        for (size_t meshHandle : object->meshParts) {
             if (meshHandle >= m_meshLibrary.size()) {
                 continue;
             }
@@ -4472,11 +4752,11 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
             };
             if (mesh.submeshes.empty()) {
                 addRange(0, static_cast<uint32_t>(mesh.cpuIndices.size()),
-                         addMaterial(resolveMaterialForSlot(entity, renderer, 0)));
+                         addMaterial(resolveMaterialForSlot(extracted, *object, 0).values));
             } else {
                 for (const auto& submesh : mesh.submeshes) {
                     addRange(submesh.indexOffset, submesh.indexCount,
-                             addMaterial(resolveMaterialForSlot(entity, renderer, submesh.materialSlot)));
+                             addMaterial(resolveMaterialForSlot(extracted, *object, submesh.materialSlot).values));
                 }
             }
         }
@@ -4484,8 +4764,616 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
     return geometry;
 }
 
+namespace {
+// Main pass depth slices (recordMainPass): in play, view models own the nearest slice and draw-over-world meshes the
+// next one.
+enum MainDepthLayer : int { kWorldLayer = 0, kOverWorldLayer = 1, kViewModelLayer = 2 };
+
+bool SameMatrix(const Mat4& a, const Mat4& b) { return std::memcmp(a.m, b.m, sizeof(a.m)) == 0; }
+} // namespace
+
+void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const FrameRenderConfig& config,
+                                           uint32_t imageIndex)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto buildStart = Clock::now();
+    FrameDrawLists& lists = m_drawLists;
+    lists.items.clear();
+    lists.stream.clear();
+    lists.transientRows.clear();
+    lists.batches.clear();
+    lists.translucent.clear();
+    lists.particleMaterials.clear();
+    lists.localShadows.clear();
+    lists.cascades.fill(BatchRange{});
+    lists.main = lists.probeSun = lists.id = BatchRange{};
+    lists.hasDirectionalShadow = lists.hasLocalShadows = lists.hasProbeSun = lists.hasId = false;
+    lists.mainStats = {};
+    lists.shadowInstances = lists.shadowBatches = 0;
+    lists.shadowCasterRecords = lists.shadowCollectedRecords = lists.shadowEligible = lists.shadowKept = 0;
+    lists.shadowFallback = lists.shadowViews = 0;
+    lists.shadowQueries.clear();
+    lists.shadowTriangles = 0;
+    lists.shadowQueryMs = lists.shadowBatchMs = lists.shadowCollectMs = 0.0f;
+    lists.shadowMode = Hephaestus::VisibilityMode::Off;
+    m_shadowViewStats.clear();
+    lists.materialOverflow = lists.streamOverflow = 0;
+    lists.mainPrepareMs = lists.mainBatchMs = 0.0f;
+    lists.materialOrder.Reset();
+    lists.materialOrder.Rank(Hephaestus::RenderMaterialRegistry::kDefault); // first, as in S3's table
+    lists.rowsWritten = lists.uploadBytes = 0;
+    lists.skipped = 0;
+    lists.viewModelRebase.reset();
+    lists.transientBase = scene ? static_cast<uint32_t>(scene->SlotCount()) : 0;
+    const bool instancing = m_instancingEnabled;
+
+    // Rows for instances that are not render scene records (editor camera meshes, particles), after the slots.
+    auto transientRow = [&](const Mat4& model, uint32_t entityId) {
+        lists.transientRows.push_back(Hephaestus::MakeInstanceRow(model, entityId));
+        return lists.transientBase + static_cast<uint32_t>(lists.transientRows.size() - 1);
+    };
+    // This frame's per-draw materials (particles) keep their entries until the next frame has acquired its own.
+    std::swap(m_previousTransientEntries, m_transientMaterialEntries);
+    m_transientMaterialEntries.clear();
+    // Entry of a material the renderer owns (built-ins): the shared map keeps it referenced.
+    auto sharedEntry = [&](const Hephaestus::MaterialRef& material) {
+        bool incomplete = false;
+        const uint32_t entry = m_materialCache.AcquireShared(material, m_materialSource, incomplete);
+        m_materialRegistry.Release(entry);
+        return entry;
+    };
+    auto batchItems = [&](BatchRange& range) {
+        range.first = static_cast<uint32_t>(lists.batches.size());
+        const Hephaestus::DrawBatchStats stats = lists.batcher.Build(lists.items, instancing, lists.stream, lists.batches,
+                                                                           &lists.materialOrder);
+        range.count = static_cast<uint32_t>(lists.batches.size()) - range.first;
+        lists.items.clear();
+        return stats;
+    };
+
+    if (scene && !m_meshLibrary.empty()) {
+        if (config.isPlaying) {
+            if (const auto& activeCamera = scene->ActiveCamera()) {
+                Mat4 rebase = Mat4::Multiply(m_frameViewFrame, Mat4::Invert(activeCamera->world));
+                lists.viewModelRebase = Mat4::Multiply(
+                    Hephaestus::MakeViewModelFovAdjust(m_frameViewMatrix, activeCamera->view.fovDegrees,
+                                                       activeCamera->view.viewModelFovDegrees),
+                    rebase);
+            }
+        }
+        const std::optional<Mat4>& viewModelRebase = lists.viewModelRebase;
+        const bool wantWireframe = (config.shadingMode == ViewShadingMode::Wireframe);
+        const bool translucentPipelines = m_pipeline->GetTranslucentPipeline(1) != VK_NULL_HANDLE;
+
+        // Resolve the materials of a mesh that is not drawn (hidden, or outside the camera) too: building their data
+        // loads their textures with the scene rather than on the frame the mesh first shows, and keeps them current.
+        auto warmTextures = [&](const RenderObject& object) {
+            if (object.Has(kRenderHasMesh)) m_materialCache.Record(*scene, object, m_materialSource);
+        };
+
+        // ── Main pass: opaque and masked surfaces batched, translucent ones sorted back to front ──
+        const auto mainStart = Clock::now();
+        for (const RenderObject* objectPtr : scene->Objects()) {
+            const RenderObject& object = *objectPtr;
+            if (!IsEditorEntityVisible(object.entityId, config)) {
+                lists.skipped++;
+                continue;
+            }
+            if (!object.Has(kRenderVisible)) {
+                warmTextures(object);
+                lists.skipped++;
+                continue;
+            }
+            if (config.isPlaying && object.Has(kRenderHideInGame)) {
+                lists.skipped++;
+                continue;
+            }
+            if (!object.Has(kRenderHasMesh)) {
+                lists.skipped++;
+                continue;
+            }
+            ++m_frameVisibility.eligible;
+            if (mainViewCulls(object)) {
+                // Draws this record would have issued, for "before culling" diagnostics.
+                ++m_frameVisibility.culled;
+                for (size_t handle : object.meshParts) {
+                    if (handle >= m_meshLibrary.size()) continue;
+                    const MeshGPU& mesh = m_meshLibrary[handle];
+                    if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
+                    if (mesh.submeshes.empty()) {
+                        ++m_frameVisibility.culledDraws;
+                        m_frameVisibility.culledTriangles += mesh.indexCount / 3;
+                    }
+                    for (const auto& submesh : mesh.submeshes) {
+                        if (submesh.indexCount == 0) continue;
+                        ++m_frameVisibility.culledDraws;
+                        m_frameVisibility.culledTriangles += submesh.indexCount / 3;
+                    }
+                }
+                warmTextures(object);
+                lists.skipped++;
+                continue;
+            }
+
+            const bool backfaceCulling = object.Has(kRenderBackfaceCulling);
+            const int depthLayer = !viewModelRebase                      ? kWorldLayer
+                                   : object.Has(kRenderViewModel)     ? kViewModelLayer
+                                   : object.Has(kRenderDrawOverWorld) ? kOverWorldLayer
+                                                                      : kWorldLayer;
+            const std::vector<ResolvedMaterial>* materials = &m_materialCache.Record(*scene, object, m_materialSource);
+            auto slotMaterial = [&](int slot) {
+                slot = std::max(slot, 0);
+                if (static_cast<size_t>(slot) >= materials->size()) {
+                    materials = &m_materialCache.Record(*scene, object, m_materialSource, static_cast<size_t>(slot) + 1);
+                }
+                return (*materials)[slot];
+            };
+            bool drewAny = false;
+            for (size_t handle : object.meshParts) {
+                if (handle >= m_meshLibrary.size()) {
+                    continue;
+                }
+                const MeshGPU& mesh = m_meshLibrary[handle];
+                if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
+                    mesh.indexBuffer.buffer == VK_NULL_HANDLE) {
+                    continue;
+                }
+                const VkDescriptorSet boneSet = resolveSkinnedBoneSet(object, mesh);
+                const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE && m_skinned.pipeline != VK_NULL_HANDLE;
+                const VkPipeline desiredPipeline = skinned ? getSkinnedPipeline(backfaceCulling, wantWireframe)
+                                                           : m_pipeline->GetPipeline(backfaceCulling, wantWireframe);
+                if (desiredPipeline == VK_NULL_HANDLE) {
+                    continue;
+                }
+
+                // Translucent submeshes of unskinned meshes are drawn after every opaque surface.
+                auto addSurface = [&](const ResolvedMaterial& resolved, uint32_t offset, uint32_t count) {
+                    if (count == 0) return;
+                    const MaterialComponent* mat = resolved.material;
+                    if (mat && IsTranslucentBlendMode(mat->blendMode) && !skinned && translucentPipelines) {
+                        const Mat4 drawn = depthLayer == kViewModelLayer ? Mat4::Multiply(*viewModelRebase, object.model)
+                                                                         : object.model;
+                        TranslucentDraw draw;
+                        draw.mesh = &mesh;
+                        draw.material = mat;
+                        draw.materialId = resolved.id;
+                        draw.materialIndex = resolved.entry;
+                        draw.row = object.id.index;
+                        draw.indexOffset = offset;
+                        draw.indexCount = count;
+                        draw.depthLayer = depthLayer;
+                        draw.distance = vlen(vsub(Vec3(drawn.m[12], drawn.m[13], drawn.m[14]), m_frameCameraPos));
+                        lists.translucent.push_back(draw);
+                        return;
+                    }
+                    VkPipeline surfacePipeline = desiredPipeline;
+                    if (!skinned && !wantWireframe && resolved.program) {
+                        if (const SurfacePipelines* own = materialShaderPipelines(resolved.id)) {
+                            surfacePipeline = backfaceCulling ? own->opaqueBackface : own->opaque;
+                        }
+                    }
+                    Hephaestus::DrawItem item;
+                    item.key.layer = static_cast<uint32_t>(depthLayer);
+                    item.key.material = resolved.entry;
+                    item.key.pipeline = HandleKey(surfacePipeline);
+                    item.key.vertexBuffer = HandleKey(mesh.vertexBuffer.buffer);
+                    item.key.indexBuffer = HandleKey(mesh.indexBuffer.buffer);
+                    item.key.indexOffset = offset;
+                    item.key.indexCount = count;
+                    item.key.resourceSet = skinned ? HandleKey(boneSet) : 0;
+                    item.row = object.id.index;
+                    lists.items.push_back(item);
+                };
+                if (mesh.submeshes.empty()) {
+                    addSurface(slotMaterial(0), 0, mesh.indexCount);
+                } else {
+                    for (const auto& submesh : mesh.submeshes) {
+                        if (submesh.indexCount == 0) continue;
+                        addSurface(slotMaterial(submesh.materialSlot), submesh.indexOffset, submesh.indexCount);
+                    }
+                }
+                drewAny = true;
+            }
+            if (!drewAny) {
+                lists.skipped++;
+            }
+        }
+
+        const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
+        if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0) {
+            const MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
+            static const MaterialComponent cameraMaterial(Vec3(0.6f, 0.6f, 0.7f));
+            const VkPipeline pipeline = m_pipeline->GetPipeline(false, wantWireframe);
+            if (pipeline != VK_NULL_HANDLE) {
+                for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
+                    Hephaestus::DrawItem item;
+                    item.key.material = sharedEntry(builtinMaterial(m_cameraMaterial, cameraMaterial));
+                    item.key.pipeline = HandleKey(pipeline);
+                    item.key.vertexBuffer = HandleKey(mesh.vertexBuffer.buffer);
+                    item.key.indexBuffer = HandleKey(mesh.indexBuffer.buffer);
+                    item.key.indexCount = mesh.indexCount;
+                    item.row = transientRow(model, handle);
+                    lists.items.push_back(item);
+                }
+            }
+        }
+        const auto mainBatchStart = Clock::now();
+        lists.mainPrepareMs = std::chrono::duration<float, std::milli>(mainBatchStart - mainStart).count();
+        lists.mainStats = batchItems(lists.main);
+        lists.mainBatchMs = std::chrono::duration<float, std::milli>(Clock::now() - mainBatchStart).count();
+
+        // Particles: camera-facing quads of the built-in plane, coloured and faded over each particle's life.
+        const size_t planeHandle = GetMeshHandle("builtin://plane");
+        if (planeHandle < m_meshLibrary.size() && m_meshLibrary[planeHandle].indexCount > 0) {
+            const MeshGPU& plane = m_meshLibrary[planeHandle];
+            const float* v = m_frameViewMatrix.m;
+            const Vec3 viewRight(v[0], v[4], v[8]);
+            const Vec3 viewUp(v[1], v[5], v[9]);
+            const Vec3 towardViewer(v[2], v[6], v[10]);
+            constexpr float kPlaneSize = 1.5f; // BuildPlane is 1.5 m across
+            // shortcut: the per-frame particle cap dates from the fixed 1,024-entry material table; the table now grows,
+            // so raise or remove it when particle emitters need more.
+            constexpr size_t kMaxParticleDraws = 768;
+            size_t particleDraws = 0;
+            for (const RenderParticleEmitter& emitter : scene->ParticleEmitters()) {
+                if (!IsEditorEntityVisible(emitter.entityId, config)) continue;
+                if (emitter.particles.empty() || emitter.materialPath == 0) continue;
+                const MaterialComponent* base = resolveMaterialFromPath(scene->Path(emitter.materialPath)).values;
+                if (!base) continue;
+                for (const Particle& particle : emitter.particles) {
+                    if (particleDraws >= kMaxParticleDraws) break;
+                    const float t = std::clamp(particle.age / particle.lifetime, 0.0f, 1.0f);
+                    auto mix = [t](float a, float b) { return a + (b - a) * t; };
+                    MaterialComponent& material = lists.particleMaterials.emplace_back(*base);
+                    material.albedo = Vec3(base->albedo.x * mix(emitter.colorStart.x, emitter.colorEnd.x),
+                                           base->albedo.y * mix(emitter.colorStart.y, emitter.colorEnd.y),
+                                           base->albedo.z * mix(emitter.colorStart.z, emitter.colorEnd.z));
+                    material.opacity = base->opacity * std::clamp(mix(emitter.colorStart.w, emitter.colorEnd.w), 0.0f, 1.0f);
+                    if (material.blendMode == MaterialBlendMode::Opaque) material.blendMode = MaterialBlendMode::AlphaBlend;
+                    const float half = mix(emitter.sizeStart, emitter.sizeEnd) * particle.sizeScale / kPlaneSize;
+                    const float c = std::cos(particle.rotation), sn = std::sin(particle.rotation);
+                    const Vec3 right = vadd(vscale(viewRight, c), vscale(viewUp, sn));
+                    const Vec3 up = vsub(vscale(viewUp, c), vscale(viewRight, sn));
+                    Mat4 model = Mat4::Identity();
+                    model.m[0] = right.x * half; model.m[1] = right.y * half; model.m[2] = right.z * half;
+                    model.m[4] = towardViewer.x; model.m[5] = towardViewer.y; model.m[6] = towardViewer.z;
+                    model.m[8] = up.x * half; model.m[9] = up.y * half; model.m[10] = up.z * half;
+                    model.m[12] = particle.position.x;
+                    model.m[13] = particle.position.y;
+                    model.m[14] = particle.position.z;
+                    TranslucentDraw draw;
+                    draw.mesh = &plane;
+                    draw.material = &material;
+                    MaterialUBO data;
+                    buildMaterialData({{}, &material}, data); // per-draw values: no identity, no program
+                    draw.materialIndex = m_materialRegistry.Acquire(&data);
+                    m_transientMaterialEntries.push_back(draw.materialIndex);
+                    draw.row = transientRow(model, emitter.entityId);
+                    draw.indexOffset = 0;
+                    draw.indexCount = plane.indexCount;
+                    draw.distance = vlen(vsub(particle.position, m_frameCameraPos));
+                    lists.translucent.push_back(draw);
+                    ++particleDraws;
+                }
+            }
+        }
+
+        // World surfaces first, then draw-over-world meshes, then view models (always nearer), each far to near.
+        // Each translucent surface is its own draw, so this order is kept exactly.
+        std::stable_sort(lists.translucent.begin(), lists.translucent.end(),
+                         [](const TranslucentDraw& a, const TranslucentDraw& b) {
+                             if (a.depthLayer != b.depthLayer) return a.depthLayer < b.depthLayer;
+                             return a.distance > b.distance;
+                         });
+        for (TranslucentDraw& draw : lists.translucent) {
+            draw.instance = static_cast<uint32_t>(lists.stream.size());
+            lists.stream.push_back(draw.row);
+            lists.materialOrder.Rank(draw.materialIndex); // later lists order these as S3's table did
+        }
+
+        // ── Shadow casters: collected once, then culled and batched per shadow view (cascade, spot, point face).
+        // Each view queries its own light volume; the main camera's visibility is never used here. ──
+        const bool directionalShadow = config.renderShadows && m_directionalShadow.IsValid() && !m_sunRayTraced &&
+                                       m_hasShadowCascades;
+        const bool localShadows = config.renderShadows && m_localShadow.IsValid() && !m_localShadowJobs.empty();
+        if (directionalShadow || localShadows) {
+            // Bounds from a sync that predates the current mesh library may be stale: cull nothing this frame.
+            lists.shadowMode = scene->SyncedMeshBoundsRevision() == m_meshBoundsRevision ? m_shadowCullingMode
+                                                                                         : Hephaestus::VisibilityMode::Off;
+            const auto queryStart = Clock::now();
+            if (directionalShadow) {
+                // Receivers: only main-view fragments sample the cascades (triangle.frag), and cascade c only for view
+                // depths from the last tenth of cascade c - 1 (the cross-fade band) to its own split. Valid when the
+                // shaders sample with the matrices drawn here (one shadowed sun; several would disagree already).
+                bool receiverCulling = m_sampledCascadesValid && m_frameProjectionMatrix.m[15] == 0.0f &&
+                                       lists.shadowMode != Hephaestus::VisibilityMode::Off;
+                for (int c = 0; c < CSM_CASCADE_COUNT && receiverCulling; ++c) {
+                    receiverCulling = SameMatrix(m_sampledCascadeVP[c], m_shadowCascadeVP[c]) &&
+                                      m_sampledCascadeSplits[c] == m_shadowCascadeSplits[c + 1];
+                }
+                const float tileTexels = static_cast<float>(m_directionalShadow.resolution / 2);
+                for (uint32_t c = 0; c < CSM_CASCADE_COUNT; ++c) {
+                    auto& query = lists.shadowQueries.emplace_back();
+                    query.frustum = Frustum::FromViewProjection(Mat4::Identity(), m_shadowCascadeVP[c]);
+                    query.out = &lists.cascades[c];
+                    if (receiverCulling) {
+                        const float* splits = m_shadowCascadeSplits;
+                        const float previousStart = c <= 1 ? 0.0f : splits[c - 1];
+                        const float nearDepth = c == 0 ? 0.0f : splits[c] - 0.1f * (splits[c] - previousStart);
+                        // Filter taps reach 24 Poisson-scaled texels (under 30); the receiver's normal offset is at
+                        // most two texels plus the light's normal bias. 32 texels covers both with room for rounding.
+                        const float texelWorld = 2.0f * m_shadowCascadeRadius[c] / tileTexels;
+                        const float margin = 34.0f * texelWorld + m_shadowNormalBias;
+                        Hephaestus::AddCascadeReceiverPlanes(query.frustum, m_frameViewMatrix, m_frameProjectionMatrix,
+                                                             nearDepth, splits[c + 1], m_shadowLightDirection, margin);
+                    }
+                    ShadowViewStats& view = m_shadowViewStats.emplace_back();
+                    view.kind = ShadowViewStats::Kind::Cascade;
+                    view.index = c;
+                }
+                lists.hasDirectionalShadow = true;
+            }
+            if (localShadows) {
+                lists.localShadows.resize(m_localShadowJobs.size()); // sized once: queries point into it
+                for (size_t j = 0; j < m_localShadowJobs.size(); ++j) {
+                    const LocalShadowJob& job = m_localShadowJobs[j];
+                    auto& query = lists.shadowQueries.emplace_back();
+                    query.frustum = Frustum::FromViewProjection(Mat4::Identity(), job.viewProj);
+                    query.range = {job.lightPos, job.range};
+                    query.hasRange = true;
+                    query.out = &lists.localShadows[j];
+                    ShadowViewStats& view = m_shadowViewStats.emplace_back();
+                    view.kind = job.face < 0 ? ShadowViewStats::Kind::Spot : ShadowViewStats::Kind::PointFace;
+                    view.index = job.face < 0 ? 0u : static_cast<uint32_t>(job.face);
+                    view.tile = job.tile;
+                }
+                lists.hasLocalShadows = true;
+            }
+
+            // Each view queries its own light volume; the main camera's visibility is never used here.
+            const size_t viewCount = lists.shadowQueries.size();
+            if (lists.shadowViewSets.size() < viewCount) lists.shadowViewSets.resize(viewCount);
+            auto viewStart = queryStart;
+            for (size_t v = 0; v < viewCount; ++v) {
+                const auto& query = lists.shadowQueries[v];
+                const Hephaestus::VisibilityQueryStats stats = Hephaestus::QueryShadowCasters(
+                    *scene, query.frustum, query.hasRange ? &query.range : nullptr, lists.shadowMode,
+                    lists.shadowViewSets[v]);
+                const auto now = Clock::now();
+                ShadowViewStats& view = m_shadowViewStats[v];
+                view.fallbackRecords = stats.fallback;
+                view.boxesTested = stats.boxesTested;
+                view.queryMs = std::chrono::duration<float, std::milli>(now - viewStart).count();
+                viewStart = now;
+                lists.shadowFallback = std::max(lists.shadowFallback, stats.fallback);
+                lists.shadowQueryMs += view.queryMs;
+            }
+
+            // Draw items only for casters some view kept, grouped once for every view's batches.
+            const auto collectStart = Clock::now();
+            collectShadowCasters(*scene, config);
+            lists.shadowBatcher.Group(lists.shadowCasters, &lists.materialOrder);
+            lists.shadowCollectMs = std::chrono::duration<float, std::milli>(Clock::now() - collectStart).count();
+
+            for (size_t v = 0; v < viewCount; ++v) {
+                const auto batchStart = Clock::now();
+                BatchRange& out = *lists.shadowQueries[v].out;
+                out.first = static_cast<uint32_t>(lists.batches.size());
+                const Hephaestus::DrawBatchStats stats = lists.shadowBatcher.BuildVisible(
+                    lists.shadowCasters, lists.shadowViewSets[v], instancing, lists.stream, lists.batches);
+                out.count = static_cast<uint32_t>(lists.batches.size()) - out.first;
+                ShadowViewStats& view = m_shadowViewStats[v];
+                view.eligibleRecords = lists.shadowCasterRecords;
+                view.keptRecords = stats.rows; // a record's items are adjacent in shadowCasters
+                view.submittedInstances = stats.items;
+                view.batches = stats.batches;
+                for (uint32_t i = out.first; i < out.first + out.count; ++i) {
+                    const Hephaestus::DrawBatch& batch = lists.batches[i];
+                    view.triangles += static_cast<uint64_t>(batch.key.indexCount / 3) * batch.instanceCount;
+                }
+                view.batchMs = std::chrono::duration<float, std::milli>(Clock::now() - batchStart).count();
+                lists.shadowInstances += view.submittedInstances;
+                lists.shadowBatches += view.batches;
+                lists.shadowEligible += view.eligibleRecords;
+                lists.shadowKept += view.keptRecords;
+                lists.shadowTriangles += view.triangles;
+                lists.shadowBatchMs += view.batchMs;
+            }
+            lists.shadowViews = static_cast<uint32_t>(viewCount);
+        }
+
+        // ── Probe GI sun map: static geometry under the world transform ──
+        if (m_probeGI.Active() && m_probeGI.HasSunMap()) {
+            for (const RenderObject* object : scene->Objects()) {
+                if (!object->ProbeStatic()) continue;
+                // Rows hold the draw matrix; the sun map uses the entity transform (they differ only for lifted meshes).
+                const uint32_t row =
+                    SameMatrix(object->world, object->model) ? object->id.index : transientRow(object->world, object->entityId);
+                for (size_t meshHandle : object->meshParts) {
+                    if (meshHandle >= m_meshLibrary.size()) continue;
+                    const MeshGPU& mesh = m_meshLibrary[meshHandle];
+                    if (mesh.skinned || mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
+                    Hephaestus::DrawItem item;
+                    item.key.pipeline = HandleKey(m_directionalShadow.pipeline);
+                    item.key.vertexBuffer = HandleKey(mesh.vertexBuffer.buffer);
+                    item.key.indexBuffer = HandleKey(mesh.indexBuffer.buffer);
+                    item.key.indexCount = mesh.indexCount;
+                    item.row = row;
+                    lists.items.push_back(item);
+                }
+            }
+            batchItems(lists.probeSun);
+            lists.hasProbeSun = true;
+        }
+
+        // ── ID pass (editor picking), only for a pending pick ──
+        if (config.isEditorMode && m_idPicker.initialized && m_idPicker.pickCopyRequested) {
+            for (const RenderObject* object : scene->Objects()) {
+                if (!MeshIncludedInIdPick(*object, config)) continue;
+                if (!object->Has(kRenderHasMesh)) continue;
+                if (mainViewCulls(*object)) continue; // the ID image uses the main camera's matrices
+                const bool backfaceCulling = object->Has(kRenderBackfaceCulling);
+                for (size_t handle : object->meshParts) {
+                    if (handle >= m_meshLibrary.size()) continue;
+                    const MeshGPU& mesh = m_meshLibrary[handle];
+                    if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
+                        mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
+                    const VkDescriptorSet boneSet = resolveSkinnedBoneSet(*object, mesh);
+                    const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
+                                         m_skinned.idPipeline != VK_NULL_HANDLE;
+                    const VkPipeline pipeline = skinned
+                        ? (backfaceCulling ? m_skinned.idPipelineBackface : m_skinned.idPipeline)
+                        : (backfaceCulling ? m_idPicker.pipelineBackface : m_idPicker.pipeline);
+                    if (pipeline == VK_NULL_HANDLE) continue;
+                    Hephaestus::DrawItem item;
+                    item.key.pipeline = HandleKey(pipeline);
+                    item.key.vertexBuffer = HandleKey(mesh.vertexBuffer.buffer);
+                    item.key.indexBuffer = HandleKey(mesh.indexBuffer.buffer);
+                    item.key.indexCount = mesh.indexCount;
+                    item.key.resourceSet = skinned ? HandleKey(boneSet) : 0;
+                    item.row = object->id.index;
+                    lists.items.push_back(item);
+                }
+            }
+            const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
+            if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0 &&
+                m_idPicker.pipeline != VK_NULL_HANDLE) {
+                const MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
+                for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
+                    if (ContainsEntityId(config.editorLockedEntities, handle)) continue;
+                    Hephaestus::DrawItem item;
+                    item.key.pipeline = HandleKey(m_idPicker.pipeline);
+                    item.key.vertexBuffer = HandleKey(mesh.vertexBuffer.buffer);
+                    item.key.indexBuffer = HandleKey(mesh.indexBuffer.buffer);
+                    item.key.indexCount = mesh.indexCount;
+                    item.row = transientRow(model, handle);
+                    lists.items.push_back(item);
+                }
+            }
+            batchItems(lists.id);
+            lists.hasId = true;
+        }
+    }
+    for (uint32_t entry : m_previousTransientEntries) m_materialRegistry.Release(entry);
+    m_previousTransientEntries.clear();
+    lists.buildMs = std::chrono::duration<float, std::milli>(Clock::now() - buildStart).count();
+    uploadDrawLists(scene, imageIndex);
+}
+
+void EngineFrameRenderer::uploadDrawLists(const RenderScene* scene, uint32_t imageIndex)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    FrameDrawLists& lists = m_drawLists;
+    InstanceBuffers& buffers = m_instanceBuffers[imageIndex];
+    const uint32_t rowCount = lists.transientBase + static_cast<uint32_t>(lists.transientRows.size());
+    const uint32_t streamCount = static_cast<uint32_t>(lists.stream.size());
+    const uint32_t materialCount = m_materialRegistry.Capacity();
+    if (rowCount > buffers.rowCapacity || streamCount > buffers.streamCapacity ||
+        materialCount > buffers.materialCapacity) {
+        // This image's previous frame has finished and its set is not bound yet, so growing is safe here.
+        const bool grown = growInstanceBuffers(imageIndex, rowCount, streamCount, materialCount);
+        writeInstanceDescriptors(imageIndex);
+        if (!grown) {
+            std::cerr << "[EngineFrameRenderer] Instance buffers could not grow (rows " << rowCount << "/"
+                      << buffers.rowCapacity << ", stream " << streamCount << "/" << buffers.streamCapacity
+                      << ", materials " << materialCount << "/" << buffers.materialCapacity << ")\n";
+        }
+    }
+    if (rowCount > buffers.rowCapacity || streamCount > buffers.streamCapacity) {
+        // Rows or stream entries would be read out of bounds: draw no scene geometry this frame, and say so.
+        lists.streamOverflow = streamCount;
+        lists.main = lists.probeSun = lists.id = BatchRange{};
+        lists.cascades.fill(BatchRange{});
+        for (BatchRange& range : lists.localShadows) range = BatchRange{};
+        lists.translucent.clear();
+        lists.batches.clear();
+        lists.uploadMs = std::chrono::duration<float, std::milli>(Clock::now() - start).count();
+        return;
+    }
+
+    // Rows: a record's row is rewritten only when it changed since this image's copy last wrote it.
+    auto* rows = static_cast<Hephaestus::RenderInstanceRow*>(buffers.rowsMapped);
+    uint64_t written = 0;
+    if (scene) {
+        for (const RenderObject* object : scene->Objects()) {
+            if (!buffers.tracker.NeedsWrite(*object)) continue;
+            rows[object->id.index] = Hephaestus::MakeInstanceRow(object->model, object->entityId);
+            buffers.tracker.MarkWritten(*object);
+            ++written;
+        }
+    }
+    if (!lists.transientRows.empty()) {
+        std::memcpy(rows + lists.transientBase, lists.transientRows.data(),
+                    lists.transientRows.size() * sizeof(Hephaestus::RenderInstanceRow));
+        buffers.tracker.Invalidate(lists.transientBase, rowCount);
+        written += lists.transientRows.size();
+    }
+    if (written > 0) {
+        vmaFlushAllocation(m_device->allocator, buffers.rows.allocation, 0,
+                           VkDeviceSize(rowCount) * sizeof(Hephaestus::RenderInstanceRow));
+    }
+    if (streamCount > 0) {
+        std::memcpy(buffers.streamMapped, lists.stream.data(), streamCount * sizeof(uint32_t));
+        vmaFlushAllocation(m_device->allocator, buffers.stream.allocation, 0, VkDeviceSize(streamCount) * sizeof(uint32_t));
+    }
+
+    // Material table: registry entries changed since this image's table last synchronized; everything live when the
+    // table is new. Other images' tables catch up when their turn comes.
+    const auto materialStart = Clock::now();
+    const uint32_t materialLimit = std::min(materialCount, buffers.materialCapacity);
+    auto* materialBase = static_cast<uint8_t*>(buffers.materialsMapped);
+    uint32_t materialWrites = 0, firstWritten = UINT32_MAX, lastWritten = 0;
+    auto writeMaterial = [&](uint32_t id) {
+        if (id >= materialLimit || !m_materialRegistry.IsLive(id)) return;
+        std::memcpy(materialBase + VkDeviceSize(id) * m_materialStride, m_materialRegistry.Data(id), sizeof(MaterialUBO));
+        ++materialWrites;
+        firstWritten = std::min(firstWritten, id);
+        lastWritten = std::max(lastWritten, id);
+        if (!m_materialDebugLogged && m_materialDebugDrawCount < 10 && id > 0) {
+            const auto* ubo = reinterpret_cast<const MaterialUBO*>(m_materialRegistry.Data(id));
+            std::cout << "[MaterialDebug] entry=" << id << " albedo=(" << ubo->albedo.x << "," << ubo->albedo.y << ","
+                      << ubo->albedo.z << ") albedoTex=" << ubo->albedoTextureIndex
+                      << " useAlbedoTex=" << ubo->useAlbedoTexture << "\n";
+            m_materialDebugDrawCount++;
+        }
+    };
+    const uint32_t* changed = nullptr;
+    size_t changedCount = 0;
+    const bool incremental =
+        buffers.materialsWritten && m_materialRegistry.ChangedSince(buffers.materialCursor, changed, changedCount);
+    if (incremental) {
+        for (size_t i = 0; i < changedCount; ++i) writeMaterial(changed[i]);
+    } else {
+        for (uint32_t id = 0; id < materialLimit; ++id) writeMaterial(id);
+    }
+    buffers.materialCursor = m_materialRegistry.ChangeCursor();
+    buffers.materialsWritten = true;
+    uint64_t keepFrom = buffers.materialCursor;
+    for (const InstanceBuffers& other : m_instanceBuffers) {
+        if (other.materialsWritten) keepFrom = std::min(keepFrom, other.materialCursor);
+    }
+    m_materialRegistry.TrimChanges(keepFrom);
+    m_materialDebugLogged = m_materialDebugLogged || materialWrites > 1;
+    if (materialWrites > 0) {
+        vmaFlushAllocation(m_device->allocator, m_materialBuffers[imageIndex].allocation,
+                           VkDeviceSize(firstWritten) * m_materialStride,
+                           VkDeviceSize(lastWritten - firstWritten + 1) * m_materialStride);
+    }
+    m_materialFrame.entriesUploaded = materialWrites;
+    m_materialFrame.uploadBytes = uint64_t(materialWrites) * m_materialStride;
+    m_materialFrame.fullUpload = !incremental;
+    m_materialFrame.syncMs = std::chrono::duration<float, std::milli>(Clock::now() - materialStart).count();
+
+    lists.rowsWritten = written;
+    lists.uploadBytes = written * sizeof(Hephaestus::RenderInstanceRow) + uint64_t(streamCount) * sizeof(uint32_t) +
+                        uint64_t(materialWrites) * m_materialStride;
+    Hephaestus::CountUpload(lists.uploadBytes);
+    lists.uploadMs = std::chrono::duration<float, std::milli>(Clock::now() - start).count();
+}
+
 void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageIndex, 
-                                          Scene* scene, const FrameRenderConfig& config)
+                                          const RenderScene* scene, const FrameRenderConfig& config)
 {
     VkClearValue clearValues[3];
     clearValues[0].color = {{0.0f, 0.0f, 0.0f, 1.0f}};
@@ -4536,18 +5424,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     // world geometry never covers either and the player's own body never covers the arms and weapon.
     constexpr float kViewModelDepthEnd = 0.025f;
     constexpr float kOverWorldDepthEnd = 0.05f;
-    std::optional<Mat4> viewModelRebase;
-    if (scene && config.isPlaying) {
-        if (const auto activeCamera = Hephaestus::TryReadActiveCameraView(*scene)) {
-            const Mat4 cameraWorld = scene->GetWorldTransform(Entity(activeCamera->entity, scene));
-            viewModelRebase = Mat4::Multiply(m_frameViewFrame, Mat4::Invert(cameraWorld));
-            viewModelRebase = Mat4::Multiply(
-                Hephaestus::MakeViewModelFovAdjust(m_frameViewMatrix, activeCamera->fovDegrees,
-                                                   activeCamera->viewModelFovDegrees),
-                *viewModelRebase);
-        }
-    }
-    enum DepthLayer { kWorldLayer = 0, kOverWorldLayer = 1, kViewModelLayer = 2 };
+    const std::optional<Mat4>& viewModelRebase = m_drawLists.viewModelRebase;  // computed by prepareDrawLists
     VkViewport layerViewports[3] = {viewport, viewport, viewport};
     if (viewModelRebase) {
         layerViewports[kWorldLayer].minDepth = kOverWorldDepthEnd;
@@ -4560,7 +5437,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
 
     // ── Skybox / Environment background ──────────────────────────────
     if (config.renderSkybox && m_skybox.initialized && scene) {
-        EnvironmentComponent* envComp = findEnvironment(scene);
+        const EnvironmentComponent* envComp = scene->Environment();
         
         if (envComp) {
             Skybox::SkyboxPushConstants pc;
@@ -4602,7 +5479,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     static std::string lastSceneName;
     bool debugPrint = false;
     if (scene) {
-        std::string sceneName = scene->GetName();
+        const std::string& sceneName = scene->SceneName();
         if (sceneName != lastSceneName) {
             debugPrint = true;
             lastSceneName = sceneName;
@@ -4612,575 +5489,114 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     }
     
     if (scene && !m_meshLibrary.empty()) {
-        auto renderView = scene->GetEntitiesWith<TransformComponent, MeshRendererComponent>();
-        
+        const FrameDrawLists& lists = m_drawLists;
         int drawnCount = 0;
-        int skippedCount = 0;
-
-        // ── Map the dynamic material UBO for this frame ──────────
-        void* matMappedBaseVoid = nullptr;
-        vmaMapMemory(m_device->allocator, m_materialBuffers[imageIndex].allocation, &matMappedBaseVoid);
-        uint8_t* matMappedBase = reinterpret_cast<uint8_t*>(matMappedBaseVoid);
-        uint32_t matSlotNext = 0; // Slot 0 is the default material (already written at init time, but we re-write it each frame for consistency)
-
-        // Write default material at slot 0
-        {
-            MaterialUBO defaultMat{};
-            defaultMat.albedo = Vec3(1.0f, 1.0f, 1.0f);
-            defaultMat.albedoPadding = 0.0f;
-            defaultMat.metallic = 0.0f;
-            defaultMat.metallicPadding0 = 0.0f;
-            defaultMat.metallicPadding1 = 0.0f;
-            defaultMat.metallicPadding2 = 0.0f;
-            defaultMat.emissive = Vec3(0.0f, 0.0f, 0.0f);
-            defaultMat.emissivePadding = 0.0f;
-            defaultMat.roughness = 0.5f;
-            defaultMat.ao = 1.0f;
-            defaultMat.emissiveStrength = 0.0f;
-            defaultMat.useAlbedoTexture = 0;
-            defaultMat.albedoTextureIndex = m_defaultMaterialTextureSlot;
-            defaultMat.useNormalTexture = 0;
-            defaultMat.normalTextureIndex = m_defaultMaterialTextureSlot;
-            defaultMat.useRoughnessTexture = 0;
-            defaultMat.roughnessTextureIndex = m_defaultMaterialTextureSlot;
-            defaultMat.useMetallicTexture = 0;
-            defaultMat.metallicTextureIndex = m_defaultMaterialTextureSlot;
-            defaultMat.useAoTexture = 0;
-            defaultMat.aoTextureIndex = m_defaultMaterialTextureSlot;
-            defaultMat.useWorldAlignedTexture = 0;
-            defaultMat.worldTextureScale = 1.0f;
-            defaultMat.blendMode = 0u;
-            defaultMat.textureChannels = 0u;
-            std::memcpy(matMappedBase, &defaultMat, sizeof(defaultMat));
-            matSlotNext = 1;
-        }
-
-        // Lambda: build MaterialUBO from MaterialComponent
-        auto buildMaterialUBO = [&](const MaterialComponent* material, MaterialUBO& matUBO) {
-            if (material) {
-                const auto& mat = *material;
-                matUBO.albedo = mat.albedo;
-                matUBO.albedoPadding = 0.0f;
-                matUBO.metallic = mat.metallic;
-                matUBO.metallicPadding0 = 0.0f;
-                matUBO.metallicPadding1 = 0.0f;
-                matUBO.metallicPadding2 = 0.0f;
-                matUBO.emissive = mat.emissive;
-                matUBO.emissivePadding = 0.0f;
-                matUBO.roughness = mat.roughness;
-                matUBO.ao = mat.ao;
-                matUBO.emissiveStrength = mat.emissiveStrength;
-
-                // Albedo texture
-                uint32_t albedoSlot = m_defaultMaterialTextureSlot;
-                if (mat.useAlbedoTexture && !mat.albedoTexturePath.empty()) {
-                    albedoSlot = ensureMaterialTextureSlot(mat.albedoTexturePath);
-                    matUBO.useAlbedoTexture = (albedoSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
-                } else {
-                    matUBO.useAlbedoTexture = 0u;
-                }
-                matUBO.albedoTextureIndex = albedoSlot;
-
-                // Normal texture
-                uint32_t normalSlot = m_defaultMaterialTextureSlot;
-                if (mat.useNormalTexture && !mat.normalTexturePath.empty()) {
-                    normalSlot = ensureMaterialTextureSlot(mat.normalTexturePath, true);
-                    matUBO.useNormalTexture = (normalSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
-                } else {
-                    matUBO.useNormalTexture = 0u;
-                }
-                matUBO.normalTextureIndex = normalSlot;
-
-                // Roughness texture
-                uint32_t roughnessSlot = m_defaultMaterialTextureSlot;
-                if (mat.useRoughnessTexture && !mat.roughnessTexturePath.empty()) {
-                    roughnessSlot = ensureMaterialTextureSlot(mat.roughnessTexturePath, true);
-                    matUBO.useRoughnessTexture = (roughnessSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
-                } else {
-                    matUBO.useRoughnessTexture = 0u;
-                }
-                matUBO.roughnessTextureIndex = roughnessSlot;
-
-                // Metallic texture
-                uint32_t metallicSlot = m_defaultMaterialTextureSlot;
-                if (mat.useMetallicTexture && !mat.metallicTexturePath.empty()) {
-                    metallicSlot = ensureMaterialTextureSlot(mat.metallicTexturePath, true);
-                    matUBO.useMetallicTexture = (metallicSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
-                } else {
-                    matUBO.useMetallicTexture = 0u;
-                }
-                matUBO.metallicTextureIndex = metallicSlot;
-
-                // AO texture
-                uint32_t aoSlot = m_defaultMaterialTextureSlot;
-                if (mat.useAoTexture && !mat.aoTexturePath.empty()) {
-                    aoSlot = ensureMaterialTextureSlot(mat.aoTexturePath, true);
-                    matUBO.useAoTexture = (aoSlot != m_defaultMaterialTextureSlot) ? 1u : 0u;
-                } else {
-                    matUBO.useAoTexture = 0u;
-                }
-                matUBO.aoTextureIndex = aoSlot;
-
-                // World-aligned texture settings
-                matUBO.useWorldAlignedTexture = mat.useWorldAlignedTexture ? 1u : 0u;
-                matUBO.worldTextureScale = mat.worldTextureScale;
-                matUBO.reflectionStrength = mat.reflectionStrength;
-                matUBO.specular = mat.specular;
-                matUBO.opacity = mat.opacity;
-                matUBO.opacityMask = mat.opacityMask;
-                matUBO.refraction = mat.refraction;
-                matUBO.blendMode = static_cast<uint32_t>(mat.blendMode);
-                if (const auto program = m_materialShaderPrograms.find(material); program != m_materialShaderPrograms.end()) {
-                    const auto& textures = program->second->compiled.textures;
-                    for (size_t i = 0; i < textures.size() && i < std::size(matUBO.graphTextureSlots); ++i) {
-                        matUBO.graphTextureSlots[i] = ensureMaterialTextureSlot(textures[i].path, textures[i].linear);
-                    }
-                }
-                matUBO.textureChannels = (mat.roughnessChannel & 3u) | ((mat.metallicChannel & 3u) << 2) |
-                                         ((mat.aoChannel & 3u) << 4);
-            } else {
-                // Default white material
-                matUBO.albedo = Vec3(1.0f, 1.0f, 1.0f);
-                matUBO.albedoPadding = 0.0f;
-                matUBO.metallic = 0.0f;
-                matUBO.metallicPadding0 = 0.0f;
-                matUBO.metallicPadding1 = 0.0f;
-                matUBO.metallicPadding2 = 0.0f;
-                matUBO.roughness = 0.5f;
-                matUBO.ao = 1.0f;
-                matUBO.emissive = Vec3(0.0f, 0.0f, 0.0f);
-                matUBO.emissivePadding = 0.0f;
-                matUBO.emissiveStrength = 0.0f;
-                matUBO.useAlbedoTexture = 0u;
-                matUBO.albedoTextureIndex = m_defaultMaterialTextureSlot;
-                matUBO.useNormalTexture = 0u;
-                matUBO.normalTextureIndex = m_defaultMaterialTextureSlot;
-                matUBO.useRoughnessTexture = 0u;
-                matUBO.roughnessTextureIndex = m_defaultMaterialTextureSlot;
-                matUBO.useMetallicTexture = 0u;
-                matUBO.metallicTextureIndex = m_defaultMaterialTextureSlot;
-                matUBO.useAoTexture = 0u;
-                matUBO.aoTextureIndex = m_defaultMaterialTextureSlot;
-                matUBO.useWorldAlignedTexture = 0u;
-                matUBO.worldTextureScale = 1.0f;
-                matUBO.reflectionStrength = 1.0f;
-                matUBO.specular = 0.5f;
-                matUBO.opacity = 1.0f;
-                matUBO.opacityMask = 1.0f;
-                matUBO.refraction = 0.0f;
-                matUBO.blendMode = 0u;
-                matUBO.textureChannels = 0u;
-            }
-        };
-        
         VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
         VkBuffer currentIndexBuffer = VK_NULL_HANDLE;
-        bool materialOverflowLogged = false;
-        VkPipelineLayout currentDrawLayout = m_pipeline->layout;
         VkPipelineLayout probeSetLayout = VK_NULL_HANDLE;  // layout the probe set was last bound with
-        VkDescriptorSet currentBoneSet = VK_NULL_HANDLE;
-        
-        // Lambda: upload material to dynamic UBO and issue draw call
-        struct TranslucentDraw {
-            const MeshGPU* mesh = nullptr;
-            const MaterialComponent* material = nullptr;
-            Mat4 model;
-            uint32_t indexOffset = 0;
-            uint32_t indexCount = 0;
-            int depthLayer = 0;
-            float distance = 0.0f;
-            const char* name = nullptr;
-            int submesh = 0;
-            int slot = 0;
+        VkPipelineLayout boundLayout = VK_NULL_HANDLE;     // layout set 0 was last bound with
+        uint32_t boundMaterial = UINT32_MAX;
+        VkDescriptorSet boundBones = VK_NULL_HANDLE;
+        VkPipelineLayout pushedLayout = VK_NULL_HANDLE;
+        int pushedLayer = -1;
+        const uint32_t materialCapacity = m_instanceBuffers[imageIndex].materialCapacity;
+        const Mat4 identity = Mat4::Identity();
+
+        // State for one draw, set only where it changes: pipeline, probe set, depth slice, layer transform and the
+        // material's dynamic offset (with the bone palette for skinned draws).
+        auto bindDraw = [&](VkPipeline pipeline, VkPipelineLayout layout, int layer, uint32_t material,
+                            VkDescriptorSet bones) {
+            if (pipeline != currentPipeline) {
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                Hephaestus::CountPipelineBind();
+                currentPipeline = pipeline;
+            }
+            if (layout != probeSetLayout) {
+                // Set 2 layouts differ in set 1 between the two pipelines, so switching disturbs it.
+                const VkDescriptorSet probeSet = m_probeGI.DrawSet(imageIndex);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 2, 1, &probeSet, 0, nullptr);
+                Hephaestus::CountDescriptorBind();
+                probeSetLayout = layout;
+            }
+            if (layer != boundDepthLayer) {
+                vkCmdSetViewport(cmd, 0, 1, &layerViewports[layer]);
+                boundDepthLayer = layer;
+            }
+            if (layout != pushedLayout || layer != pushedLayer) {
+                const Mat4& transform = layer == kViewModelLayer && viewModelRebase ? *viewModelRebase : identity;
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), transform.m);
+                pushedLayout = layout;
+                pushedLayer = layer;
+            }
+            if (layout != boundLayout || material != boundMaterial || bones != boundBones) {
+                uint32_t entry = material;
+                if (entry >= materialCapacity) {
+                    // The table could not grow (reported by uploadDrawLists): draw with the default, and count it.
+                    ++m_drawLists.materialOverflow;
+                    entry = 0;
+                }
+                const uint32_t dynOffset = static_cast<uint32_t>(VkDeviceSize(entry) * m_materialStride);
+                const VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], bones};
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, bones ? 2 : 1, sets, 1,
+                                        &dynOffset);
+                Hephaestus::CountDescriptorBind();
+                boundLayout = layout;
+                boundMaterial = material;
+                boundBones = bones;
+            }
         };
-        std::vector<TranslucentDraw> translucentDraws;
-
-        auto drawWithMaterial = [&](const MaterialComponent* material,
-                                    uint32_t indexOffset, uint32_t indexCount,
-                                    const char* entityName, int submeshIdx, int submeshMatSlot) {
-            if (indexCount == 0) return;
-            if (matSlotNext >= kMaxMaterialsPerFrame) {
-                if (!materialOverflowLogged) {
-                    std::cerr << "[EngineFrameRenderer] Material UBO capacity exceeded (" 
-                              << kMaxMaterialsPerFrame << "). Remaining draws use default material.\n";
-                    materialOverflowLogged = true;
-                }
-                // Fall back to slot 0 (default material)
-                uint32_t dynOffset = 0;
-                if (currentBoneSet != VK_NULL_HANDLE) {
-                    VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], currentBoneSet};
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout,
-                                            0, 2, sets, 1, &dynOffset);
-                } else {
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout,
-                                            0, 1, &m_descriptorSets[imageIndex], 1, &dynOffset);
-                }
-                vkCmdDrawIndexed(cmd, indexCount, 1, indexOffset, 0, 0);
-                drawnCount++;
-                return;
+        auto bindMesh = [&](VkBuffer vertexBuffer, VkBuffer indexBuffer) {
+            if (vertexBuffer != currentVertexBuffer) {
+                VkDeviceSize vbOffset = 0;
+                vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &vbOffset);
+                currentVertexBuffer = vertexBuffer;
             }
-
-            MaterialUBO matUBO = {};
-            buildMaterialUBO(material, matUBO);
-
-            VkDeviceSize matOffsetBytes = static_cast<VkDeviceSize>(matSlotNext) * m_materialStride;
-            std::memcpy(matMappedBase + matOffsetBytes, &matUBO, sizeof(matUBO));
-
-            uint32_t dynOffset = static_cast<uint32_t>(matOffsetBytes);
-            if (currentBoneSet != VK_NULL_HANDLE) {
-                VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], currentBoneSet};
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout,
-                                        0, 2, sets, 1, &dynOffset);
-            } else {
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout,
-                                        0, 1, &m_descriptorSets[imageIndex], 1, &dynOffset);
+            if (indexBuffer != currentIndexBuffer) {
+                vkCmdBindIndexBuffer(cmd, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                currentIndexBuffer = indexBuffer;
             }
-            vkCmdDrawIndexed(cmd, indexCount, 1, indexOffset, 0, 0);
-
-            // Debug logging for first 10 draws when scene changes
-            if (!m_materialDebugLogged && m_materialDebugDrawCount < 10) {
-                std::cout << "[MaterialDebug] entity='" << (entityName ? entityName : "?") 
-                          << "' submesh=" << submeshIdx 
-                          << " matSlot=" << submeshMatSlot
-                          << " uboSlot=" << matSlotNext 
-                          << " dynOffset=" << dynOffset
-                          << " albedo=(" << matUBO.albedo.x << "," << matUBO.albedo.y << "," << matUBO.albedo.z << ")"
-                          << " albedoTex=" << matUBO.albedoTextureIndex
-                          << " useAlbedoTex=" << matUBO.useAlbedoTexture
-                          << "\n";
-                m_materialDebugDrawCount++;
-            }
-
-            matSlotNext++;
-            drawnCount++;
         };
 
-        for (auto entityHandle : renderView) {
-            Entity entity(entityHandle, scene);
-            auto& transform = entity.GetComponent<TransformComponent>();
-            auto& renderer = entity.GetComponent<MeshRendererComponent>();
-            if (!IsEditorEntityVisible(static_cast<uint32_t>(entityHandle), config)) {
-                skippedCount++;
-                continue;
-            }
-            
-            if (!renderer.visible) {
-                // Load a hidden mesh's textures now (with the scene) rather than on the frame it first shows.
-                if (!renderer.texturesWarmed && renderer.HasValidMesh()) {
-                    renderer.texturesWarmed = true;
-                    const int slots = std::max(1, std::max(renderer.submeshCount,
-                                                           static_cast<int>(renderer.appliedMaterialPaths.size())));
-                    for (int slot = 0; slot < slots; ++slot) {
-                        if (const MaterialComponent* mat = resolveMaterialForSlot(entity, renderer, slot)) {
-                            if (mat->useAlbedoTexture && !mat->albedoTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->albedoTexturePath);
-                            }
-                            if (mat->useNormalTexture && !mat->normalTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->normalTexturePath, true);
-                            }
-                            if (mat->useRoughnessTexture && !mat->roughnessTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->roughnessTexturePath, true);
-                            }
-                            if (mat->useMetallicTexture && !mat->metallicTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->metallicTexturePath, true);
-                            }
-                            if (mat->useAoTexture && !mat->aoTexturePath.empty()) {
-                                ensureMaterialTextureSlot(mat->aoTexturePath, true);
-                            }
-                        }
-                    }
-                }
-                skippedCount++;
-                continue;
-            }
-            if (config.isPlaying && renderer.hideInGame) {
-                skippedCount++;
-                continue;
-            }
-            if (!renderer.HasValidMesh()) {
-                skippedCount++;
-                continue;
-            }
-
-            const CharacterComponent* character = entity.HasComponent<CharacterComponent>()
-                ? &entity.GetComponent<CharacterComponent>()
-                : nullptr;
-            const std::vector<size_t> handles = MeshHandlesForDraw(renderer);
-            bool drewAny = false;
-            for (size_t handle : handles) {
-                if (handle >= m_meshLibrary.size()) {
-                    continue;
-                }
-                MeshGPU& mesh = m_meshLibrary[handle];
-                if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
-                    mesh.indexBuffer.buffer == VK_NULL_HANDLE) {
-                    continue;
-                }
-
-                const bool wantWireframe = (config.shadingMode == ViewShadingMode::Wireframe);
-                VkDescriptorSet boneSet = resolveSkinnedBoneSet(entityHandle, character, mesh);
-                const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
-                                     m_skinned.pipeline != VK_NULL_HANDLE;
-                VkPipeline desiredPipeline = skinned
-                    ? getSkinnedPipeline(renderer.backfaceCulling, wantWireframe)
-                    : m_pipeline->GetPipeline(renderer.backfaceCulling, wantWireframe);
-                if (desiredPipeline == VK_NULL_HANDLE) {
-                    continue;
-                }
-                if (desiredPipeline != currentPipeline) {
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
-                    currentPipeline = desiredPipeline;
-                }
-                currentDrawLayout = skinned ? m_skinned.pipelineLayout : m_pipeline->layout;
-                currentBoneSet = skinned ? boneSet : VK_NULL_HANDLE;
-                if (currentDrawLayout != probeSetLayout) {
-                    // Set 2 layouts differ in set 1 between the two pipelines, so switching disturbs it.
-                    const VkDescriptorSet probeSet = m_probeGI.DrawSet(imageIndex);
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout, 2, 1, &probeSet,
-                                            0, nullptr);
-                    probeSetLayout = currentDrawLayout;
-                }
-
-                if (mesh.vertexBuffer.buffer != currentVertexBuffer) {
-                    VkBuffer vb = mesh.vertexBuffer.buffer;
-                    VkDeviceSize vbOffset = 0;
-                    vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
-                    currentVertexBuffer = vb;
-                }
-
-                if (mesh.indexBuffer.buffer != currentIndexBuffer) {
-                    vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                    currentIndexBuffer = mesh.indexBuffer.buffer;
-                }
-
-                Mat4 modelMatrix = CharacterAwareModelMatrix(scene, entity, renderer);
-                const int depthLayer = !viewModelRebase       ? kWorldLayer
-                                       : renderer.viewModel     ? kViewModelLayer
-                                       : renderer.drawOverWorld ? kOverWorldLayer
-                                                                : kWorldLayer;
-                if (depthLayer == kViewModelLayer) {
-                    modelMatrix = Mat4::Multiply(*viewModelRebase, modelMatrix);
-                }
-                if (depthLayer != boundDepthLayer) {
-                    vkCmdSetViewport(cmd, 0, 1, &layerViewports[depthLayer]);
-                    boundDepthLayer = depthLayer;
-                }
-                vkCmdPushConstants(cmd, currentDrawLayout, VK_SHADER_STAGE_VERTEX_BIT,
-                                  0, sizeof(Mat4), modelMatrix.m);
-
-                const char* entityName = nullptr;
-                if (entity.HasComponent<TagComponent>()) {
-                    entityName = entity.GetComponent<TagComponent>().tag.c_str();
-                }
-
-                // Translucent submeshes of unskinned meshes are drawn after every opaque surface.
-                auto drawOrDefer = [&](const MaterialComponent* mat, uint32_t offset, uint32_t count, int si, int slot) {
-                    if (mat && IsTranslucentBlendMode(mat->blendMode) && !skinned &&
-                        m_pipeline->GetTranslucentPipeline(1) != VK_NULL_HANDLE) {
-                        TranslucentDraw draw;
-                        draw.mesh = &mesh;
-                        draw.material = mat;
-                        draw.model = modelMatrix;
-                        draw.indexOffset = offset;
-                        draw.indexCount = count;
-                        draw.depthLayer = depthLayer;
-                        draw.distance = vlen(vsub(Vec3(modelMatrix.m[12], modelMatrix.m[13], modelMatrix.m[14]),
-                                                  m_frameCameraPos));
-                        draw.name = entityName;
-                        draw.submesh = si;
-                        draw.slot = slot;
-                        translucentDraws.push_back(draw);
-                        return;
-                    }
-                    VkPipeline surfacePipeline = desiredPipeline;
-                    if (!skinned && !wantWireframe) {
-                        if (const SurfacePipelines* own = materialShaderPipelines(mat)) {
-                            surfacePipeline = renderer.backfaceCulling ? own->opaqueBackface : own->opaque;
-                        }
-                    }
-                    if (surfacePipeline != currentPipeline) {
-                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, surfacePipeline);
-                        currentPipeline = surfacePipeline;
-                    }
-                    drawWithMaterial(mat, offset, count, entityName, si, slot);
-                };
-                if (mesh.submeshes.empty()) {
-                    drawOrDefer(resolveMaterialForSlot(entity, renderer, 0), 0, mesh.indexCount, 0, 0);
-                } else {
-                    for (size_t si = 0; si < mesh.submeshes.size(); ++si) {
-                        const auto& submesh = mesh.submeshes[si];
-                        if (submesh.indexCount == 0) continue;
-                        drawOrDefer(resolveMaterialForSlot(entity, renderer, submesh.materialSlot),
-                                    submesh.indexOffset, submesh.indexCount, static_cast<int>(si),
-                                    submesh.materialSlot);
-                    }
-                }
-                drewAny = true;
-            }
-            if (!drewAny) {
-                skippedCount++;
-            }
-        }
-        
-        const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
-        if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0) {
-            MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
-            static const MaterialComponent cameraMaterial(Vec3(0.6f, 0.6f, 0.7f));
-            for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
-                VkPipeline pipeline = m_pipeline->GetPipeline(false, config.shadingMode == ViewShadingMode::Wireframe);
-                if (pipeline == VK_NULL_HANDLE) break;
-                if (pipeline != currentPipeline) {
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-                    currentPipeline = pipeline;
-                }
-                currentDrawLayout = m_pipeline->layout;
-                currentBoneSet = VK_NULL_HANDLE;
-                if (currentDrawLayout != probeSetLayout) {
-                    const VkDescriptorSet probeSet = m_probeGI.DrawSet(imageIndex);
-                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout, 2, 1, &probeSet,
-                                            0, nullptr);
-                    probeSetLayout = currentDrawLayout;
-                }
-                if (boundDepthLayer != kWorldLayer) {
-                    vkCmdSetViewport(cmd, 0, 1, &layerViewports[kWorldLayer]);
-                    boundDepthLayer = kWorldLayer;
-                }
-                if (mesh.vertexBuffer.buffer != currentVertexBuffer) {
-                    VkDeviceSize vbOffset = 0;
-                    vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer.buffer, &vbOffset);
-                    currentVertexBuffer = mesh.vertexBuffer.buffer;
-                }
-                if (mesh.indexBuffer.buffer != currentIndexBuffer) {
-                    vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                    currentIndexBuffer = mesh.indexBuffer.buffer;
-                }
-                vkCmdPushConstants(cmd, currentDrawLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), model.m);
-                drawWithMaterial(&cameraMaterial, 0, mesh.indexCount, "camera", 0, 0);
-            }
+        // Opaque and masked surfaces: one instanced draw per batch (prepareDrawLists).
+        for (uint32_t i = lists.main.first; i < lists.main.first + lists.main.count; ++i) {
+            const Hephaestus::DrawBatch& batch = lists.batches[i];
+            const VkDescriptorSet bones = KeyHandle<VkDescriptorSet>(batch.key.resourceSet);
+            bindDraw(KeyHandle<VkPipeline>(batch.key.pipeline), bones ? m_skinned.pipelineLayout : m_pipeline->layout,
+                     static_cast<int>(batch.key.layer), batch.key.material, bones);
+            bindMesh(KeyHandle<VkBuffer>(batch.key.vertexBuffer), KeyHandle<VkBuffer>(batch.key.indexBuffer));
+            Hephaestus::CountIndexedDraw(batch.key.indexCount, batch.instanceCount);
+            vkCmdDrawIndexed(cmd, batch.key.indexCount, batch.instanceCount, batch.key.indexOffset, 0,
+                             batch.firstInstance);
+            ++drawnCount;
         }
 
-        // Particles: camera-facing quads of the built-in plane, coloured and faded over each particle's life.
-        std::deque<MaterialComponent> particleMaterials;
-        const size_t planeHandle = GetMeshHandle("builtin://plane");
-        if (planeHandle < m_meshLibrary.size() && m_meshLibrary[planeHandle].indexCount > 0) {
-            const MeshGPU& plane = m_meshLibrary[planeHandle];
-            const float* v = m_frameViewMatrix.m;
-            const Vec3 viewRight(v[0], v[4], v[8]);
-            const Vec3 viewUp(v[1], v[5], v[9]);
-            const Vec3 towardViewer(v[2], v[6], v[10]);
-            constexpr float kPlaneSize = 1.5f; // BuildPlane is 1.5 m across
-            constexpr size_t kMaxParticleDraws = 768; // leaves material slots for everything else
-            size_t particleDraws = 0;
-            auto emitters = scene->GetEntitiesWith<ParticleEmitterComponent>();
-            for (auto handle : emitters) {
-                if (!IsEditorEntityVisible(static_cast<uint32_t>(handle), config)) continue;
-                const auto& emitter = emitters.get<ParticleEmitterComponent>(handle);
-                if (emitter.particles.empty() || emitter.materialPath.empty()) continue;
-                const MaterialComponent* base = resolveMaterialFromPath(emitter.materialPath);
-                if (!base) continue;
-                for (const Particle& particle : emitter.particles) {
-                    if (particleDraws >= kMaxParticleDraws) break;
-                    const float t = std::clamp(particle.age / particle.lifetime, 0.0f, 1.0f);
-                    auto mix = [t](float a, float b) { return a + (b - a) * t; };
-                    MaterialComponent& material = particleMaterials.emplace_back(*base);
-                    material.albedo = Vec3(base->albedo.x * mix(emitter.colorStart.x, emitter.colorEnd.x),
-                                           base->albedo.y * mix(emitter.colorStart.y, emitter.colorEnd.y),
-                                           base->albedo.z * mix(emitter.colorStart.z, emitter.colorEnd.z));
-                    material.opacity = base->opacity * std::clamp(mix(emitter.colorStart.w, emitter.colorEnd.w), 0.0f, 1.0f);
-                    if (material.blendMode == MaterialBlendMode::Opaque) material.blendMode = MaterialBlendMode::AlphaBlend;
-                    const float half = mix(emitter.sizeStart, emitter.sizeEnd) * particle.sizeScale / kPlaneSize;
-                    const float c = std::cos(particle.rotation), sn = std::sin(particle.rotation);
-                    const Vec3 right = vadd(vscale(viewRight, c), vscale(viewUp, sn));
-                    const Vec3 up = vsub(vscale(viewUp, c), vscale(viewRight, sn));
-                    TranslucentDraw draw;
-                    draw.mesh = &plane;
-                    draw.material = &material;
-                    draw.model = Mat4::Identity();
-                    draw.model.m[0] = right.x * half; draw.model.m[1] = right.y * half; draw.model.m[2] = right.z * half;
-                    draw.model.m[4] = towardViewer.x; draw.model.m[5] = towardViewer.y; draw.model.m[6] = towardViewer.z;
-                    draw.model.m[8] = up.x * half; draw.model.m[9] = up.y * half; draw.model.m[10] = up.z * half;
-                    draw.model.m[12] = particle.position.x;
-                    draw.model.m[13] = particle.position.y;
-                    draw.model.m[14] = particle.position.z;
-                    draw.indexOffset = 0;
-                    draw.indexCount = plane.indexCount;
-                    draw.distance = vlen(vsub(particle.position, m_frameCameraPos));
-                    draw.name = "particle";
-                    translucentDraws.push_back(draw);
-                    ++particleDraws;
-                }
-            }
-        }
-
-        // World surfaces first, then draw-over-world meshes, then view models (always nearer), each far to near.
-        std::stable_sort(translucentDraws.begin(), translucentDraws.end(),
-                         [](const TranslucentDraw& a, const TranslucentDraw& b) {
-                             if (a.depthLayer != b.depthLayer) return a.depthLayer < b.depthLayer;
-                             return a.distance > b.distance;
-                         });
-        for (const TranslucentDraw& draw : translucentDraws) {
+        // Translucent surfaces, far to near, each its own draw.
+        for (const TranslucentDraw& draw : lists.translucent) {
             VkPipeline translucentPipeline =
                 m_pipeline->GetTranslucentPipeline(static_cast<uint32_t>(draw.material->blendMode));
-            if (const SurfacePipelines* own = materialShaderPipelines(draw.material)) {
+            if (const SurfacePipelines* own = materialShaderPipelines(draw.materialId)) {
                 translucentPipeline = draw.material->blendMode == MaterialBlendMode::Additive ? own->additive
                                                                                               : own->alphaBlend;
             }
-            if (translucentPipeline != currentPipeline) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, translucentPipeline);
-                currentPipeline = translucentPipeline;
-            }
-            currentDrawLayout = m_pipeline->layout;
-            currentBoneSet = VK_NULL_HANDLE;
-            if (currentDrawLayout != probeSetLayout) {
-                const VkDescriptorSet probeSet = m_probeGI.DrawSet(imageIndex);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, currentDrawLayout, 2, 1, &probeSet,
-                                        0, nullptr);
-                probeSetLayout = currentDrawLayout;
-            }
-            if (draw.mesh->vertexBuffer.buffer != currentVertexBuffer) {
-                VkBuffer vb = draw.mesh->vertexBuffer.buffer;
-                VkDeviceSize vbOffset = 0;
-                vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
-                currentVertexBuffer = vb;
-            }
-            if (draw.mesh->indexBuffer.buffer != currentIndexBuffer) {
-                vkCmdBindIndexBuffer(cmd, draw.mesh->indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                currentIndexBuffer = draw.mesh->indexBuffer.buffer;
-            }
-            if (draw.depthLayer != boundDepthLayer) {
-                vkCmdSetViewport(cmd, 0, 1, &layerViewports[draw.depthLayer]);
-                boundDepthLayer = draw.depthLayer;
-            }
-            vkCmdPushConstants(cmd, currentDrawLayout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(Mat4), draw.model.m);
-            drawWithMaterial(draw.material, draw.indexOffset, draw.indexCount, draw.name, draw.submesh, draw.slot);
+            bindDraw(translucentPipeline, m_pipeline->layout, draw.depthLayer, draw.materialIndex, VK_NULL_HANDLE);
+            bindMesh(draw.mesh->vertexBuffer.buffer, draw.mesh->indexBuffer.buffer);
+            Hephaestus::CountIndexedDraw(draw.indexCount, 1);
+            vkCmdDrawIndexed(cmd, draw.indexCount, 1, draw.indexOffset, 0, draw.instance);
+            ++drawnCount;
         }
 
-        // Flush the written material UBO range and unmap
-        if (matMappedBaseVoid) {
-            VkDeviceSize writtenSize = static_cast<VkDeviceSize>(matSlotNext) * m_materialStride;
-            if (writtenSize > 0) {
-                vmaFlushAllocation(m_device->allocator, m_materialBuffers[imageIndex].allocation, 0, writtenSize);
-            }
-            vmaUnmapMemory(m_device->allocator, m_materialBuffers[imageIndex].allocation);
-        }
-
-        // Mark debug logging done after first full frame for this scene
-        if (!m_materialDebugLogged && m_materialDebugDrawCount >= 10) {
-            m_materialDebugLogged = true;
-        }
-        // Also mark done if we finished the loop (scene may have < 10 draws)
         if (!m_materialDebugLogged && drawnCount > 0) {
             m_materialDebugLogged = true;
         }
-
         if (debugPrint) {
-            std::cout << "[EngineFrameRenderer] Drew " << drawnCount << " submesh draws, skipped " << skippedCount 
-                      << " entities, used " << matSlotNext << " material slots\n";
+            std::cout << "[EngineFrameRenderer] Drew " << drawnCount << " draws ("
+                      << lists.mainStats.items + lists.translucent.size() << " instances), skipped " << lists.skipped
+                      << " entities, " << m_materialRegistry.LiveCount() << " materials\n";
         }
 
         m_lastFrameStats.drawCalls       = drawnCount;
         m_lastFrameStats.meshesDrawn     = drawnCount;
-        m_lastFrameStats.entitiesSkipped = skippedCount;
+        m_lastFrameStats.entitiesSkipped = lists.skipped;
     } else {
         m_lastFrameStats = {};
         if (debugPrint) {
@@ -5195,6 +5611,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     if (config.isEditorMode && !config.isPlaying && m_probeGI.Active()) {
         m_probeGI.RecordDebug(cmd, imageIndex, m_descriptorSets[imageIndex]);
     }
+    m_gpuTimer.Mark(cmd, GpuPass::MainScene);
     recordToneMap(cmd, scene, imageIndex);
 
     // Render editor grid (after opaque meshes, before transparent) — not in play/pause or shipped game
@@ -5229,29 +5646,19 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     // Runtime HUI overlay (drawn after the 3D scene and editor overlays, so the
     // UI appears on top; depth test/write are disabled by the UI pipeline).
     recordHUIOverlay(cmd, imageIndex);
+    m_gpuTimer.Mark(cmd, GpuPass::Overlays);
 
     vkCmdEndRenderPass(cmd);
 }
 
-void EngineFrameRenderer::recordGizmo(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene)
-{
-    // Gizmo is rendered directly in recordMainPass when target entity is set
-    // This method is kept for future use if separate pass is needed
-}
-
-void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene)
+void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene)
 {
     if (!m_billboardPipeline.initialized || !scene) return;
 
-    auto& registry = scene->GetRegistry();
-
-    auto iconView = registry.view<TransformComponent>();
     bool anyDrawn = false;
 
-    for (auto entityHandle : iconView) {
-        const std::optional<Hephaestus::EditorIcon> icon = Hephaestus::EditorIconFor(registry, entityHandle);
-        if (!icon) continue;
-        auto& iconSets = m_editorIconSets[static_cast<size_t>(*icon)];
+    for (const RenderEditorIcon& icon : scene->EditorIcons()) {
+        auto& iconSets = m_editorIconSets[static_cast<size_t>(icon.icon)];
         if (iconSets.size() <= imageIndex) continue;
         VkDescriptorSet* dsPtr = &iconSets[imageIndex];
 
@@ -5274,21 +5681,20 @@ void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIn
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 m_billboardPipeline.layout, 0, 1, dsPtr, 0, nullptr);
 
-        // Compute world position — use the entity's world transform translation
-        Mat4 worldMat = scene->GetWorldTransform(Entity(entityHandle, scene));
+        // The entity's world translation
         struct {
             float x, y, z, size;
             float r, g, b, a;
         } pc;
-        pc.x    = worldMat.m[12];
-        pc.y    = worldMat.m[13];
-        pc.z    = worldMat.m[14];
+        pc.x    = icon.position.x;
+        pc.y    = icon.position.y;
+        pc.z    = icon.position.z;
         pc.size = kLightIconHalfExtent;
 
         // A light's icon takes its hue at full brightness, lifted towards white so dim colours stay legible.
-        const LightComponent* light = registry.try_get<LightComponent>(entityHandle);
-        const float peak = light ? std::max({light->color.x, light->color.y, light->color.z}) : 0.0f;
-        const Vec3 hue = peak > 1e-4f ? vscale(light->color, 1.0f / peak) : Vec3(1.0f, 1.0f, 1.0f);
+        const Vec3& color = icon.lightColor;
+        const float peak = icon.hasLight ? std::max({color.x, color.y, color.z}) : 0.0f;
+        const Vec3 hue = peak > 1e-4f ? vscale(color, 1.0f / peak) : Vec3(1.0f, 1.0f, 1.0f);
         pc.r = 0.3f + 0.7f * hue.x;
         pc.g = 0.3f + 0.7f * hue.y;
         pc.b = 0.3f + 0.7f * hue.z;
@@ -5299,19 +5705,17 @@ void EngineFrameRenderer::recordBillboards(VkCommandBuffer cmd, uint32_t imageIn
                            0, sizeof(pc), &pc);
 
         // Draw a quad (4 verts, triangle strip, generated in vertex shader)
+        Hephaestus::CountDraw();
         vkCmdDraw(cmd, 4, 1, 0, 0);
     }
 }
 
-void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene,
                                           const FrameRenderConfig& config)
 {
     if (!m_outlineRenderer.initialized || !scene) return;
 
-    auto& registry = scene->GetRegistry();
-
-    auto isSelected = [&](entt::entity ent) {
-        const uint32_t rawId = static_cast<uint32_t>(ent);
+    auto isSelected = [&](uint32_t rawId) {
         if (rawId == config.selectedEntity) return true;
         for (uint32_t selectedId : config.selectedEntities) {
             if (selectedId == rawId) return true;
@@ -5319,21 +5723,16 @@ void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd, uint32_t imageInde
         return false;
     };
 
-    auto drawOutline = [&](entt::entity ent, const MeshRendererComponent& meshComp, bool depthMaskFirst) {
-        if (!meshComp.HasValidMesh()) return;
-        Entity entity(ent, scene);
-        Mat4 modelMatrix = CharacterAwareModelMatrix(scene, entity, meshComp);
-        const CharacterComponent* character = entity.HasComponent<CharacterComponent>()
-            ? &entity.GetComponent<CharacterComponent>()
-            : nullptr;
-        const std::vector<size_t> handles = MeshHandlesForDraw(meshComp);
-        for (size_t handle : handles) {
+    auto drawOutline = [&](const RenderObject& object, bool depthMaskFirst) {
+        if (!object.Has(kRenderHasMesh)) return;
+        const Mat4& modelMatrix = object.model;
+        for (size_t handle : object.meshParts) {
             if (handle >= m_meshLibrary.size()) continue;
             const MeshGPU& mesh = m_meshLibrary[handle];
             if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
                 mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
 
-            VkDescriptorSet boneSet = resolveSkinnedBoneSet(ent, character, mesh);
+            VkDescriptorSet boneSet = resolveSkinnedBoneSet(object, mesh);
             const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
                                  m_skinned.outlinePipeline != VK_NULL_HANDLE;
             if (skinned) {
@@ -5352,6 +5751,7 @@ void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd, uint32_t imageInde
                     VkDeviceSize offsets[] = {0};
                     vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer.buffer, offsets);
                     vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+                    Hephaestus::CountIndexedDraw(mesh.indexCount, 1);
                     vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
                 };
                 if (depthMaskFirst) {
@@ -5366,14 +5766,12 @@ void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd, uint32_t imageInde
         }
     };
 
-    auto meshView = registry.view<TransformComponent, MeshRendererComponent>();
-    for (auto ent : meshView) {
-        if (!IsEditorEntityVisible(static_cast<uint32_t>(ent), config)) continue;
-        const auto& meshComp = meshView.get<MeshRendererComponent>(ent);
-        const bool hiddenOutline = MeshAllowsHiddenEditorOutline(meshComp, config);
-        const bool selectedVisible = isSelected(ent) && meshComp.visible;
+    for (const RenderObject* object : scene->Objects()) {
+        if (!IsEditorEntityVisible(object->entityId, config)) continue;
+        const bool hiddenOutline = MeshAllowsHiddenEditorOutline(*object, config);
+        const bool selectedVisible = isSelected(object->entityId) && object->Has(kRenderVisible);
         if (!hiddenOutline && !selectedVisible) continue;
-        drawOutline(ent, meshComp, hiddenOutline);
+        drawOutline(*object, hiddenOutline);
     }
 
     const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
@@ -5442,27 +5840,18 @@ void EngineFrameRenderer::cleanupLightGizmoResources()
 }
 
 void EngineFrameRenderer::recordLightGizmos(VkCommandBuffer cmd, uint32_t imageIndex,
-                                             Scene* scene, const FrameRenderConfig& config)
+                                             const RenderScene* scene, const FrameRenderConfig& config)
 {
     if (!m_lightGizmoInitialized || !scene) return;
 
-    auto& registry = scene->GetRegistry();
+    for (const RenderLight& renderLight : scene->Lights()) {
+        if (!renderLight.hasTransform || renderLight.light.type != LightType::Directional) continue;
 
-    // Query all entities with both LightComponent and TransformComponent
-    auto lightView = registry.view<TransformComponent, LightComponent>();
-
-    for (auto entityHandle : lightView) {
-        auto& light = registry.get<LightComponent>(entityHandle);
-        if (light.type != LightType::Directional) continue;
-
-        bool isSelected = (static_cast<uint32_t>(entityHandle) == config.selectedEntity);
+        bool isSelected = (renderLight.entityId == config.selectedEntity);
         bool isHovered  = false; // Could wire up hover detection later
 
-        // Build world transform for this entity
-        Mat4 worldMat = scene->GetWorldTransform(Entity(entityHandle, scene));
-
         m_lightGizmo.Draw(cmd, m_descriptorSets[imageIndex],
-                          worldMat, m_frameViewMatrix, m_frameProjectionMatrix,
+                          renderLight.world, m_frameViewMatrix, m_frameProjectionMatrix,
                           m_frameCameraPos, isSelected, isHovered);
     }
 }
@@ -5531,6 +5920,24 @@ bool EngineFrameRenderer::CheckGizmoHover(float screenX, float screenY, const Ma
 // Private: Cleanup
 // ============================================================================
 
+void EngineFrameRenderer::cleanupDebugOverlayResources()
+{
+    if (m_debugOverlay.pipeline) {
+        vkDestroyPipeline(m_device->device, m_debugOverlay.pipeline, nullptr);
+        m_debugOverlay.pipeline = VK_NULL_HANDLE;
+    }
+    if (m_debugOverlay.pipelineLayout) {
+        vkDestroyPipelineLayout(m_device->device, m_debugOverlay.pipelineLayout, nullptr);
+        m_debugOverlay.pipelineLayout = VK_NULL_HANDLE;
+    }
+    for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
+        m_debugOverlay.vertexBuffers[frame].Destroy(m_device->allocator);
+        m_debugOverlay.vertexCapacity[frame] = 0;
+    }
+    m_debugOverlay.initialized = false;
+    m_debugOverlay.vertexCount = 0;
+}
+
 void EngineFrameRenderer::cleanupSwapchainResources()
 {
     if (!m_device || !m_device->device) return;
@@ -5547,20 +5954,7 @@ void EngineFrameRenderer::cleanupSwapchainResources()
     cleanupIdPickerResources();
     cleanupOutlineResources();
     m_editorGrid.Cleanup(m_device->device);
-    if (m_debugOverlay.pipeline) {
-        vkDestroyPipeline(m_device->device, m_debugOverlay.pipeline, nullptr);
-        m_debugOverlay.pipeline = VK_NULL_HANDLE;
-    }
-    if (m_debugOverlay.pipelineLayout) {
-        vkDestroyPipelineLayout(m_device->device, m_debugOverlay.pipelineLayout, nullptr);
-        m_debugOverlay.pipelineLayout = VK_NULL_HANDLE;
-    }
-    for (int frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
-        m_debugOverlay.vertexBuffers[frame].Destroy(m_device->allocator);
-        m_debugOverlay.vertexCapacity[frame] = 0;
-    }
-    m_debugOverlay.initialized = false;
-    m_debugOverlay.vertexCount = 0;
+    cleanupDebugOverlayResources();
 
     // Destroy swapchain-dependent HUI overlay resources (pipeline + per-image
     // buffers); textures and font atlases survive.
@@ -5581,6 +5975,7 @@ void EngineFrameRenderer::cleanupSwapchainResources()
     for (auto& buffer : m_lightingBuffers) {
         buffer.Destroy(m_device->allocator);
     }
+    destroyInstanceBuffers();
     for (auto& buffer : m_materialBuffers) {
         buffer.Destroy(m_device->allocator);
     }
@@ -5647,9 +6042,7 @@ void EngineFrameRenderer::cleanupBillboardResources()
     for (auto& sets : m_editorIconSets) {
         sets.clear();
     }
-    for (auto& texture : m_editorIconTextures) {
-        texture.Destroy(m_device->allocator, m_device->device);
-    }
+    // Icon textures do not depend on the swapchain; destroyAllResources releases them.
     m_billboardPipeline.initialized = false;
 }
 
@@ -5686,6 +6079,7 @@ void EngineFrameRenderer::destroyAllResources()
     for (auto& buffer : m_lightingBuffers) {
         buffer.Destroy(m_device->allocator);
     }
+    destroyInstanceBuffers();
     for (auto& buffer : m_materialBuffers) {
         buffer.Destroy(m_device->allocator);
     }
@@ -5708,9 +6102,11 @@ void EngineFrameRenderer::destroyAllResources()
     destroyMaterialShaderPipelines();
     m_materialShaderPrograms.clear();
     m_materialShaderOverrides.clear();
-    m_materialAssetCache.clear();
-    m_materialAssetCacheFailed.clear();
+    m_frameMaterialOverrides.clear();
+    m_materialAssets.Clear();
     m_materialPathChecks.clear();
+    m_meshDefaultMaterials.clear();
+    resetMaterialRegistry();
     
     // Cleanup descriptor pool
     if (m_descriptorPool != VK_NULL_HANDLE) {
@@ -5726,6 +6122,7 @@ void EngineFrameRenderer::destroyAllResources()
         mesh.Destroy(m_device->allocator);
     }
     m_meshLibrary.clear();
+    ++m_meshBoundsRevision;
     m_meshLibraryLookup.clear();
     for (auto& retired : m_retiredMeshes) {
         retired.second.mesh.Destroy(m_device->allocator);
@@ -5734,10 +6131,14 @@ void EngineFrameRenderer::destroyAllResources()
     m_freeDynamicMeshSlots.clear();
     
     cleanupBillboardResources();
+    for (auto& texture : m_editorIconTextures) {
+        texture.Destroy(m_device->allocator, m_device->device);
+    }
 
     // Cleanup editor grid
     m_editorGrid.Cleanup(m_device->device);
-    
+    cleanupDebugOverlayResources();
+
     // Cleanup skybox
     m_skybox.Cleanup(m_device->allocator, m_device->device);
 
@@ -5806,6 +6207,7 @@ void EngineFrameRenderer::destroyAllResources()
         m_pipeline.reset();
     }
     m_probeGI.Shutdown();  // after every pipeline layout that uses its set layouts
+    m_gpuTimer.Shutdown();
     
     m_device = nullptr;
     m_swapchain = nullptr;
@@ -5913,6 +6315,7 @@ void EngineFrameRenderer::Skybox::Draw(VkCommandBuffer cmd, uint32_t imageIndex,
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,
                             0, 1, &descriptorSets[imageIndex], 0, nullptr);
 
+    Hephaestus::CountDraw();
     vkCmdDraw(cmd, 36, 1, 0, 0); // 36 vertices for cube
 }
 
@@ -6186,7 +6589,7 @@ void EngineFrameRenderer::Skybox::CreatePipeline(VkDevice device, VkRenderPass r
     pipelineInfo.renderPass = renderPass;
     pipelineInfo.subpass = 0;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
         std::cerr << "[Skybox] Failed to create pipeline\n";
     }
 
@@ -6445,7 +6848,7 @@ void EngineFrameRenderer::EditorGrid::Init(VkDevice device, VkRenderPass renderP
     pipelineInfo.renderPass = renderPass;
     pipelineInfo.subpass = VulkanSwapchain::kOverlaySubpass;
     
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
         std::cerr << "[EditorGrid] Failed to create graphics pipeline\n";
         vkDestroyShaderModule(device, vertShader, nullptr);
         vkDestroyShaderModule(device, fragShader, nullptr);
@@ -6484,6 +6887,7 @@ void EngineFrameRenderer::EditorGrid::Draw(VkCommandBuffer cmd, VkDescriptorSet 
                        0, sizeof(GridPushConstants), &pc);
     
     // Draw fullscreen quad (6 vertices)
+    Hephaestus::CountDraw();
     vkCmdDraw(cmd, 6, 1, 0, 0);
 }
 
@@ -6682,7 +7086,7 @@ bool EngineFrameRenderer::createToneMapResources()
     pci.subpass = VulkanSwapchain::kOverlaySubpass;
 
     const VkResult result =
-        vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_toneMap.pipeline);
+        Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_toneMap.pipeline);
     vkDestroyShaderModule(device, vert, nullptr);
     vkDestroyShaderModule(device, frag, nullptr);
     if (result != VK_SUCCESS) {
@@ -6836,7 +7240,7 @@ bool EngineFrameRenderer::createBloomResources()
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                   module, "main", nullptr};
     info.layout = m_bloom.pipelineLayout;
-    const VkResult result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &m_bloom.pipeline);
+    const VkResult result = Hephaestus::CreateComputePipelinesCounted(device, VK_NULL_HANDLE, 1, &info, nullptr, &m_bloom.pipeline);
     vkDestroyShaderModule(device, module, nullptr);
     if (result != VK_SUCCESS) {
         cleanupBloomResources();
@@ -6882,12 +7286,12 @@ void EngineFrameRenderer::cleanupBloomResources()
     m_bloom.layoutReady = false;
 }
 
-bool EngineFrameRenderer::bloomEnabled(Scene* scene)
+bool EngineFrameRenderer::bloomEnabled(const RenderScene* scene)
 {
     if (!m_bloom.pipeline || !m_swapchain->sceneOnlyRenderPass || !scene) {
         return false;
     }
-    const EnvironmentComponent* env = findEnvironment(scene);
+    const EnvironmentComponent* env = scene->Environment();
     return env && env->post.bloomIntensity > 0.0f;
 }
 
@@ -6926,6 +7330,7 @@ void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComp
                                 &m_bloom.sets[step], 0, nullptr);
         vkCmdPushConstants(cmd, m_bloom.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
         const VkExtent2D target = m_bloom.mipSizes[targetMip];
+        Hephaestus::CountDispatch();
         vkCmdDispatch(cmd, (target.width + 7) / 8, (target.height + 7) / 8, 1);
         VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -6944,14 +7349,15 @@ void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComp
     }
 }
 
-void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, Scene* scene, uint32_t imageIndex)
+void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, const RenderScene* scene, uint32_t imageIndex)
 {
-    const EnvironmentComponent* env = scene ? findEnvironment(scene) : nullptr;
+    const EnvironmentComponent* env = scene ? scene->Environment() : nullptr;
     const EnvironmentComponent::PostProcess post = env ? env->post : EnvironmentComponent::PostProcess{};
     vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     if (m_toneMap.bloomThisFrame) {
         vkCmdEndRenderPass(cmd);
         recordBloom(cmd, post);
+        m_gpuTimer.Mark(cmd, GpuPass::Bloom);
         VkClearValue clearValues[3]{};
         VkRenderPassBeginInfo resume{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         resume.renderPass = m_swapchain->resumeRenderPass;
@@ -6989,7 +7395,9 @@ void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, Scene* scene, uint3
     push.lensReticle = m_scopeLens.reticle ? 1.0f : 0.0f;
     vkCmdPushConstants(cmd, m_toneMap.pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(push), &push);
+    Hephaestus::CountDraw();
     vkCmdDraw(cmd, 3, 1, 0, 0);
+    m_gpuTimer.Mark(cmd, GpuPass::ToneMap);
 }
 
 bool EngineFrameRenderer::createDebugOverlayResources()
@@ -7123,7 +7531,7 @@ bool EngineFrameRenderer::createDebugOverlayResources()
     pci.subpass = VulkanSwapchain::kOverlaySubpass;
 
     const VkResult pipeResult =
-        vkCreateGraphicsPipelines(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
+        Hephaestus::CreateGraphicsPipelinesCounted(m_device->device, VK_NULL_HANDLE, 1, &pci, nullptr,
                                   &m_debugOverlay.pipeline);
     vkDestroyShaderModule(m_device->device, vert, nullptr);
     vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -7205,6 +7613,7 @@ void EngineFrameRenderer::recordDebugOverlay(VkCommandBuffer cmd, uint32_t image
                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer.buffer, &offset);
+    Hephaestus::CountDraw();
     vkCmdDraw(cmd, m_debugOverlay.vertexCount, 1, 0, 0);
 }
 
@@ -7404,7 +7813,7 @@ void EngineFrameRenderer::OutlineRenderer::Init(VkDevice device, VkRenderPass re
     pipelineInfo.renderPass = renderPass;
     pipelineInfo.subpass = VulkanSwapchain::kOverlaySubpass;
     
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &pipeline) != VK_SUCCESS) {
         std::cerr << "[OutlineRenderer] Failed to create graphics pipeline\n";
         vkDestroyShaderModule(device, vertShader, nullptr);
         vkDestroyShaderModule(device, fragShader, nullptr);
@@ -7433,7 +7842,7 @@ void EngineFrameRenderer::OutlineRenderer::Init(VkDevice device, VkRenderPass re
     maskInfo.pDepthStencilState = &maskDepth;
     maskInfo.pColorBlendState = &maskBlending;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &maskInfo, nullptr, &maskPipeline) != VK_SUCCESS) {
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &maskInfo, nullptr, &maskPipeline) != VK_SUCCESS) {
         std::cerr << "[OutlineRenderer] Failed to create depth-mask pipeline\n";
         vkDestroyPipeline(device, pipeline, nullptr);
         pipeline = VK_NULL_HANDLE;
@@ -7478,6 +7887,7 @@ void EngineFrameRenderer::OutlineRenderer::Draw(VkCommandBuffer cmd, VkDescripto
         VkDeviceSize offsets[] = {0};
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, offsets);
         vkCmdBindIndexBuffer(cmd, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+        Hephaestus::CountIndexedDraw(indexCount, 1);
         vkCmdDrawIndexed(cmd, indexCount, 1, 0, 0, 0);
     };
 
@@ -7864,7 +8274,7 @@ bool EngineFrameRenderer::createIdPickerResources()
         VkPipelineRasterizationStateCreateInfo rasterizer = rasterizerBase;
         rasterizer.cullMode = cullMode;
         pipelineInfo.pRasterizationState = &rasterizer;
-        if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &outPipeline) != VK_SUCCESS) {
+        if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &outPipeline) != VK_SUCCESS) {
             return false;
         }
         return true;
@@ -7914,7 +8324,7 @@ bool EngineFrameRenderer::createIdPickerResources()
     return true;
 }
 
-void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex, Scene* scene,
+void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene,
                                        const FrameRenderConfig& config)
 {
     if (!m_idPicker.initialized || !scene) return;
@@ -7945,113 +8355,45 @@ void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex,
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     
-    // Bind camera descriptor set
-    uint32_t dynOffset = 0;
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_idPicker.pipelineLayout,
-                            0, 1, &m_descriptorSets[imageIndex], 1, &dynOffset);
-    
-    // Render all entities with their IDs
-    auto renderView = scene->GetEntitiesWith<TransformComponent, MeshRendererComponent>();
-    
+    // Mesh and editor camera instances, batched in prepareDrawLists; each instance row carries its entity ID.
     VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
     VkBuffer currentIndexBuffer = VK_NULL_HANDLE;
     VkPipeline currentPipeline = VK_NULL_HANDLE;
-    
-    for (auto entityHandle : renderView) {
-        Entity entity(entityHandle, scene);
-        auto& transform = entity.GetComponent<TransformComponent>();
-        auto& renderer = entity.GetComponent<MeshRendererComponent>();
-        
-        if (!MeshIncludedInIdPick(renderer, config,
-                                  static_cast<uint32_t>(entityHandle))) continue;
-        if (!renderer.HasValidMesh()) continue;
-
-        const CharacterComponent* character = entity.HasComponent<CharacterComponent>()
-            ? &entity.GetComponent<CharacterComponent>()
-            : nullptr;
-        const std::vector<size_t> handles = MeshHandlesForDraw(renderer);
-        for (size_t handle : handles) {
-            if (handle >= m_meshLibrary.size()) continue;
-            MeshGPU& mesh = m_meshLibrary[handle];
-            if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
-                mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
-
-            VkDescriptorSet boneSet = resolveSkinnedBoneSet(entityHandle, character, mesh);
-            const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
-                                 m_skinned.idPipeline != VK_NULL_HANDLE;
-            VkPipeline desiredPipeline = skinned
-                ? (renderer.backfaceCulling ? m_skinned.idPipelineBackface : m_skinned.idPipeline)
-                : (renderer.backfaceCulling ? m_idPicker.pipelineBackface : m_idPicker.pipeline);
-            if (desiredPipeline == VK_NULL_HANDLE) continue;
-            if (desiredPipeline != currentPipeline) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
-                currentPipeline = desiredPipeline;
-            }
-            const VkPipelineLayout idLayout = skinned ? m_skinned.idLayout : m_idPicker.pipelineLayout;
-            if (skinned) {
-                uint32_t dynOff = 0;
-                VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], boneSet};
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, idLayout,
-                                        0, 2, sets, 1, &dynOff);
-            } else {
-                uint32_t dynOff = 0;
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, idLayout,
-                                        0, 1, &m_descriptorSets[imageIndex], 1, &dynOff);
-            }
-
-            if (mesh.vertexBuffer.buffer != currentVertexBuffer) {
-                VkBuffer vb = mesh.vertexBuffer.buffer;
-                VkDeviceSize vbOffset = 0;
-                vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vbOffset);
-                currentVertexBuffer = vb;
-            }
-
-            if (mesh.indexBuffer.buffer != currentIndexBuffer) {
-                vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                currentIndexBuffer = mesh.indexBuffer.buffer;
-            }
-
-            IdPicker::IdPushConstants pc;
-            pc.model = CharacterAwareModelMatrix(scene, entity, renderer);
-            pc.entityId = static_cast<uint32_t>(entityHandle);
-
-            vkCmdPushConstants(cmd, idLayout,
-                              VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                              0, sizeof(IdPicker::IdPushConstants), &pc);
-
-            vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
+    VkPipelineLayout boundLayout = VK_NULL_HANDLE;
+    uint64_t boundBones = 0;
+    const BatchRange range = m_drawLists.id;
+    for (uint32_t i = range.first; i < range.first + range.count; ++i) {
+        const Hephaestus::DrawBatch& batch = m_drawLists.batches[i];
+        const VkPipeline pipeline = KeyHandle<VkPipeline>(batch.key.pipeline);
+        const bool skinned = batch.key.resourceSet != 0;
+        const VkPipelineLayout idLayout = skinned ? m_skinned.idLayout : m_idPicker.pipelineLayout;
+        if (pipeline != currentPipeline) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            Hephaestus::CountPipelineBind();
+            currentPipeline = pipeline;
         }
-    }
-
-    const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
-    if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0 &&
-        m_idPicker.pipeline != VK_NULL_HANDLE) {
-        MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
-        for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
-            if (ContainsEntityId(config.editorLockedEntities, static_cast<uint32_t>(handle))) continue;
-            if (currentPipeline != m_idPicker.pipeline) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_idPicker.pipeline);
-                currentPipeline = m_idPicker.pipeline;
-                uint32_t dynOff = 0;
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_idPicker.pipelineLayout,
-                                        0, 1, &m_descriptorSets[imageIndex], 1, &dynOff);
-            }
-            if (mesh.vertexBuffer.buffer != currentVertexBuffer) {
-                VkDeviceSize vbOffset = 0;
-                vkCmdBindVertexBuffers(cmd, 0, 1, &mesh.vertexBuffer.buffer, &vbOffset);
-                currentVertexBuffer = mesh.vertexBuffer.buffer;
-            }
-            if (mesh.indexBuffer.buffer != currentIndexBuffer) {
-                vkCmdBindIndexBuffer(cmd, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
-                currentIndexBuffer = mesh.indexBuffer.buffer;
-            }
-            IdPicker::IdPushConstants pc;
-            pc.model = model;
-            pc.entityId = static_cast<uint32_t>(handle);
-            vkCmdPushConstants(cmd, m_idPicker.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(IdPicker::IdPushConstants), &pc);
-            vkCmdDrawIndexed(cmd, mesh.indexCount, 1, 0, 0, 0);
+        if (idLayout != boundLayout || (skinned && batch.key.resourceSet != boundBones)) {
+            const uint32_t dynOff = 0;
+            const VkDescriptorSet sets[] = {m_descriptorSets[imageIndex], KeyHandle<VkDescriptorSet>(batch.key.resourceSet)};
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, idLayout, 0, skinned ? 2 : 1, sets, 1, &dynOff);
+            Hephaestus::CountDescriptorBind();
+            boundLayout = idLayout;
+            boundBones = batch.key.resourceSet;
         }
+        const VkBuffer vertexBuffer = KeyHandle<VkBuffer>(batch.key.vertexBuffer);
+        const VkBuffer indexBuffer = KeyHandle<VkBuffer>(batch.key.indexBuffer);
+        if (vertexBuffer != currentVertexBuffer) {
+            VkDeviceSize vbOffset = 0;
+            vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer, &vbOffset);
+            currentVertexBuffer = vertexBuffer;
+        }
+        if (indexBuffer != currentIndexBuffer) {
+            vkCmdBindIndexBuffer(cmd, indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+            currentIndexBuffer = indexBuffer;
+        }
+        Hephaestus::CountIndexedDraw(batch.key.indexCount, batch.instanceCount);
+        vkCmdDrawIndexed(cmd, batch.key.indexCount, batch.instanceCount, batch.key.indexOffset, 0,
+                         batch.firstInstance);
     }
 
     // ── Billboard ID pass: render editor icon billboards into the ID buffer ──
@@ -8064,28 +8406,24 @@ void EngineFrameRenderer::recordIdPass(VkCommandBuffer cmd, uint32_t imageIndex,
                                 m_billboardIdPipeline.layout, 0, 1,
                                 &m_descriptorSets[imageIndex], 1, &dynOff);
 
-        auto& reg = scene->GetRegistry();
-        auto iconView = reg.view<TransformComponent>();
-        for (auto ent : iconView) {
-            const std::optional<Hephaestus::EditorIcon> icon = Hephaestus::EditorIconFor(reg, ent);
-            if (!icon || m_editorIconSets[static_cast<size_t>(*icon)].empty()) continue;
-            const uint32_t entityId = static_cast<uint32_t>(ent);
+        for (const RenderEditorIcon& icon : scene->EditorIcons()) {
+            if (m_editorIconSets[static_cast<size_t>(icon.icon)].empty()) continue;
+            const uint32_t entityId = icon.entityId;
             if (!IsEditorEntityVisible(entityId, config) ||
                 ContainsEntityId(config.editorLockedEntities, entityId)) continue;
 
-            Mat4 worldMat = scene->GetWorldTransform(Entity(ent, scene));
-
             BillboardIdPipeline::PushConstants bpc{};
-            bpc.posX     = worldMat.m[12];
-            bpc.posY     = worldMat.m[13];
-            bpc.posZ     = worldMat.m[14];
+            bpc.posX     = icon.position.x;
+            bpc.posY     = icon.position.y;
+            bpc.posZ     = icon.position.z;
             bpc.size     = kLightIconHalfExtent;
-            bpc.entityId = static_cast<uint32_t>(ent);
+            bpc.entityId = entityId;
 
             vkCmdPushConstants(cmd, m_billboardIdPipeline.layout,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(bpc), &bpc);
 
+            Hephaestus::CountDraw();
             vkCmdDraw(cmd, 4, 1, 0, 0);
         }
     }

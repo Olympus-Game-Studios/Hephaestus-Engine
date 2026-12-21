@@ -2407,7 +2407,7 @@ private:
             auto& registry = m_previewScene->GetRegistry();
             if (registry.valid(m_previewEntity) && registry.all_of<MaterialComponent>(m_previewEntity)) {
                 registry.replace<MaterialComponent>(m_previewEntity, m_previewMaterial);
-                updatePreviewShader(registry.get<MaterialComponent>(m_previewEntity));
+                updatePreviewShader();
             }
         }
         if (m_previewPlaceholderLabel && m_previewPlaceholderLabel->isVisible()) {
@@ -2415,7 +2415,7 @@ private:
         }
     }
 
-    void updatePreviewShader(const MaterialComponent& previewComponent) {
+    void updatePreviewShader() {
         EngineFrameRenderer* renderer = m_previewEngine ? m_previewEngine->GetFrameRenderer() : nullptr;
         if (!renderer) {
             return;
@@ -2429,11 +2429,11 @@ private:
         }
         m_previewShaderHash = hash;
         if (!ownShader) {
-            renderer->SetMaterialShaderOverride(&previewComponent, nullptr);
+            renderer->SetMaterialShaderOverride(m_previewEntity, nullptr);
             return;
         }
         const MaterialShaderCompileResult compiled = CompileMaterialGraph(m_graph, FindMaterialShaderSourceDirectory());
-        renderer->SetMaterialShaderOverride(&previewComponent, compiled.ok ? &compiled.shader : nullptr);
+        renderer->SetMaterialShaderOverride(m_previewEntity, compiled.ok ? &compiled.shader : nullptr);
     }
 
     std::string previewMeshKey() const {

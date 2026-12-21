@@ -159,6 +159,12 @@ RuntimeLocationResult RuntimeLocator::locate(const std::filesystem::path& engine
     }
     if (!searchRoot.empty()) {
         AddUnique(roots, searchRoot / config);
+        // Multi-config build trees (Visual Studio, Ninja Multi-Config) put each configuration in a sibling folder:
+        // tools running from build/<preset>/Release find the Debug player in build/<preset>/Debug.
+        const auto folder = searchRoot.lexically_normal().filename();
+        if (folder == "Release" || folder == "Debug") {
+            AddUnique(roots, searchRoot.lexically_normal().parent_path() / config);
+        }
         if (configuration == BuildConfiguration::Release) {
             AddUnique(roots, searchRoot);
         }
