@@ -393,6 +393,7 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/ProbeGI.cpp
     engine/Gfx/ProbeRayTracer.cpp
     engine/Gfx/EngineFrameRenderer.cpp
+    engine/Gfx/StandardMaterialCompiler.cpp
     engine/Gfx/RenderProfiling.cpp
     engine/Gfx/RendererDiagnostics.cpp
     engine/Render/RenderScene.cpp
@@ -402,6 +403,7 @@ add_library(HephaestusRuntime STATIC
     engine/Material/MaterialAsset.cpp
     engine/Material/MaterialAssetLibrary.cpp
     engine/Material/MaterialStore.cpp
+    engine/Material/UniversalMaterial.cpp
     engine/Physics/MeshCollisionSystem.cpp
     engine/Physics/PhysicsLayerConfig.cpp
     engine/Physics/JoltPhysicsEngine.cpp
@@ -1751,6 +1753,17 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         extern/entt/single_include
     )
     add_test(NAME UniversalMaterial COMMAND UniversalMaterialTests ${CMAKE_CURRENT_SOURCE_DIR})
+
+    add_executable(StandardMaterialCompilerTests
+        engine/Tests/StandardMaterialCompilerTests.cpp
+    )
+    target_link_libraries(StandardMaterialCompilerTests PRIVATE HephaestusEditorCore)
+    target_include_directories(StandardMaterialCompilerTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME StandardMaterialCompiler COMMAND StandardMaterialCompilerTests ${CMAKE_CURRENT_SOURCE_DIR})
 
     add_executable(RuntimeSceneLifecycleTests
         engine/Tests/RuntimeSceneLifecycleTests.cpp

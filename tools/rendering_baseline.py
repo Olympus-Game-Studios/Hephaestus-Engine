@@ -108,6 +108,7 @@ for _count in VISIBILITY_LADDER:
     CAMERAS[f"Bench_Vis_{_count}"] = visibility_cameras(_count)
 CAMERAS["Bench_VisNoShadow_25000"] = visibility_cameras(25000)
 CAMERAS["Bench_SharedMaterials_25000"] = visibility_cameras(25000)
+CAMERAS["Bench_MaterialAssets_5000"] = visibility_cameras(5000)
 for _count in OUTDOOR_SIZES:
     CAMERAS[f"Bench_Outdoor_{_count}"] = outdoor_cameras(_count)
 for _count in INDOOR_SIZES:
@@ -512,6 +513,25 @@ def generate_material_scenes(project):
         renderer["appliedMaterialPaths"] = [f"assets/materials/Shared_{i % 8}.hematerial"]
         shared.add(f"Shared_{i}", {"Transform": transform((x, 0.5, z), scale=(0.9, 0.9, 0.9)), "MeshRenderer": renderer})
     shared.write(project / "assets" / "scenes" / "Bench_SharedMaterials_25000.hpscene")
+    generate_material_asset_scene(project)
+
+
+def generate_material_asset_scene(project, count=5000):
+    """Thousands of distinct .hematerial files on disk, one per object, assigned by path (A4.3)."""
+    folder = project / "assets" / "materials" / "many"
+    folder.mkdir(parents=True, exist_ok=True)
+    scene = SceneBuilder(f"Bench_MaterialAssets_{count}")
+    scene.sun()
+    scene.camera((0, 40, 110))
+    for i, x, z in grid(count, 2.0):
+        data = {"albedo": list(palette(i)), "metallic": (i % 5) / 4, "roughness": 0.2 + (i % 9) / 11}
+        if i % 10 == 3:
+            data.update({"useAlbedoTexture": True, "albedoTexturePath": "assets/textures/cutout.png"})
+        (folder / f"M_{i}.hematerial").write_text(json.dumps(data, indent=1), encoding="utf-8")
+        renderer = mesh("builtin://sphere" if i % 2 else "builtin://cube")
+        renderer["appliedMaterialPaths"] = [f"assets/materials/many/M_{i}.hematerial"]
+        scene.add(f"Asset_{i}", {"Transform": transform((x, 0.5, z), scale=(0.9, 0.9, 0.9)), "MeshRenderer": renderer})
+    scene.write(project / "assets" / "scenes" / f"Bench_MaterialAssets_{count}.hpscene")
 
 
 class Mcp:

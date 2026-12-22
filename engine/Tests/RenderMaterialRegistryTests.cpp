@@ -1,10 +1,15 @@
 // Persistent material registry and per-record material caches: stable identities, deduplication by value, reference
 // counting with id reuse, the change log GPU copies synchronize from, and record caches over a real render scene
 // through material edits, path overrides, asset reloads, shader changes, incomplete textures, deletes, slot reuse,
-// scene switches and unloads. A randomized sequence checks that no cached reference ever names stale data.
+// scene switches and unloads. A randomized sequence checks that no cached reference ever names stale data. The
+// Standard material compiler path (A4.4) checks when materials are lowered and compiled, deduplication of compiled
+// data, revisions, hot reload, programs, textures that load late and scene switches.
 // No GPU needed.
 //
 // HEPHAESTUS_MATERIAL_BENCH=1 prints cold and warm cache times for 1k-50k records.
+#include "Assets/CompiledMaterialShader.h"
+#include "Gfx/StandardMaterialCompiler.h"
+#include "Material/UniversalMaterial.h"
 #include "Render/RenderMaterialRegistry.h"
 #include "Render/RenderScene.h"
 #include "Scene/Components.h"
@@ -500,8 +505,9 @@ void TestMaterialIdentities()
     CHECK(store.IsValid(reused) && store.LiveCount() == 2);
     CHECK(!MaterialId{} && !store.IsValid(MaterialId{}));
 
-    // Render scene records: an entity's own material has an ObjectOverride identity that edits keep (with a new
-    // revision), that a recreated entity or component does not inherit, and that goes with the record.
+    // Render scene records: an entity's own material gets an ObjectOverride identity only when a consumer requests
+    // it (lazy). Once created, edits keep it (with a new revision); a recreated entity or component does not
+    // inherit it, and it goes with the record.
     auto shared = std::make_shared<MaterialStore>();
     const RenderSceneSyncOptions sync{false, nullptr, shared};
     Scene scene("Identity");
@@ -510,35 +516,48 @@ void TestMaterialIdentities()
     e.AddComponent<MaterialComponent>().albedo = Vec3(0.5f, 0.5f, 0.5f);
     Entity twin = AddMesh(scene, Vec3(1, 0, 0));
     twin.AddComponent<MaterialComponent>().albedo = Vec3(0.5f, 0.5f, 0.5f);
+    Entity bare = AddMesh(scene, Vec3(2, 0, 0)); // no MaterialComponent
     render.Synchronize(scene, sync);
     auto record = [](const RenderScene& in, Entity entity) { return in.FindByEntity(static_cast<entt::entity>(entity)); };
     auto idOf = [&](const RenderScene& in, Entity entity) { return record(in, entity)->materialId; };
-    const MaterialId own = idOf(render, e);
-    CHECK(own && shared->Kind(own) == MaterialKind::ObjectOverride);
-    CHECK(shared->Values(own) == record(render, e)->material.get());
-    CHECK(idOf(render, twin) && !(idOf(render, twin) == own)); // equal values, two materials
+    auto request = [&](const RenderScene& in, Entity entity) { return in.RequestMaterialId(record(in, entity)->id); };
+    CHECK(!idOf(render, e) && !idOf(render, twin) && shared->LiveCount() == 0); // nothing asked yet
+    CHECK(!request(render, bare) && shared->LiveCount() == 0);                   // no copy, no identity
+    const uint64_t stampBefore = record(render, e)->contentSync;
+    const MaterialId own = request(render, e);
+    CHECK(own && shared->Kind(own) == MaterialKind::ObjectOverride && idOf(render, e) == own);
+    CHECK(record(render, e)->contentSync != stampBefore); // creating the identity is a content change
+    const uint64_t stampAfter = record(render, e)->contentSync;
+    CHECK(request(render, e) == own && record(render, e)->contentSync == stampAfter); // stable, no further change
+    CHECK(shared->Values(own) == record(render, e)->material.get() && shared->LiveCount() == 1);
+    CHECK(request(render, twin) && !(request(render, twin) == own)); // equal values, two materials
+    CHECK(!render.RequestMaterialId(RenderObjectId{}));             // a stale or empty record id has none
     const uint64_t revision = shared->Revision(own);
     render.Synchronize(scene, sync);
-    CHECK(shared->Revision(own) == revision); // unchanged frames make no revision
+    CHECK(shared->Revision(own) == revision && idOf(render, e) == own); // unchanged frames make no revision
     e.GetComponent<MaterialComponent>().roughness = 0.9f; // an edit, or an undo restoring earlier values
     render.Synchronize(scene, sync);
     CHECK(idOf(render, e) == own && shared->Revision(own) > revision);
     e.RemoveComponent<MaterialComponent>();
     render.Synchronize(scene, sync);
-    CHECK(!idOf(render, e) && !shared->IsValid(own));
+    CHECK(!idOf(render, e) && !shared->IsValid(own) && !request(render, e));
     e.AddComponent<MaterialComponent>();
     render.Synchronize(scene, sync);
-    const MaterialId again = idOf(render, e);
+    CHECK(!idOf(render, e)); // a new copy starts without an identity
+    const MaterialId again = request(render, e);
     CHECK(again && !(again == own));
     const MaterialId twinId = idOf(render, twin);
     scene.DestroyEntity(twin);
     render.Synchronize(scene, sync);
-    CHECK(!shared->IsValid(twinId));
-    // Another store (another renderer): every copy gets an identity there and the old store gets its ids back.
+    CHECK(!shared->IsValid(twinId) && shared->LiveCount() == 1);
+    // Another store (another renderer): the old store gets its ids back; identities in the new one are requested
+    // there, and the record's content stamp changes so nothing resolved with the old id survives.
     auto next = std::make_shared<MaterialStore>();
+    const uint64_t stampSwitch = record(render, e)->contentSync;
     render.Synchronize(scene, {false, nullptr, next});
-    CHECK(!shared->IsValid(again) && next->IsValid(idOf(render, e)));
-    CHECK(shared->LiveCount() == 0 && next->LiveCount() == 1);
+    CHECK(!shared->IsValid(again) && !idOf(render, e) && record(render, e)->contentSync != stampSwitch);
+    CHECK(shared->LiveCount() == 0 && next->LiveCount() == 0);
+    CHECK(next->IsValid(request(render, e)) && next->LiveCount() == 1);
     // A reset (scene unload) gives the ids back; a render scene keeps its store alive while it holds ids there.
     render.Reset();
     CHECK(next->LiveCount() == 0);
@@ -546,14 +565,14 @@ void TestMaterialIdentities()
         const std::weak_ptr<MaterialStore> watch = next;
         RenderScene temporary;
         temporary.Synchronize(scene, {false, nullptr, next});
-        CHECK(next->LiveCount() == 1);
+        CHECK(next->LiveCount() == 0 && request(temporary, e) && next->LiveCount() == 1);
         next.reset(); // the renderer is destroyed first
         CHECK(!watch.expired());
     }
     // Without a store, records keep their values without an identity (probe bake extraction, verify mode).
     RenderScene anonymous;
     anonymous.Synchronize(scene);
-    CHECK(record(anonymous, e)->material && !idOf(anonymous, e));
+    CHECK(record(anonymous, e)->material && !idOf(anonymous, e) && !request(anonymous, e));
 
     // Identity is not content: equal values under different identities, an entity's and an asset's, share one
     // registry entry, so their draws still batch into one instanced draw.
@@ -580,10 +599,31 @@ void TestMaterialIdentities()
     const auto idOfSlot = [&](Entity entity) {
         return source.ResolveSlot(pairRender, *pairRender.FindByEntity(static_cast<entt::entity>(entity)), 0).id;
     };
-    CHECK(!(idOfSlot(left) == idOfSlot(right)) && !(idOfSlot(left) == idOfSlot(assetUser)) &&
-          idOfSlot(assetUser) == idOfSlot(assetUser2) && idOfSlot(assetUser) == source.Asset("a"));
+    // Own copies nobody asked about have no identity yet; they are drawn by value all the same.
+    CHECK(!l.id && !r.id && !idOfSlot(left) && idOfSlot(assetUser) == idOfSlot(assetUser2) &&
+          idOfSlot(assetUser) == source.Asset("a"));
     CHECK(l.entry == r.entry && l.entry == u.entry && u.entry == u2.entry && l.entry != RenderMaterialRegistry::kDefault);
     CHECK(registry.LiveCount() == 2);
+    CheckCurrent(registry, cache, pairRender, source);
+    // Identities created after the slots were resolved: the records rebuild (no stale slot keeps "no id"), the new
+    // ids are distinct, and the entry, so the instanced batch, stays the shared one.
+    const MaterialId leftId = request(pairRender, left);
+    const MaterialId rightId = request(pairRender, right);
+    CHECK(leftId && rightId && !(leftId == rightId));
+    cache.BeginFrame(&pairRender);
+    const auto l2 = SlotOf(cache, pairRender, source, left);
+    CHECK(cache.Frame().recordMisses == 1 && l2.id == leftId && l2.entry == l.entry && !l2.program);
+    const auto r2 = SlotOf(cache, pairRender, source, right);
+    CHECK(r2.id == rightId && r2.entry == l.entry && SlotOf(cache, pairRender, source, assetUser).entry == l.entry);
+    // A consumer that attaches a program to the new identity (a shader override) sees it after Invalidate, as the
+    // renderer does when an override is set; the record leaves the shared batch only then.
+    source.programs.insert(leftId);
+    cache.Invalidate();
+    const auto l3 = SlotOf(cache, pairRender, source, left);
+    CHECK(l3.program && l3.id == leftId && l3.entry != l.entry && SlotOf(cache, pairRender, source, right).entry == l.entry);
+    source.programs.erase(leftId);
+    cache.Invalidate();
+    CHECK(SlotOf(cache, pairRender, source, left).entry == l.entry);
     CheckCurrent(registry, cache, pairRender, source);
     // A shared entry follows its material's revision: an asset reloaded in place (same id) builds anew.
     source.assets["a"].albedo = Vec3(0.8f, 0, 0);
@@ -598,6 +638,179 @@ void TestMaterialIdentities()
     const uint32_t direct = cache.AcquireShared({MaterialId{}, &transient}, source, incomplete);
     CHECK(direct == l.entry); // deduplicated by value all the same
     registry.Release(direct);
+}
+
+/// The renderer's source as A4.4 builds it: assets keep their universal form, a record's own copy is lowered when its
+/// slot is rebuilt, and everything compiles through the Standard material compiler.
+struct StandardSource : RenderMaterialSource, StandardTextureSlots {
+    struct Asset {
+        MaterialComponent values;
+        UniversalMaterial universal;
+        MaterialId id;
+    };
+    MaterialStore& store;
+    std::map<std::string, Asset> assets;
+    std::map<MaterialId, CompiledMaterialShader, bool (*)(const MaterialId&, const MaterialId&)> programs{
+        [](const MaterialId& a, const MaterialId& b) { return a.index != b.index ? a.index < b.index : a.generation < b.generation; }};
+    std::set<std::string> loaded;
+    int lowerings = 0, compiles = 0;
+
+    explicit StandardSource(MaterialStore& materials) : store(materials) {}
+    Asset& Load(const std::string& path, const MaterialComponent& values)
+    {
+        Asset& asset = assets[path];
+        asset.values = values;
+        asset.universal = LowerMaterial(values); // once per file version, as MaterialAssetLibrary does
+        if (!store.IsValid(asset.id)) asset.id = store.Create(MaterialKind::Asset, &asset.values);
+        else store.Changed(asset.id, &asset.values);
+        return asset;
+    }
+    MaterialRef ResolveSlot(const RenderScene& scene, const RenderObject& object, int slot) override
+    {
+        if (static_cast<size_t>(slot) < object.materialPaths.size()) {
+            const auto found = assets.find(scene.Path(object.materialPaths[slot]));
+            if (found != assets.end()) return {found->second.id, &found->second.values, &found->second.universal};
+        }
+        return {object.materialId, object.material.get()};
+    }
+    size_t SlotCount(const RenderObject& object) override { return std::max<size_t>(1, object.materialPaths.size()); }
+    bool BuildData(const MaterialRef& ref, void* out) override
+    {
+        ++compiles;
+        UniversalMaterial lowered;
+        const UniversalMaterial* universal = ref.universal;
+        if (!universal && ref.values) {
+            ++lowerings;
+            lowered = LowerMaterial(*ref.values);
+            universal = &lowered;
+        }
+        const auto program = ref.values ? programs.find(ref.id) : programs.end();
+        return CompileStandardMaterial(universal, program != programs.end() ? &program->second : nullptr, *this,
+                                       *static_cast<MaterialUBO*>(out));
+    }
+    bool HasProgram(const MaterialRef& ref) override { return programs.count(ref.id) != 0; }
+    uint32_t DefaultSlot() const override { return 0; }
+    uint32_t Slot(const std::string& path, bool) override { return loaded.count(path) ? 1 + static_cast<uint32_t>(std::distance(loaded.begin(), loaded.find(path))) : 0; }
+};
+
+const MaterialUBO& Compiled(const RenderMaterialRegistry& registry, uint32_t entry)
+{
+    return *reinterpret_cast<const MaterialUBO*>(registry.Data(entry));
+}
+
+void TestStandardCompilation()
+{
+    auto store = std::make_shared<MaterialStore>();
+    const RenderSceneSyncOptions sync{false, nullptr, store};
+    RenderMaterialRegistry registry;
+    StandardSource source(*store);
+    MaterialUBO defaults;
+    CompileStandardMaterial(nullptr, nullptr, source, defaults);
+    registry.Reset(sizeof(MaterialUBO), &defaults);
+    RenderMaterialCache cache(registry, *store);
+
+    MaterialComponent red;
+    red.albedo = Vec3(0.3f, 0, 0);
+    source.Load("a", red);
+    Scene scene("Standard");
+    RenderScene render;
+    std::vector<Entity> own;
+    for (int i = 0; i < 50; ++i) {
+        Entity e = AddMesh(scene, Vec3(float(i), 0, 0));
+        e.AddComponent<MaterialComponent>() = red;
+        own.push_back(e);
+    }
+    std::vector<Entity> users;
+    for (int i = 0; i < 10; ++i) users.push_back(AddMesh(scene, Vec3(float(i), 5, 0), "a"));
+    render.Synchronize(scene, sync);
+
+    auto frame = [&] {
+        cache.BeginFrame(&render);
+        for (const RenderObject* object : render.Objects()) cache.Record(render, *object, source);
+    };
+    auto slotOf = [&](Entity e) {
+        return cache.Record(render, *render.FindByEntity(static_cast<entt::entity>(e)), source)[0];
+    };
+
+    // First frame: each record's own copy is lowered and compiled once; the asset compiles once and is shared by id;
+    // equal values from either source share one registry entry.
+    frame();
+    CHECK(source.lowerings == 50 && source.compiles == 51);
+    CHECK(registry.LiveCount() == 2); // the default and one shared entry
+    CHECK(slotOf(own[0]).entry == slotOf(users[0]).entry && Compiled(registry, slotOf(own[0]).entry).albedo.x == 0.3f);
+    CHECK(store->LiveCount() == 1); // no record identity was created to compile them
+
+    // Unchanged frames: nothing is lowered or compiled again, and the registry logs no change.
+    uint64_t cursor = registry.ChangeCursor();
+    for (int i = 0; i < 3; ++i) frame();
+    CHECK(source.lowerings == 50 && source.compiles == 51 && cache.Frame().recordMisses == 0);
+    const uint32_t* changed = nullptr;
+    size_t changes = 0;
+    CHECK(registry.ChangedSince(cursor, changed, changes) && changes == 0);
+
+    // A property change on one entity: that record is lowered and compiled again, alone.
+    own[3].GetComponent<MaterialComponent>().roughness = 0.9f;
+    render.Synchronize(scene, sync);
+    frame();
+    CHECK(source.lowerings == 51 && source.compiles == 52);
+    CHECK(slotOf(own[3]).entry != slotOf(own[4]).entry && Compiled(registry, slotOf(own[3]).entry).roughness == 0.9f);
+
+    // Asset hot reload (same identity, new revision): compiled once from its new universal form, never lowered here.
+    MaterialComponent blue = red;
+    blue.albedo = Vec3(0, 0, 0.7f);
+    source.Load("a", blue);
+    cache.Invalidate(); // as the renderer does when the library reports a reload
+    frame();
+    // Invalidate rebuilds every record: own copies are lowered and compiled again (as they were packed again before
+    // A4.4); the asset compiles once and its users share it by id.
+    CHECK(source.lowerings == 51 + 50 && source.compiles == 52 + 50 + 1 && cache.Frame().sharedMisses == 1);
+    CHECK(Compiled(registry, slotOf(users[0]).entry).albedo.z == 0.7f && slotOf(users[0]).entry != slotOf(own[0]).entry);
+
+    // A compiled graph program on the asset (a shader change invalidates the cache, as the renderer does): its
+    // texture slots are compiled in and the slot reports the program.
+    source.loaded.insert("textures/g.png");
+    source.programs[source.assets["a"].id].textures = {{"textures/g.png", true}};
+    cache.Invalidate();
+    frame();
+    CHECK(slotOf(users[0]).program && Compiled(registry, slotOf(users[0]).entry).graphTextureSlots[0] == 1);
+    CHECK(!slotOf(own[0]).program);
+
+    // A texture that has not loaded: compiled without it, marked incomplete, compiled again after Retry once loaded.
+    MaterialComponent textured = blue;
+    textured.useAlbedoTexture = true;
+    textured.albedoTexturePath = "textures/late.png";
+    source.Load("a", textured);
+    cache.Invalidate();
+    frame();
+    CHECK(Compiled(registry, slotOf(users[0]).entry).useAlbedoTexture == 0);
+    const int before = source.compiles;
+    frame();
+    CHECK(source.compiles == before); // not retried every frame
+    source.loaded.insert("textures/late.png");
+    cache.Retry();
+    frame();
+    CHECK(source.compiles == before + 1 && Compiled(registry, slotOf(users[0]).entry).useAlbedoTexture == 1);
+
+    // Every slot holds what its material compiles to now.
+    for (const RenderObject* object : render.Objects()) {
+        const auto& slot = cache.Record(render, *object, source)[0];
+        const MaterialRef ref = source.ResolveSlot(render, *object, 0);
+        MaterialUBO expected;
+        StandardSource probe(*store);
+        probe.loaded = source.loaded;
+        probe.assets = source.assets;
+        probe.programs = source.programs;
+        probe.BuildData(ref, &expected);
+        CHECK(std::memcmp(&Compiled(registry, slot.entry), &expected, sizeof(MaterialUBO)) == 0);
+    }
+
+    // Scene switch: every record's entry is released. The asset's shared entry stays for reuse (the bounded
+    // retention of shared entries, I1), so the default and that one remain.
+    Scene other("Other");
+    RenderScene otherRender;
+    otherRender.Synchronize(other, sync);
+    cache.BeginFrame(&otherRender);
+    CHECK(registry.LiveCount() == 2);
 }
 
 void Bench()
@@ -656,6 +869,7 @@ int main()
     TestRecordCaches();
     TestRandomized();
     TestMaterialIdentities();
+    TestStandardCompilation();
     if (const char* bench = std::getenv("HEPHAESTUS_MATERIAL_BENCH"); bench && std::string(bench) == "1") Bench();
     if (g_failures) {
         std::cerr << g_failures << " failure(s)\n";

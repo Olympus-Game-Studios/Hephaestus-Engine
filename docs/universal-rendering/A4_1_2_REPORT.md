@@ -131,7 +131,7 @@ Not covered in this round: thousands of distinct material assets on disk (the be
 
 ## Limitations and open items
 
-- **CPU and sync +3–4% at 50k objects,** from per-record identities; see the proposed fix above.
+- **CPU and sync +3–4% at 50k objects,** from per-record identities; see the proposed fix above. (Approved and implemented as lazy record identities; remeasured in [A4_3_REPORT.md](A4_3_REPORT.md).)
 - **Bounded retention:**
   - The asset library keeps every asset loaded in the session, with its identity, until renderer shutdown.
   - The render scene's shared entries for deleted assets stay until the next invalidation.

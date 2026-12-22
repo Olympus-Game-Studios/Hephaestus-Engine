@@ -37,6 +37,10 @@ bool ParseMaterialAsset(nlohmann::json root, MaterialAssetDocument& out, std::st
 /// ParseMaterialAsset on a file. name defaults to the file stem.
 bool ReadMaterialAsset(const std::filesystem::path& path, MaterialAssetDocument& out, std::string& error);
 
+/// Whether the material format defines this top-level key: name, formatVersion, every surface value, "graph" and
+/// "extensions" (A4.3). Other keys are kept on resave and in UniversalMaterial::preserved.
+bool IsMaterialAssetKey(const std::string& key);
+
 /// Writes name and every surface value into root, keeping its other keys. Texture paths are written as portable keys.
 void StoreMaterialAssetValues(const MaterialComponent& material, const std::string& name, nlohmann::json& root);
 /// Writes root (two-space indented, trailing newline) to path.

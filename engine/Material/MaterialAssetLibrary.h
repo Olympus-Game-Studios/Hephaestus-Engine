@@ -6,11 +6,13 @@
 
 #include "MaterialAsset.h"
 #include "MaterialStore.h"
+#include "UniversalMaterial.h"
 
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace Hephaestus {
 
@@ -24,6 +26,10 @@ public:
         std::filesystem::file_time_type fileTime{};
         /// The compiled graph beside it (`<name>.hemshader`), a derived product whose change also reloads the asset.
         std::filesystem::file_time_type shaderTime{};
+        /// The asset's renderer-independent semantics (A4.3), lowered from the same file version as values. Its
+        /// revision is the id's: it changes exactly when values do.
+        UniversalMaterial universal;
+        std::vector<std::string> loweringDiagnostics; ///< what lowering kept without interpreting (not logged)
     };
     enum class LoadResult { Unchanged, Loaded, Reloaded, Missing };
 

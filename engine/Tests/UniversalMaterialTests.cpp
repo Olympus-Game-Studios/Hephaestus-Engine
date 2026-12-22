@@ -1,7 +1,8 @@
-// Universal materials A4.1/A4.2: the one `.hematerial` reader against the two readers it replaced (the editor's
+// Universal materials A4.1-A4.3: the one `.hematerial` reader against the two readers it replaced (the editor's
 // MaterialAssetSerializer and the renderer's own parse, kept below as frozen copies of the pre-A4 code), format
-// versions, type diagnostics, the writer, path resolution, and the asset library's identities across hot reloads,
-// unreadable and deleted files. No GPU needed.
+// versions, type diagnostics, the writer, path resolution, the asset library's identities across hot reloads,
+// unreadable and deleted files and thousands of assets on disk, and UniversalMaterial lowering: canonical values,
+// defaults, lossless lowering of every material found, extensions, preserved data and determinism. No GPU needed.
 //
 // usage: UniversalMaterialTests <repo root> [extra material folder...]
 // Every .hematerial under assets/tests, the test fixtures and each extra folder is read by all three readers.
@@ -9,8 +10,10 @@
 #include "Material/MaterialAsset.h"
 #include "Material/MaterialAssetLibrary.h"
 #include "Material/MaterialStore.h"
+#include "Material/UniversalMaterial.h"
 #include "UI/MaterialEditor/MaterialAssetSerializer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -443,6 +446,307 @@ void AssetLibrary()
     fs::remove_all(root);
 }
 
+
+// ── A4.3: universal material lowering ────────────────────────────────────────
+
+/// Every .hematerial under the repository's test folders and the extra folders.
+std::vector<std::pair<std::string, json>> MaterialFiles(const fs::path& repo, const std::vector<fs::path>& extraFolders)
+{
+    std::vector<std::pair<std::string, json>> files;
+    std::vector<fs::path> folders = {repo / "assets" / "tests", repo / "engine" / "Tests" / "Fixtures"};
+    folders.insert(folders.end(), extraFolders.begin(), extraFolders.end());
+    for (const fs::path& folder : folders) {
+        std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator(folder, ec); !ec && it != fs::recursive_directory_iterator();
+             it.increment(ec)) {
+            if (it->path().extension() != ".hematerial") continue;
+            std::ifstream in(it->path());
+            files.emplace_back(it->path().generic_string(), json::parse(in));
+        }
+    }
+    return files;
+}
+
+/// What the Standard renderer reads from a material (buildMaterialData and the shaders): a texture counts only when
+/// enabled with a path, and its channel only then.
+MaterialComponent StandardInputs(const MaterialComponent& m)
+{
+    MaterialComponent out = m;
+    auto texture = [](bool& use, std::string& path, uint32_t* channel) {
+        use = use && !path.empty();
+        if (!use) {
+            path.clear();
+            if (channel) *channel = 0;
+        }
+    };
+    texture(out.useAlbedoTexture, out.albedoTexturePath, nullptr);
+    texture(out.useNormalTexture, out.normalTexturePath, nullptr);
+    texture(out.useRoughnessTexture, out.roughnessTexturePath, &out.roughnessChannel);
+    texture(out.useMetallicTexture, out.metallicTexturePath, &out.metallicChannel);
+    texture(out.useAoTexture, out.aoTexturePath, &out.aoChannel);
+    return out;
+}
+
+/// The Standard inputs a universal material describes: the inverse of lowering for everything Standard draws.
+MaterialComponent RaiseToStandard(const UniversalMaterial& u)
+{
+    const UniversalSurface& s = u.surface;
+    MaterialComponent m;
+    m.albedo = Vec3(s.baseColor.x, s.baseColor.y, s.baseColor.z);
+    m.metallic = s.metallic;
+    m.roughness = s.roughness;
+    m.ao = s.occlusion;
+    m.specular = s.specular;
+    m.emissive = Vec3(s.emissionColor.x, s.emissionColor.y, s.emissionColor.z);
+    m.emissiveStrength = s.emissionIntensity;
+    m.opacity = s.opacity;
+    m.opacityMask = s.alphaCutoff;
+    const MaterialBlendMode modes[] = {MaterialBlendMode::Opaque, MaterialBlendMode::Masked,
+                                       MaterialBlendMode::AlphaBlend, MaterialBlendMode::Additive};
+    m.blendMode = modes[static_cast<int>(s.coverage)];
+    auto texture = [](const std::optional<MaterialTexture>& t, bool& use, std::string& path, uint32_t* channel) {
+        use = t.has_value();
+        if (!t) return;
+        path = t->path;
+        if (channel) *channel = static_cast<uint32_t>(t->read) - static_cast<uint32_t>(MaterialTextureRead::R);
+    };
+    texture(s.baseColorTexture, m.useAlbedoTexture, m.albedoTexturePath, nullptr);
+    texture(s.normalTexture, m.useNormalTexture, m.normalTexturePath, nullptr);
+    texture(s.roughnessTexture, m.useRoughnessTexture, m.roughnessTexturePath, &m.roughnessChannel);
+    texture(s.metallicTexture, m.useMetallicTexture, m.metallicTexturePath, &m.metallicChannel);
+    texture(s.occlusionTexture, m.useAoTexture, m.aoTexturePath, &m.aoChannel);
+    m.useWorldAlignedTexture = s.uv.source == MaterialUvSource::WorldAligned;
+    m.worldTextureScale = s.uv.worldScale;
+    if (const MaterialExtension* e = u.FindExtension(kStandardEnvironmentReflection)) {
+        m.reflectionStrength = e->values.at("strength").get<float>();
+    }
+    if (const MaterialExtension* e = u.FindExtension(kHephaestusRefraction)) m.refraction = e->values.at("value").get<float>();
+    return m;
+}
+
+MaterialAssetDocument Parse(const json& root)
+{
+    MaterialAssetDocument document;
+    std::string error;
+    CHECK(ParseMaterialAsset(root, document, error));
+    return document;
+}
+
+/// Every field of a material with every key set, and the defaults of an empty one.
+void LoweringCanonicalValues()
+{
+    std::vector<std::string> notes;
+    const UniversalMaterial u = LowerMaterialAsset(Parse(EveryKey()), &notes);
+    const UniversalSurface& s = u.surface;
+    CHECK(u.version == kUniversalMaterialVersion && u.sourceFormatVersion == 1);
+    CHECK((s.baseColor == MaterialRgb{0.25f, 0.5f, 0.75f}));
+    CHECK((s.baseColorTexture == MaterialTexture{"textures/a.png", MaterialColorSpace::Srgb, MaterialTextureRead::Rgba, {}}));
+    CHECK((s.normalTexture == MaterialTexture{"textures/n.png", MaterialColorSpace::Linear, MaterialTextureRead::Rgb, {}}));
+    CHECK(s.metallic == 0.8f && s.metallicTexture && s.metallicTexture->read == MaterialTextureRead::B &&
+          s.metallicTexture->colorSpace == MaterialColorSpace::Linear && s.metallicTexture->path == "textures/orm.png");
+    CHECK(s.roughness == 0.3f && s.roughnessTexture && s.roughnessTexture->read == MaterialTextureRead::G);
+    CHECK(s.occlusion == 0.7f && s.occlusionTexture && s.occlusionTexture->read == MaterialTextureRead::R);
+    CHECK(s.specular == 0.6f && (s.emissionColor == MaterialRgb{1.0f, 0.5f, 0.0f}) && s.emissionIntensity == 4.0f);
+    CHECK(s.coverage == MaterialCoverage::Masked && s.opacity == 0.4f && s.alphaCutoff == 0.33f);
+    CHECK(s.uv.source == MaterialUvSource::WorldAligned && s.uv.worldScale == 2.5f);
+    CHECK((s.baseColorTexture->sampler == MaterialSampler{MaterialFilter::Anisotropic, MaterialWrap::Repeat}));
+    // Standard-only and reserved fields as extensions, sorted by id; the unknown key kept verbatim.
+    CHECK(u.extensions.size() == 2 && u.extensions[0].id == kHephaestusRefraction &&
+          u.extensions[1].id == kStandardEnvironmentReflection);
+    CHECK(u.extensions[0].values["value"].get<float>() == 0.1f && u.extensions[1].values["strength"].get<float>() == 0.25f);
+    CHECK(!u.extensions[0].required && !u.extensions[1].required);
+    CHECK(u.preserved == json({{"custom", {{"keep", true}}}}));
+    CHECK(notes.size() == 2); // refraction is reserved; "custom" is kept without interpretation
+    CHECK(u.requirements.required == (MaterialFeature::BaseColorTexture | MaterialFeature::WorldAlignedUv |
+                                      MaterialFeature::Emission | MaterialFeature::Masked));
+    CHECK(u.requirements.optional == (MaterialFeature::NormalMap | MaterialFeature::ScalarMaps));
+    CHECK(u.Portable() && u.requirements.rendererSpecific.empty());
+
+    // The universal defaults are MaterialComponent's: an empty material lowers to a default UniversalMaterial.
+    notes.clear();
+    CHECK(LowerMaterial(MaterialComponent(), &notes) == UniversalMaterial());
+    CHECK(LowerMaterialAsset(Parse(json::object()), &notes) == UniversalMaterial() && notes.empty());
+    CHECK(UniversalMaterial().requirements.required == 0 && UniversalMaterial().Portable());
+
+    // Coverage modes, and what they require.
+    const std::pair<const char*, MaterialCoverage> modes[] = {{"opaque", MaterialCoverage::Opaque},
+                                                              {"masked", MaterialCoverage::Masked},
+                                                              {"alphaBlend", MaterialCoverage::Blended},
+                                                              {"additive", MaterialCoverage::Additive}};
+    for (const auto& [name, coverage] : modes) {
+        const UniversalMaterial m = LowerMaterialAsset(Parse(json{{"blendMode", name}}));
+        CHECK(m.surface.coverage == coverage);
+        const uint32_t bit = coverage == MaterialCoverage::Masked     ? uint32_t(MaterialFeature::Masked)
+                             : coverage == MaterialCoverage::Blended  ? uint32_t(MaterialFeature::Blended)
+                             : coverage == MaterialCoverage::Additive ? uint32_t(MaterialFeature::Additive)
+                                                                      : 0u;
+        CHECK(m.requirements.required == bit);
+    }
+
+    // A texture enabled without a path is drawn without it, and says so; a disabled one is not read at all.
+    notes.clear();
+    MaterialComponent half;
+    half.useNormalTexture = true;
+    half.albedoTexturePath = "textures/kept-but-off.png";
+    const UniversalMaterial h = LowerMaterial(half, &notes);
+    CHECK(!h.surface.normalTexture && !h.surface.baseColorTexture && notes.size() == 1);
+    CHECK(!h.requirements.Has(MaterialFeature::NormalMap) && !h.requirements.Has(MaterialFeature::BaseColorTexture));
+    // Emission needs both a colour and an intensity; an opaque material below its cutoff is flagged.
+    MaterialComponent glow;
+    glow.emissive = Vec3(1, 0, 0);
+    CHECK(!LowerMaterial(glow).requirements.Has(MaterialFeature::Emission));
+    glow.emissiveStrength = 2.0f;
+    CHECK(LowerMaterial(glow).requirements.Has(MaterialFeature::Emission));
+    notes.clear();
+    MaterialComponent cut;
+    cut.opacity = 0.2f;
+    cut.opacityMask = 0.5f;
+    CHECK(LowerMaterial(cut, &notes).surface.opacity == 0.2f && notes.size() == 1);
+    // Factors stay as authored (a roughness factor above 1 scales a map); clamps belong to evaluation.
+    MaterialComponent rough;
+    rough.roughness = 1.5f;
+    CHECK(LowerMaterial(rough).surface.roughness == 1.5f);
+}
+
+/// Every material found lowers deterministically and without loss of anything the Standard renderer draws, so A4.4
+/// can draw from the universal form with identical results.
+void LoweringLegacyCompatibility(const fs::path& repo, const std::vector<fs::path>& extraFolders)
+{
+    std::vector<std::pair<std::string, json>> files = MaterialFiles(repo, extraFolders);
+    CHECK(files.size() >= 5);
+    files.emplace_back("every key", EveryKey());
+    for (const char* mode : {"opaque", "alphaBlend", "additive", "masked"}) {
+        files.emplace_back(std::string("blend ") + mode, json{{"blendMode", mode}});
+    }
+    int graphs = 0;
+    for (const auto& [name, root] : files) {
+        const MaterialAssetDocument document = Parse(root);
+        std::vector<std::string> first, second;
+        const UniversalMaterial a = LowerMaterialAsset(document, &first);
+        const UniversalMaterial b = LowerMaterialAsset(Parse(json::parse(root.dump())), &second);
+        if (!(a == b) || first != second) {
+            std::cerr << "[FAIL] " << name << ": lowering is not deterministic\n";
+            ++g_failures;
+        }
+        const std::string lost = Differences(StandardInputs(RaiseToStandard(a)), StandardInputs(document.material));
+        if (!lost.empty()) {
+            std::cerr << "[FAIL] " << name << ": lowering lost {" << lost << "}\n";
+            ++g_failures;
+        }
+        // Lowering only flattens values: it never adds meaning a value-only lowering would not.
+        UniversalMaterial valuesOnly = LowerMaterial(document.material);
+        CHECK(a.surface == valuesOnly.surface);
+        if (document.Graph()) {
+            ++graphs;
+            CHECK(!a.Portable() && a.requirements.rendererSpecific == std::vector<std::string>{kStandardMaterialGraph});
+            CHECK(a.requirements.Has(MaterialFeature::MaterialGraph));
+        } else {
+            CHECK(!a.requirements.Has(MaterialFeature::MaterialGraph));
+        }
+    }
+    std::cout << "lowered " << files.size() << " materials (" << graphs << " with graphs) without loss\n";
+}
+
+/// Authored extensions, renderer-specific graphs and unknown data survive lowering and a resave.
+void LoweringExtensions()
+{
+    json root = json::parse(R"({
+        "reflectionStrength": 0.5,
+        "graph": {"nodes": [], "links": []},
+        "extensions": {
+            "acme.wetness": {"version": 2, "required": true, "values": {"amount": 0.5}},
+            "acme.tint": {},
+            "nonamespace": {"values": {}},
+            "acme.broken": 5,
+            "acme.badkey": {"colour": 1},
+            "standard.environmentReflection": {"values": {"strength": 9}}
+        },
+        "studio.notes": "kept"
+    })");
+    std::vector<std::string> notes;
+    const UniversalMaterial u = LowerMaterialAsset(Parse(root), &notes);
+    CHECK(u.extensions.size() == 3);
+    CHECK(u.extensions[0].id == "acme.tint" && u.extensions[0].version == 1 && !u.extensions[0].required &&
+          u.extensions[0].values == json::object());
+    CHECK(u.extensions[1].id == "acme.wetness" && u.extensions[1].version == 2 && u.extensions[1].required &&
+          u.extensions[1].values == json({{"amount", 0.5}}));
+    CHECK(u.extensions[2].id == kStandardEnvironmentReflection && u.extensions[2].values["strength"].get<float>() == 0.5f);
+    // Nothing is dropped: malformed and conflicting entries and unknown keys are preserved verbatim, with a note.
+    CHECK(u.preserved["extensions"].size() == 4 && u.preserved["extensions"]["acme.broken"] == 5 &&
+          u.preserved["extensions"]["standard.environmentReflection"]["values"]["strength"] == 9);
+    CHECK(u.preserved["studio.notes"] == "kept" && notes.size() == 5);
+    CHECK(!u.Portable()); // a graph and a required extension
+    CHECK(u.requirements.rendererSpecific == std::vector<std::string>{kStandardMaterialGraph});
+    // A malformed "graph" or "extensions" value is kept as it is.
+    const UniversalMaterial odd = LowerMaterialAsset(Parse(json{{"extensions", 3}}));
+    CHECK(odd.extensions.empty() && odd.preserved["extensions"] == 3);
+
+    // A resave through the shared writer keeps extensions and unknown keys, so lowering the file again matches.
+    MaterialAssetDocument document = Parse(root);
+    StoreMaterialAssetValues(document.material, "Wet", document.root);
+    CHECK(LowerMaterialAsset(Parse(document.root)) == u);
+    CHECK(IsMaterialAssetKey("extensions") && IsMaterialAssetKey("albedo") && !IsMaterialAssetKey("studio.notes"));
+}
+
+/// The library lowers each asset once per file version, beside its values; thousands of distinct assets on disk
+/// keep distinct identities and reload independently.
+void LibraryLowering()
+{
+    const fs::path root = fs::temp_directory_path() / "hephaestus_universal_material_lowering";
+    fs::remove_all(root);
+    auto store = std::make_shared<MaterialStore>();
+    MaterialAssetLibrary library(store);
+    library.SetProjectRoot(root.string());
+    using Load = MaterialAssetLibrary::LoadResult;
+    const fs::path file = root / "assets" / "Glass.hematerial";
+    WriteText(file, R"({"albedo": [0.2, 0.4, 0.6], "blendMode": "alphaBlend", "opacity": 0.5, "x.y": 1})");
+    Load result;
+    const MaterialAssetLibrary::Asset* glass = library.Load("Glass.hematerial", &result);
+    CHECK(glass && glass->universal.surface.coverage == MaterialCoverage::Blended &&
+          glass->universal.surface.baseColor.y == 0.4f && glass->universal.preserved.contains("x.y"));
+    CHECK(glass->loweringDiagnostics.size() == 1);
+    MaterialAssetDocument read;
+    std::string error;
+    CHECK(ReadMaterialAsset(file, read, error) && glass->universal == LowerMaterialAsset(read));
+    WriteText(file, R"({"albedo": [0.9, 0.4, 0.6]})");
+    Touch(file, 2);
+    CHECK(library.Load("Glass.hematerial", &result) == glass && result == Load::Reloaded);
+    CHECK(glass->universal.surface.baseColor.x == 0.9f && glass->universal.surface.coverage == MaterialCoverage::Opaque);
+    CHECK(glass->loweringDiagnostics.empty());
+
+    // Thousands of distinct material files.
+    constexpr int kCount = 3000;
+    for (int i = 0; i < kCount; ++i) {
+        WriteText(root / "assets" / "many" / ("M" + std::to_string(i) + ".hematerial"),
+                  "{\"albedo\": [" + std::to_string(i % 100 / 100.0) + ", 0.5, 0.5], \"roughness\": " +
+                      std::to_string((i % 7) / 7.0) + "}");
+    }
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<MaterialId> ids;
+    for (int i = 0; i < kCount; ++i) {
+        const MaterialAssetLibrary::Asset* asset = library.Load("many/M" + std::to_string(i) + ".hematerial", &result);
+        CHECK(asset && result == Load::Loaded);
+        if (asset) ids.push_back(asset->id);
+    }
+    const double loadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    std::vector<MaterialId> sorted = ids;
+    std::sort(sorted.begin(), sorted.end(), [](MaterialId a, MaterialId b) { return a.index < b.index; });
+    CHECK(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end()); // distinct identities, equal values or not
+    CHECK(store->LiveCount() == kCount + 1 && library.Count() == kCount + 1);
+    const fs::path one = root / "assets" / "many" / "M17.hematerial";
+    WriteText(one, R"({"albedo": [1, 0, 0]})");
+    Touch(one, 2);
+    int reloaded = 0;
+    for (int i = 0; i < kCount; ++i) {
+        const MaterialAssetLibrary::Asset* asset = library.Load("many/M" + std::to_string(i) + ".hematerial", &result);
+        CHECK(asset && asset->id == ids[i]);
+        reloaded += result == Load::Reloaded;
+    }
+    CHECK(reloaded == 1 && library.Find(ids[17])->universal.surface.baseColor.x == 1.0f);
+    std::cout << "loaded and lowered " << kCount << " material files in " << loadMs << " ms\n";
+    library.Clear();
+    fs::remove_all(root);
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -456,6 +760,10 @@ int main(int argc, char** argv)
     WriterRoundTrip();
     PathResolution();
     AssetLibrary();
+    LoweringCanonicalValues();
+    LoweringLegacyCompatibility(repo, extra);
+    LoweringExtensions();
+    LibraryLowering();
     if (g_failures) {
         std::cerr << g_failures << " failure(s)\n";
         return 1;

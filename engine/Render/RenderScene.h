@@ -102,15 +102,17 @@ struct RenderObject {
     uint32_t meshAsset = 0;             ///< interned meshAssetPath (0 = none): default materials, grouping key
     std::vector<uint32_t> materialPaths; ///< interned appliedMaterialPaths per slot (0 = empty slot)
     std::unique_ptr<MaterialComponent> material; ///< copy of the entity's MaterialComponent, stable address
-    /// The copy's identity (MaterialKind::ObjectOverride) in RenderSceneSyncOptions::materials; none without a store.
-    /// Kept while the record keeps a copy, so an edit is a new revision of the same material.
-    MaterialId materialId;
+    /// The copy's identity (MaterialKind::ObjectOverride) in RenderSceneSyncOptions::materials. Lazy: none until a
+    /// consumer asks RenderScene::RequestMaterialId for it, and none without a store. Once created it is kept while
+    /// the record keeps a copy, so an edit is a new revision of the same material.
+    mutable MaterialId materialId;
     std::unique_ptr<RenderPose> pose;   ///< present while the character's runtime pose is ready
 
     uint64_t changedSync = 0;           ///< last synchronization that changed this record
-    /// Last synchronization that changed its content (flags, mesh parts, material paths or copy), not its transform,
-    /// pose or bounds: what resolved materials depend on.
-    uint64_t contentSync = 0;
+    /// Stamp of the last change to its content (flags, mesh parts, material paths, copy or the copy's identity), not
+    /// its transform, pose or bounds: what resolved materials depend on. Compare for equality only: stamps come from
+    /// one per-scene counter, so a new one never repeats an older one.
+    mutable uint64_t contentSync = 0;
     uint64_t seenSync = 0;
     uint64_t worldVersion = 0;          ///< version of the transform node world was copied from
 
@@ -263,6 +265,11 @@ public:
     uint64_t SyncedMeshBoundsRevision() const { return m_meshBoundsRevision; }
     const RenderObject* FindByEntity(entt::entity entity) const;
     bool IsValid(RenderObjectId id) const { return Find(id) != nullptr; }
+    /// The identity of the record's own material copy, created in the sync store on first request and stable after
+    /// that (RenderObject::materialId). Creating it is a content change of the record (a new contentSync stamp), so
+    /// anything resolved from the record before is rebuilt. None when the record has no copy, the id is stale or
+    /// there is no store. Records get no identity unless something asks: most are only drawn by value.
+    MaterialId RequestMaterialId(RenderObjectId id) const;
 
     const std::vector<RenderLight>& Lights() const { return m_lights; }
     const std::vector<RenderEnvironment>& Environments() const { return m_environments; }
@@ -348,6 +355,7 @@ private:
     const RenderMeshBoundsSource* m_meshBoundsSource = nullptr;
     uint64_t m_meshBoundsRevision = 0;
     std::shared_ptr<MaterialStore> m_materialStore;
+    mutable uint64_t m_contentStamp = 0; ///< last RenderObject::contentSync handed out
 
     RenderSceneStats m_stats;
 };

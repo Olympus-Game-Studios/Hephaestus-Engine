@@ -152,15 +152,24 @@ bool RenderScene::syncMaterial(RenderObject& object, const MaterialComponent* ma
         return true;
     }
     if (!object.material) {
-        object.material = std::make_unique<MaterialComponent>(*material);
-        if (m_materialStore)
-            object.materialId = m_materialStore->Create(MaterialKind::ObjectOverride, object.material.get());
+        object.material = std::make_unique<MaterialComponent>(*material); // identity on request (RequestMaterialId)
         return true;
     }
     if (SameMaterial(*object.material, *material)) return false;
-    *object.material = *material; // in place: same identity, new revision
+    *object.material = *material; // in place: same identity (if any), new revision
     if (m_materialStore) m_materialStore->Changed(object.materialId, object.material.get());
     return true;
+}
+
+MaterialId RenderScene::RequestMaterialId(RenderObjectId id) const
+{
+    const RenderObject* object = Find(id);
+    if (!object || !object->material || !m_materialStore) return {};
+    if (!object->materialId) {
+        object->materialId = m_materialStore->Create(MaterialKind::ObjectOverride, object->material.get());
+        object->contentSync = ++m_contentStamp; // slots resolved without the id are stale now
+    }
+    return object->materialId;
 }
 
 void RenderScene::Reset()
@@ -409,16 +418,12 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
     m_meshBoundsSource = options.meshBounds;
     m_meshBoundsRevision = revision;
     if (options.materials != m_materialStore) {
-        // Another store (or none): every copy gets an identity there instead.
+        // Another store (or none): ids in the old one are gone; consumers request new ones in the new store.
+        for (RenderObject& object : m_slots) {
+            if (object.materialId) object.contentSync = ++m_contentStamp;
+        }
         releaseMaterialIds();
         m_materialStore = options.materials;
-        if (m_materialStore) {
-            for (RenderObject& object : m_slots) {
-                if (!object.material) continue;
-                object.materialId = m_materialStore->Create(MaterialKind::ObjectOverride, object.material.get());
-                object.contentSync = m_syncSerial;
-            }
-        }
     }
     auto view = registry.view<TransformComponent, MeshRendererComponent>();
 
@@ -550,7 +555,7 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
                 m_spatial.Upsert(slot, object.id.generation, bounds, unknown, m_syncSerial);
             }
         }
-        if (contentChanged) object.contentSync = m_syncSerial;
+        if (contentChanged) object.contentSync = ++m_contentStamp;
         if (contentChanged && !created) ++m_stats.contentChanged;
         if (poseChanged) ++m_stats.posesChanged;
     }

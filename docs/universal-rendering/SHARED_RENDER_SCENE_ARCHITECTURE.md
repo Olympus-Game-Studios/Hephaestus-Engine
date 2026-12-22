@@ -18,7 +18,7 @@ The render scene is a renderer-independent copy of the render-relevant state of 
 
 | Record | Source | Contents |
 |---|---|---|
-| `RenderObject` | `Transform` + `MeshRenderer` (plus `Material`, `Character`, `CharacterController`, `RigidBody` when present) | `id`, `entity`, `entityId`, `name`, `flags`, `world`, `previousWorld`, `model` (character foot lift applied), `historyValid`, `localBounds` (authored; change detection only), `worldBounds` (S2: conservative bounds of the drawn geometry from the renderer's `RenderMeshBoundsSource`; skinned: per-bone bounds under bind, upload and current poses), `boundsUnknown` (always visible), `meshHandle`, `meshParts`, `submeshCount`, interned `meshAsset` and `materialPaths`, owned copy of the entity `MaterialComponent` with its `materialId` (A4.2: an `ObjectOverride` identity in the store named by `RenderSceneSyncOptions::materials`; none when synchronized without a store), owned `RenderPose` (bone palette + version), `changedSync`, `worldVersion` |
+| `RenderObject` | `Transform` + `MeshRenderer` (plus `Material`, `Character`, `CharacterController`, `RigidBody` when present) | `id`, `entity`, `entityId`, `name`, `flags`, `world`, `previousWorld`, `model` (character foot lift applied), `historyValid`, `localBounds` (authored; change detection only), `worldBounds` (S2: conservative bounds of the drawn geometry from the renderer's `RenderMeshBoundsSource`; skinned: per-bone bounds under bind, upload and current poses), `boundsUnknown` (always visible), `meshHandle`, `meshParts`, `submeshCount`, interned `meshAsset` and `materialPaths`, owned copy of the entity `MaterialComponent` with its `materialId` (A4.2: an `ObjectOverride` identity in the store named by `RenderSceneSyncOptions::materials`, created lazily by `RenderScene::RequestMaterialId`; none until requested or without a store), owned `RenderPose` (bone palette + version), `changedSync`, `worldVersion` |
 | `RenderLight` | `LightComponent` (+ transform) | light copy, local position/direction (current lighting semantics), world matrix (gizmos) |
 | `RenderEnvironment` | `EnvironmentComponent` | copy, `namedEnvironment` (tag "Environment") |
 | `RenderCameraEntity` | `Transform` + `Camera` | view (`TryMakeCameraView`), whether it has its own editor mesh |
@@ -38,7 +38,7 @@ Flags (`RenderObjectFlags`) cover visibility, hide-in-game, view model, draw-ove
 - Scene switch, reload from source, and host `Reset()` destroy every record. Ids from the old scene stay invalid.
 - `FindByEntity(entity)` compares the full `entt::entity` (index and version), so a stale entity handle finds nothing.
 
-Renderer-side caches use these keys: bone palettes by `RenderObjectId::Key()`, texture warm-up by slot generation, material shader overrides by entity id, re-resolved each frame to the record's `materialId` (A4.2, [UNIVERSAL_MATERIALS_A4.md](UNIVERSAL_MATERIALS_A4.md)).
+Renderer-side caches use these keys: bone palettes by `RenderObjectId::Key()`, texture warm-up by slot generation, material shader overrides by entity id, re-resolved each frame to the record's `materialId`, which the renderer requests (created on first request, A4.2 closeout, [UNIVERSAL_MATERIALS_A4.md](UNIVERSAL_MATERIALS_A4.md)). `contentSync` is a per-scene content stamp (compared for equality only), advanced by synchronization and by identity creation.
 
 ## Synchronization point and ordering
 

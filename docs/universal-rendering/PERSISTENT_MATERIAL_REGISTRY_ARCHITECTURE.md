@@ -59,7 +59,7 @@ A record's cache is rebuilt only when one of its keys differs:
 
 The rebuild acquires the new entries before releasing the old ones, so entries that stay the same keep their IDs and are never freed and recreated.
 
-**Shared materials.** Materials the renderer owns, material assets and built-ins, are built once per epoch and shared by material identity (`AcquireShared`, keyed by `MaterialId` since A4.2; an entry is also rebuilt when that material's revision changes). Materials with equal values but different identities still share one registry entry, because the registry deduplicates by value. A scene of 25,000 objects using eight asset materials builds eight `MaterialUBO`s, not 25,000. A record's own `MaterialComponent` copy is built with the record.
+**Shared materials.** Materials the renderer owns, material assets and built-ins, are built once per epoch and shared by material identity (`AcquireShared`, keyed by `MaterialId` since A4.2; an entry is also rebuilt when that material's revision changes). Materials with equal values but different identities still share one registry entry, because the registry deduplicates by value. A scene of 25,000 objects using eight asset materials builds eight `MaterialUBO`s, not 25,000. A record's own `MaterialComponent` copy is built with the record, by value; it needs no identity, so records get one only when a consumer requests it (A4.2 closeout). Creating it re-stamps the record's `contentSync`, so a slot resolved before records the identity at its next rebuild.
 
 **Destroyed records** release their entries at the next `BeginFrame`, which detects destruction through `RenderScene` statistics. A scene switch (a different `RenderScene`) releases every record.
 

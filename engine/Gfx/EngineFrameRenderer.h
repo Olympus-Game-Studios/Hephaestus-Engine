@@ -25,6 +25,7 @@
 #include <chrono>
 #include <deque>
 #include <filesystem>
+#include <optional>
 
 #include "VulkanPipeline.h"
 #include "VulkanBuffer.h"
@@ -36,6 +37,7 @@
 #include "SkyIrradiance.h"
 #include "ProbeBake.h"
 #include "ProbeGI.h"
+#include "StandardMaterialCompiler.h"
 #include "RenderProfiling.h"
 #include "../Assets/CompiledMaterialShader.h"
 #include "../Assets/MeshAsset.h"
@@ -162,8 +164,6 @@ struct FrameStats {
  * 4. On resize: call OnResize()
  * 5. On shutdown: call Shutdown()
  */
-struct MaterialUBO; // the material uniform entry (EngineFrameRenderer.cpp)
-
 class EngineFrameRenderer : public Hephaestus::RenderMeshBoundsSource {
 public:
     EngineFrameRenderer();
@@ -718,9 +718,14 @@ private:
     // derives from them: compiled programs by material id, registry entries (m_materialCache).
     std::shared_ptr<Hephaestus::MaterialStore> m_materialStore = std::make_shared<Hephaestus::MaterialStore>();
     Hephaestus::MaterialAssetLibrary m_materialAssets{m_materialStore};
-    Hephaestus::MaterialId m_ghostMaterial;  // built-ins (MaterialKind::Runtime), created on first use
-    Hephaestus::MaterialId m_cameraMaterial;
-    Hephaestus::MaterialRef builtinMaterial(Hephaestus::MaterialId& id, const MaterialComponent& values);
+    // Built-ins (MaterialKind::Runtime): identity and universal semantics, created on first use.
+    struct BuiltinMaterial {
+        Hephaestus::MaterialId id;
+        std::optional<Hephaestus::UniversalMaterial> universal;
+    };
+    BuiltinMaterial m_ghostMaterial;
+    BuiltinMaterial m_cameraMaterial;
+    Hephaestus::MaterialRef builtinMaterial(BuiltinMaterial& builtin, const MaterialComponent& values);
     using MaterialIdMap = std::unordered_map<Hephaestus::MaterialId, std::unique_ptr<MaterialShaderProgram>,
                                              Hephaestus::MaterialIdHash>;
     MaterialIdMap m_materialShaderPrograms; // asset materials' compiled graphs
@@ -782,8 +787,20 @@ private:
         uint64_t uploadBytes = 0;
         bool fullUpload = false;
     } m_materialFrame;
-    /// Fills a material's uniform entry; false when a texture it asks for did not load (yet).
-    bool buildMaterialData(const Hephaestus::MaterialRef& material, MaterialUBO& out);
+    /// Compiles a material's Standard data from its universal semantics (lowering a record's own copy first);
+    /// false when a texture it asks for did not load (yet).
+    bool buildMaterialData(const Hephaestus::MaterialRef& material, Hephaestus::MaterialUBO& out);
+    /// The compiled Standard blend mode of a registry entry (pass routing reads the compiled data).
+    uint32_t entryBlendMode(uint32_t entry) const;
+    struct TextureSlotsAdapter final : Hephaestus::StandardTextureSlots {
+        explicit TextureSlotsAdapter(EngineFrameRenderer& owner) : renderer(owner) {}
+        uint32_t DefaultSlot() const override { return renderer.m_defaultMaterialTextureSlot; }
+        uint32_t Slot(const std::string& path, bool linear) override
+        {
+            return renderer.ensureMaterialTextureSlot(path, linear);
+        }
+        EngineFrameRenderer& renderer;
+    } m_textureSlots{*this};
     /// A record slot's resolved material (cached).
     ResolvedMaterial resolvedMaterial(const RenderScene& scene, const RenderObject& object, int slot);
     /// Once per frame: recheck material sources, apply the cache switch, release destroyed records' entries.
@@ -873,7 +890,7 @@ private:
     std::vector<ShadowViewStats> m_shadowViewStats;
     struct TranslucentDraw {
         const MeshGPU* mesh = nullptr;
-        const MaterialComponent* material = nullptr;
+        uint32_t blendMode = 0;            // compiled Standard blend mode (translucent: 1 or 2)
         Hephaestus::MaterialId materialId; // none for per-draw values (particles)
         uint32_t materialIndex = 0;
         uint32_t row = 0;
@@ -899,7 +916,6 @@ private:
         std::vector<Hephaestus::DrawBatch> batches;  // every pass's batches; the ranges below index it
         BatchRange main;
         std::vector<TranslucentDraw> translucent;
-        std::deque<MaterialComponent> particleMaterials;  // stable addresses for this frame's translucent draws
         std::optional<Mat4> viewModelRebase;  // play: view models drawn in the camera's frame (main pass layer 2)
         std::array<BatchRange, CSM_CASCADE_COUNT> cascades;  // one per directional cascade
         std::vector<BatchRange> localShadows;   // one per m_localShadowJobs entry

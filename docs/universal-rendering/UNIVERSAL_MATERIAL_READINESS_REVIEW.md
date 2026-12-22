@@ -9,7 +9,7 @@ Recorded 2026-12-21 against the working tree at the end of I1 (uncommitted on to
 1. **One renderer-independent material asset model and reader.** Today there are two `.hematerial` readers that do not read the same thing (details below).
 2. **A material identity that is not a `MaterialComponent*`.** The record cache, the shared-material map and the compiled-program map are all keyed by the address of an ECS authoring struct.
 
-Status: P1 and P2 were implemented as A4.1 and A4.2; see [UNIVERSAL_MATERIALS_A4.md](UNIVERSAL_MATERIALS_A4.md) and [A4_1_2_REPORT.md](A4_1_2_REPORT.md).
+Status: P1 and P2 were implemented as A4.1 and A4.2 (approved); see [UNIVERSAL_MATERIALS_A4.md](UNIVERSAL_MATERIALS_A4.md) and [A4_1_2_REPORT.md](A4_1_2_REPORT.md). A4.3 (the universal representation) followed; see [A4_3_REPORT.md](A4_3_REPORT.md).
 
 Both are small relative to A4 and both are prerequisites for every later A4 item (capabilities, reflection, Spectra). Everything else listed below is A4 scope, not a precondition.
 

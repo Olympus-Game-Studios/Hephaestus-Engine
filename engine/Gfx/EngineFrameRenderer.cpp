@@ -45,41 +45,7 @@ struct alignas(16) UniformBufferObject {
     float timePadding[3];
 };
 
-struct alignas(16) MaterialUBO {
-    Vec3 albedo;
-    float albedoPadding;
-    float metallic;
-    float metallicPadding0;
-    float metallicPadding1;
-    float metallicPadding2;
-    Vec3 emissive;
-    float emissivePadding;
-    float roughness;
-    float ao;
-    float emissiveStrength;
-    uint32_t useAlbedoTexture;
-    uint32_t albedoTextureIndex;
-    uint32_t useNormalTexture;
-    uint32_t normalTextureIndex;
-    uint32_t useRoughnessTexture;
-    uint32_t roughnessTextureIndex;
-    uint32_t useMetallicTexture;
-    uint32_t metallicTextureIndex;
-    uint32_t useAoTexture;
-    uint32_t aoTextureIndex;
-    uint32_t useWorldAlignedTexture;
-    float worldTextureScale;
-    float reflectionStrength;
-    float specular;
-    float opacity;
-    float opacityMask;
-    float refraction;
-    uint32_t blendMode;
-    uint32_t textureChannels; // roughness, metallic, AO map channel, 2 bits each
-    uint32_t graphPadding[2];
-    uint32_t graphTextureSlots[16]; // shaders/triangle.frag graphTextureSlots, read by compiled material graphs
-};
-static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144);
+// MaterialUBO: StandardMaterialCompiler.h
 
 constexpr VkDeviceSize kBoneUboSize = 128 * sizeof(Mat4);
 constexpr float kLightIconHalfExtent = 0.045f; // fraction of the viewport half-height
@@ -902,8 +868,10 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     if (scene) {
         for (const auto& [entityId, program] : m_materialShaderOverrides) {
             const RenderObject* object = scene->FindByEntity(static_cast<entt::entity>(entityId));
-            if (object && object->materialId) {
-                m_frameMaterialOverrides[object->materialId] = program.get();
+            // The override is this renderer's consumer of the record's identity: created here on first use.
+            const Hephaestus::MaterialId id = object ? scene->RequestMaterialId(object->id) : Hephaestus::MaterialId{};
+            if (id) {
+                m_frameMaterialOverrides[id] = program.get();
             }
         }
     }
@@ -939,16 +907,15 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
                 if (!object->RayTraceEligible()) {
                     continue;
                 }
-                const MaterialComponent* material = resolvedMaterial(*scene, *object, 0).material;
+                const auto* material = reinterpret_cast<const MaterialUBO*>(
+                    m_materialRegistry.Data(resolvedMaterial(*scene, *object, 0).entry));
                 for (size_t meshHandle : object->meshParts) {
                     if (meshHandle >= m_meshLibrary.size() || m_meshLibrary[meshHandle].skinned) continue;
                     ProbeTraceInstance instance;
                     instance.mesh = &m_meshLibrary[meshHandle];
                     instance.world = object->world;
-                    if (material) {
-                        instance.albedo = material->albedo;
-                        instance.emissive = vscale(material->emissive, material->emissiveStrength);
-                    }
+                    instance.albedo = material->albedo;
+                    instance.emissive = vscale(material->emissive, material->emissiveStrength);
                     instances.push_back(instance);
                 }
             }
@@ -3865,7 +3832,7 @@ void EngineFrameRenderer::collectShadowCasters(const RenderScene& scene, const F
                     if (submesh.indexCount == 0) continue;
                     const ResolvedMaterial material = slotMaterial(submesh.materialSlot);
                     ranges.push_back({submesh.indexOffset, submesh.indexCount, material});
-                    allOpaque &= !material.material || material.material->blendMode == MaterialBlendMode::Opaque;
+                    allOpaque &= entryBlendMode(material.entry) == StandardBlendMode(MaterialCoverage::Opaque);
                 }
                 if (allOpaque) {
                     ranges.assign(1, {0, mesh.indexCount, ResolvedMaterial{}});
@@ -3873,10 +3840,9 @@ void EngineFrameRenderer::collectShadowCasters(const RenderScene& scene, const F
             }
 
             for (const ShadowRange& range : ranges) {
-                const MaterialBlendMode mode =
-                    range.material.material ? range.material.material->blendMode : MaterialBlendMode::Opaque;
-                if (IsTranslucentBlendMode(mode)) continue;
-                const bool masked = !skinned && mode == MaterialBlendMode::Masked &&
+                const uint32_t mode = entryBlendMode(range.material.entry);
+                if (IsStandardTranslucent(mode)) continue;
+                const bool masked = !skinned && mode == StandardBlendMode(MaterialCoverage::Masked) &&
                                     m_maskedShadowPipeline != VK_NULL_HANDLE;
                 Hephaestus::DrawItem item;
                 item.key.pipeline = HandleKey(masked    ? m_maskedShadowPipeline
@@ -4086,7 +4052,7 @@ Hephaestus::MaterialRef EngineFrameRenderer::loadMaterialFromPath(const std::str
     if (!asset) return {};
     if (result == Load::Reloaded) m_materialCache.Invalidate(); // in place: every cache built from the old values rebuilds
     if (result != Load::Unchanged) loadMaterialShaderProgram(*asset);
-    return {asset->id, &asset->values};
+    return {asset->id, &asset->values, &asset->universal};
 }
 
 void EngineFrameRenderer::loadMaterialShaderProgram(const Hephaestus::MaterialAssetLibrary::Asset& asset)
@@ -4467,60 +4433,20 @@ void EngineFrameRenderer::prepareEnvironment(const RenderScene* scene, const Fra
     updateEnvironmentReflectionDescriptor(imageIndex);
 }
 
-bool EngineFrameRenderer::buildMaterialData(const Hephaestus::MaterialRef& ref, MaterialUBO& matUBO)
+bool EngineFrameRenderer::buildMaterialData(const Hephaestus::MaterialRef& ref, MaterialUBO& out)
 {
-    std::memset(&matUBO, 0, sizeof(matUBO));
-    matUBO.albedo = Vec3(1.0f, 1.0f, 1.0f);
-    matUBO.roughness = 0.5f;
-    matUBO.ao = 1.0f;
-    matUBO.albedoTextureIndex = matUBO.normalTextureIndex = matUBO.roughnessTextureIndex =
-        matUBO.metallicTextureIndex = matUBO.aoTextureIndex = m_defaultMaterialTextureSlot;
-    matUBO.worldTextureScale = 1.0f;
-    matUBO.reflectionStrength = 1.0f;
-    matUBO.specular = 0.5f;
-    matUBO.opacity = 1.0f;
-    matUBO.opacityMask = 1.0f;
-    if (!ref.values) return true;
-    bool complete = true;
-    const MaterialComponent& mat = *ref.values;
-    matUBO.albedo = mat.albedo;
-    matUBO.metallic = mat.metallic;
-    matUBO.emissive = mat.emissive;
-    matUBO.roughness = mat.roughness;
-    matUBO.ao = mat.ao;
-    matUBO.emissiveStrength = mat.emissiveStrength;
-    auto texture = [&](bool use, const std::string& path, bool linear, uint32_t& useOut, uint32_t& slotOut) {
-        if (use && !path.empty()) {
-            slotOut = ensureMaterialTextureSlot(path, linear);
-            useOut = slotOut != m_defaultMaterialTextureSlot ? 1u : 0u;
-            complete &= useOut != 0;
-        }
-    };
-    texture(mat.useAlbedoTexture, mat.albedoTexturePath, false, matUBO.useAlbedoTexture, matUBO.albedoTextureIndex);
-    texture(mat.useNormalTexture, mat.normalTexturePath, true, matUBO.useNormalTexture, matUBO.normalTextureIndex);
-    texture(mat.useRoughnessTexture, mat.roughnessTexturePath, true, matUBO.useRoughnessTexture,
-            matUBO.roughnessTextureIndex);
-    texture(mat.useMetallicTexture, mat.metallicTexturePath, true, matUBO.useMetallicTexture,
-            matUBO.metallicTextureIndex);
-    texture(mat.useAoTexture, mat.aoTexturePath, true, matUBO.useAoTexture, matUBO.aoTextureIndex);
-    matUBO.useWorldAlignedTexture = mat.useWorldAlignedTexture ? 1u : 0u;
-    matUBO.worldTextureScale = mat.worldTextureScale;
-    matUBO.reflectionStrength = mat.reflectionStrength;
-    matUBO.specular = mat.specular;
-    matUBO.opacity = mat.opacity;
-    matUBO.opacityMask = mat.opacityMask;
-    matUBO.refraction = mat.refraction;
-    matUBO.blendMode = static_cast<uint32_t>(mat.blendMode);
-    if (const MaterialShaderProgram* program = materialShaderProgram(ref.id)) {
-        const auto& textures = program->compiled.textures;
-        for (size_t i = 0; i < textures.size() && i < std::size(matUBO.graphTextureSlots); ++i) {
-            matUBO.graphTextureSlots[i] = ensureMaterialTextureSlot(textures[i].path, textures[i].linear);
-            complete &= textures[i].path.empty() || matUBO.graphTextureSlots[i] != m_defaultMaterialTextureSlot;
-        }
-    }
-    matUBO.textureChannels = (mat.roughnessChannel & 3u) | ((mat.metallicChannel & 3u) << 2) |
-                             ((mat.aoChannel & 3u) << 4);
-    return complete;
+    // Assets and built-ins keep their universal form; a record's own copy (or transient values) is lowered here,
+    // which happens only when its cache slot is rebuilt.
+    const MaterialShaderProgram* program = ref.values ? materialShaderProgram(ref.id) : nullptr;
+    std::optional<UniversalMaterial> lowered;
+    const UniversalMaterial* universal = ref.universal;
+    if (!universal && ref.values) universal = &lowered.emplace(LowerMaterial(*ref.values));
+    return CompileStandardMaterial(universal, program ? &program->compiled : nullptr, m_textureSlots, out);
+}
+
+uint32_t EngineFrameRenderer::entryBlendMode(uint32_t entry) const
+{
+    return reinterpret_cast<const MaterialUBO*>(m_materialRegistry.Data(entry))->blendMode;
 }
 
 size_t EngineFrameRenderer::MaterialSourceAdapter::SlotCount(const RenderObject& object)
@@ -4584,10 +4510,13 @@ void EngineFrameRenderer::resetMaterialRegistry()
     for (InstanceBuffers& buffers : m_instanceBuffers) buffers.materialsWritten = false;
 }
 
-Hephaestus::MaterialRef EngineFrameRenderer::builtinMaterial(Hephaestus::MaterialId& id, const MaterialComponent& values)
+Hephaestus::MaterialRef EngineFrameRenderer::builtinMaterial(BuiltinMaterial& builtin, const MaterialComponent& values)
 {
-    if (!m_materialStore->IsValid(id)) id = m_materialStore->Create(Hephaestus::MaterialKind::Runtime, &values);
-    return {id, &values};
+    if (!m_materialStore->IsValid(builtin.id)) {
+        builtin.id = m_materialStore->Create(Hephaestus::MaterialKind::Runtime, &values);
+        builtin.universal = LowerMaterial(values);
+    }
+    return {builtin.id, &values, &*builtin.universal};
 }
 
 Hephaestus::MaterialRef EngineFrameRenderer::resolveMaterialForSlot(const RenderScene& scene,
@@ -4705,19 +4634,23 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
 {
     ProbeBakeGeometry geometry;
     std::unordered_map<const MaterialComponent*, uint32_t> materialIndex;
-    auto addMaterial = [&](const MaterialComponent* material) {
-        const auto found = materialIndex.find(material);
+    // Baking reads each material's universal semantics: base colour and emitted radiance.
+    auto addMaterial = [&](const Hephaestus::MaterialRef& material) {
+        const auto found = materialIndex.find(material.values);
         if (found != materialIndex.end()) {
             return found->second;
         }
         ProbeBakeMaterial baked;
-        if (material) {
-            baked.albedo = material->albedo;
-            baked.emissive = vscale(material->emissive, material->emissiveStrength);
+        if (material.values) {
+            const UniversalMaterial lowered = material.universal ? UniversalMaterial{} : LowerMaterial(*material.values);
+            const UniversalSurface& surface = (material.universal ? *material.universal : lowered).surface;
+            baked.albedo = Vec3(surface.baseColor.x, surface.baseColor.y, surface.baseColor.z);
+            baked.emissive = vscale(Vec3(surface.emissionColor.x, surface.emissionColor.y, surface.emissionColor.z),
+                                    surface.emissionIntensity);
         }
         const uint32_t index = static_cast<uint32_t>(geometry.materials.size());
         geometry.materials.push_back(baked);
-        materialIndex.emplace(material, index);
+        materialIndex.emplace(material.values, index);
         return index;
     };
 
@@ -4752,11 +4685,11 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
             };
             if (mesh.submeshes.empty()) {
                 addRange(0, static_cast<uint32_t>(mesh.cpuIndices.size()),
-                         addMaterial(resolveMaterialForSlot(extracted, *object, 0).values));
+                         addMaterial(resolveMaterialForSlot(extracted, *object, 0)));
             } else {
                 for (const auto& submesh : mesh.submeshes) {
                     addRange(submesh.indexOffset, submesh.indexCount,
-                             addMaterial(resolveMaterialForSlot(extracted, *object, submesh.materialSlot).values));
+                             addMaterial(resolveMaterialForSlot(extracted, *object, submesh.materialSlot)));
                 }
             }
         }
@@ -4783,7 +4716,6 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
     lists.transientRows.clear();
     lists.batches.clear();
     lists.translucent.clear();
-    lists.particleMaterials.clear();
     lists.localShadows.clear();
     lists.cascades.fill(BatchRange{});
     lists.main = lists.probeSun = lists.id = BatchRange{};
@@ -4929,13 +4861,13 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 // Translucent submeshes of unskinned meshes are drawn after every opaque surface.
                 auto addSurface = [&](const ResolvedMaterial& resolved, uint32_t offset, uint32_t count) {
                     if (count == 0) return;
-                    const MaterialComponent* mat = resolved.material;
-                    if (mat && IsTranslucentBlendMode(mat->blendMode) && !skinned && translucentPipelines) {
+                    const uint32_t blendMode = entryBlendMode(resolved.entry);
+                    if (IsStandardTranslucent(blendMode) && !skinned && translucentPipelines) {
                         const Mat4 drawn = depthLayer == kViewModelLayer ? Mat4::Multiply(*viewModelRebase, object.model)
                                                                          : object.model;
                         TranslucentDraw draw;
                         draw.mesh = &mesh;
-                        draw.material = mat;
+                        draw.blendMode = blendMode;
                         draw.materialId = resolved.id;
                         draw.materialIndex = resolved.entry;
                         draw.row = object.id.index;
@@ -5018,18 +4950,21 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
             for (const RenderParticleEmitter& emitter : scene->ParticleEmitters()) {
                 if (!IsEditorEntityVisible(emitter.entityId, config)) continue;
                 if (emitter.particles.empty() || emitter.materialPath == 0) continue;
-                const MaterialComponent* base = resolveMaterialFromPath(scene->Path(emitter.materialPath)).values;
-                if (!base) continue;
+                const Hephaestus::MaterialRef base = resolveMaterialFromPath(scene->Path(emitter.materialPath));
+                if (!base.values) continue;
+                // Particles draw the emitter's material without its graph, tinted per particle (per-draw values).
+                MaterialUBO baseData;
+                CompileStandardMaterial(base.universal, nullptr, m_textureSlots, baseData);
                 for (const Particle& particle : emitter.particles) {
                     if (particleDraws >= kMaxParticleDraws) break;
                     const float t = std::clamp(particle.age / particle.lifetime, 0.0f, 1.0f);
                     auto mix = [t](float a, float b) { return a + (b - a) * t; };
-                    MaterialComponent& material = lists.particleMaterials.emplace_back(*base);
-                    material.albedo = Vec3(base->albedo.x * mix(emitter.colorStart.x, emitter.colorEnd.x),
-                                           base->albedo.y * mix(emitter.colorStart.y, emitter.colorEnd.y),
-                                           base->albedo.z * mix(emitter.colorStart.z, emitter.colorEnd.z));
-                    material.opacity = base->opacity * std::clamp(mix(emitter.colorStart.w, emitter.colorEnd.w), 0.0f, 1.0f);
-                    if (material.blendMode == MaterialBlendMode::Opaque) material.blendMode = MaterialBlendMode::AlphaBlend;
+                    MaterialUBO data = baseData;
+                    ApplyStandardParticleColor(data,
+                                               Vec3(mix(emitter.colorStart.x, emitter.colorEnd.x),
+                                                    mix(emitter.colorStart.y, emitter.colorEnd.y),
+                                                    mix(emitter.colorStart.z, emitter.colorEnd.z)),
+                                               std::clamp(mix(emitter.colorStart.w, emitter.colorEnd.w), 0.0f, 1.0f));
                     const float half = mix(emitter.sizeStart, emitter.sizeEnd) * particle.sizeScale / kPlaneSize;
                     const float c = std::cos(particle.rotation), sn = std::sin(particle.rotation);
                     const Vec3 right = vadd(vscale(viewRight, c), vscale(viewUp, sn));
@@ -5043,9 +4978,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                     model.m[14] = particle.position.z;
                     TranslucentDraw draw;
                     draw.mesh = &plane;
-                    draw.material = &material;
-                    MaterialUBO data;
-                    buildMaterialData({{}, &material}, data); // per-draw values: no identity, no program
+                    draw.blendMode = data.blendMode;
                     draw.materialIndex = m_materialRegistry.Acquire(&data);
                     m_transientMaterialEntries.push_back(draw.materialIndex);
                     draw.row = transientRow(model, emitter.entityId);
@@ -5573,10 +5506,10 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         // Translucent surfaces, far to near, each its own draw.
         for (const TranslucentDraw& draw : lists.translucent) {
             VkPipeline translucentPipeline =
-                m_pipeline->GetTranslucentPipeline(static_cast<uint32_t>(draw.material->blendMode));
+                m_pipeline->GetTranslucentPipeline(draw.blendMode);
             if (const SurfacePipelines* own = materialShaderPipelines(draw.materialId)) {
-                translucentPipeline = draw.material->blendMode == MaterialBlendMode::Additive ? own->additive
-                                                                                              : own->alphaBlend;
+                translucentPipeline = draw.blendMode == StandardBlendMode(MaterialCoverage::Additive) ? own->additive
+                                                                                                      : own->alphaBlend;
             }
             bindDraw(translucentPipeline, m_pipeline->layout, draw.depthLayer, draw.materialIndex, VK_NULL_HANDLE);
             bindMesh(draw.mesh->vertexBuffer.buffer, draw.mesh->indexBuffer.buffer);

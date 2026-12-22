@@ -15,6 +15,8 @@ struct MaterialComponent;
 
 namespace Hephaestus {
 
+struct UniversalMaterial;
+
 enum class MaterialKind : uint8_t {
     Asset,          ///< a `.hematerial` file (MaterialAssetLibrary); keeps its id when the file is reloaded
     Instance,       ///< derived from a parent material; no producer yet (A4.3 adds parent plus typed overrides)
@@ -43,6 +45,9 @@ struct MaterialIdHash {
 struct MaterialRef {
     MaterialId id;
     const MaterialComponent* values = nullptr; ///< null: the default material
+    /// Its universal semantics when the owner keeps them (assets, built-ins); null: lowered from values when a
+    /// renderer compiles it (a record's own copy, transient values).
+    const UniversalMaterial* universal = nullptr;
 };
 
 /**

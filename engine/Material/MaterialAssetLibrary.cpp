@@ -58,6 +58,10 @@ const MaterialAssetLibrary::Asset* MaterialAssetLibrary::Load(const std::string&
         std::cerr << "[MaterialAssets] " << key << ": " << warning << "\n";
     }
 
+    // Lowered once per file version, beside the values it is derived from; never per frame.
+    std::vector<std::string> lowering;
+    UniversalMaterial universal = LowerMaterialAsset(document, &lowering);
+
     Asset* asset;
     if (known == m_assets.end()) {
         asset = m_assets.emplace(key, std::make_unique<Asset>()).first->second.get();
@@ -75,6 +79,8 @@ const MaterialAssetLibrary::Asset* MaterialAssetLibrary::Load(const std::string&
     asset->name = std::move(document.name);
     asset->fileTime = fileTime;
     asset->shaderTime = shaderTime;
+    asset->universal = std::move(universal);
+    asset->loweringDiagnostics = std::move(lowering);
     return asset;
 }
 

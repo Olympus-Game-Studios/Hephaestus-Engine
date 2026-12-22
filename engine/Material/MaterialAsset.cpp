@@ -2,7 +2,9 @@
 
 #include "../Assets/AssetPathPolicy.h"
 
+#include <algorithm>
 #include <fstream>
+#include <iterator>
 #include <utility>
 
 namespace Hephaestus {
@@ -184,6 +186,17 @@ bool ReadMaterialAsset(const std::filesystem::path& path, MaterialAssetDocument&
         return false;
     }
     return ParseMaterialAsset(std::move(root), out, error);
+}
+
+bool IsMaterialAssetKey(const std::string& key)
+{
+    static const char* const kKeys[] = {
+        "name", "formatVersion", "graph", "extensions", "albedo", "metallic", "roughness", "ao", "emissive",
+        "emissiveStrength", "reflectionStrength", "specular", "opacity", "opacityMask", "refraction", "blendMode",
+        "useAlbedoTexture", "albedoTexturePath", "useNormalTexture", "normalTexturePath", "useRoughnessTexture",
+        "roughnessTexturePath", "useMetallicTexture", "metallicTexturePath", "useAoTexture", "aoTexturePath",
+        "roughnessChannel", "metallicChannel", "aoChannel", "useWorldAlignedTexture", "worldTextureScale"};
+    return std::any_of(std::begin(kKeys), std::end(kKeys), [&](const char* known) { return key == known; });
 }
 
 void StoreMaterialAssetValues(const MaterialComponent& material, const std::string& name, json& root)
