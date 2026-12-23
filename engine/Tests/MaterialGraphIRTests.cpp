@@ -329,10 +329,46 @@ void TestDeterminismAndIdentity()
     Check(BuildMaterialGraphSource(retexturedShader) == sourceA && retexturedShader.samplers.size() == 1 &&
               retexturedShader.samplers[0].resourcePath == "textures/tiles.png",
           "a texture change keeps the program and changes only its texture list");
+    // A4.7: runtime parameters are block reads, so their values are bindings, not program
     Tiled reparametered = BuildTiled(false);
     reparametered.graph.FindNode(reparametered.roughness)->scalar = 0.2f;
-    Check(BuildMaterialGraphSource(GenerateMaterialShader(reparametered.graph)) != sourceA,
-          "Standard bakes parameters: a parameter change changes the program");
+    const MaterialShaderGenerationResult reparameteredShader = GenerateMaterialShader(reparametered.graph);
+    const MaterialShaderGenerationResult originalShader = GenerateMaterialShader(a.graph);
+    Check(BuildMaterialGraphSource(reparameteredShader) == sourceA,
+          "a runtime parameter change keeps the program");
+    Check(originalShader.parameters.size() == 2 && reparameteredShader.parameters.size() == 2,
+          "both runtime parameters are in the block");
+    const auto blockValue = [&](const MaterialShaderGenerationResult& r, NodeID node) {
+        const auto it = std::find_if(r.parameters.begin(), r.parameters.end(),
+                                     [&](const auto& p) { return p.node == uint32_t(node); });
+        return it != r.parameters.end() ? it->value : std::array<float, 4>{-1, -1, -1, -1};
+    };
+    Check(blockValue(originalShader, a.roughness) == std::array<float, 4>{0.7f, 0, 0, 0} &&
+              blockValue(reparameteredShader, a.roughness) == std::array<float, 4>{0.2f, 0, 0, 0},
+          "the block holds each parameter's value, unused components 0");
+    Check(Contains(sourceA, "materialParameters[material.graphParameterBase + ") && !Contains(sourceA, "0.7"),
+          "the program reads parameters from the block, not literals");
+    Tiled reordered = BuildTiled(true); // other node ids: the block follows first use, not ids
+    Check(BuildMaterialGraphSource(GenerateMaterialShader(reordered.graph)) == sourceA,
+          "the parameter layout does not depend on node ids");
+    {
+        // A Static Switch chooses code when compiling: flipping it changes the program
+        Graph graph;
+        const NodeID output = Add(graph, NodeType::MaterialOutput).id;
+        const NodeID choice = Add(graph, NodeType::StaticSwitchParameter).id;
+        const NodeID low = Add(graph, NodeType::ConstantFloat).id;
+        const NodeID high = Add(graph, NodeType::FloatParameter).id;
+        graph.FindNode(low)->scalar = 0.1f;
+        graph.FindNode(high)->scalar = 0.9f;
+        Link(graph, low, 0, choice, 0);
+        Link(graph, high, 0, choice, 1);
+        Link(graph, choice, 0, output, 2);
+        const MaterialShaderGenerationResult off = GenerateMaterialShader(graph);
+        graph.FindNode(choice)->boolValue = true;
+        const MaterialShaderGenerationResult on = GenerateMaterialShader(graph);
+        Check(BuildMaterialGraphSource(off) != BuildMaterialGraphSource(on), "a static switch change changes the program");
+        Check(off.parameters.empty() && on.parameters.size() == 1, "static switches are not block values");
+    }
     Tiled rewired = BuildTiled(false);
     Link(rewired.graph, rewired.sample, 2, rewired.output, 1);
     Check(BuildMaterialGraphSource(GenerateMaterialShader(rewired.graph)) != sourceA, "a topology change changes the program");

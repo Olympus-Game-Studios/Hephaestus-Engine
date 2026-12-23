@@ -127,6 +127,50 @@ void ApplyMaterialGraphRequirements(const MaterialEditor::MaterialGraphIR& ir, M
     std::sort(r.unsupported.begin(), r.unsupported.end());
 }
 
+std::vector<MaterialParameter> GraphMaterialParameters(const MaterialEditor::MaterialGraphIR& ir)
+{
+    using MaterialEditor::NodeType;
+    std::vector<MaterialParameter> out;
+    out.reserve(ir.parameters.size());
+    for (const MaterialEditor::GraphParameter& declared : ir.parameters) {
+        MaterialParameter parameter;
+        parameter.name = declared.name;
+        parameter.node = static_cast<uint32_t>(declared.node);
+        const auto& v = declared.value;
+        switch (declared.kind) {
+        case NodeType::TextureParameter:
+            parameter.type = MaterialParameter::Type::Texture;
+            parameter.value = declared.texture >= 0 && size_t(declared.texture) < ir.textures.size()
+                                  ? nlohmann::json(ir.textures[size_t(declared.texture)].path)
+                                  : nlohmann::json("");
+            break;
+        case NodeType::ColorParameter:
+            parameter.type = MaterialParameter::Type::MaterialRgb;
+            parameter.value = nlohmann::json::array({v[0], v[1], v[2]});
+            break;
+        case NodeType::Vector2Parameter:
+            parameter.type = MaterialParameter::Type::Float2;
+            parameter.value = nlohmann::json::array({v[0], v[1]});
+            break;
+        case NodeType::BoolParameter:
+        case NodeType::StaticSwitchParameter:
+            parameter.type = MaterialParameter::Type::Bool;
+            parameter.value = v[0] != 0.0f ? 1 : 0;
+            parameter.compileTime = declared.kind == NodeType::StaticSwitchParameter;
+            break;
+        default:
+            parameter.type = MaterialParameter::Type::Float;
+            parameter.value = v[0];
+            break;
+        }
+        out.push_back(std::move(parameter));
+    }
+    std::sort(out.begin(), out.end(), [](const MaterialParameter& a, const MaterialParameter& b) {
+        return a.name != b.name ? a.name < b.name : a.node < b.node;
+    });
+    return out;
+}
+
 namespace {
 
 bool ParseFallback(const json& value, MaterialFallback& out)
@@ -245,6 +289,7 @@ UniversalMaterial LowerMaterialAsset(const MaterialAssetDocument& document, std:
                 if (ir.errors.empty()) ir.errors.push_back({0, "the graph cannot be read", {}});
             }
             ApplyMaterialGraphRequirements(ir, out.requirements);
+            out.parameters = GraphMaterialParameters(ir);
             if (graphOut) {
                 graphOut->ir = std::make_shared<const MaterialEditor::MaterialGraphIR>(std::move(ir));
                 graphOut->needsProgram = needsProgram;

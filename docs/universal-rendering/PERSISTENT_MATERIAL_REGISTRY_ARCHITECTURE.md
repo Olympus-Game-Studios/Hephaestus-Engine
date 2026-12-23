@@ -53,7 +53,9 @@ A record's cache is rebuilt only when one of its keys differs:
 |---|---|
 | `generation` | The record slot is reused by another entity |
 | `contentSync` (new on `RenderObject`) | Flags, mesh parts, material paths or the record's own material copy changed in `RenderScene::Sync`. Not transform, pose or bounds |
-| epoch | A material source changed (see below) |
+| epoch | A genuinely global material source changed (see below) |
+| stale shared entry (A4.7) | `InvalidateMaterial` marked a shared entry the record uses; only records listed as its dependents rebuild |
+| record invalidated (A4.7) | `InvalidateRecord` marked that record (an editor shader override changed) |
 | retry | Data was incomplete (a texture not loaded yet) and the 500 ms retry interval passed |
 | slot count | A pass asks for a slot beyond those resolved |
 
@@ -74,15 +76,17 @@ Every path that can change what a material resolves to either changes the record
 | Runtime property change on an entity's `Material` | Record copy differs → `contentSync` |
 | Material or shader override assigned to an entity (`appliedMaterialPaths`, `Material` added or removed) | `contentSync` |
 | Mesh changed, record created or destroyed | `contentSync` / generation / `BeginFrame` sweep |
-| Material asset saved or edited (hot reload in place) | `loadMaterialFromPath` reloads the cache entry → `Invalidate()` |
+| Material asset saved or edited (hot reload in place) | `loadMaterialFromPath` reloads the cache entry → `InvalidateMaterial(id)`: only records using that material rebuild (A4.7; before, `Invalidate()`) |
 | Material path resolving to another file (asset created, moved or deleted) | `resolveMaterialFromPath` sees a different result than its last check → `Invalidate()` |
 | Model default materials changed (reimport) | `m_meshDefaultMaterials` check → `Invalidate()` |
-| Material graph compiled or removed (`SetMaterialShaderOverride`) | `Invalidate()` |
+| Material graph compiled or removed (`SetMaterialShaderOverride`) | The override's binding version changes; the next frame calls `InvalidateRecord` for that entity's record only (A4.7; before, `Invalidate()`) |
 | Project root changed | `Invalidate()` |
 | Texture finished loading after a failed attempt | Incomplete data → rebuilt after `Retry()` (500 ms) |
 | Renderer resources destroyed (device loss, shutdown) | `resetMaterialRegistry()`: cache cleared, registry reset, every GPU copy marked for full rewrite |
 
 Path and model-default checks are swept once per 500 ms in `beginMaterialFrame`, not per object, which keeps hot reload responsive without per-object file lookups.
+
+**Dependents (A4.7).** Each shared entry keeps the indices of the records that acquired it. The list is compacted (stale indices removed, duplicates dropped with a visit stamp) when it grows past twice its last compacted size plus 64, so churn stays bounded. `InvalidateMaterial` marks the material's shared entries stale and visits only their dependents. `RenderMaterialCache::Totals` counts global, material and record invalidations; `renderer.profile` reports them as `materials.changes`. Randomized tests compare the cache against one rebuilt from scratch every frame. Parameter blocks and programs are described in [MATERIAL_PARAMETER_ARCHITECTURE.md](MATERIAL_PARAMETER_ARCHITECTURE.md).
 
 `renderer.set_material_cache false` (or `HEPHAESTUS_MATERIAL_CACHE=0`) advances the epoch every frame, so every record resolves again each frame. That is the comparison switch the roadmap required; captures with it on and off are identical.
 

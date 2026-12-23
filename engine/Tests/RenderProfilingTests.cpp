@@ -133,6 +133,21 @@ int main()
     check(!call("renderer.profile", {{"frames", 5000}}).Ok(), "Frames above the request deadline are rejected");
     check(!call("renderer.profile", {{"warmupFrames", -1}}).Ok(), "Negative warmup is rejected");
 
+    // firstFrame summarizes from an earlier frame still in the history (a change made between two calls is included).
+    backend.rendered = 200;
+    auto since = service.Post({"renderer.profile", {{"frames", 20}, {"firstFrame", 190}}});
+    service.Tick();
+    check(since.result.wait_for(std::chrono::seconds(0)) == std::future_status::timeout, "firstFrame waits for its frames");
+    backend.rendered = 213; // 190..209 plus 4 frames of GPU latency
+    service.Tick();
+    const auto sinceResult = since.result.get();
+    check(sinceResult.Ok() && backend.profiledFirst == 190 && backend.profiledCount == 20, "Profile starts at firstFrame");
+    check(!call("renderer.profile", {{"firstFrame", 0}}).Ok(), "firstFrame 0 is rejected");
+    check(!call("renderer.profile", {{"firstFrame", 300}}).Ok(), "A frame not rendered yet is rejected");
+    backend.rendered = 10000;
+    check(!call("renderer.profile", {{"frames", 10}, {"firstFrame", 100}}).Ok(), "A frame no longer in the history is rejected");
+    backend.rendered = 213;
+
     // A renderer that stops presenting fails instead of hanging.
     auto stalled = service.Post({"renderer.profile", {{"frames", 1}}});
     for (int i = 0; i < 302; ++i) service.Tick();

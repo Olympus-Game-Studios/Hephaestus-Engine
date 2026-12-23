@@ -556,6 +556,66 @@ bool MaterialCompatibility::Blocking(const MaterialCompatibilityPolicy& policy) 
     });
 }
 
+uint64_t CompatibilityInputKey(const MaterialCompatibilityRequest& request)
+{
+    std::string key;
+    const auto put = [&key](uint64_t value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
+    const auto text = [&key, &put](const std::string& value) {
+        put(value.size());
+        key += value;
+    };
+    const UniversalMaterial& m = *request.material;
+    const UniversalSurface& s = m.surface;
+    put(m.requirements.required);
+    put(m.requirements.optional);
+    for (const std::string& entry : m.requirements.rendererSpecific) text(entry);
+    put(0);
+    for (const std::string& entry : m.requirements.unsupported) text(entry);
+    put(uint64_t(s.baseColorTexture.has_value()) | uint64_t(s.normalTexture.has_value()) << 1 |
+        uint64_t(s.metallicTexture.has_value()) << 2 | uint64_t(s.roughnessTexture.has_value()) << 3 |
+        uint64_t(s.occlusionTexture.has_value()) << 4 | uint64_t(s.uv.source) << 8 | uint64_t(m.fallback) << 16 |
+        uint64_t(m.Portable()) << 24 | uint64_t(request.graphNeedsProgram) << 25 |
+        uint64_t(request.programAvailable) << 26 | uint64_t(request.meshAttributes != nullptr) << 27);
+    if (request.meshAttributes) put(*request.meshAttributes);
+    for (const MaterialExtension& extension : m.extensions) {
+        text(extension.id);
+        put(uint64_t(extension.version) << 1 | uint64_t(extension.required));
+    }
+    if (const MaterialEditor::MaterialGraphIR* ir = request.graph) {
+        put(uint64_t(ir->ok) | uint64_t(ir->portability) << 8 | uint64_t(ir->requirements) << 16);
+        for (const MaterialEditor::GraphValue& value : ir->values) {
+            put(uint64_t(value.op) | uint64_t(value.type) << 8 | uint64_t(uint32_t(value.node)) << 32);
+            for (const int32_t arg : value.args) put(uint32_t(arg));
+            text(value.swizzle);
+        }
+        for (const int32_t output : ir->outputs) put(uint32_t(output));
+        for (const MaterialEditor::GraphNodeUse& use : ir->nodes) {
+            put(uint64_t(uint32_t(use.node)) | uint64_t(use.type) << 32 | uint64_t(use.portability) << 48);
+            put(use.requirements);
+            text(use.typeName);
+        }
+        put(ir->textures.size());
+        for (const MaterialEditor::GraphExtension& extension : ir->extensions) {
+            text(extension.definition.owner);
+            text(extension.definition.typeName);
+        }
+        for (const auto* list : {&ir->errors, &ir->warnings}) {
+            put(list->size());
+            for (const MaterialEditor::GraphDiagnostic& diagnostic : *list) {
+                put(uint32_t(diagnostic.node));
+                text(diagnostic.message);
+                text(diagnostic.suggestion);
+            }
+        }
+    }
+    uint64_t hash = 14695981039346656037ull; // FNV-1a
+    for (const unsigned char byte : key) {
+        hash ^= byte;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
 MaterialCompatibility EvaluateMaterialCompatibility(const MaterialCompatibilityRequest& request)
 {
     const RendererProfile& renderer = *request.renderer;

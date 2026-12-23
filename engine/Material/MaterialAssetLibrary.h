@@ -34,8 +34,15 @@ public:
         std::vector<std::string> loweringDiagnostics; ///< what lowering kept without interpreting (not logged)
         LoweredMaterialGraph graph; ///< its graph's IR (A4.6), lowered with universal; ir null without a graph
         /// Compatibility with the library's target renderer (SetCompatibilityTarget), evaluated when the asset loads
-        /// or the target changes: never per frame. Anything short of compatible is logged once per file version.
+        /// or the target changes: never per frame. Anything short of compatible is logged once per evaluation. A
+        /// reload whose CompatibilityInputKey is unchanged (a colour, roughness or parameter value edit) keeps it.
         MaterialCompatibility compatibility;
+        uint64_t compatibilityKey = 0;
+    };
+    /// Since construction: compatibility evaluations run, and reloads that kept their result.
+    struct EvaluationStats {
+        uint64_t evaluated = 0;
+        uint64_t kept = 0;
     };
     enum class LoadResult { Unchanged, Loaded, Reloaded, Missing };
 
@@ -61,11 +68,13 @@ public:
     const Asset* Load(const std::string& materialPath, LoadResult* result = nullptr);
     const Asset* Find(MaterialId id) const;
     size_t Count() const { return m_assets.size(); }
+    const EvaluationStats& GetEvaluationStats() const { return m_evaluations; }
     /// Forgets every asset and destroys its id (renderer shutdown); the next Load reads files again.
     void Clear();
 
 private:
-    void evaluate(Asset& asset) const;
+    /// keepUnchanged: skip the evaluation when the asset's inputs have the key of its current result.
+    void evaluate(Asset& asset, bool keepUnchanged);
 
     std::shared_ptr<MaterialStore> m_store;
     std::string m_projectRoot;
@@ -75,6 +84,7 @@ private:
     std::unordered_map<std::string, std::unique_ptr<Asset>> m_assets;        ///< by resolved path; stable addresses
     std::unordered_map<std::string, std::filesystem::file_time_type> m_failed; ///< unreadable files by resolved path
     std::unordered_map<MaterialId, Asset*, MaterialIdHash> m_byId;
+    EvaluationStats m_evaluations;
 };
 
 } // namespace Hephaestus

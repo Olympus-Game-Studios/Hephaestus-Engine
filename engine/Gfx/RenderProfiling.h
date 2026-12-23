@@ -114,6 +114,24 @@ struct FrameSample {
     uint64_t materialCacheBytes = 0;    ///< per-record and shared material caches (CPU)
     uint32_t materialIdentities = 0;    ///< live MaterialStore identities: assets, record overrides, built-ins
     uint64_t materialIdentityBytes = 0; ///< the MaterialStore's slots and free list (CPU)
+    // A4.7: compiled graph programs, parameter blocks and invalidation. "Total" fields count since the renderer
+    // started; the others are this frame or current.
+    uint32_t graphPrograms = 0;           ///< distinct compiled graph programs loaded
+    uint32_t graphBindings = 0;           ///< materials (assets and editor overrides) drawn with one of them
+    uint64_t programLoadsTotal = 0;       ///< programs created
+    uint64_t programReusesTotal = 0;      ///< bindings that found their program already loaded
+    uint64_t pipelinesCreatedTotal = 0;   ///< graph pipeline sets built
+    float pipelineCreateMs = 0.0f;        ///< building them this frame
+    uint64_t pipelinesRetiredTotal = 0;   ///< pipeline sets retired (destroyed after the frames in flight)
+    uint32_t pipelinesRetiredPending = 0; ///< retired and not destroyed yet
+    uint32_t parameterBlocks = 0;         ///< live parameter blocks
+    uint32_t parameterValues = 0;         ///< vec4s they hold
+    uint32_t parameterBlocksUploaded = 0; ///< blocks written to this image's copy
+    uint64_t parameterUploadBytes = 0;
+    uint64_t parameterBufferBytes = 0;    ///< every image's parameter buffer (GPU)
+    uint64_t invalidationsTotal = 0;          ///< global material cache invalidations
+    uint64_t materialInvalidationsTotal = 0;  ///< per-material and per-record invalidations
+    uint64_t recordsInvalidatedTotal = 0;     ///< records they made stale
     float mainPrepareMs = 0.0f;         ///< collecting main pass draw items (inside batchBuildMs)
     float mainBatchMs = 0.0f;           ///< batching them
     uint32_t materialCapacity = 0;      ///< entries the table holds before it must grow

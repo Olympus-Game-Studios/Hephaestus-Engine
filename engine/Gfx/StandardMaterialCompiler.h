@@ -8,9 +8,11 @@
 
 #include "../Core/Math.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace Hephaestus {
 
@@ -55,7 +57,8 @@ struct alignas(16) MaterialUBO {
     float refraction;
     uint32_t blendMode;       // StandardBlendMode
     uint32_t textureChannels; // roughness, metallic, AO map channel, 2 bits each
-    uint32_t graphPadding[2];
+    uint32_t graphParameterBase; // first vec4 of the material's graph parameter block (binding 9); 0: none
+    uint32_t graphPadding;
     uint32_t graphTextureSlots[16]; // shaders/triangle.frag graphTextureSlots, read by compiled material graphs
 };
 static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144);
@@ -78,14 +81,24 @@ protected:
 uint32_t StandardBlendMode(MaterialCoverage coverage);
 inline bool IsStandardTranslucent(uint32_t blendMode) { return blendMode == 1 || blendMode == 2; }
 
-/// Compiles material (null: the default material) for the Standard shaders. program: the Material Graph program the
+/// Compiles material (null: the default material) for the Standard shaders. program: the Material Graph bindings the
 /// material is drawn with, whose textures fill graphTextureSlots; null when it draws with the surface shader.
-/// Returns false when a texture is not available yet: the data is usable, and compiled again once it loads.
+/// graphParameterBase: where the renderer placed the program's parameter values (CompiledMaterialShader::parameters)
+/// in its parameter block storage. Returns false when a texture is not available yet: the data is usable, and
+/// compiled again once it loads.
 bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMaterialShader* program,
-                             StandardTextureSlots& textures, MaterialUBO& out);
+                             StandardTextureSlots& textures, MaterialUBO& out, uint32_t graphParameterBase = 0);
 
 /// Particles tint their material over their life: base colour times tint, opacity times alpha, and an opaque
 /// material blends so that it can fade. Applied to the compiled data of the emitter's material.
 void ApplyStandardParticleColor(MaterialUBO& material, const Vec3& tint, float alpha);
+
+/// The values of a graph program's runtime parameters, in its block order (CompiledMaterialShader::parameters), as
+/// Standard's parameter block holds them: one vec4 each. A value comes from the material's universal parameter
+/// declared by the same graph node when there is one (the authored value), otherwise from the program's file (a
+/// program compiled before the graph lost that parameter, or a material without universal semantics: an editor
+/// preview).
+void StandardGraphParameterValues(const UniversalMaterial* material, const CompiledMaterialShader& program,
+                                  std::vector<std::array<float, 4>>& out);
 
 } // namespace Hephaestus

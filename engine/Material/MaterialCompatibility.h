@@ -194,6 +194,11 @@ struct MaterialCompatibilityRequest {
 
 /// Pure and deterministic; microseconds. Never call it per frame.
 MaterialCompatibility EvaluateMaterialCompatibility(const MaterialCompatibilityRequest& request);
+/// A hash of everything in the request's material, graph and flags that evaluation reads: requirements, which
+/// textures are present, the UV source, extensions, the fallback, the graph's operations, nodes, textures and
+/// diagnostics. Plain values (colours, roughness, parameter values, texture paths, graph constants) are not part of
+/// it, so a material whose key is unchanged needs no new evaluation against the same renderer, device and policy.
+uint64_t CompatibilityInputKey(const MaterialCompatibilityRequest& request);
 
 const char* CompatibilityLevelName(CompatibilityLevel level);
 const char* CompatibilitySubjectName(CompatibilitySubject subject);

@@ -175,7 +175,12 @@ bool SaveMaterialAssetCompat(const std::filesystem::path& path,
         diagnostics.push_back("Kept the last compiled shader: the " + missingNode->serializedType +
                               " node's plugin is not loaded, so the graph cannot be compiled.");
     } else if (graph.HasSourceGraph() && !graph.IsLegacyMode() && GraphNeedsCompiledShader(graph)) {
-        MaterialShaderCompileResult compiled = CompileMaterialGraph(graph, FindMaterialShaderSourceDirectory());
+        // A save that changes only parameter values or textures keeps the program it replaces: no shader compile.
+        Hephaestus::CompiledMaterialShader previous;
+        std::string readError;
+        const bool hasPrevious = Hephaestus::ReadCompiledMaterialShader(shaderPath, previous, readError);
+        MaterialShaderCompileResult compiled =
+            CompileMaterialGraph(graph, FindMaterialShaderSourceDirectory(), hasPrevious ? &previous : nullptr);
         diagnostics = std::move(compiled.diagnostics);
         std::string writeError;
         if (compiled.ok && Hephaestus::WriteCompiledMaterialShader(shaderPath, compiled.shader, writeError)) {

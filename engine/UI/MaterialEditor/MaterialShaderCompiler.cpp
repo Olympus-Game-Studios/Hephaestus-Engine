@@ -3,8 +3,12 @@
 #include "MaterialShaderGenerator.h"
 #include "../../Core/AppPaths.h"
 
+#include <algorithm>
+#include <chrono>
+#include <deque>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
 #include <glslang/Public/ResourceLimits.h>
@@ -26,6 +30,38 @@ bool ReadText(const std::filesystem::path& path, std::string& out) {
     out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     return true;
 }
+
+/// Hash of triangle.frag and every .glsl beside it (its includes), in name order: what a program is compiled against.
+std::uint64_t SurfaceSourceHash(const std::filesystem::path& directory, const std::string& surfaceSource) {
+    std::vector<std::filesystem::path> includes;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+        if (entry.path().extension() == ".glsl") includes.push_back(entry.path());
+    }
+    std::sort(includes.begin(), includes.end());
+    std::string all = surfaceSource;
+    std::string text;
+    for (const std::filesystem::path& include : includes) {
+        if (include.filename() == kGraphInclude) continue;
+        all += '\0' + include.filename().string() + '\0';
+        if (ReadText(include, text)) all += text;
+    }
+    return Hephaestus::HashMaterialShaderSource(all);
+}
+
+struct CachedProgram {
+    std::uint64_t sourceHash = 0;
+    std::uint64_t surfaceHash = 0;
+    std::vector<std::uint32_t> spirv;
+    std::vector<std::uint32_t> spirvRayTraced;
+};
+
+/// Programs compiled in this process, most recent last. shortcut: a fixed count (each holds two SPIR-V builds, about
+/// 0.3 MB); an editing session revisits a handful of programs, so 32 is enough until a measured session needs more.
+constexpr size_t kProgramCacheSize = 32;
+std::mutex g_compileMutex;
+std::deque<CachedProgram> g_programs;
+MaterialShaderCompileStats g_stats;
 
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
 
@@ -128,12 +164,19 @@ std::filesystem::path FindMaterialShaderSourceDirectory() {
     return {};
 }
 
-MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::filesystem::path& shaderSourceDirectory) {
-    return CompileMaterialShader(GenerateMaterialShader(graph), shaderSourceDirectory);
+MaterialShaderCompileStats GetMaterialShaderCompileStats() {
+    std::lock_guard lock(g_compileMutex);
+    return g_stats;
+}
+
+MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::filesystem::path& shaderSourceDirectory,
+                                                 const Hephaestus::CompiledMaterialShader* reusable) {
+    return CompileMaterialShader(GenerateMaterialShader(graph), shaderSourceDirectory, reusable);
 }
 
 MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGenerationResult& generated,
-                                                  const std::filesystem::path& shaderSourceDirectory) {
+                                                  const std::filesystem::path& shaderSourceDirectory,
+                                                  const Hephaestus::CompiledMaterialShader* reusable) {
     MaterialShaderCompileResult result;
     if (!generated.ok) {
         result.diagnostics = generated.diagnostics;
@@ -144,6 +187,7 @@ MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGeneration
     for (const GeneratedSamplerBinding& sampler : generated.samplers) {
         result.shader.textures.push_back({sampler.resourcePath, sampler.linear});
     }
+    result.shader.parameters = generated.parameters;
 
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
     std::string surfaceSource;
@@ -152,12 +196,41 @@ MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGeneration
                                      "so the material cannot be compiled.");
         return result;
     }
-    result.ok = CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, false, result.shader.spirv,
+    Hephaestus::CompiledMaterialShader& shader = result.shader;
+    shader.surfaceHash = SurfaceSourceHash(shaderSourceDirectory, surfaceSource);
+    std::lock_guard lock(g_compileMutex);
+    if (reusable && reusable->interfaceVersion == shader.interfaceVersion && reusable->sourceHash == shader.sourceHash &&
+        reusable->surfaceHash == shader.surfaceHash && !reusable->spirv.empty()) {
+        shader.spirv = reusable->spirv;
+        shader.spirvRayTraced = reusable->spirvRayTraced;
+        ++g_stats.reused;
+        result.ok = true;
+        return result;
+    }
+    const auto cached = std::find_if(g_programs.begin(), g_programs.end(), [&](const CachedProgram& program) {
+        return program.sourceHash == shader.sourceHash && program.surfaceHash == shader.surfaceHash;
+    });
+    if (cached != g_programs.end()) {
+        shader.spirv = cached->spirv;
+        shader.spirvRayTraced = cached->spirvRayTraced;
+        ++g_stats.reused;
+        result.ok = true;
+        return result;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    result.ok = CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, false, shader.spirv,
                                result.diagnostics) &&
-                CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, true, result.shader.spirvRayTraced,
+                CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, true, shader.spirvRayTraced,
                                result.diagnostics);
+    ++g_stats.compiled;
+    g_stats.compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (result.ok) {
+        if (g_programs.size() >= kProgramCacheSize) g_programs.pop_front();
+        g_programs.push_back({shader.sourceHash, shader.surfaceHash, shader.spirv, shader.spirvRayTraced});
+    }
 #else
     (void)shaderSourceDirectory;
+    (void)reusable;
     result.diagnostics.push_back("This editor was built without a shader compiler, so per-pixel material graphs "
                                  "cannot be compiled.");
 #endif

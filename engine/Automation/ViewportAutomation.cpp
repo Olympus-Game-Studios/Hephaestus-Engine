@@ -176,17 +176,22 @@ namespace {
 constexpr std::uint64_t kGpuResultLatencyFrames = 4;
 // The MCP request deadline is 30 seconds; keep a profile well inside it at 60 frames per second.
 constexpr std::uint64_t kMaxProfileFrames = 1200;
+constexpr std::uint64_t kProfileHistoryFrames = 4096; // FrameSampleHistory::kCapacity
 constexpr std::uint64_t kMaxWarmupFrames = 600;
 
 class ProfileOperation final : public DeferredOperation {
 public:
-    ProfileOperation(std::uint64_t warmup, std::uint64_t frames) : m_Warmup(warmup), m_Frames(frames) {}
+    /// first: summarize from that already-rendered frame (still in the frame history) instead of after warmup, so a
+    /// change made between two calls is inside the summary.
+    ProfileOperation(std::uint64_t warmup, std::uint64_t frames, std::uint64_t first = 0)
+        : m_Warmup(warmup), m_Frames(frames), m_First(first) {}
 
     std::optional<ToolResult> Poll(ToolContext& ctx) override
     {
         const std::uint64_t rendered = ctx.Backend().RenderedFrameCount();
-        if (m_First == 0) {
-            m_First = rendered + m_Warmup + 1;
+        if (!m_Started) {
+            if (m_First == 0) m_First = rendered + m_Warmup + 1;
+            m_Started = true;
             m_LastProgress = rendered;
             m_StalledTicks = 0;
         }
@@ -209,6 +214,7 @@ private:
     std::uint64_t m_Warmup;
     std::uint64_t m_Frames;
     std::uint64_t m_First = 0;
+    bool m_Started = false;
     std::uint64_t m_LastProgress = 0;
     std::uint64_t m_StalledTicks = 0;
 };
@@ -258,11 +264,13 @@ void RegisterRendererDiagnostics(AutomationService& service)
         });
     add("renderer.profile",
         "Wait for warmupFrames, then summarize the next frames rendered: CPU phase and GPU pass time percentiles, "
-        "draw and dispatch counts and peak VMA memory.",
+        "draw and dispatch counts and peak VMA memory. firstFrame (a renderer.state renderedFrames value + 1, still "
+        "in the frame history) summarizes from that frame instead, to include frames since an earlier call.",
         {{"type", "object"},
          {"properties",
           {{"frames", {{"type", "integer"}, {"minimum", 1}, {"maximum", kMaxProfileFrames}}},
-           {"warmupFrames", {{"type", "integer"}, {"minimum", 0}, {"maximum", kMaxWarmupFrames}}}}},
+           {"warmupFrames", {{"type", "integer"}, {"minimum", 0}, {"maximum", kMaxWarmupFrames}}},
+           {"firstFrame", {{"type", "integer"}, {"minimum", 1}}}}},
          {"additionalProperties", false}},
         [](ToolContext& ctx, const Json& args) -> ToolOutcome {
             std::uint64_t frames = 0;
@@ -273,7 +281,18 @@ void RegisterRendererDiagnostics(AutomationService& service)
                                            "frames must be 1-1200 and warmupFrames 0-600");
             if (!ctx.Backend().GetRendererDiagnostics(false).value("available", false))
                 return ToolResult::Failure(ErrorCode::ToolUnavailable, "RendererUnavailable: no initialized renderer");
-            return std::make_unique<ProfileOperation>(warmup, frames);
+            std::uint64_t first = 0;
+            if (args.contains("firstFrame")) {
+                const std::uint64_t rendered = ctx.Backend().RenderedFrameCount();
+                const Json& value = args["firstFrame"];
+                if (!value.is_number_integer() || value.get<std::int64_t>() < 1 ||
+                    std::uint64_t(value.get<std::int64_t>()) > rendered + 1 ||
+                    std::uint64_t(value.get<std::int64_t>()) + kProfileHistoryFrames <= rendered + frames)
+                    return ToolResult::Failure(ErrorCode::InvalidArguments,
+                                               "firstFrame must be a rendered frame still in the frame history");
+                first = std::uint64_t(value.get<std::int64_t>());
+            }
+            return std::make_unique<ProfileOperation>(warmup, frames, first);
         });
     add("renderer.set_visibility",
         "Set main-view camera culling: spatial (default), linear (every record's bounds tested, the reference) or off "

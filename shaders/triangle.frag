@@ -54,10 +54,16 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     float refraction;         // offset 124 (reserved)
     uint blendMode;           // offset 128: 0 opaque, 1 alpha blend, 2 additive, 3 masked
     uint textureChannels;     // offset 132: roughness, metallic, AO map channel, 2 bits each (0 R .. 3 A)
-    uint graphPadding0;       // offset 136
+    uint graphParameterBase;  // offset 136: first vec4 of the material's graph parameter block (materialParameters)
     uint graphPadding1;       // offset 140
     uvec4 graphTextureSlots[4]; // offset 144: texture slots a compiled material graph samples
 } material;
+
+#ifdef MATERIAL_GRAPH
+// Graph parameter values (A4.7): one vec4 per runtime parameter, one block per material, starting at
+// material.graphParameterBase. A value changes without compiling the program again.
+layout(std430, set = 0, binding = 9) readonly buffer MaterialParameters { vec4 materialParameters[]; };
+#endif
 
 layout(set = 0, binding = 3) uniform sampler2D materialTextures[MAX_TEXTURE_SLOTS];
 layout(set = 0, binding = 5) uniform sampler2D environmentMap;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -8,21 +9,37 @@
 namespace Hephaestus {
 
 /// Bumped whenever the surface contract a compiled graph is built against changes (shaders/triangle.frag,
-/// material_common.glsl, MaterialUBO); a file with another version is ignored and the material draws with the
-/// standard surface until the editor compiles it again.
-inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 1;
+/// material_common.glsl, MaterialUBO); a file outside the versions read below is ignored and the material draws with
+/// the standard surface until the editor compiles it again. Version 2 (A4.7) reads runtime parameters from the
+/// material's parameter block; version 1 programs bake them and still draw unchanged.
+inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 2;
+inline constexpr std::uint32_t kOldestMaterialShaderInterfaceVersion = 1;
 
 /// A material graph compiled into its own copy of the surface fragment shader, saved beside the material as
-/// `<name>.hemshader` so packaged games need no shader compiler.
+/// `<name>.hemshader` so packaged games need no shader compiler. Two parts: the program (sourceHash and SPIR-V),
+/// which depends only on what shapes the generated code and is shared by every material with the same program; and
+/// the material's bindings (textures, parameter values), which change without compiling
+/// (docs/universal-rendering/MATERIAL_PARAMETER_ARCHITECTURE.md).
 struct CompiledMaterialShader {
     std::uint32_t interfaceVersion = kMaterialShaderInterfaceVersion;
-    std::uint64_t sourceHash = 0;           ///< hash of the generated graph source, to tell when it is out of date
+    std::uint64_t sourceHash = 0;           ///< hash of the generated graph source: the program's identity
+    /// Hash of the surface shader sources it was compiled against (version 2; 0 when unknown), so a program is reused
+    /// only for the same graph code and the same engine shaders.
+    std::uint64_t surfaceHash = 0;
     struct Texture {
         std::string path;    ///< portable path
         bool linear = false; ///< data such as normals or masks, sampled without sRGB decoding
         bool operator==(const Texture&) const = default;
     };
     std::vector<Texture> textures;          ///< in MaterialUBO::graphTextureSlots order
+    /// A runtime parameter (Float, Bool, Color, Vector2 Parameter nodes): one vec4 of the material's block.
+    struct Parameter {
+        std::uint32_t node = 0;       ///< the parameter node's stable id in the material's graph
+        std::uint32_t components = 1; ///< 1–4; unused components are 0
+        std::array<float, 4> value{};
+        bool operator==(const Parameter&) const = default;
+    };
+    std::vector<Parameter> parameters;      ///< block order; empty for version 1 programs (values baked)
     std::vector<std::uint32_t> spirv;       ///< triangle.frag with the graph
     std::vector<std::uint32_t> spirvRayTraced; ///< the RAY_TRACED_SHADOWS build, for GPUs with ray queries
 };
@@ -33,7 +50,7 @@ std::filesystem::path CompiledMaterialShaderPath(const std::filesystem::path& ma
 bool WriteCompiledMaterialShader(const std::filesystem::path& path, const CompiledMaterialShader& shader,
                                  std::string& outError);
 
-/// False when the file is missing, malformed or built for another interface version.
+/// False when the file is missing, malformed or built for an interface version this build does not read.
 bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMaterialShader& outShader,
                                 std::string& outError);
 

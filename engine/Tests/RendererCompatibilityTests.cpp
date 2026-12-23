@@ -480,6 +480,60 @@ void CachedResults(const fs::path& root)
     fs::last_write_time(file, fs::last_write_time(file) + std::chrono::seconds(2));
     asset = library.Load("assets/Cached.hematerial", &result);
     CHECK(result == MaterialAssetLibrary::LoadResult::Reloaded && asset->compatibility.level == CompatibilityLevel::Unsupported);
+
+    // A4.7: a value-only edit (same requirements, extensions and graph structure) keeps the result without evaluating.
+    const MaterialAssetLibrary::EvaluationStats before = library.GetEvaluationStats();
+    write(R"({"name":"Cached","albedo":[0.2,0.4,0.6],"roughness":0.9,"extensions":{"vendor.x":{"required":true}}})");
+    fs::last_write_time(file, fs::last_write_time(file) + std::chrono::seconds(4));
+    asset = library.Load("assets/Cached.hematerial", &result);
+    const MaterialAssetLibrary::EvaluationStats after = library.GetEvaluationStats();
+    CHECK(result == MaterialAssetLibrary::LoadResult::Reloaded && asset->compatibility.level == CompatibilityLevel::Unsupported);
+    CHECK(after.evaluated == before.evaluated && after.kept == before.kept + 1);
+}
+
+/// CompatibilityInputKey changes with what evaluation reads (requirements, extensions, graph structure, mesh) and not
+/// with values.
+void InputKey()
+{
+    const auto key = [](const UniversalMaterial& m, const MaterialGraphIR* graph = nullptr, const uint32_t* mesh = nullptr) {
+        MaterialCompatibilityRequest request;
+        request.material = &m;
+        request.graph = graph;
+        request.meshAttributes = mesh;
+        return CompatibilityInputKey(request);
+    };
+    UniversalMaterial m = LowerMaterial(MaterialComponent{});
+    const uint64_t base = key(m);
+    UniversalMaterial valueEdit = m;
+    valueEdit.surface.baseColor = {0.1f, 0.2f, 0.3f};
+    valueEdit.surface.roughness = 0.9f;
+    CHECK(key(valueEdit) == base);
+    UniversalMaterial extended = m;
+    extended.extensions = {{"vendor.x", 1, true}};
+    CHECK(key(extended) != base);
+    UniversalMaterial required = m;
+    required.requirements.required |= uint32_t(MaterialFeature::Emission);
+    CHECK(key(required) != base);
+    const uint32_t mesh = 0;
+    CHECK(key(m, nullptr, &mesh) != base);
+
+    GraphMaterial g;
+    Node& output = g.graph.CreateNode(NodeType::MaterialOutput);
+    const NodeID outputId = output.id;
+    Node& parameter = g.graph.CreateNode(NodeType::FloatParameter);
+    const NodeID parameterId = parameter.id;
+    parameter.scalar = 0.25f;
+    Link(g.graph, parameterId, 0, outputId, 2);
+    g.Lower();
+    const uint64_t graphKey = key(g.material, g.ir.get());
+    g.graph.FindNode(parameterId)->scalar = 0.75f;
+    g.Lower();
+    CHECK(key(g.material, g.ir.get()) == graphKey); // a runtime parameter value
+    Node& constant = g.graph.CreateNode(NodeType::ConstantFloat);
+    const NodeID constantId = constant.id;
+    Link(g.graph, constantId, 0, outputId, 1);
+    g.Lower();
+    CHECK(key(g.material, g.ir.get()) != graphKey); // structure
 }
 
 void Reporting()
@@ -584,6 +638,7 @@ int main(int argc, char** argv)
     GraphCompatibility();
     CustomGlsl();
     CachedResults(root);
+    InputKey();
     Reporting();
     EvaluationCost();
 

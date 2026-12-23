@@ -119,12 +119,18 @@ struct MaterialExtension {
 };
 
 /// A named value a material exposes for instances and runtime code to override. Flat materials have none: each of
-/// their values is a surface field. Graph parameters fill this when graphs are lowered (A4.5).
+/// their values is a surface field. A graph's parameter nodes that its outputs reach fill this when the graph is
+/// lowered (A4.7). Renderer-independent: how a renderer stores the value (Standard: a vec4 in the material's parameter
+/// block) is that renderer's business (docs/universal-rendering/MATERIAL_PARAMETER_ARCHITECTURE.md).
 struct MaterialParameter {
     enum class Type : uint8_t { Float, Float2, MaterialRgb, Float4, Bool, Texture };
     std::string name;
     Type type = Type::Float;
-    nlohmann::json value; ///< numbers or an array of them; a portable texture key for Texture
+    nlohmann::json value; ///< numbers or an array of them (Bool: 0 or 1); a portable texture key for Texture
+    uint32_t node = 0;    ///< the declaring graph node's stable id: the parameter's identity in its material
+    /// A Static Switch: the value chooses part of the graph when it is compiled, so changing it changes a renderer's
+    /// program; every other parameter is a runtime value.
+    bool compileTime = false;
     bool operator==(const MaterialParameter&) const = default;
 };
 
@@ -203,6 +209,8 @@ UniversalMaterial LowerMaterial(const MaterialComponent& authored, std::vector<s
 /// "graph.<node type>" unsupported entries for operations no renderer implements as authored (and "graph.invalid").
 /// LowerMaterialAsset applies it; an editor applies it to the graph being edited.
 void ApplyMaterialGraphRequirements(const MaterialEditor::MaterialGraphIR& ir, MaterialRequirements& requirements);
+/// The universal parameters a lowered graph declares (UniversalMaterial::parameters), sorted by name then node.
+std::vector<MaterialParameter> GraphMaterialParameters(const MaterialEditor::MaterialGraphIR& ir);
 
 /// The graph of a material document, as LowerMaterialAsset lowered it.
 struct LoweredMaterialGraph {

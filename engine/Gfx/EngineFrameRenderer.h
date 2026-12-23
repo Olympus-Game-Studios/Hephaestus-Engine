@@ -709,12 +709,56 @@ private:
     static constexpr uint32_t kInitialInstanceCapacity = 4096;  // rows and stream entries; both grow on demand
 
     // Material asset cache (hot-reloads from .hematerial files)
-    // A material's compiled graph (`.hemshader`); its pipelines are built on first draw and dropped with the swapchain.
-    struct MaterialShaderProgram {
-        CompiledMaterialShader compiled;
+    // A compiled Material Graph program (A4.7): SPIR-V and pipelines, shared by every material whose `.hemshader` (or
+    // editor override) names the same program: same graph code, engine shader sources and interface. Pipelines are
+    // built on first draw and dropped with the swapchain; when the last material lets the program go they are retired
+    // and destroyed once the frames in flight are done with them (no device wait).
+    struct GraphProgram {
+        uint64_t key = 0;
+        std::vector<uint32_t> spirv;
+        std::vector<uint32_t> spirvRayTraced;
         SurfacePipelines pipelines;
         bool pipelinesFailed = false;
+        uint32_t users = 0;
     };
+    // A material's compiled graph: its bindings (textures, parameter values; compiled.spirv is moved to the program),
+    // the program they bind and the material's parameter block. version changes with every rebinding.
+    struct MaterialShaderProgram {
+        CompiledMaterialShader compiled;
+        GraphProgram* program = nullptr;
+        const Hephaestus::UniversalMaterial* universal = nullptr; // an asset's: parameter values are read from it
+        uint32_t parameterBase = 0; // m_parameterBlocks reference; 0: no runtime parameters
+        uint64_t version = 0;
+    };
+    std::unordered_multimap<uint64_t, std::unique_ptr<GraphProgram>> m_graphPrograms; // by program key
+    Hephaestus::RenderParameterBlocks m_parameterBlocks; // runtime parameter values (binding 9)
+    static constexpr uint32_t kInitialParameterCapacity = 256; // vec4s per image copy; grows on demand
+    /// Binds a material to compiled's program (shared when known) and parameter values (from universal when given);
+    /// releases what it had.
+    void bindMaterialProgram(MaterialShaderProgram& binding, CompiledMaterialShader&& compiled,
+                             const Hephaestus::UniversalMaterial* universal);
+    /// The binding's parameter block for its current values (a new reference).
+    uint32_t acquireParameterBlock(const MaterialShaderProgram& binding);
+    void unbindMaterialProgram(MaterialShaderProgram& binding);
+    struct RetiredPipelines {
+        SurfacePipelines pipelines;
+        uint64_t lastUsedFrame = 0; // m_frameSerial when retired (RetireIdleEntries)
+    };
+    std::unordered_map<uint64_t, RetiredPipelines> m_retiredPipelines;
+    uint64_t m_nextRetiredPipelines = 0;
+    void retirePipelines(SurfacePipelines& pipelines);
+    /// Destroys retired pipelines no frame in flight can still use; all: every one (the device is idle).
+    void destroyRetiredPipelines(bool all);
+    struct GraphProgramStats {
+        uint64_t loads = 0;            // programs created from loaded bindings
+        uint64_t reuses = 0;           // bindings that found their program already loaded
+        uint64_t pipelinesCreated = 0; // pipeline sets built (each: opaque, culled, blend, additive)
+        double pipelineMs = 0.0;
+        uint64_t pipelinesRetired = 0;
+        float framePipelineMs = 0.0f;  // this frame
+    } m_programStats;
+    // Editor overrides' binding versions as last applied to their records, by entity.
+    std::unordered_map<uint32_t, uint64_t> m_appliedOverrideVersions;
     // Material identities and loaded assets (renderer-independent, engine/Material); the renderer keeps what it
     // derives from them: compiled programs by material id, registry entries (m_materialCache).
     std::shared_ptr<Hephaestus::MaterialStore> m_materialStore = std::make_shared<Hephaestus::MaterialStore>();
@@ -783,10 +827,12 @@ private:
     std::vector<uint32_t> m_previousTransientEntries;
     struct MaterialFrameStats {
         float sourcesMs = 0.0f;   // material files and model defaults rechecked
-        float syncMs = 0.0f;      // registry entries written to this image's table
+        float syncMs = 0.0f;      // registry entries and parameter blocks written to this image's copies
         uint32_t entriesUploaded = 0;
         uint64_t uploadBytes = 0;
         bool fullUpload = false;
+        uint32_t parameterBlocksUploaded = 0;
+        uint64_t parameterUploadBytes = 0;
     } m_materialFrame;
     /// Compiles a material's Standard data from its universal semantics (lowering a record's own copy first);
     /// false when a texture it asks for did not load (yet).
@@ -883,6 +929,11 @@ private:
         uint32_t materialCapacity = 0;
         uint64_t materialCursor = 0;      // registry changes this image's table has applied
         bool materialsWritten = false;    // false: the table holds nothing yet (new buffer)
+        VulkanBuffer parameters;          // graph parameter blocks (binding 9), vec4s
+        void* parametersMapped = nullptr;
+        uint32_t parameterCapacity = 0;   // vec4s
+        uint64_t parameterCursor = 0;     // m_parameterBlocks changes this copy has applied
+        bool parametersWritten = false;
         Hephaestus::InstanceRowTracker tracker;
     };
     std::vector<InstanceBuffers> m_instanceBuffers;
@@ -954,7 +1005,8 @@ private:
     /// shadow views kept (shadowViewSets), each caster's items adjacent.
     void collectShadowCasters(const RenderScene& scene, const FrameRenderConfig& config);
     void uploadDrawLists(const RenderScene* scene, uint32_t imageIndex);
-    bool growInstanceBuffers(uint32_t imageIndex, uint32_t rows, uint32_t stream, uint32_t materials);
+    bool growInstanceBuffers(uint32_t imageIndex, uint32_t rows, uint32_t stream, uint32_t materials,
+                             uint32_t parameters);
     void writeInstanceDescriptors(uint32_t imageIndex);
     void destroyInstanceBuffers();
     uint64_t instanceBufferBytes() const;

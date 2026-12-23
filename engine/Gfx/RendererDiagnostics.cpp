@@ -151,7 +151,23 @@ Json ToJson(const FrameSample& s)
               {"registryBytes", s.materialRegistryBytes},
               {"cacheBytes", s.materialCacheBytes},
               {"identities", s.materialIdentities},
-              {"identityBytes", s.materialIdentityBytes}}},
+              {"identityBytes", s.materialIdentityBytes},
+              {"graphPrograms", s.graphPrograms},
+              {"graphBindings", s.graphBindings},
+              {"programLoadsTotal", s.programLoadsTotal},
+              {"programReusesTotal", s.programReusesTotal},
+              {"pipelinesCreatedTotal", s.pipelinesCreatedTotal},
+              {"pipelineCreateMs", s.pipelineCreateMs},
+              {"pipelinesRetiredTotal", s.pipelinesRetiredTotal},
+              {"pipelinesRetiredPending", s.pipelinesRetiredPending},
+              {"parameterBlocks", s.parameterBlocks},
+              {"parameterValues", s.parameterValues},
+              {"parameterBlocksUploaded", s.parameterBlocksUploaded},
+              {"parameterUploadBytes", s.parameterUploadBytes},
+              {"parameterBufferBytes", s.parameterBufferBytes},
+              {"invalidationsTotal", s.invalidationsTotal},
+              {"materialInvalidationsTotal", s.materialInvalidationsTotal},
+              {"recordsInvalidatedTotal", s.recordsInvalidatedTotal}}},
             {"shadowCulling",
              {{"mode", VisibilityModeName(static_cast<VisibilityMode>(s.shadowCullingMode))},
               {"views", s.shadowViews},
@@ -688,7 +704,28 @@ Json SummarizeRendererProfile(const EngineFrameRenderer& renderer, uint64_t firs
         {"cacheBytes", ToJson(column([](const FrameSample& s) { return static_cast<double>(s.materialCacheBytes); }))},
         {"identities", ToJson(column([](const FrameSample& s) { return s.materialIdentities; }))},
         {"identityBytes",
-         ToJson(column([](const FrameSample& s) { return static_cast<double>(s.materialIdentityBytes); }))}};
+         ToJson(column([](const FrameSample& s) { return static_cast<double>(s.materialIdentityBytes); }))},
+        {"graphPrograms", ToJson(column([](const FrameSample& s) { return s.graphPrograms; }))},
+        {"pipelineCreateMs", ToJson(column([](const FrameSample& s) { return s.pipelineCreateMs; }))},
+        {"parameterUploadBytes",
+         ToJson(column([](const FrameSample& s) { return static_cast<double>(s.parameterUploadBytes); }))},
+        {"parameterBufferBytes",
+         ToJson(column([](const FrameSample& s) { return static_cast<double>(s.parameterBufferBytes); }))}};
+    if (!samples.empty()) {
+        // Totals since the renderer started: the last frame's minus the one before the first is what the profiled
+        // frames did (the first frame's own changes included).
+        const FrameSample* before = samples.front().frame > 0 ? renderer.FrameHistory().Find(samples.front().frame - 1) : nullptr;
+        const FrameSample& first = before ? *before : samples.front();
+        const FrameSample& last = samples.back();
+        out["materials"]["changes"] = {
+            {"programLoads", last.programLoadsTotal - first.programLoadsTotal},
+            {"programReuses", last.programReusesTotal - first.programReusesTotal},
+            {"pipelinesCreated", last.pipelinesCreatedTotal - first.pipelinesCreatedTotal},
+            {"pipelinesRetired", last.pipelinesRetiredTotal - first.pipelinesRetiredTotal},
+            {"invalidations", last.invalidationsTotal - first.invalidationsTotal},
+            {"materialInvalidations", last.materialInvalidationsTotal - first.materialInvalidationsTotal},
+            {"recordsInvalidated", last.recordsInvalidatedTotal - first.recordsInvalidatedTotal}};
+    }
     out["shadowCulling"] = {
         {"mode", samples.empty() ? "off" : VisibilityModeName(static_cast<VisibilityMode>(samples.back().shadowCullingMode))},
         {"views", ToJson(column([](const FrameSample& s) { return s.shadowViews; }))},

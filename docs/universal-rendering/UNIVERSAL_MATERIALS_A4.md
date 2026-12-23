@@ -407,3 +407,14 @@ Whether a renderer can draw a material correctly, and if not what is responsible
 - **Fallback.** New authored key `"compatibility": {"fallback": "none" | "surface" | "diagnostic"}` (`UniversalMaterial::fallback`; `IsMaterialAssetKey("compatibility")`). `DiagnosticMaterial()` is the documented diagnostic material. Grey is never substituted.
 - **Ownership.** `MaterialAsset`, `UniversalMaterial`, the graph model and IR, the CPU evaluator, `CompiledMaterialShader` and compatibility form `HephaestusMaterialCore` (no Qt or Vulkan), which the runtime, the editor and packaging validation link.
 - **Cache.** `MaterialAssetLibrary::Asset` keeps `graph` (the IR) and `compatibility`, evaluated once per file version and again only on `SetCompatibilityTarget`. Nothing runs per frame.
+
+## A4.7: parameter blocks and selective invalidation
+
+Parameter values are now separate from compiled programs, and a change rebuilds only what depends on it. The design is in [MATERIAL_PARAMETER_ARCHITECTURE.md](MATERIAL_PARAMETER_ARCHITECTURE.md) ([report](A4_7_REPORT.md)). What it changes for this document:
+
+- **Parameters are declared.** `UniversalMaterial::parameters` is filled from the graph IR (`GraphMaterialParameters`). Each entry has a name, type, value, the declaring node's stable id, and `compileTime` (Static Switch). It has no renderer offsets.
+- **The program seam.** `CompileStandardMaterial(..., graphParameterBase)` writes the material's block base into `MaterialUBO::graphParameterBase`, which took over a padding word, so the layout size is unchanged. `StandardGraphParameterValues` gives the block's values, taken from the universal material by node.
+- **Programs are shared.** Programs are no longer owned per `MaterialId`: a material's binding points at a shared `GraphProgram` keyed by program identity, so equal graphs share pipelines. A reload that keeps its program keeps its pipelines.
+- **Invalidation replaces the epoch for reloads.** The rows of the invalidation table above that said "Every slot (the asset's reload)" and "graph override set or removed" now rebuild only the records using that material (`InvalidateMaterial`) or that entity (`InvalidateRecord`). The global epoch remains for project root changes, a path resolving to another asset, model default changes and the cache-off switch.
+- **`vkDeviceWaitIdle` on a compiled-shader reload is gone.** Pipelines whose last program user goes are destroyed after `MAX_FRAMES_IN_FLIGHT` frames.
+- **Compatibility** is re-evaluated on reload only when `CompatibilityInputKey` changes. Value edits keep the result.

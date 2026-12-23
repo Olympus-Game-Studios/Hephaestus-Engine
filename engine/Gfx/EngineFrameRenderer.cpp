@@ -823,6 +823,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         m_probeGI.ForgetMesh(retired.mesh.vertexBuffer.buffer);
         retired.mesh.Destroy(m_device->allocator);
     });
+    destroyRetiredPipelines(false); // programs no material uses any more
     
     // Deferred readback fallback: if the immediate readback below didn't run
     // (e.g. submit failed), drain any pending pick on the next frame where the
@@ -877,7 +878,10 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     vkResetFences(m_device->device, 1, &m_inFlightFences[m_currentFrame]);
     const auto prepareStart = ProfileClock::now();
     
-    // Shader overrides of entity materials follow the entity's material copy in this frame's render scene.
+    m_programStats.framePipelineMs = 0.0f;
+
+    // Shader overrides of entity materials follow the entity's material copy in this frame's render scene. A record
+    // whose override was set, rebound or removed since the last frame is rebuilt; no other record is.
     m_frameMaterialOverrides.clear();
     if (scene) {
         for (const auto& [entityId, program] : m_materialShaderOverrides) {
@@ -887,6 +891,21 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
             if (id) {
                 m_frameMaterialOverrides[id] = program.get();
             }
+            auto [applied, added] = m_appliedOverrideVersions.try_emplace(entityId, 0);
+            if (object && applied->second != program->version) {
+                m_materialCache.InvalidateRecord(object->id.index);
+                applied->second = program->version;
+            }
+        }
+        for (auto applied = m_appliedOverrideVersions.begin(); applied != m_appliedOverrideVersions.end();) {
+            if (m_materialShaderOverrides.count(applied->first)) {
+                ++applied;
+                continue;
+            }
+            if (const RenderObject* object = scene->FindByEntity(static_cast<entt::entity>(applied->first))) {
+                m_materialCache.InvalidateRecord(object->id.index);
+            }
+            applied = m_appliedOverrideVersions.erase(applied);
         }
     }
     beginMaterialFrame(scene);
@@ -1256,6 +1275,24 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     sample.materialCacheBytes = m_materialCache.MemoryBytes();
     sample.materialIdentities = m_materialStore->LiveCount();
     sample.materialIdentityBytes = m_materialStore->MemoryBytes();
+    sample.graphPrograms = static_cast<uint32_t>(m_graphPrograms.size());
+    sample.graphBindings = static_cast<uint32_t>(m_materialShaderPrograms.size() + m_materialShaderOverrides.size());
+    sample.programLoadsTotal = m_programStats.loads;
+    sample.programReusesTotal = m_programStats.reuses;
+    sample.pipelinesCreatedTotal = m_programStats.pipelinesCreated;
+    sample.pipelineCreateMs = m_programStats.framePipelineMs;
+    sample.pipelinesRetiredTotal = m_programStats.pipelinesRetired;
+    sample.pipelinesRetiredPending = static_cast<uint32_t>(m_retiredPipelines.size());
+    sample.parameterBlocks = m_parameterBlocks.LiveBlocks();
+    sample.parameterValues = m_parameterBlocks.LiveValues();
+    sample.parameterBlocksUploaded = m_materialFrame.parameterBlocksUploaded;
+    sample.parameterUploadBytes = m_materialFrame.parameterUploadBytes;
+    for (const InstanceBuffers& buffers : m_instanceBuffers) {
+        sample.parameterBufferBytes += uint64_t(buffers.parameterCapacity) * sizeof(Hephaestus::RenderParameterBlocks::Value);
+    }
+    sample.invalidationsTotal = m_materialCache.GetTotals().invalidations;
+    sample.materialInvalidationsTotal = m_materialCache.GetTotals().materialInvalidations;
+    sample.recordsInvalidatedTotal = m_materialCache.GetTotals().recordsInvalidated;
     sample.mainPrepareMs = m_drawLists.mainPrepareMs;
     sample.mainBatchMs = m_drawLists.mainBatchMs;
     sample.materialCapacity = imageIndex < m_instanceBuffers.size() ? m_instanceBuffers[imageIndex].materialCapacity : 0;
@@ -2559,7 +2596,8 @@ bool EngineFrameRenderer::createUniformBuffers()
     m_instanceBuffers.clear();
     m_instanceBuffers.resize(imageCount);
     for (uint32_t image = 0; image < static_cast<uint32_t>(imageCount); ++image) {
-        if (!growInstanceBuffers(image, kInitialInstanceCapacity, kInitialInstanceCapacity, kInitialMaterialCapacity)) {
+        if (!growInstanceBuffers(image, kInitialInstanceCapacity, kInitialInstanceCapacity, kInitialMaterialCapacity,
+                                 kInitialParameterCapacity)) {
             std::cerr << "[EngineFrameRenderer] Failed to create the instance and material buffers\n";
             return false;
         }
@@ -2590,7 +2628,8 @@ Handle KeyHandle(uint64_t key)
 }
 } // namespace
 
-bool EngineFrameRenderer::growInstanceBuffers(uint32_t imageIndex, uint32_t rows, uint32_t stream, uint32_t materials)
+bool EngineFrameRenderer::growInstanceBuffers(uint32_t imageIndex, uint32_t rows, uint32_t stream, uint32_t materials,
+                                              uint32_t parameters)
 {
     InstanceBuffers& buffers = m_instanceBuffers[imageIndex];
     VkPhysicalDeviceProperties props;
@@ -2649,6 +2688,18 @@ bool EngineFrameRenderer::growInstanceBuffers(uint32_t imageIndex, uint32_t rows
         }
         ok &= buffers.materialCapacity >= materials;
     }
+    if (parameters > buffers.parameterCapacity) {
+        using Value = Hephaestus::RenderParameterBlocks::Value;
+        const uint32_t capacity = GrownCapacity(buffers.parameterCapacity, parameters, kInitialParameterCapacity,
+                                                storageLimit / sizeof(Value));
+        if (capacity > buffers.parameterCapacity &&
+            replace(buffers.parameters, buffers.parametersMapped, VkDeviceSize(capacity) * sizeof(Value),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
+            buffers.parameterCapacity = capacity;
+            buffers.parametersWritten = false;
+        }
+        ok &= buffers.parameterCapacity >= parameters;
+    }
     return ok;
 }
 
@@ -2659,10 +2710,11 @@ void EngineFrameRenderer::writeInstanceDescriptors(uint32_t imageIndex)
     const VkDescriptorBufferInfo materialInfo{m_materialBuffers[imageIndex].buffer, 0, sizeof(MaterialUBO)};
     const VkDescriptorBufferInfo rowsInfo{buffers.rows.buffer, 0, VK_WHOLE_SIZE};
     const VkDescriptorBufferInfo streamInfo{buffers.stream.buffer, 0, VK_WHOLE_SIZE};
-    VkWriteDescriptorSet writes[3] = {};
-    const VkDescriptorBufferInfo* infos[3] = {&materialInfo, &rowsInfo, &streamInfo};
-    const uint32_t bindings[3] = {1, 7, 8};
-    for (int i = 0; i < 3; ++i) {
+    const VkDescriptorBufferInfo parametersInfo{buffers.parameters.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet writes[4] = {};
+    const VkDescriptorBufferInfo* infos[4] = {&materialInfo, &rowsInfo, &streamInfo, &parametersInfo};
+    const uint32_t bindings[4] = {1, 7, 8, 9};
+    for (int i = 0; i < 4; ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = m_descriptorSets[imageIndex];
         writes[i].dstBinding = bindings[i];
@@ -2670,7 +2722,7 @@ void EngineFrameRenderer::writeInstanceDescriptors(uint32_t imageIndex)
         writes[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = infos[i];
     }
-    vkUpdateDescriptorSets(m_device->device, 3, writes, 0, nullptr);
+    vkUpdateDescriptorSets(m_device->device, 4, writes, 0, nullptr);
 }
 
 void EngineFrameRenderer::destroyInstanceBuffers()
@@ -2679,6 +2731,8 @@ void EngineFrameRenderer::destroyInstanceBuffers()
         InstanceBuffers& buffers = m_instanceBuffers[image];
         if (buffers.rowsMapped) vmaUnmapMemory(m_device->allocator, buffers.rows.allocation);
         if (buffers.streamMapped) vmaUnmapMemory(m_device->allocator, buffers.stream.allocation);
+        if (buffers.parametersMapped) vmaUnmapMemory(m_device->allocator, buffers.parameters.allocation);
+        buffers.parameters.Destroy(m_device->allocator);
         if (buffers.materialsMapped && image < m_materialBuffers.size()) {
             vmaUnmapMemory(m_device->allocator, m_materialBuffers[image].allocation);
         }
@@ -2693,7 +2747,8 @@ uint64_t EngineFrameRenderer::instanceBufferBytes() const
     uint64_t bytes = 0;
     for (const InstanceBuffers& buffers : m_instanceBuffers) {
         bytes += uint64_t(buffers.rowCapacity) * sizeof(Hephaestus::RenderInstanceRow) +
-                 uint64_t(buffers.streamCapacity) * sizeof(uint32_t) + uint64_t(buffers.materialCapacity) * m_materialStride;
+                 uint64_t(buffers.streamCapacity) * sizeof(uint32_t) + uint64_t(buffers.materialCapacity) * m_materialStride +
+                 uint64_t(buffers.parameterCapacity) * sizeof(Hephaestus::RenderParameterBlocks::Value);
     }
     return bytes;
 }
@@ -2709,7 +2764,7 @@ bool EngineFrameRenderer::createDescriptorSets()
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, static_cast<uint32_t>(imageCount) },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(imageCount) },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(imageCount) * (kTextureArraySize + 3) },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(imageCount) * 2 }  // instance rows and stream
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(imageCount) * 3 }  // instance rows, stream, parameters
     };
     
     VkDescriptorPoolCreateInfo poolInfo{};
@@ -4064,7 +4119,8 @@ Hephaestus::MaterialRef EngineFrameRenderer::loadMaterialFromPath(const std::str
     Load result = Load::Missing;
     const Hephaestus::MaterialAssetLibrary::Asset* asset = m_materialAssets.Load(materialPath, &result);
     if (!asset) return {};
-    if (result == Load::Reloaded) m_materialCache.Invalidate(); // in place: every cache built from the old values rebuilds
+    // Reloaded in place (values, graph or compiled program changed): only the records drawing it rebuild.
+    if (result == Load::Reloaded) m_materialCache.InvalidateMaterial(asset->id);
     if (result != Load::Unchanged) loadMaterialShaderProgram(*asset);
     // An author-chosen diagnostic fallback is drawn instead of the material (reported when the asset loaded).
     const Hephaestus::UniversalMaterial* universal =
@@ -4074,43 +4130,136 @@ Hephaestus::MaterialRef EngineFrameRenderer::loadMaterialFromPath(const std::str
 
 void EngineFrameRenderer::loadMaterialShaderProgram(const Hephaestus::MaterialAssetLibrary::Asset& asset)
 {
-    std::unique_ptr<MaterialShaderProgram> program;
+    std::optional<CompiledMaterialShader> compiled;
     if (asset.shaderTime != std::filesystem::file_time_type{} && !asset.compatibility.drawDiagnostic) {
-        program = std::make_unique<MaterialShaderProgram>();
         std::string shaderError;
-        if (!ReadCompiledMaterialShader(CompiledMaterialShaderPath(asset.path), program->compiled, shaderError)) {
+        if (!ReadCompiledMaterialShader(CompiledMaterialShaderPath(asset.path), compiled.emplace(), shaderError)) {
             std::cerr << "[EngineFrameRenderer] " << shaderError << "; drawing " << asset.path.generic_string()
                       << " with the standard surface shader\n";
-            program.reset();
+            compiled.reset();
         }
     }
-    if (const auto existing = m_materialShaderPrograms.find(asset.id); existing != m_materialShaderPrograms.end()) {
-        if (m_pipeline) {
-            if (existing->second->pipelines.opaque != VK_NULL_HANDLE ||
-                existing->second->pipelines.alphaBlend != VK_NULL_HANDLE) {
-                vkDeviceWaitIdle(m_device->device);
-            }
-            m_pipeline->DestroySurfacePipelines(existing->second->pipelines);
+    auto existing = m_materialShaderPrograms.find(asset.id);
+    if (!compiled) {
+        if (existing != m_materialShaderPrograms.end()) {
+            unbindMaterialProgram(*existing->second);
+            m_materialShaderPrograms.erase(existing);
         }
-        m_materialShaderPrograms.erase(existing);
+        return;
     }
-    if (program) m_materialShaderPrograms[asset.id] = std::move(program);
+    if (existing == m_materialShaderPrograms.end()) {
+        existing = m_materialShaderPrograms.emplace(asset.id, std::make_unique<MaterialShaderProgram>()).first;
+    }
+    bindMaterialProgram(*existing->second, std::move(*compiled), &asset.universal);
+}
+
+uint32_t EngineFrameRenderer::acquireParameterBlock(const MaterialShaderProgram& binding)
+{
+    std::vector<Hephaestus::RenderParameterBlocks::Value> values;
+    StandardGraphParameterValues(binding.universal, binding.compiled, values);
+    return m_parameterBlocks.Acquire(values.data(), static_cast<uint32_t>(values.size()));
+}
+
+void EngineFrameRenderer::bindMaterialProgram(MaterialShaderProgram& binding, CompiledMaterialShader&& compiled,
+                                              const Hephaestus::UniversalMaterial* universal)
+{
+    // The program: shared with every binding of the same graph code, engine shaders and interface (equal SPIR-V).
+    const uint64_t key = (compiled.sourceHash * 0x9e3779b97f4a7c15ull) ^ compiled.surfaceHash ^
+                         (uint64_t(compiled.interfaceVersion) << 56);
+    GraphProgram* program = nullptr;
+    for (auto [it, end] = m_graphPrograms.equal_range(key); it != end; ++it) {
+        if (it->second->spirv == compiled.spirv && it->second->spirvRayTraced == compiled.spirvRayTraced) {
+            program = it->second.get();
+            break;
+        }
+    }
+    if (program) {
+        ++m_programStats.reuses;
+    } else {
+        auto created = std::make_unique<GraphProgram>();
+        created->key = key;
+        created->spirv = std::move(compiled.spirv);
+        created->spirvRayTraced = std::move(compiled.spirvRayTraced);
+        program = m_graphPrograms.emplace(key, std::move(created))->second.get();
+        ++m_programStats.loads;
+    }
+    ++program->users;
+    compiled.spirv = {};
+    compiled.spirvRayTraced = {};
+
+    // Its runtime parameter values, one vec4 each, in a block shared with every material holding equal values. Taken
+    // before the old ones go, so a program or block the binding keeps is never retired and remade.
+    const uint32_t oldBase = binding.parameterBase;
+    GraphProgram* oldProgram = binding.program;
+    binding.compiled = std::move(compiled);
+    binding.universal = universal;
+    binding.parameterBase = acquireParameterBlock(binding);
+    binding.program = program;
+    m_parameterBlocks.Release(oldBase);
+    MaterialShaderProgram old;
+    old.program = oldProgram;
+    unbindMaterialProgram(old);
+    ++binding.version;
+}
+
+void EngineFrameRenderer::unbindMaterialProgram(MaterialShaderProgram& binding)
+{
+    m_parameterBlocks.Release(binding.parameterBase);
+    binding.parameterBase = 0;
+    GraphProgram* program = std::exchange(binding.program, nullptr);
+    ++binding.version;
+    if (!program || --program->users > 0) return;
+    retirePipelines(program->pipelines);
+    for (auto [it, end] = m_graphPrograms.equal_range(program->key); it != end; ++it) {
+        if (it->second.get() == program) {
+            m_graphPrograms.erase(it);
+            break;
+        }
+    }
+}
+
+void EngineFrameRenderer::retirePipelines(SurfacePipelines& pipelines)
+{
+    if (pipelines.opaque == VK_NULL_HANDLE && pipelines.opaqueBackface == VK_NULL_HANDLE &&
+        pipelines.alphaBlend == VK_NULL_HANDLE && pipelines.additive == VK_NULL_HANDLE) {
+        return;
+    }
+    m_retiredPipelines[m_nextRetiredPipelines++] = {pipelines, m_frameSerial};
+    pipelines = {};
+    ++m_programStats.pipelinesRetired;
+}
+
+void EngineFrameRenderer::destroyRetiredPipelines(bool all)
+{
+    const auto destroy = [this](RetiredPipelines& retired) {
+        if (m_pipeline) m_pipeline->DestroySurfacePipelines(retired.pipelines);
+    };
+    if (!all) {
+        RetireIdleEntries(m_retiredPipelines, m_frameSerial, MAX_FRAMES_IN_FLIGHT, destroy);
+        return;
+    }
+    for (auto& [key, retired] : m_retiredPipelines) destroy(retired);
+    m_retiredPipelines.clear();
 }
 
 const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(Hephaestus::MaterialId material)
 {
     if (!m_pipeline) return nullptr;
     MaterialShaderProgram* found = materialShaderProgram(material);
-    if (!found) return nullptr;
-    MaterialShaderProgram& program = *found;
+    if (!found || !found->program) return nullptr;
+    GraphProgram& program = *found->program;
     if (program.pipelines.opaque == VK_NULL_HANDLE && !program.pipelinesFailed) {
-        const bool rayTraced = m_probeGI.HardwareRayTracingAvailable() && !program.compiled.spirvRayTraced.empty();
-        if (!m_pipeline->CreateSurfacePipelines(rayTraced ? program.compiled.spirvRayTraced : program.compiled.spirv,
-                                                program.pipelines)) {
+        const auto start = std::chrono::steady_clock::now();
+        const bool rayTraced = m_probeGI.HardwareRayTracingAvailable() && !program.spirvRayTraced.empty();
+        if (!m_pipeline->CreateSurfacePipelines(rayTraced ? program.spirvRayTraced : program.spirv, program.pipelines)) {
             std::cerr << "[EngineFrameRenderer] A compiled material shader failed to build; drawing it with the "
                          "standard surface shader\n";
             program.pipelinesFailed = true;
         }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        ++m_programStats.pipelinesCreated;
+        m_programStats.pipelineMs += ms;
+        m_programStats.framePipelineMs += static_cast<float>(ms);
     }
     return program.pipelinesFailed ? nullptr : &program.pipelines;
 }
@@ -4118,33 +4267,21 @@ const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(Hephaestus:
 void EngineFrameRenderer::SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader)
 {
     if (entity == entt::null) return;
+    // The entity's record is rebuilt at the next frame, when its binding version differs from the one applied.
     const uint32_t entityId = static_cast<uint32_t>(entity);
-    if (const auto existing = m_materialShaderOverrides.find(entityId); existing != m_materialShaderOverrides.end()) {
-        CompiledMaterialShader& current = existing->second->compiled;
-        if (shader && current.sourceHash == shader->sourceHash && current.spirv == shader->spirv &&
-            current.spirvRayTraced == shader->spirvRayTraced) {
-            // Same program, other textures: keep its pipelines; the material's texture slots are rebuilt.
-            current.textures = shader->textures;
-            m_materialCache.Invalidate();
-            return;
+    auto existing = m_materialShaderOverrides.find(entityId);
+    if (!shader) {
+        if (existing != m_materialShaderOverrides.end()) {
+            unbindMaterialProgram(*existing->second);
+            m_materialShaderOverrides.erase(existing);
         }
-        if (m_pipeline) {
-            if (existing->second->pipelines.opaque != VK_NULL_HANDLE ||
-                existing->second->pipelines.alphaBlend != VK_NULL_HANDLE) {
-                vkDeviceWaitIdle(m_device->device);
-            }
-            m_pipeline->DestroySurfacePipelines(existing->second->pipelines);
-        }
-        m_materialShaderOverrides.erase(existing);
-        m_frameMaterialOverrides.clear(); // rebuilt at the next frame
-        m_materialCache.Invalidate();
+        return;
     }
-    if (shader) {
-        m_materialCache.Invalidate(); // the entity's material gains the graph's texture slots and pipelines
-        auto program = std::make_unique<MaterialShaderProgram>();
-        program->compiled = *shader;
-        m_materialShaderOverrides[entityId] = std::move(program);
+    if (existing == m_materialShaderOverrides.end()) {
+        existing = m_materialShaderOverrides.emplace(entityId, std::make_unique<MaterialShaderProgram>()).first;
     }
+    CompiledMaterialShader copy = *shader;
+    bindMaterialProgram(*existing->second, std::move(copy), nullptr);
 }
 
 EngineFrameRenderer::MaterialShaderProgram* EngineFrameRenderer::materialShaderProgram(Hephaestus::MaterialId material) const
@@ -4159,12 +4296,9 @@ EngineFrameRenderer::MaterialShaderProgram* EngineFrameRenderer::materialShaderP
 
 void EngineFrameRenderer::destroyMaterialShaderPipelines()
 {
+    destroyRetiredPipelines(true); // callers have waited for the device
     if (!m_pipeline) return;
-    for (auto& [material, program] : m_materialShaderPrograms) {
-        m_pipeline->DestroySurfacePipelines(program->pipelines);
-        program->pipelinesFailed = false;
-    }
-    for (auto& [entityId, program] : m_materialShaderOverrides) {
+    for (auto& [key, program] : m_graphPrograms) {
         m_pipeline->DestroySurfacePipelines(program->pipelines);
         program->pipelinesFailed = false;
     }
@@ -4466,7 +4600,8 @@ bool EngineFrameRenderer::buildMaterialData(const Hephaestus::MaterialRef& ref, 
     std::optional<UniversalMaterial> lowered;
     const UniversalMaterial* universal = ref.universal;
     if (!universal && ref.values) universal = &lowered.emplace(LowerMaterial(*ref.values));
-    return CompileStandardMaterial(universal, program ? &program->compiled : nullptr, m_textureSlots, out);
+    return CompileStandardMaterial(universal, program ? &program->compiled : nullptr, m_textureSlots, out,
+                                   program ? program->parameterBase : 0u);
 }
 
 uint32_t EngineFrameRenderer::entryBlendMode(uint32_t entry) const
@@ -4532,7 +4667,15 @@ void EngineFrameRenderer::resetMaterialRegistry()
     m_transientMaterialEntries.clear();
     m_previousTransientEntries.clear();
     m_materialRegistry.Reset(sizeof(MaterialUBO), &defaults);
-    for (InstanceBuffers& buffers : m_instanceBuffers) buffers.materialsWritten = false;
+    // Parameter blocks restart too; bindings that outlive the reset take their blocks again.
+    m_parameterBlocks.Clear();
+    auto rebind = [this](MaterialShaderProgram& binding) { binding.parameterBase = acquireParameterBlock(binding); };
+    for (auto& [id, binding] : m_materialShaderPrograms) rebind(*binding);
+    for (auto& [entity, binding] : m_materialShaderOverrides) rebind(*binding);
+    for (InstanceBuffers& buffers : m_instanceBuffers) {
+        buffers.materialsWritten = false;
+        buffers.parametersWritten = false;
+    }
 }
 
 Hephaestus::MaterialRef EngineFrameRenderer::builtinMaterial(BuiltinMaterial& builtin, const MaterialComponent& values)
@@ -5227,10 +5370,11 @@ void EngineFrameRenderer::uploadDrawLists(const RenderScene* scene, uint32_t ima
     const uint32_t rowCount = lists.transientBase + static_cast<uint32_t>(lists.transientRows.size());
     const uint32_t streamCount = static_cast<uint32_t>(lists.stream.size());
     const uint32_t materialCount = m_materialRegistry.Capacity();
+    const uint32_t parameterCount = m_parameterBlocks.Capacity();
     if (rowCount > buffers.rowCapacity || streamCount > buffers.streamCapacity ||
-        materialCount > buffers.materialCapacity) {
+        materialCount > buffers.materialCapacity || parameterCount > buffers.parameterCapacity) {
         // This image's previous frame has finished and its set is not bound yet, so growing is safe here.
-        const bool grown = growInstanceBuffers(imageIndex, rowCount, streamCount, materialCount);
+        const bool grown = growInstanceBuffers(imageIndex, rowCount, streamCount, materialCount, parameterCount);
         writeInstanceDescriptors(imageIndex);
         if (!grown) {
             std::cerr << "[EngineFrameRenderer] Instance buffers could not grow (rows " << rowCount << "/"
@@ -5321,11 +5465,50 @@ void EngineFrameRenderer::uploadDrawLists(const RenderScene* scene, uint32_t ima
     m_materialFrame.entriesUploaded = materialWrites;
     m_materialFrame.uploadBytes = uint64_t(materialWrites) * m_materialStride;
     m_materialFrame.fullUpload = !incremental;
+
+    // Graph parameter blocks, the same way: blocks given values since this copy last synchronized, or every live one.
+    using ParameterValue = Hephaestus::RenderParameterBlocks::Value;
+    auto* parameterBase = static_cast<ParameterValue*>(buffers.parametersMapped);
+    const uint32_t parameterLimit = std::min(parameterCount, buffers.parameterCapacity);
+    uint32_t blockWrites = 0, valueWrites = 0, firstValue = UINT32_MAX, endValue = 0;
+    auto writeBlock = [&](uint32_t base, uint32_t count) {
+        if (count == 0 || base + count > parameterLimit) return;
+        std::memcpy(parameterBase + base, m_parameterBlocks.Data() + base, count * sizeof(ParameterValue));
+        ++blockWrites;
+        valueWrites += count;
+        firstValue = std::min(firstValue, base);
+        endValue = std::max(endValue, base + count);
+    };
+    const uint32_t* changedBlocks = nullptr;
+    size_t changedBlockCount = 0;
+    if (parameterBase && buffers.parametersWritten &&
+        m_parameterBlocks.ChangedSince(buffers.parameterCursor, changedBlocks, changedBlockCount)) {
+        for (size_t i = 0; i < changedBlockCount; ++i) {
+            writeBlock(changedBlocks[i], m_parameterBlocks.BlockSize(changedBlocks[i]));
+        }
+    } else if (parameterBase) {
+        writeBlock(0, parameterLimit); // the zero block and every live or freed block: one copy
+        blockWrites = m_parameterBlocks.LiveBlocks();
+    }
+    buffers.parameterCursor = m_parameterBlocks.ChangeCursor();
+    buffers.parametersWritten = parameterBase != nullptr;
+    uint64_t keepParametersFrom = buffers.parameterCursor;
+    for (const InstanceBuffers& other : m_instanceBuffers) {
+        if (other.parametersWritten) keepParametersFrom = std::min(keepParametersFrom, other.parameterCursor);
+    }
+    m_parameterBlocks.TrimChanges(keepParametersFrom);
+    if (valueWrites > 0) {
+        vmaFlushAllocation(m_device->allocator, buffers.parameters.allocation,
+                           VkDeviceSize(firstValue) * sizeof(ParameterValue),
+                           VkDeviceSize(endValue - firstValue) * sizeof(ParameterValue));
+    }
+    m_materialFrame.parameterBlocksUploaded = blockWrites;
+    m_materialFrame.parameterUploadBytes = uint64_t(valueWrites) * sizeof(ParameterValue);
     m_materialFrame.syncMs = std::chrono::duration<float, std::milli>(Clock::now() - materialStart).count();
 
     lists.rowsWritten = written;
     lists.uploadBytes = written * sizeof(Hephaestus::RenderInstanceRow) + uint64_t(streamCount) * sizeof(uint32_t) +
-                        uint64_t(materialWrites) * m_materialStride;
+                        uint64_t(materialWrites) * m_materialStride + m_materialFrame.parameterUploadBytes;
     Hephaestus::CountUpload(lists.uploadBytes);
     lists.uploadMs = std::chrono::duration<float, std::milli>(Clock::now() - start).count();
 }
@@ -6061,6 +6244,8 @@ void EngineFrameRenderer::destroyAllResources()
     m_materialShaderPrograms.clear();
     m_materialShaderOverrides.clear();
     m_frameMaterialOverrides.clear();
+    m_appliedOverrideVersions.clear();
+    m_graphPrograms.clear();
     m_materialAssets.Clear();
     m_materialPathChecks.clear();
     m_meshDefaultMaterials.clear();

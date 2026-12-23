@@ -8,6 +8,7 @@
 #include "Material/MaterialCompatibility.h"
 #include "Scene/PrefabOverrideSystem.h"
 #include "UI/MaterialEditor/MaterialAssetSerializer.h"
+#include "UI/MaterialEditor/MaterialShaderCompiler.h"
 #include "Material/MaterialGraph.h"
 #include "Material/MaterialGraphEvaluator.h"
 
@@ -223,6 +224,61 @@ bool ResolveMaterialPath(Hephaestus::AssetManager& assets, const std::string& in
 
 } // namespace
 
+/// Sets graph parameter node values by parameter name (every node of that name). Values are numbers (Float), booleans
+/// or 0/1 (Bool, Static Switch), arrays (Color: 3, Vector2: 2) or a texture path (Texture).
+bool ApplyGraphParameters(MaterialEditor::Graph& graph, const Json& parameters, std::string& error)
+{
+    using MaterialEditor::NodeType;
+    for (auto it = parameters.begin(); it != parameters.end(); ++it) {
+        const Json& value = it.value();
+        bool found = false;
+        for (const MaterialEditor::Node& existing : graph.GetNodes()) {
+            if (existing.parameterName != it.key()) continue;
+            MaterialEditor::Node& node = *graph.FindNode(existing.id);
+            const auto component = [&](size_t i) { return value.is_array() && i < value.size() && value[i].is_number(); };
+            switch (node.type) {
+            case NodeType::FloatParameter:
+                if (!value.is_number()) break;
+                node.scalar = value.get<float>();
+                found = true;
+                break;
+            case NodeType::BoolParameter:
+            case NodeType::StaticSwitchParameter:
+                if (!value.is_boolean() && !value.is_number()) break;
+                node.boolValue = value.is_boolean() ? value.get<bool>() : value.get<double>() != 0.0;
+                found = true;
+                break;
+            case NodeType::ColorParameter:
+                if (!component(0) || !component(1) || !component(2)) break;
+                node.color = {value[0].get<float>(), value[1].get<float>(), value[2].get<float>()};
+                found = true;
+                break;
+            case NodeType::Vector2Parameter:
+                if (!component(0) || !component(1)) break;
+                node.color.x = value[0].get<float>();
+                node.color.y = value[1].get<float>();
+                found = true;
+                break;
+            case NodeType::TextureParameter:
+                if (!value.is_string()) break;
+                node.resourcePath = value.get<std::string>();
+                found = true;
+                break;
+            default: break;
+            }
+            if (!found) {
+                error = "Graph parameter " + it.key() + " has another type than the value given";
+                return false;
+            }
+        }
+        if (!found) {
+            error = "Unknown graph parameter " + it.key();
+            return false;
+        }
+    }
+    return true;
+}
+
 void RegisterMaterialAutomation(AutomationService& service)
 {
     RegisterOrThrow(service, Definition(
@@ -428,18 +484,21 @@ void RegisterMaterialAutomation(AutomationService& service)
 
     RegisterOrThrow(service, Definition(
         "material.set",
-        "Set one or more current PBR properties on a Hephaestus material asset.",
+        "Set current PBR properties and/or graph parameter values (by parameter name) on a Hephaestus material "
+        "asset. Parameter values reuse the material's compiled program: no shader compile.",
         ObjectSchema({{"path", {{"type", "string"}}},
-                      {"properties", {{"type", "object"}}}},
-                     Json::array({"path", "properties"})),
+                      {"properties", {{"type", "object"}}},
+                      {"parameters", {{"type", "object"}}}},
+                     Json::array({"path"})),
         [](ToolContext& context, const Json& arguments) -> ToolOutcome {
             ToolResult failure;
             Hephaestus::AssetManager* assets = RequireAssets(context, failure);
             if (!assets) return failure;
-            if (!arguments.contains("path") || !arguments["path"].is_string() ||
-                !arguments.contains("properties") || !arguments["properties"].is_object()) {
+            const bool hasProperties = arguments.contains("properties") && arguments["properties"].is_object();
+            const bool hasParameters = arguments.contains("parameters") && arguments["parameters"].is_object();
+            if (!arguments.contains("path") || !arguments["path"].is_string() || (!hasProperties && !hasParameters)) {
                 return Failure(ErrorCode::InvalidArguments,
-                               "path and a properties object are required");
+                               "path and a properties or parameters object are required");
             }
             std::filesystem::path absolute;
             std::string portable;
@@ -461,25 +520,55 @@ void RegisterMaterialAutomation(AutomationService& service)
                 return Failure(ErrorCode::InternalError,
                                error.empty() ? "Failed to read material asset" : error);
             }
-            if (!ApplyMaterialProperties(material, arguments["properties"], error)) {
+            if (hasProperties && !ApplyMaterialProperties(material, arguments["properties"], error)) {
                 return (error.rfind("Unknown material property", 0) == 0)
                     ? Failure(ErrorCode::UnknownProperty, error)
                     : Failure(ErrorCode::InvalidArguments, error);
             }
+            const bool graphAuthored = graph.HasSourceGraph() && !graph.IsLegacyMode();
+            if (hasParameters) {
+                if (!graphAuthored) {
+                    return Failure(ErrorCode::InvalidArguments, "The material has no graph, so it has no parameters");
+                }
+                if (!ApplyGraphParameters(graph, arguments["parameters"], error)) {
+                    return error.rfind("Unknown graph parameter", 0) == 0 ? Failure(ErrorCode::UnknownProperty, error)
+                                                                         : Failure(ErrorCode::InvalidArguments, error);
+                }
+                // The flat values follow the graph, as the Material Editor keeps them (fallback and probe shading).
+                std::string evalError;
+                MaterialComponent evaluated = material;
+                if (MaterialEditor::EvaluateGraph(graph, evaluated, evalError)) material = evaluated;
+            }
+            const MaterialEditor::MaterialShaderCompileStats before = MaterialEditor::GetMaterialShaderCompileStats();
             if (!MaterialEditor::SaveMaterialAssetCompat(absolute, material, displayName, graph, {},
                                                          error)) {
                 return Failure(ErrorCode::InternalError,
                                error.empty() ? "Failed to write material asset" : error);
             }
+            const MaterialEditor::MaterialShaderCompileStats after = MaterialEditor::GetMaterialShaderCompileStats();
             context.Backend().NotifyAssetChanged();
             return ToolResult::Success(
                 {{"material", {{"path", portable},
                                {"type", "material"},
                                {"displayName", displayName},
-                               {"graphAuthored", graph.HasSourceGraph() && !graph.IsLegacyMode()}}},
+                               {"graphAuthored", graphAuthored}}},
                  {"properties", MaterialToJson(material)},
+                 {"shaderPrograms", {{"compiled", after.compiled - before.compiled},
+                                     {"reused", after.reused - before.reused}}},
                  {"saved", true}});
         }, true));
+
+    RegisterOrThrow(service, Definition(
+        "material.compile_stats",
+        "Material graph programs compiled with the shader compiler, and programs reused instead (a parameter, "
+        "texture or unchanged-graph save), since the editor started.",
+        ObjectSchema(),
+        [](ToolContext&, const Json&) -> ToolOutcome {
+            const MaterialEditor::MaterialShaderCompileStats stats = MaterialEditor::GetMaterialShaderCompileStats();
+            return ToolResult::Success({{"compiled", stats.compiled},
+                                        {"reused", stats.reused},
+                                        {"compileMs", stats.compileMs}});
+        }));
 
     RegisterOrThrow(service, Definition(
         "material.convert_to_graph",

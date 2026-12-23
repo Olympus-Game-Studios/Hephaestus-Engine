@@ -106,9 +106,22 @@ std::string Literal(const GraphValue& value) {
     return text + ")";
 }
 
+/// Components a runtime parameter of this kind holds; 0: not a block value (textures, static switches).
+uint32_t BlockComponents(const GraphParameter& parameter) {
+    if (parameter.texture >= 0) return 0;
+    switch (parameter.kind) {
+    case NodeType::FloatParameter:
+    case NodeType::BoolParameter: return 1;
+    case NodeType::Vector2Parameter: return 2;
+    case NodeType::ColorParameter: return 3;
+    default: return 0;
+    }
+}
+
 /// Standard GLSL for one IR value from its operands' code; `inlined` when it is cheap enough to repeat at each use.
+/// blockSlots: each IR parameter's vec4 in the material's parameter block, or -1.
 std::string Expression(const MaterialGraphIR& ir, const GraphValue& value, const std::vector<std::string>& code,
-                       bool& inlined) {
+                       const std::vector<int32_t>& blockSlots, bool& inlined) {
     const auto arg = [&](size_t i) -> const std::string& { return code[size_t(value.args[i])]; };
     const auto call = [&](const char* name) {
         std::string text = std::string(name) + "(";
@@ -118,9 +131,18 @@ std::string Expression(const MaterialGraphIR& ir, const GraphValue& value, const
     inlined = false;
     switch (value.op) {
     case GraphOp::Constant:
-    case GraphOp::Parameter: // Standard binds parameters when compiling: changing one compiles the graph again
         inlined = true;
         return Literal(value);
+    case GraphOp::Parameter: {
+        const int32_t slot = value.index < blockSlots.size() ? blockSlots[value.index] : -1;
+        if (slot < 0) { // a value chosen when compiling
+            inlined = true;
+            return Literal(value);
+        }
+        static const char* swizzles[] = {".x", ".x", ".xy", ".xyz", ""};
+        return "materialParameters[material.graphParameterBase + " + std::to_string(slot) + "u]" +
+               swizzles[ValueTypeComponentCount(value.type)];
+    }
     case GraphOp::Texture:
         inlined = true;
         return "materialTextures[material.graphTextureSlots[" + std::to_string(value.index / 4) + "][" +
@@ -195,6 +217,14 @@ MaterialShaderGenerationResult GenerateMaterialShader(const MaterialGraphIR& ir)
     for (size_t i = 0; i < ir.textures.size(); ++i) {
         result.samplers.push_back({"texture" + std::to_string(i), ir.textures[i].path, ir.textures[i].linear});
     }
+    std::vector<int32_t> blockSlots(ir.parameters.size(), -1);
+    for (size_t i = 0; i < ir.parameters.size(); ++i) {
+        const uint32_t components = BlockComponents(ir.parameters[i]);
+        if (components == 0) continue;
+        blockSlots[i] = int32_t(result.parameters.size());
+        result.parameters.push_back({uint32_t(ir.parameters[i].node), components, ir.parameters[i].value});
+        for (uint32_t c = components; c < 4; ++c) result.parameters.back().value[c] = 0.0f;
+    }
 
     std::vector<std::string> code(ir.values.size());
     std::unordered_set<std::string> declared;
@@ -210,7 +240,7 @@ MaterialShaderGenerationResult GenerateMaterialShader(const MaterialGraphIR& ir)
                 }
             }
             bool inlined = false;
-            std::string expression = Expression(ir, value, code, inlined);
+            std::string expression = Expression(ir, value, code, blockSlots, inlined);
             if (inlined) {
                 code[emitted] = std::move(expression);
                 continue;

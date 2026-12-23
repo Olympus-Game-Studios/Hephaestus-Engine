@@ -2432,13 +2432,16 @@ private:
         const MaterialShaderGenerationResult generated = GenerateMaterialShader(m_graph);
         const std::uint64_t hash = Hephaestus::HashMaterialShaderSource(BuildMaterialGraphSource(generated));
         if (hash == m_previewShaderHash) {
-            // Same program (texture paths are not part of it): a texture change only rebinds, without compiling.
+            // Same program (texture paths and parameter values are bindings, not part of it): a texture or parameter
+            // change only rebinds, without compiling.
             std::vector<Hephaestus::CompiledMaterialShader::Texture> textures;
             for (const GeneratedSamplerBinding& sampler : generated.samplers) {
                 textures.push_back({sampler.resourcePath, sampler.linear});
             }
-            if (!m_previewShader.spirv.empty() && textures != m_previewShader.textures) {
+            if (!m_previewShader.spirv.empty() &&
+                (textures != m_previewShader.textures || generated.parameters != m_previewShader.parameters)) {
                 m_previewShader.textures = std::move(textures);
+                m_previewShader.parameters = generated.parameters;
                 renderer->SetMaterialShaderOverride(m_previewEntity, &m_previewShader);
             }
             return;

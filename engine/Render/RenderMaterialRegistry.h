@@ -6,6 +6,7 @@
 
 #include "../Material/MaterialStore.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -78,6 +79,65 @@ private:
     Stats m_stats;
 };
 
+/**
+ * Material Graph parameter values (A4.7) as blocks of vec4s, the form a renderer's parameter buffer holds: one block
+ * per distinct list of values, deduplicated by value and reference counted like registry entries. Acquire returns a
+ * block's base (its first vec4), Release drops a reference. Freed space is reused by later blocks of the same size,
+ * last freed first, so storage grows only to the largest number of vec4s alive at once per block size. Vec4 0 is a
+ * reserved zero block: base 0 means "no parameters", and materials without parameters use no storage. Each new or
+ * reused block is logged, so a GPU copy writes only the blocks changed since it last synchronized. A freed base is
+ * reused only by a later Acquire, whose data reaches a GPU copy when that copy is next written: the same frame
+ * safety argument as registry ids. Renderer-independent and GPU-free.
+ */
+class RenderParameterBlocks {
+public:
+    using Value = std::array<float, 4>;
+    struct Stats {
+        uint64_t acquires = 0;
+        uint64_t shared = 0;  ///< answered by a live block with equal values
+        uint64_t created = 0; ///< blocks given new values
+        uint64_t freed = 0;
+    };
+
+    /// Drops every block; every GPU copy must be rewritten.
+    void Clear();
+    /// The base of a block holding values[0..count), with one more reference; 0 when count is 0.
+    uint32_t Acquire(const Value* values, uint32_t count);
+    void Release(uint32_t base);
+
+    const Value* Data() const { return m_values.data(); }
+    /// Vec4s a GPU copy needs to hold every live block (at least 1: the zero block).
+    uint32_t Capacity() const { return static_cast<uint32_t>(m_values.size()); }
+    /// Vec4s of the live block at base; 0 when none.
+    uint32_t BlockSize(uint32_t base) const;
+    uint32_t RefCount(uint32_t base) const;
+    uint32_t LiveBlocks() const { return static_cast<uint32_t>(m_blocks.size()); }
+    uint32_t LiveValues() const { return m_liveValues; }
+    const Stats& GetStats() const { return m_stats; }
+    size_t MemoryBytes() const;
+
+    uint64_t ChangeCursor() const { return m_logBase + m_log.size(); }
+    /// Bases of blocks given values after cursor, possibly repeated or since freed; false when the log no longer
+    /// reaches back that far.
+    bool ChangedSince(uint64_t cursor, const uint32_t*& first, size_t& count) const;
+    void TrimChanges(uint64_t cursor);
+
+private:
+    struct Block {
+        uint32_t count = 0;
+        uint32_t refs = 0;
+        uint64_t hash = 0;
+    };
+    std::vector<Value> m_values = std::vector<Value>(1); ///< vec4 0: the zero block
+    std::unordered_map<uint32_t, Block> m_blocks;         ///< live blocks by base
+    std::unordered_multimap<uint64_t, uint32_t> m_lookup; ///< values hash -> live base
+    std::unordered_map<uint32_t, std::vector<uint32_t>> m_free; ///< freed bases by block size
+    uint32_t m_liveValues = 0;
+    std::vector<uint32_t> m_log;
+    uint64_t m_logBase = 0;
+    Stats m_stats;
+};
+
 /// What a renderer resolves materials with (EngineFrameRenderer: asset paths, model defaults, record copies).
 class RenderMaterialSource {
 public:
@@ -97,11 +157,13 @@ public:
 /**
  * Resolved materials per render scene record, persistent across frames. Each record's slots hold their material, a
  * registry entry (with a reference) and whether it has its own shader. A record's cache is rebuilt only when its
- * generation or content (RenderObject::contentSync) changes, after Invalidate (a material source changed), or after
- * Retry when its data was incomplete. Materials with an identity other than a record's own copy (assets, built-ins)
- * are built once per invalidation and revision, and shared by MaterialId; a record's own copy, and values without an
- * identity, are built with the record. Destroyed records give back their entries at the next BeginFrame. Visibility
- * and other view-dependent state are never cached here.
+ * generation or content (RenderObject::contentSync) changes, after Invalidate (a change that can affect every
+ * material), after InvalidateMaterial of a material it uses or InvalidateRecord of it, or after Retry when its data
+ * was incomplete. Materials with an identity other than a record's own copy (assets, built-ins) are built once per
+ * invalidation and revision, and shared by MaterialId; each remembers the records using it, so invalidating it
+ * reaches only them. A record's own copy, and values without an identity, are built with the record. Destroyed
+ * records give back their entries at the next BeginFrame. Visibility and other view-dependent state are never cached
+ * here.
  */
 class RenderMaterialCache {
 public:
@@ -117,14 +179,30 @@ public:
         uint32_t sharedMisses = 0;
         float resolveMs = 0.0f; ///< rebuilding stale caches and releasing destroyed records' entries
     };
+    /// Since construction (invalidations happen between frames).
+    struct Totals {
+        uint64_t invalidations = 0;         ///< Invalidate calls: every record stale
+        uint64_t materialInvalidations = 0; ///< InvalidateMaterial and InvalidateRecord calls
+        uint64_t recordsInvalidated = 0;    ///< records they made stale
+    };
 
     RenderMaterialCache(RenderMaterialRegistry& registry, const MaterialStore& store)
         : m_registry(registry), m_store(store) {}
     RenderMaterialCache(const RenderMaterialCache&) = delete;
     RenderMaterialCache& operator=(const RenderMaterialCache&) = delete;
 
-    /// Every cache is stale: rebuilt when next used.
-    void Invalidate() { ++m_epoch; }
+    /// Every cache is stale: rebuilt when next used. For changes that can affect any material (project root, a
+    /// material path resolving to a file it did not resolve to before, model defaults, the diagnostic switch).
+    void Invalidate()
+    {
+        ++m_epoch;
+        ++m_totals.invalidations;
+    }
+    /// The material changed (values, compiled program or bindings): its shared entry and only the records using it
+    /// are rebuilt when next used. Unknown or unused materials cost nothing.
+    void InvalidateMaterial(MaterialId id);
+    /// The record (RenderObjectId::index) is rebuilt when next used: a change to what its own copy draws with.
+    void InvalidateRecord(uint32_t index);
     /// Caches built from incomplete data are rebuilt when next used.
     void Retry() { ++m_retry; }
     /// Start of a frame on scene (may be null): releases the entries of records destroyed since the last call, or of
@@ -142,6 +220,10 @@ public:
 
     uint64_t Epoch() const { return m_epoch; }
     const FrameStats& Frame() const { return m_frame; }
+    const Totals& GetTotals() const { return m_totals; }
+    /// Records known to use the material (for tests and diagnostics; may include records no longer using it until
+    /// the list is next compacted).
+    size_t DependentCount(MaterialId id) const;
     size_t MemoryBytes() const;
 
 private:
@@ -159,8 +241,16 @@ private:
         uint64_t epoch = 0;
         uint64_t retry = 0;
         bool incomplete = false;
+        bool stale = false;    ///< InvalidateMaterial: rebuilt when next acquired
+        /// Records whose slots used this material when rebuilt; possibly repeated or outdated, compacted when the
+        /// list outgrows twice its last compacted size, so it stays proportional to the records really using it.
+        std::vector<uint32_t> dependents;
+        size_t compacted = 0;
     };
     void release(RecordCache& cache);
+    bool uses(uint32_t record, MaterialId id) const;
+    /// Drops outdated and repeated dependents; marks the rest stale when invalidate is set. Returns those kept.
+    size_t compact(SharedEntry& shared, MaterialId id, bool invalidate);
 
     uint32_t acquireBuilt(const MaterialRef& material, RenderMaterialSource& source, bool& incomplete);
 
@@ -172,9 +262,12 @@ private:
     size_t m_slotCapacity = 0;
     std::unordered_map<MaterialId, SharedEntry, MaterialIdHash> m_shared;
     std::vector<uint8_t> m_scratch;
+    std::vector<uint64_t> m_visited; ///< per record: the compaction pass that last kept it
+    uint64_t m_visit = 0;
     const RenderScene* m_scene = nullptr;
     uint64_t m_sceneDestroyed = 0;
     FrameStats m_frame;
+    Totals m_totals;
 };
 
 } // namespace Hephaestus

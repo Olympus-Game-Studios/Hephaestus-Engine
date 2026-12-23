@@ -421,6 +421,36 @@ void Bench()
 
 } // namespace
 
+/// A4.7: a graph program's runtime parameters are a block the UBO points at; values come from the universal material
+/// by node id, falling back to the values compiled into the program's bindings.
+void ParameterBlocks()
+{
+    FakeSlots slots;
+    CompiledMaterialShader program;
+    program.parameters = {{7, 1, {0.5f, 0, 0, 0}}, {9, 2, {1, 2, 0, 0}}, {11, 3, {0.1f, 0.2f, 0.3f, 0}}};
+    UniversalMaterial m = LowerMaterialAsset(Parse(json::object()));
+    MaterialUBO out;
+    CompileStandardMaterial(&m, &program, slots, out, 42);
+    CHECK(out.graphParameterBase == 42);
+    CompiledMaterialShader noParameters;
+    CompileStandardMaterial(&m, &noParameters, slots, out, 42);
+    CHECK(out.graphParameterBase == 0); // base 0 is "no block"
+    CompileStandardMaterial(&m, nullptr, slots, out, 42);
+    CHECK(out.graphParameterBase == 0);
+
+    std::vector<std::array<float, 4>> values;
+    StandardGraphParameterValues(nullptr, program, values);
+    CHECK(values.size() == 3 && values[0][0] == 0.5f && values[1][1] == 2.0f && values[2][2] == 0.3f);
+
+    MaterialParameter f{"F", MaterialParameter::Type::Float, 0.75f, 7};
+    MaterialParameter v{"V", MaterialParameter::Type::Float2, json::array({3.0f, 4.0f}), 9};
+    MaterialParameter staticSwitch{"S", MaterialParameter::Type::Bool, 1, 11, true}; // compile-time: not a block value
+    m.parameters = {f, v, staticSwitch};
+    StandardGraphParameterValues(&m, program, values);
+    CHECK(values.size() == 3 && values[0][0] == 0.75f && values[1][0] == 3.0f && values[1][1] == 4.0f &&
+          values[2][0] == 0.1f);
+}
+
 int main(int argc, char** argv)
 {
     const fs::path repo = argc > 1 ? fs::path(argv[1]) : fs::current_path();
@@ -429,6 +459,7 @@ int main(int argc, char** argv)
     LegacyEquivalence(repo, extra);
     DefaultsBlendModesParticles();
     Extensions();
+    ParameterBlocks();
     ChannelsCompletenessDeterminism();
     if (const char* bench = std::getenv("HEPHAESTUS_MATERIAL_BENCH"); bench && std::string(bench) == "1") Bench();
     if (g_failures) {

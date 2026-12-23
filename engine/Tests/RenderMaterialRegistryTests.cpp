@@ -481,6 +481,226 @@ void TestRandomized()
     }
 }
 
+/// Graph parameter blocks (A4.7): value deduplication, reference counts, reuse of freed space by size, the change log
+/// a GPU copy follows, and a randomized sequence checked against a model of what every live block must hold.
+void TestParameterBlocks()
+{
+    using Value = RenderParameterBlocks::Value;
+    RenderParameterBlocks blocks;
+    CHECK(blocks.Capacity() == 1 && blocks.LiveBlocks() == 0);
+    CHECK(blocks.Acquire(nullptr, 0) == 0); // no parameters: no storage
+    const Value a[2] = {{1, 2, 3, 0}, {0.5f, 0, 0, 0}};
+    const Value b[2] = {{1, 2, 3, 0}, {0.25f, 0, 0, 0}};
+    const uint64_t cursor = blocks.ChangeCursor();
+    const uint32_t baseA = blocks.Acquire(a, 2);
+    CHECK(baseA == 1 && blocks.Capacity() == 3);
+    CHECK(blocks.Acquire(a, 2) == baseA && blocks.RefCount(baseA) == 2); // equal values share a block
+    const uint32_t baseB = blocks.Acquire(b, 2);
+    CHECK(baseB != baseA && blocks.BlockSize(baseB) == 2 && blocks.LiveValues() == 4);
+    CHECK(std::memcmp(blocks.Data() + baseB, b, sizeof(b)) == 0);
+    CHECK(blocks.Acquire(a, 1) != baseA); // a prefix is another block
+    const uint32_t* changed = nullptr;
+    size_t count = 0;
+    CHECK(blocks.ChangedSince(cursor, changed, count) && count == 3);
+    blocks.Release(baseA);
+    CHECK(blocks.RefCount(baseA) == 1);
+    blocks.Release(baseA);
+    CHECK(blocks.BlockSize(baseA) == 0);
+    const uint32_t capacity = blocks.Capacity();
+    const Value c[2] = {{9, 9, 9, 9}, {8, 8, 8, 8}};
+    const uint32_t baseC = blocks.Acquire(c, 2);
+    CHECK(baseC == baseA && blocks.Capacity() == capacity); // freed space of the same size, no growth
+    CHECK(blocks.ChangedSince(blocks.ChangeCursor() - 1, changed, count) && count == 1 && changed[0] == baseC);
+    blocks.TrimChanges(blocks.ChangeCursor());
+    CHECK(!blocks.ChangedSince(cursor, changed, count)); // trimmed past: a copy rewrites everything
+    blocks.Clear();
+    CHECK(blocks.Capacity() == 1 && blocks.LiveBlocks() == 0);
+
+    // Randomized: acquire and release blocks of 1-6 vec4s; every live block keeps its values, no two overlap, and
+    // storage stays within the per-size peaks.
+    std::mt19937 rng(47);
+    std::vector<std::pair<uint32_t, std::vector<Value>>> held;
+    std::map<uint32_t, uint32_t> liveBySize, peakBySize;
+    for (int step = 0; step < 20000; ++step) {
+        if (held.empty() || rng() % 2) {
+            std::vector<Value> values(1 + rng() % 6);
+            for (Value& v : values) v = {float(rng() % 4), 0, 0, 0}; // few distinct values: sharing happens
+            const uint32_t base = blocks.Acquire(values.data(), uint32_t(values.size()));
+            held.push_back({base, values});
+        } else {
+            const size_t i = rng() % held.size();
+            blocks.Release(held[i].first);
+            held.erase(held.begin() + long(i));
+        }
+        if (step % 500 == 0 || step == 19999) {
+            std::map<uint32_t, uint32_t> distinct; // base -> size
+            for (const auto& [base, values] : held) {
+                CHECK(blocks.BlockSize(base) == values.size());
+                CHECK(std::memcmp(blocks.Data() + base, values.data(), values.size() * sizeof(Value)) == 0);
+                distinct[base] = uint32_t(values.size());
+            }
+            uint32_t end = 1;
+            liveBySize.clear();
+            for (const auto& [base, size] : distinct) {
+                CHECK(base >= end); // no overlap, and never the zero block
+                end = base + size;
+                ++liveBySize[size];
+            }
+            for (const auto& [size, live] : liveBySize) peakBySize[size] = std::max(peakBySize[size], live);
+            CHECK(blocks.LiveBlocks() == distinct.size());
+        }
+    }
+    uint64_t bound = 1;
+    for (const auto& [size, peak] : peakBySize) bound += uint64_t(size) * (peak + 64); // sampled peaks: slack
+    CHECK(blocks.Capacity() <= bound);
+}
+
+/// A4.7 selective invalidation: a material change rebuilds its shared entry and only the records using it; records
+/// that stopped using it are not touched; dependents stay bounded under churn; deletion, slot reuse and scene
+/// switches leave no stale reference; and a randomized sequence of per-material invalidations matches a cache rebuilt
+/// from scratch every frame.
+void TestSelectiveInvalidation()
+{
+    RenderMaterialRegistry registry;
+    const Data defaults;
+    registry.Reset(sizeof(Data), &defaults);
+    auto store = std::make_shared<MaterialStore>();
+    const RenderSceneSyncOptions sync{false, nullptr, store};
+    RenderMaterialCache cache(registry, *store);
+    FakeSource source(*store);
+    source.assets["a"].albedo = Vec3(0.1f, 0, 0);
+    source.assets["b"].albedo = Vec3(0.2f, 0, 0);
+    source.assets["c"].albedo = Vec3(0.3f, 0, 0);
+    Scene scene("Selective");
+    RenderScene render;
+    std::vector<Entity> onA, onB, own;
+    for (int i = 0; i < 1000; ++i) onA.push_back(AddMesh(scene, Vec3(float(i), 0, 0), "a"));
+    for (int i = 0; i < 1000; ++i) onB.push_back(AddMesh(scene, Vec3(float(i), 1, 0), "b"));
+    for (int i = 0; i < 500; ++i) {
+        own.push_back(AddMesh(scene, Vec3(float(i), 2, 0)));
+        own.back().AddComponent<MaterialComponent>().albedo = Vec3(float(i % 3), 0, 0);
+    }
+    render.Synchronize(scene, sync);
+    Frame(cache, &render, source);
+    const MaterialId a = source.Asset("a"), b = source.Asset("b"), c = source.Asset("c");
+    CHECK(cache.DependentCount(a) == 1000 && cache.DependentCount(b) == 1000);
+
+    // A reload of a: one shared rebuild and its 1,000 records; b's records and the own copies are untouched.
+    source.assets["a"].albedo = Vec3(0.6f, 0, 0);
+    source.builds = 0;
+    const uint32_t entryB = SlotOf(cache, render, source, onB[0]).entry;
+    cache.InvalidateMaterial(a);
+    CHECK(cache.GetTotals().recordsInvalidated == 1000 && cache.GetTotals().invalidations == 0);
+    Frame(cache, &render, source);
+    CHECK(cache.Frame().recordMisses == 1000 && cache.Frame().sharedMisses == 1 && source.builds == 1);
+    CHECK(SlotOf(cache, render, source, onB[0]).entry == entryB);
+    CheckCurrent(registry, cache, render, source);
+
+    // A material no record uses, or no material at all: nothing is rebuilt.
+    cache.InvalidateMaterial(c);
+    cache.InvalidateMaterial(MaterialId{});
+    Frame(cache, &render, source);
+    CHECK(cache.Frame().recordMisses == 0);
+
+    // Records that move from a to b are b's dependents now; invalidating a reaches only those still on a.
+    for (int i = 0; i < 100; ++i) onA[i].GetComponent<MeshRendererComponent>().appliedMaterialPaths = {"b"};
+    render.Synchronize(scene, sync);
+    Frame(cache, &render, source);
+    const uint64_t before = cache.GetTotals().recordsInvalidated;
+    cache.InvalidateMaterial(a);
+    CHECK(cache.GetTotals().recordsInvalidated - before == 900);
+    CHECK(cache.DependentCount(a) == 900); // compacted while invalidating
+    Frame(cache, &render, source);
+    CHECK(cache.Frame().recordMisses == 900);
+    cache.InvalidateMaterial(b);
+    Frame(cache, &render, source);
+    CHECK(cache.Frame().recordMisses == 1100);
+    CheckCurrent(registry, cache, render, source);
+
+    // Churn: one record switching between a and c thousands of times keeps the lists proportional to their users.
+    for (int i = 0; i < 5000; ++i) {
+        onA[500].GetComponent<MeshRendererComponent>().appliedMaterialPaths = {i % 2 ? "a" : "c"};
+        render.Synchronize(scene, sync);
+        cache.Record(render, *render.FindByEntity(static_cast<entt::entity>(onA[500])), source);
+    }
+    CHECK(cache.DependentCount(a) <= 2 * 900 + 64 && cache.DependentCount(c) <= 2 * 1 + 64);
+
+    // A record's own copy (an editor shader override): that record alone.
+    cache.InvalidateRecord(render.FindByEntity(static_cast<entt::entity>(own[7]))->id.index);
+    Frame(cache, &render, source);
+    CHECK(cache.Frame().recordMisses == 1);
+
+    // Deletion and slot reuse: invalidating after records using a were destroyed, and their slots reused by records
+    // on b, reaches only the remaining users of a.
+    for (int i = 600; i < 700; ++i) scene.DestroyEntity(onA[i]);
+    render.Synchronize(scene, sync);
+    Frame(cache, &render, source);
+    std::vector<Entity> replacements;
+    for (int i = 0; i < 100; ++i) replacements.push_back(AddMesh(scene, Vec3(float(i), 9, 0), "b"));
+    render.Synchronize(scene, sync);
+    Frame(cache, &render, source);
+    const uint64_t beforeDelete = cache.GetTotals().recordsInvalidated;
+    cache.InvalidateMaterial(a);
+    const uint64_t users = cache.GetTotals().recordsInvalidated - beforeDelete;
+    CHECK(users == 800 || users == 801); // record 500 ended on a or c
+    Frame(cache, &render, source);
+    CheckCurrent(registry, cache, render, source);
+
+    // Scene switch: the other scene's records are not a's dependents; invalidating a there rebuilds only its users.
+    Scene other("Other");
+    for (int i = 0; i < 50; ++i) AddMesh(other, Vec3(float(i), 0, 3), i % 2 ? "a" : "b");
+    render.Synchronize(other, sync);
+    Frame(cache, &render, source);
+    cache.InvalidateMaterial(a);
+    Frame(cache, &render, source);
+    CHECK(cache.Frame().recordMisses == 25);
+    CheckCurrent(registry, cache, render, source);
+    render.Synchronize(scene, sync);
+    Frame(cache, &render, source);
+    CheckCurrent(registry, cache, render, source);
+
+    // Randomized against a reference cache rebuilt from scratch every frame (the comparison switch).
+    RenderMaterialRegistry referenceRegistry;
+    referenceRegistry.Reset(sizeof(Data), &defaults);
+    RenderMaterialCache reference(referenceRegistry, *store);
+    const char* paths[] = {"a", "b", "c"};
+    std::vector<Entity> entities = onB;
+    std::mt19937 rng(5);
+    for (int frame = 0; frame < 200; ++frame) {
+        for (int op = int(rng() % 6); op > 0; --op) {
+            const uint32_t kind = rng() % 5;
+            if (kind == 0 || entities.empty()) {
+                entities.push_back(AddMesh(scene, Vec3(float(rng() % 40), 4, 0), paths[rng() % 3]));
+            } else if (kind == 1) {
+                const size_t i = rng() % entities.size();
+                scene.DestroyEntity(entities[i]);
+                entities.erase(entities.begin() + long(i));
+            } else if (kind == 2) {
+                entities[rng() % entities.size()].GetComponent<MeshRendererComponent>().appliedMaterialPaths = {
+                    paths[rng() % 3]};
+            } else {
+                const char* path = paths[rng() % 3];
+                source.assets[path].albedo.y = float(rng() % 7); // reload in place
+                cache.InvalidateMaterial(source.Asset(path));
+            }
+        }
+        render.Synchronize(scene, sync);
+        Frame(cache, &render, source);
+        reference.Invalidate();
+        Frame(reference, &render, source);
+        for (const RenderObject* object : render.Objects()) {
+            const auto& got = cache.Record(render, *object, source);
+            const auto& want = reference.Record(render, *object, source);
+            CHECK(got.size() == want.size());
+            for (size_t i = 0; i < got.size() && i < want.size(); ++i) {
+                CHECK(got[i].id == want[i].id && got[i].program == want[i].program);
+                CHECK(std::memcmp(registry.Data(got[i].entry), referenceRegistry.Data(want[i].entry), sizeof(Data)) == 0);
+            }
+        }
+        if (g_failures > 20) return;
+    }
+}
+
 /// Material identity (A4.2): ids that do not depend on addresses, kinds, generations and revisions; records' own
 /// materials through the render scene; identity kept apart from content equality; shared entries keyed by id.
 void TestMaterialIdentities()
@@ -868,6 +1088,8 @@ int main()
     TestChangeLog();
     TestRecordCaches();
     TestRandomized();
+    TestParameterBlocks();
+    TestSelectiveInvalidation();
     TestMaterialIdentities();
     TestStandardCompilation();
     if (const char* bench = std::getenv("HEPHAESTUS_MATERIAL_BENCH"); bench && std::string(bench) == "1") Bench();

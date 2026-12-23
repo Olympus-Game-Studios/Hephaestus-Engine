@@ -53,7 +53,7 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
 
     constexpr uint32_t kTextureArraySize = 128; // Keep in sync with main texture slot count
 
-    // Create descriptor set layout with 9 bindings:
+    // Create descriptor set layout with 10 bindings:
     // - binding 0: UBO (view/proj matrices + camera position)
     // - binding 1: Material UBO
     // - binding 2: Lighting UBO
@@ -63,7 +63,8 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     // - binding 6: Point/spot light shadow atlas
     // - binding 7: Instance rows (storage buffer, shaders/instance_common.glsl)
     // - binding 8: Instance stream (storage buffer)
-    VkDescriptorSetLayoutBinding bindings[9] = {};
+    // - binding 9: Material Graph parameter blocks (storage buffer, read by compiled graphs: shaders/triangle.frag)
+    VkDescriptorSetLayoutBinding bindings[10] = {};
     
     // Binding 0: Camera/View UBO
     bindings[0].binding = 0;
@@ -115,8 +116,13 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
         bindings[binding].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     }
 
+    bindings[9].binding = 9;
+    bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[9].descriptorCount = 1;
+    bindings[9].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    setInfo.bindingCount = 9;
+    setInfo.bindingCount = 10;
     setInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &descriptorSetLayout) != VK_SUCCESS)
         throw std::runtime_error("Failed to create descriptor set layout");

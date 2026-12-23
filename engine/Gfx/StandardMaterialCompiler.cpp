@@ -47,7 +47,7 @@ uint32_t StandardBlendMode(MaterialCoverage coverage)
 }
 
 bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMaterialShader* program,
-                             StandardTextureSlots& textures, MaterialUBO& out)
+                             StandardTextureSlots& textures, MaterialUBO& out, uint32_t graphParameterBase)
 {
     std::memset(&out, 0, sizeof(out));
     const uint32_t fallback = textures.DefaultSlot();
@@ -88,6 +88,7 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
     out.refraction = ExtensionNumber(m, kHephaestusRefraction, "value", 0.0f); // reserved: no shader reads it
     out.blendMode = StandardBlendMode(s.coverage);
     if (program) {
+        out.graphParameterBase = program->parameters.empty() ? 0u : graphParameterBase;
         const auto& graphTextures = program->textures;
         for (size_t i = 0; i < graphTextures.size() && i < std::size(out.graphTextureSlots); ++i) {
             out.graphTextureSlots[i] = textures.Slot(graphTextures[i].path, graphTextures[i].linear);
@@ -95,6 +96,35 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
         }
     }
     return complete;
+}
+
+void StandardGraphParameterValues(const UniversalMaterial* material, const CompiledMaterialShader& program,
+                                  std::vector<std::array<float, 4>>& out)
+{
+    out.clear();
+    out.reserve(program.parameters.size());
+    for (const CompiledMaterialShader::Parameter& compiled : program.parameters) {
+        std::array<float, 4> value = compiled.value;
+        const MaterialParameter* authored = nullptr;
+        if (material) {
+            for (const MaterialParameter& parameter : material->parameters) {
+                if (parameter.node == compiled.node && !parameter.compileTime &&
+                    parameter.type != MaterialParameter::Type::Texture) {
+                    authored = &parameter;
+                    break;
+                }
+            }
+        }
+        if (authored && authored->value.is_number()) {
+            value = {authored->value.get<float>(), 0.0f, 0.0f, 0.0f};
+        } else if (authored && authored->value.is_array()) {
+            value = {};
+            for (size_t c = 0; c < compiled.components && c < authored->value.size(); ++c) {
+                if (authored->value[c].is_number()) value[c] = authored->value[c].get<float>();
+            }
+        }
+        out.push_back(value);
+    }
 }
 
 void ApplyStandardParticleColor(MaterialUBO& material, const Vec3& tint, float alpha)

@@ -9,6 +9,7 @@ namespace {
 
 constexpr char kMagic[4] = {'H', 'E', 'M', 'S'};
 constexpr std::uint32_t kMaxTextures = 64;
+constexpr std::uint32_t kMaxParameters = 4096;
 constexpr std::uint32_t kMaxStringBytes = 4096;
 constexpr std::uint32_t kMaxSpirvWords = 16u * 1024u * 1024u;
 
@@ -18,6 +19,7 @@ public:
 
     bool U32(std::uint32_t& value) { return Raw(&value, sizeof(value)); }
     bool U64(std::uint64_t& value) { return Raw(&value, sizeof(value)); }
+    bool Floats(float* values, size_t count) { return Raw(values, count * sizeof(float)); }
     bool String(std::string& value) {
         std::uint32_t size = 0;
         if (!U32(size) || size > kMaxStringBytes || Remaining() < size) return false;
@@ -72,6 +74,15 @@ bool WriteCompiledMaterialShader(const std::filesystem::path& path, const Compil
         PutU32(bytes, static_cast<std::uint32_t>(texture.path.size()));
         bytes += texture.path;
     }
+    if (shader.interfaceVersion >= 2) {
+        bytes.append(reinterpret_cast<const char*>(&shader.surfaceHash), sizeof(shader.surfaceHash));
+        PutU32(bytes, static_cast<std::uint32_t>(shader.parameters.size()));
+        for (const CompiledMaterialShader::Parameter& parameter : shader.parameters) {
+            PutU32(bytes, parameter.node);
+            PutU32(bytes, parameter.components);
+            bytes.append(reinterpret_cast<const char*>(parameter.value.data()), sizeof(parameter.value));
+        }
+    }
     PutWords(bytes, shader.spirv);
     PutWords(bytes, shader.spirvRayTraced);
 
@@ -114,7 +125,8 @@ bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMater
         outError = path.string() + " is truncated";
         return false;
     }
-    if (shader.interfaceVersion != kMaterialShaderInterfaceVersion) {
+    if (shader.interfaceVersion < kOldestMaterialShaderInterfaceVersion ||
+        shader.interfaceVersion > kMaterialShaderInterfaceVersion) {
         outError = path.string() + " was compiled for another engine version";
         return false;
     }
@@ -124,6 +136,15 @@ bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMater
         CompiledMaterialShader::Texture& texture = shader.textures.emplace_back();
         ok = reader.U32(flags) && reader.String(texture.path);
         texture.linear = (flags & 1u) != 0;
+    }
+    std::uint32_t parameterCount = 0;
+    if (ok && shader.interfaceVersion >= 2) {
+        ok = reader.U64(shader.surfaceHash) && reader.U32(parameterCount) && parameterCount <= kMaxParameters;
+    }
+    for (std::uint32_t i = 0; ok && i < parameterCount; ++i) {
+        CompiledMaterialShader::Parameter& parameter = shader.parameters.emplace_back();
+        ok = reader.U32(parameter.node) && reader.U32(parameter.components) && parameter.components >= 1 &&
+             parameter.components <= 4 && reader.Floats(parameter.value.data(), parameter.value.size());
     }
     ok = ok && reader.Words(shader.spirv) && reader.Words(shader.spirvRayTraced) && reader.AtEnd() &&
          !shader.spirv.empty();

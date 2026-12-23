@@ -16,10 +16,10 @@ void MaterialAssetLibrary::SetCompatibilityTarget(const RendererProfile& rendere
     m_renderer = renderer;
     m_device = std::move(device);
     m_policy = policy;
-    for (const auto& [key, asset] : m_assets) evaluate(*asset);
+    for (const auto& [key, asset] : m_assets) evaluate(*asset, false);
 }
 
-void MaterialAssetLibrary::evaluate(Asset& asset) const
+void MaterialAssetLibrary::evaluate(Asset& asset, bool keepUnchanged)
 {
     MaterialCompatibilityRequest request;
     request.material = &asset.universal;
@@ -29,6 +29,13 @@ void MaterialAssetLibrary::evaluate(Asset& asset) const
     request.policy = m_policy;
     request.graphNeedsProgram = asset.graph.needsProgram;
     request.programAvailable = asset.shaderTime != std::filesystem::file_time_type{};
+    const uint64_t key = CompatibilityInputKey(request);
+    if (keepUnchanged && key == asset.compatibilityKey) {
+        ++m_evaluations.kept;
+        return;
+    }
+    asset.compatibilityKey = key;
+    ++m_evaluations.evaluated;
     asset.compatibility = EvaluateMaterialCompatibility(request);
     if (asset.compatibility.level >= CompatibilityLevel::OptionalDisabled &&
         asset.compatibility.level != CompatibilityLevel::Unverified) {
@@ -111,7 +118,7 @@ const MaterialAssetLibrary::Asset* MaterialAssetLibrary::Load(const std::string&
     asset->universal = std::move(universal);
     asset->loweringDiagnostics = std::move(lowering);
     asset->graph = std::move(graph);
-    evaluate(*asset);
+    evaluate(*asset, outcome == LoadResult::Reloaded);
     return asset;
 }
 

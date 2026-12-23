@@ -25,7 +25,7 @@ Read before any change: `MaterialGraph`, `MaterialNodeDefinitions`, `MaterialGra
 | Node definitions | 49 core types plus plugin nodes (`RegisterCustomNode`); typed pins (`Float1..4`, `Sampler2D`) | Types are per pin and fixed by the definition |
 | Types and connections | `ArePinTypesCompatible`: equal, scalar→vector broadcast, wider→narrower truncation | Narrower→wider vectors are refused in the editor but padded by the generator (orphan links from old files) |
 | Validation | Link-time type check; cycle detection only while generating; missing output and unknown nodes reported while generating | A texture linked into a number (orphan link) produced invalid GLSL instead of a diagnostic |
-| Parameters | Float, Color, Vector2, Bool, Texture, StaticSwitch nodes with a `parameterName` | Values are baked into the shader as literals; no instance or runtime parameter storage exists; StaticSwitch is chosen when generating |
+| Parameters | Float, Color, Vector2, Bool, Texture, StaticSwitch nodes with a `parameterName` | Before A4.7 values were baked into the shader as literals. Since A4.7 Float, Color, Vector2 and Bool are read from the material's parameter block, and Texture is a binding. StaticSwitch is chosen when generating |
 | Textures and samplers | Up to 16 distinct (path, linear) per graph, bound through `MaterialUBO::graphTextureSlots`; paths are not in the shader source | A texture change keeps the shader source, but the Material Editor preview cached by source hash alone, so it kept the old texture (fixed, section 6) |
 | Shader generation | Recursive string generation with a per-pin cache; temporaries numbered in generation order | Operand order inside an expression came from C++ argument evaluation order, which the language leaves unspecified: the source text (and its hash) depended on the compiler |
 | Output node | 11 pins; Refraction is not emitted | Refraction was dropped silently |
@@ -55,7 +55,7 @@ Classification (`NodePortability`, tested in `MaterialGraphIRTests`):
 | Node or output | Class | Requirements, notes |
 |---|---|---|
 | ConstantFloat, ConstantVec3 | Portable | |
-| FloatParameter, ColorParameter, Vector2Parameter, BoolParameter | Portable | Named, referenced by node id. Standard bakes the value |
+| FloatParameter, ColorParameter, Vector2Parameter, BoolParameter | Portable | Named, referenced by node id. Standard reads the value from the material's parameter block (A4.7) |
 | StaticSwitchParameter | Portable | Compile-time choice of subgraph; recorded as a parameter |
 | TextureParameter, TextureObject | Portable | Texture reference with colour space |
 | Add, Subtract, Multiply, Divide | Portable | Component-wise on the wider operand type. Division by zero is undefined (section 3) |
@@ -170,9 +170,10 @@ Nothing is discarded: ignored inputs (Transform, Triplanar's World Position/Norm
 | Unchanged graph, any frame | None | None | None (no per-frame graph work exists) |
 | Node moved, unconnected node edited | Preview: lower + GLSL + hash (~3–66 µs) | Same source hash: no compile | Nothing |
 | Texture changed (same structure) | Preview: lower + GLSL + hash | Same source hash: **no compile** (new in A4.5; before, the preview kept the stale texture) | Preview: same program kept, pipelines kept, material texture slots rebuilt (`SetMaterialShaderOverride` same-program path) |
-| Parameter value changed | Lower + GLSL + hash | Recompiled (~11–13 ms for both variants): Standard bakes parameters | Preview: program replaced. Asset: `.hemshader` rewritten on save, then reloaded |
+| Parameter value changed (Float, Bool, Color, Vector2) | Lower + GLSL + hash | Same source hash: **no compile** (A4.7: values are bindings read from a parameter block) | Preview: same program, new block. Asset: `.hemshader` bindings rewritten on save; the reload keeps program and pipelines, and only that material's records rebuild |
+| Static Switch changed | Lower + GLSL + hash | Recompiled: it selects part of the graph | A new (or shared) program; its pipelines are created at first draw |
 | Topology changed | Lower + GLSL + hash | Recompiled | As above |
-| Save | Lower + GLSL + glslang always (unchanged) | `.hemshader` written | The library sees the new file version (asset `Reloaded`) and reloads the program |
+| Save | Lower + GLSL + hash; glslang only for a program not already known (A4.7) | `.hemshader` written | The library sees the new file version (asset `Reloaded`): only the records using the material rebuild (A4.7) |
 | Runtime flat-value change (`material.set`) | None | None | That record's slots rebuild (A4.4) |
 
 **Why parameters still recompile.** Standard has no storage for graph parameters: `MaterialUBO` holds the flat material values, and the graph's 16 texture slots are its only per-material graph data. Binding parameters without recompiling needs a per-material parameter block: a layout change, a `kMaterialShaderInterfaceVersion` bump and an instance model, which the brief keeps out of A4.5. The IR already carries stable parameter references, so that change touches only the Standard compiler and the registry entry.
@@ -183,6 +184,8 @@ Nothing is discarded: ignored inputs (Transform, Triplanar's World Position/Norm
 - Restricting the rebuild to dependent materials needs per-material dependency tracking in `RenderMaterialCache`: records hold registry entries of shared materials, so a rebuilt shared entry must reach the records that reference it. That is A4.7's per-material reload invalidation. No contained fix exists without it.
 
 Measured reload cost (report section 7): 95–160 ms of material resolve for 54 graph materials reloading at once. The resolve cost is dominated by one `vkDeviceWaitIdle` and one file read per program in `loadMaterialShaderProgram`, not by the cache rebuild (54 record misses). A cold driver compile of new SPIR-V then stalls the first draw: 4.2 s for 51 new programs. Both are pre-existing and belong to A4.7: deferred pipeline destruction, and asynchronous or prewarmed pipeline creation.
+
+**A4.7 update.** Parameter values no longer recompile: they are a per-material block of vec4s at set 0 binding 9, read through `MaterialUBO::graphParameterBase` (interface version 2). Reloads invalidate only dependent records (`RenderMaterialCache::InvalidateMaterial`), identical programs share pipelines, and the `vkDeviceWaitIdle` on reload is replaced by frame-delayed pipeline destruction. A new program still compiles its pipelines on the driver at first draw (asynchronous or prewarmed creation is not done). See [MATERIAL_PARAMETER_ARCHITECTURE.md](MATERIAL_PARAMETER_ARCHITECTURE.md).
 
 ## 9. Out of A4.5
 
