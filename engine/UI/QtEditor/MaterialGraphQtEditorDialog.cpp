@@ -2421,18 +2421,31 @@ private:
             return;
         }
         const bool ownShader = m_graph.HasSourceGraph() && !m_graph.IsLegacyMode() && GraphNeedsCompiledShader(m_graph);
-        const std::uint64_t hash = ownShader
-            ? Hephaestus::HashMaterialShaderSource(BuildMaterialGraphSource(GenerateMaterialShader(m_graph)))
-            : 0;
+        if (!ownShader) {
+            if (m_previewShaderHash != 0) {
+                renderer->SetMaterialShaderOverride(m_previewEntity, nullptr);
+            }
+            m_previewShaderHash = 0;
+            m_previewShader = {};
+            return;
+        }
+        const MaterialShaderGenerationResult generated = GenerateMaterialShader(m_graph);
+        const std::uint64_t hash = Hephaestus::HashMaterialShaderSource(BuildMaterialGraphSource(generated));
         if (hash == m_previewShaderHash) {
+            // Same program (texture paths are not part of it): a texture change only rebinds, without compiling.
+            std::vector<Hephaestus::CompiledMaterialShader::Texture> textures;
+            for (const GeneratedSamplerBinding& sampler : generated.samplers) {
+                textures.push_back({sampler.resourcePath, sampler.linear});
+            }
+            if (!m_previewShader.spirv.empty() && textures != m_previewShader.textures) {
+                m_previewShader.textures = std::move(textures);
+                renderer->SetMaterialShaderOverride(m_previewEntity, &m_previewShader);
+            }
             return;
         }
         m_previewShaderHash = hash;
-        if (!ownShader) {
-            renderer->SetMaterialShaderOverride(m_previewEntity, nullptr);
-            return;
-        }
-        const MaterialShaderCompileResult compiled = CompileMaterialGraph(m_graph, FindMaterialShaderSourceDirectory());
+        const MaterialShaderCompileResult compiled = CompileMaterialShader(generated, FindMaterialShaderSourceDirectory());
+        m_previewShader = compiled.ok ? compiled.shader : Hephaestus::CompiledMaterialShader{};
         renderer->SetMaterialShaderOverride(m_previewEntity, compiled.ok ? &compiled.shader : nullptr);
     }
 
@@ -3197,6 +3210,7 @@ private:
     QTimer* m_previewUpdateTimer = nullptr;
     MaterialComponent m_previewMaterial;
     std::uint64_t m_previewShaderHash = 0;
+    Hephaestus::CompiledMaterialShader m_previewShader; // the preview's program, kept to rebind textures
     std::unique_ptr<Scene> m_previewScene;
     entt::entity m_previewEntity = entt::null;
     entt::entity m_previewEnvironmentEntity = entt::null;

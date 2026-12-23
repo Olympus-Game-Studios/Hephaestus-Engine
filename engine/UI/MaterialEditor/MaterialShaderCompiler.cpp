@@ -129,8 +129,12 @@ std::filesystem::path FindMaterialShaderSourceDirectory() {
 }
 
 MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::filesystem::path& shaderSourceDirectory) {
+    return CompileMaterialShader(GenerateMaterialShader(graph), shaderSourceDirectory);
+}
+
+MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGenerationResult& generated,
+                                                  const std::filesystem::path& shaderSourceDirectory) {
     MaterialShaderCompileResult result;
-    const MaterialShaderGenerationResult generated = GenerateMaterialShader(graph);
     if (!generated.ok) {
         result.diagnostics = generated.diagnostics;
         return result;

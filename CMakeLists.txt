@@ -522,6 +522,7 @@ add_library(HephaestusEditorCore STATIC
     engine/UI/MaterialEditor/MaterialGraph.cpp
     engine/UI/MaterialEditor/MaterialNodeDefinitions.cpp
     engine/UI/MaterialEditor/MaterialGraphEvaluator.cpp
+    engine/UI/MaterialEditor/MaterialGraphIR.cpp
     engine/UI/MaterialEditor/MaterialShaderGenerator.cpp
     engine/UI/MaterialEditor/MaterialShaderCompiler.cpp
     engine/UI/MaterialEditor/MaterialAssetSerializer.cpp
@@ -1764,6 +1765,20 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         extern/entt/single_include
     )
     add_test(NAME StandardMaterialCompiler COMMAND StandardMaterialCompilerTests ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # MaterialShaderGeneratorLegacy.cpp: the pre-A4.5 generator, the reference the IR-based Standard compiler is checked against.
+    add_executable(MaterialGraphIRTests
+        engine/Tests/MaterialGraphIRTests.cpp
+        engine/Tests/MaterialShaderGeneratorLegacy.cpp
+    )
+    target_link_libraries(MaterialGraphIRTests PRIVATE HephaestusEditorCore)
+    target_include_directories(MaterialGraphIRTests PRIVATE
+        engine
+        engine/UI/MaterialEditor
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME MaterialGraphIR COMMAND MaterialGraphIRTests ${CMAKE_CURRENT_SOURCE_DIR})
 
     add_executable(RuntimeSceneLifecycleTests
         engine/Tests/RuntimeSceneLifecycleTests.cpp

@@ -4103,6 +4103,14 @@ void EngineFrameRenderer::SetMaterialShaderOverride(entt::entity entity, const C
     if (entity == entt::null) return;
     const uint32_t entityId = static_cast<uint32_t>(entity);
     if (const auto existing = m_materialShaderOverrides.find(entityId); existing != m_materialShaderOverrides.end()) {
+        CompiledMaterialShader& current = existing->second->compiled;
+        if (shader && current.sourceHash == shader->sourceHash && current.spirv == shader->spirv &&
+            current.spirvRayTraced == shader->spirvRayTraced) {
+            // Same program, other textures: keep its pipelines; the material's texture slots are rebuilt.
+            current.textures = shader->textures;
+            m_materialCache.Invalidate();
+            return;
+        }
         if (m_pipeline) {
             if (existing->second->pipelines.opaque != VK_NULL_HANDLE ||
                 existing->second->pipelines.alphaBlend != VK_NULL_HANDLE) {

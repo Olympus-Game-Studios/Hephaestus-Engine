@@ -1,6 +1,6 @@
 #pragma once
 
-#include "MaterialGraph.h"
+#include "MaterialGraphIR.h"
 
 #include <string>
 #include <vector>
@@ -24,7 +24,11 @@ struct MaterialShaderGenerationResult {
     std::vector<std::string> diagnostics;
 };
 
-/// Statements filling `surface` from the graph, run inside evaluateSurfaceCoverage (shaders/material_surface.glsl).
+/// The Standard renderer's graph compiler: statements filling `surface` from the IR, run inside
+/// evaluateSurfaceCoverage (shaders/material_surface.glsl). Fails when the IR does or it uses more than
+/// kMaxGraphTextures textures.
+MaterialShaderGenerationResult GenerateMaterialShader(const MaterialGraphIR& ir);
+/// LowerMaterialGraph, then the above.
 MaterialShaderGenerationResult GenerateMaterialShader(const Graph& graph);
 
 /// material_graph.glsl for a compiled material: the generated body wrapped in the surface functions.

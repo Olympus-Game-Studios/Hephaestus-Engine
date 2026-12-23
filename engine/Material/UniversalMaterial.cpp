@@ -166,8 +166,9 @@ UniversalMaterial LowerMaterialAsset(const MaterialAssetDocument& document, std:
                 Note(diagnostics, "\"graph\" is not an object: kept, not interpreted");
                 continue;
             }
-            // The graph stays in the authored document; until graphs are lowered (A4.5) it only draws through the
-            // Standard renderer's compiled program, and its flat values are what other renderers would draw.
+            // The graph stays in the authored document and draws only through the Standard renderer's compiled
+            // program (its IR is derived when it compiles: MaterialGraphIR); its flat values are what other renderers
+            // would draw.
             out.requirements.required |= uint32_t(MaterialFeature::MaterialGraph);
             out.requirements.rendererSpecific.push_back(kStandardMaterialGraph);
         } else if (key == "extensions") {

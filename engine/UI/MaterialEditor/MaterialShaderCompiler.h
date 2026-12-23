@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MaterialGraph.h"
+#include "MaterialShaderGenerator.h"
 #include "../../Assets/CompiledMaterialShader.h"
 
 #include <filesystem>
@@ -23,5 +24,8 @@ std::filesystem::path FindMaterialShaderSourceDirectory();
 
 /// Compiles the graph into triangle.frag's raster and ray-traced-shadow builds.
 MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::filesystem::path& shaderSourceDirectory);
+/// The same from already generated Standard GLSL (GenerateMaterialShader).
+MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGenerationResult& generated,
+                                                  const std::filesystem::path& shaderSourceDirectory);
 
 } // namespace MaterialEditor

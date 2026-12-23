@@ -1,12 +1,13 @@
-# Universal materials and shaders (A4): A4.1 to A4.4
+# Universal materials and shaders (A4): A4.1 to A4.5
 
 Recorded 2026-12-21, updated 2026-12-22. A4 starts from the I1 baseline ([RENDERING_FOUNDATION_REVIEW.md](RENDERING_FOUNDATION_REVIEW.md)). This document covers:
 - **A4.1:** one material reader (prerequisite P1 of the [readiness review](UNIVERSAL_MATERIAL_READINESS_REVIEW.md)).
 - **A4.2:** a material identity that is not a component pointer (P2), with **lazy record identities** added after review.
 - **A4.3:** the renderer-independent `UniversalMaterial` and `LowerMaterial`.
 - **A4.4:** the Standard Material Compiler, which makes `UniversalMaterial` the input of Standard's material data.
+- **A4.5:** universal Material Graphs: graphs validated into a renderer-independent IR that the Standard graph compiler consumes. Detailed in [UNIVERSAL_MATERIAL_GRAPH_ARCHITECTURE.md](UNIVERSAL_MATERIAL_GRAPH_ARCHITECTURE.md); summary at the end of this document.
 
-It also covers the render scene synchronization investigation the brief asked for before any identity change, Measurements and validation are in [A4_1_2_REPORT.md](A4_1_2_REPORT.md) (A4.1, A4.2), [A4_3_REPORT.md](A4_3_REPORT.md) (lazy identities, A4.3) and [A4_4_REPORT.md](A4_4_REPORT.md) (A4.4).
+It also covers the render scene synchronization investigation the brief asked for before any identity change, Measurements and validation are in [A4_1_2_REPORT.md](A4_1_2_REPORT.md) (A4.1, A4.2), [A4_3_REPORT.md](A4_3_REPORT.md) (lazy identities, A4.3), [A4_4_REPORT.md](A4_4_REPORT.md) (A4.4) and [A4_5_REPORT.md](A4_5_REPORT.md) (A4.5).
 
 ## Current implementation checked against the documents
 
@@ -48,7 +49,7 @@ Who reads and writes material files through it:
 - **Migrations** have a single place in `ParseMaterialAsset`, after the version check. Version 1 needs none.
 - **Path resolution:** `ResolveMaterialAssetPath` is the rule the renderer applied, now shared.
 
-**Material Graph data.** The reader keeps the `graph` object in the document. The editor's graph model (`MaterialEditor::Graph`, in `HephaestusEditorCore`) interprets nodes and links. The runtime never needs it, because packaged games draw a graph through its compiled `.hemshader`. Moving graph lowering out of the editor library is A4.5.
+**Material Graph data.** The reader keeps the `graph` object in the document. The editor's graph model (`MaterialEditor::Graph`, in `HephaestusEditorCore`) interprets nodes and links. The runtime never needs it, because packaged games draw a graph through its compiled `.hemshader`. A4.5 kept graph lowering in the editor library, where graphs are compiled ([UNIVERSAL_MATERIAL_GRAPH_ARCHITECTURE.md](UNIVERSAL_MATERIAL_GRAPH_ARCHITECTURE.md), section 4).
 
 **Behaviour differences from the old readers** (all on malformed files only):
 
@@ -243,7 +244,7 @@ These are the Standard renderer's actual behaviour (`material_surface.glsl`, `tr
 | `reflectionStrength` | `standard.environmentReflection` v1, `{"strength"}`, optional | Standard's artistic multiplier on environment specular. Other renderers may ignore it. |
 | `refraction` | `hephaestus.refraction` v1, `{"value"}`, optional | Reserved; no renderer reads it. Kept so it is not lost; a transmission design replaces it. |
 
-**Custom parameters.** Flat materials have none: every value they have is a surface field. Material Graph parameter nodes (colour, float, texture, bool, vector, static switch) are interpreted by the editor's graph model, and lowering graphs is A4.5, so `parameters` is empty in version 1. The type exists so that A4.5 and material instances (parent plus typed overrides by parameter name) share one representation.
+**Custom parameters.** Flat materials have none: every value they have is a surface field. Material Graph parameter nodes (colour, float, texture, bool, vector, static switch) are interpreted by the editor's graph model and, since A4.5, lowered into `MaterialGraphIR` parameters when the graph compiles, so `parameters` is still empty in version 1. The type exists so that A4.5 and material instances (parent plus typed overrides by parameter name) share one representation.
 
 ### LowerMaterial
 
@@ -302,7 +303,7 @@ UniversalMaterial LowerMaterialAsset(const MaterialAssetDocument& document, std:
 3. **Record lowering point.** Decided in A4.4: transiently, in the record cache rebuild. Nothing is stored and no identity is created.
 4. **Per-texture UV transforms and samplers.** These are absent from Standard and so from version 1. Adding them is a version 2 field, or a `hephaestus.uvTransform` extension first.
 5. **Required/optional classification.** It is a first proposal; A4.6 confirms it against real fallbacks.
-6. **Identity of graph previews and instances.** `Instance` and `Preview` kinds still have no producer. Instances need A4.5's parameters.
+6. **Identity of graph previews and instances.** `Instance` and `Preview` kinds still have no producer. Instances need parameter overrides; since A4.5 graph parameters have stable references (node id, name, kind), but Standard still bakes their values, so overrides also need a per-material parameter block.
 
 ## A4.4: Standard Material Compiler
 
@@ -387,3 +388,11 @@ Lowering an own copy costs about 0.03 µs for a plain material and about 0.7 µs
 ### Out of A4.4
 
 Graph lowering (A4.5), capability negotiation (A4.6), per-material reload invalidation (A4.7), cooking (A4.8), and any change to Standard's layout or shading.
+
+## A4.5: universal Material Graphs
+
+A graph material now compiles in two steps: authored graph → `LowerMaterialGraph` → `MaterialGraphIR` → Standard graph compiler (`GenerateMaterialShader(ir)`) → GLSL → glslang → `.hemshader`. The design, compatibility matrix and semantic contract are in [UNIVERSAL_MATERIAL_GRAPH_ARCHITECTURE.md](UNIVERSAL_MATERIAL_GRAPH_ARCHITECTURE.md). What it changes for this document:
+
+- **Boundary with A4.4.** As planned in "Material Graph compatibility boundary" above, the program input of `CompileStandardMaterial` stays the seam. Programs are still keyed by `MaterialId` and fill `graphTextureSlots` from their texture list. Neither `UniversalMaterial` nor the compiled material layout changed.
+- **Lowering of the material.** `LowerMaterialAsset` still marks graph materials `MaterialGraph` and `standard.materialGraph`, because Standard is the only renderer that draws them. The graph's portability, requirements, parameters and extensions are derived from the document by `LowerMaterialGraph` when it is compiled, and are not stored twice.
+- **Invalidation.** Unchanged. An asset's program changes with its file version, whose reload already invalidates every cache (epoch). Per-material invalidation remains A4.7. In the Material Editor preview, a texture-only graph change now keeps its program and pipelines, and only the material's texture slots rebuild.

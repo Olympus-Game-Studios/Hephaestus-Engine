@@ -233,6 +233,7 @@ public:
     void SetMaxMaterialTextureSize(uint32_t pixels);
 
     /// Draws an entity's own MaterialComponent (the Material Editor preview's) with a compiled graph; null removes it.
+    /// The same program again with other textures keeps its pipelines.
     void SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader);
     /// Material identities this renderer resolves (assets, built-ins). Hosts pass it to RenderScene::Synchronize
     /// (RenderSceneSyncOptions::materials) so records' own materials get identities in the same store.
