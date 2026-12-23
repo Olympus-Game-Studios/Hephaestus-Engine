@@ -5,8 +5,10 @@
 #include "EditorTheme.h"
 
 #include "../MaterialEditor/MaterialAssetSerializer.h"
-#include "../MaterialEditor/MaterialGraphEvaluator.h"
-#include "../MaterialEditor/MaterialNodeDefinitions.h"
+#include "../../Material/MaterialCompatibility.h"
+#include "../../Material/MaterialGraphEvaluator.h"
+#include "../../Material/MaterialGraphIR.h"
+#include "../../Material/MaterialNodeDefinitions.h"
 #include "../MaterialEditor/MaterialShaderCompiler.h"
 #include "../MaterialEditor/MaterialShaderGenerator.h"
 #include "../MaterialEditor/TextureDiscovery.h"
@@ -294,9 +296,7 @@ GraphValidationResult ValidateGraph(const Graph& graph) {
     }
 
     for (const Node& node : graph.GetNodes()) {
-        if (!NodeAffectsRenderedMaterial(node.type)) {
-            result.issues.push_back({QObject::tr("%1 does not affect the rendered material yet. Its output is ignored.").arg(QString::fromStdString(node.displayName)), node.id, GraphIssue::Severity::Warning});
-        }
+        // Unimplemented operations (Transform, Refraction) are reported by the compatibility check (A4.6).
         if (node.type == NodeType::Unknown) {
             result.issues.push_back({QObject::tr("%1 is not a node this editor knows (a plugin node whose plugin is off?). It is kept in the file but does nothing.").arg(QString::fromStdString(node.serializedType.empty() ? node.displayName : node.serializedType)), node.id, GraphIssue::Severity::Warning});
         }
@@ -3054,8 +3054,38 @@ private:
         showNodeSearchPopup(m_addNodeButton->mapToGlobal(QPoint(0, m_addNodeButton->height())), graphViewCenter());
     }
 
+    /// Compatibility of the graph being edited with Standard (A4.6), attributed to nodes. Graph errors are reported by
+    /// validation and compilation, and missing plugins by validation, so neither is repeated here. Returns whether
+    /// the material is portable.
+    bool appendCompatibilityIssues(std::vector<GraphIssue>& issues) const {
+        using namespace Hephaestus;
+        UniversalMaterial universal = LowerMaterial(m_material);
+        if (!m_graph.HasSourceGraph() || m_graph.IsLegacyMode()) return universal.Portable();
+        const MaterialGraphIR ir = LowerMaterialGraph(m_graph);
+        ApplyMaterialGraphRequirements(ir, universal.requirements);
+        MaterialCompatibilityRequest request;
+        request.material = &universal;
+        request.graph = &ir;
+        request.renderer = &StandardRendererProfile();
+        request.graphNeedsProgram = GraphNeedsCompiledShader(m_graph);
+        request.programAvailable = true; // compiled for the preview and on save
+        const MaterialCompatibility result = EvaluateMaterialCompatibility(request);
+        for (const CompatibilityIssue& issue : result.issues) {
+            const Node* node = issue.node ? m_graph.FindNode(issue.node) : nullptr;
+            if (issue.level == CompatibilityLevel::Invalid || (node && node->type == NodeType::Unknown)) continue;
+            GraphIssue::Severity severity = GraphIssue::Severity::Warning;
+            if (issue.level == CompatibilityLevel::RendererSpecific) severity = GraphIssue::Severity::Info;
+            if (issue.level >= CompatibilityLevel::Unsupported) severity = GraphIssue::Severity::Error;
+            QString text = QString::fromStdString(issue.message);
+            if (!issue.suggestion.empty()) text += QStringLiteral(" ") + QString::fromStdString(issue.suggestion);
+            issues.push_back({text, NodeID(issue.node), severity});
+        }
+        return result.portable;
+    }
+
     void compileAndApply() {
         GraphValidationResult validation = ValidateGraph(m_graph);
+        const bool portable = !validation.ok || appendCompatibilityIssues(validation.issues);
         m_errorList->clear();
         for (const GraphIssue& issue : validation.issues) {
             addIssueItem(issue.message, issue.nodeId, issue.severity);
@@ -3092,7 +3122,8 @@ private:
         }
 
         const bool ownShader = m_graph.HasSourceGraph() && !m_graph.IsLegacyMode() && GraphNeedsCompiledShader(m_graph);
-        refreshStatus(ownShader ? QObject::tr("Compiled to its own shader") : QObject::tr("Compiled"), true);
+        const QString compiledText = ownShader ? QObject::tr("Compiled to its own shader") : QObject::tr("Compiled");
+        refreshStatus(compiledText + (portable ? QObject::tr(" · portable") : QObject::tr(" · not portable")), true);
         schedulePreviewUpdate();
     }
 

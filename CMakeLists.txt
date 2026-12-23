@@ -349,6 +349,25 @@ add_library(HephaestusPluginCore STATIC
 target_include_directories(HephaestusPluginCore PUBLIC engine extern)
 
 # ─────────────────────────────────────────────────────────────────────────────
+# HephaestusMaterialCore: renderer-independent material semantics (A4.6): the
+# .hematerial reader, UniversalMaterial, the material graph model, its IR and
+# CPU evaluation, and renderer compatibility. No Qt, no Vulkan: the runtime,
+# the editor and packaging validation all consume it.
+# ─────────────────────────────────────────────────────────────────────────────
+add_library(HephaestusMaterialCore STATIC
+    engine/Assets/CompiledMaterialShader.cpp
+    engine/Material/MaterialAsset.cpp
+    engine/Material/MaterialCompatibility.cpp
+    engine/Material/MaterialGraph.cpp
+    engine/Material/MaterialGraphEvaluator.cpp
+    engine/Material/MaterialGraphIR.cpp
+    engine/Material/MaterialNodeDefinitions.cpp
+    engine/Material/UniversalMaterial.cpp
+)
+target_include_directories(HephaestusMaterialCore PUBLIC engine extern extern/entt/single_include)
+target_link_libraries(HephaestusMaterialCore PUBLIC HephaestusPluginCore)
+
+# ─────────────────────────────────────────────────────────────────────────────
 # HephaestusRuntime: the Qt-free engine shared by the editor, the packaged game
 # and the tests. Never link Qt here.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -366,7 +385,6 @@ add_library(HephaestusRuntime STATIC
     engine/Assets/AssetImporters.cpp
     engine/Assets/AssetManager.cpp
     engine/Assets/CharacterAsset.cpp
-    engine/Assets/CompiledMaterialShader.cpp
     engine/Assets/CharacterRuntime.cpp
     engine/Assets/CharacterRuntimeGpu.cpp
     engine/Assets/CharacterImport.cpp
@@ -400,10 +418,8 @@ add_library(HephaestusRuntime STATIC
     engine/Render/RenderVisibility.cpp
     engine/Render/RenderBatching.cpp
     engine/Render/RenderMaterialRegistry.cpp
-    engine/Material/MaterialAsset.cpp
     engine/Material/MaterialAssetLibrary.cpp
     engine/Material/MaterialStore.cpp
-    engine/Material/UniversalMaterial.cpp
     engine/Physics/MeshCollisionSystem.cpp
     engine/Physics/PhysicsLayerConfig.cpp
     engine/Physics/JoltPhysicsEngine.cpp
@@ -478,7 +494,7 @@ target_include_directories(HephaestusRuntime PUBLIC
     "${CMAKE_BINARY_DIR}/generated"
 )
 target_link_libraries(HephaestusRuntime PUBLIC
-    HephaestusInputCore HephaestusPluginCore Vulkan::Vulkan glfw Jolt ufbx RecastDetour
+    HephaestusInputCore HephaestusPluginCore HephaestusMaterialCore Vulkan::Vulkan glfw Jolt ufbx RecastDetour
 )
 if(LUA_FOUND)
     if(TARGET Lua::Lua)
@@ -519,10 +535,6 @@ add_library(HephaestusEditorCore STATIC
     engine/UI/CharacterDocument.cpp
     engine/UI/InspectorSelectionModel.cpp
     engine/UI/ComponentClipboard.cpp
-    engine/UI/MaterialEditor/MaterialGraph.cpp
-    engine/UI/MaterialEditor/MaterialNodeDefinitions.cpp
-    engine/UI/MaterialEditor/MaterialGraphEvaluator.cpp
-    engine/UI/MaterialEditor/MaterialGraphIR.cpp
     engine/UI/MaterialEditor/MaterialShaderGenerator.cpp
     engine/UI/MaterialEditor/MaterialShaderCompiler.cpp
     engine/UI/MaterialEditor/MaterialAssetSerializer.cpp
@@ -565,7 +577,7 @@ add_library(HephaestusBuildCore STATIC
     engine/Build/RuntimeLocator.cpp
 )
 target_include_directories(HephaestusBuildCore PUBLIC engine extern)
-target_link_libraries(HephaestusBuildCore PUBLIC HephaestusPluginCore)
+target_link_libraries(HephaestusBuildCore PUBLIC HephaestusPluginCore HephaestusMaterialCore)
 if(UNIX)
     # PackageStager loads script language modules with dlopen.
     target_link_libraries(HephaestusBuildCore PRIVATE ${CMAKE_DL_LIBS})
@@ -1755,6 +1767,17 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     )
     add_test(NAME UniversalMaterial COMMAND UniversalMaterialTests ${CMAKE_CURRENT_SOURCE_DIR})
 
+    add_executable(RendererCompatibilityTests
+        engine/Tests/RendererCompatibilityTests.cpp
+    )
+    target_link_libraries(RendererCompatibilityTests PRIVATE HephaestusEditorCore)
+    target_include_directories(RendererCompatibilityTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME RendererCompatibility COMMAND RendererCompatibilityTests)
+
     add_executable(StandardMaterialCompilerTests
         engine/Tests/StandardMaterialCompilerTests.cpp
     )
@@ -1766,15 +1789,14 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     )
     add_test(NAME StandardMaterialCompiler COMMAND StandardMaterialCompilerTests ${CMAKE_CURRENT_SOURCE_DIR})
 
-    # MaterialShaderGeneratorLegacy.cpp: the pre-A4.5 generator, the reference the IR-based Standard compiler is checked against.
+    # engine/Tests/Fixtures/material_graph_standard_glsl.txt: Standard GLSL fingerprints recorded from the pre-A4.5
+    # generator (removed in A4.6), which the IR-based Standard compiler is checked against.
     add_executable(MaterialGraphIRTests
         engine/Tests/MaterialGraphIRTests.cpp
-        engine/Tests/MaterialShaderGeneratorLegacy.cpp
     )
     target_link_libraries(MaterialGraphIRTests PRIVATE HephaestusEditorCore)
     target_include_directories(MaterialGraphIRTests PRIVATE
         engine
-        engine/UI/MaterialEditor
         extern
         extern/entt/single_include
     )

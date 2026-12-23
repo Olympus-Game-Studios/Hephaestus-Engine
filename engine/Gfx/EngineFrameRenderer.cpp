@@ -301,6 +301,20 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
         std::cerr << "[EngineFrameRenderer] Failed to create probe GI layouts\n";
         return false;
     }
+    {
+        // Materials are evaluated against what this device gives Standard (anisotropy and dynamic indexing are
+        // required by VulkanDevice, so a created device has them).
+        Hephaestus::DeviceProfile deviceProfile;
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(m_device->physicalDevice, &properties);
+        deviceProfile.name = properties.deviceName;
+        deviceProfile.capabilities = uint32_t(Hephaestus::DeviceCapability::SamplerAnisotropy) |
+                                     uint32_t(Hephaestus::DeviceCapability::SampledImageArrayDynamicIndexing);
+        if (m_probeGI.HardwareRayTracingAvailable()) {
+            deviceProfile.capabilities |= uint32_t(Hephaestus::DeviceCapability::RayQuery);
+        }
+        m_materialAssets.SetCompatibilityTarget(Hephaestus::StandardRendererProfile(), deviceProfile, {});
+    }
     
     // Create render resources
     if (!createPipeline()) {
@@ -4052,13 +4066,16 @@ Hephaestus::MaterialRef EngineFrameRenderer::loadMaterialFromPath(const std::str
     if (!asset) return {};
     if (result == Load::Reloaded) m_materialCache.Invalidate(); // in place: every cache built from the old values rebuilds
     if (result != Load::Unchanged) loadMaterialShaderProgram(*asset);
-    return {asset->id, &asset->values, &asset->universal};
+    // An author-chosen diagnostic fallback is drawn instead of the material (reported when the asset loaded).
+    const Hephaestus::UniversalMaterial* universal =
+        asset->compatibility.drawDiagnostic ? &Hephaestus::DiagnosticMaterial() : &asset->universal;
+    return {asset->id, &asset->values, universal};
 }
 
 void EngineFrameRenderer::loadMaterialShaderProgram(const Hephaestus::MaterialAssetLibrary::Asset& asset)
 {
     std::unique_ptr<MaterialShaderProgram> program;
-    if (asset.shaderTime != std::filesystem::file_time_type{}) {
+    if (asset.shaderTime != std::filesystem::file_time_type{} && !asset.compatibility.drawDiagnostic) {
         program = std::make_unique<MaterialShaderProgram>();
         std::string shaderError;
         if (!ReadCompiledMaterialShader(CompiledMaterialShaderPath(asset.path), program->compiled, shaderError)) {

@@ -96,6 +96,22 @@ struct GraphExtension {
     uint32_t output = 0;
 };
 
+/// A problem with one authored node (node 0: the graph as a whole).
+struct GraphDiagnostic {
+    NodeID node = 0;
+    std::string message;
+    std::string suggestion; ///< what the author can change to resolve it; may be empty
+};
+
+/// An authored node the outputs reach, with what lowering that node needed itself (its inputs' needs are theirs).
+struct GraphNodeUse {
+    NodeID node = 0;
+    NodeType type = NodeType::MaterialOutput;
+    std::string typeName;      ///< NodeTypeName, or the plugin type of a Custom or Unknown node
+    GraphPortability portability = GraphPortability::Portable;
+    uint32_t requirements = 0; ///< GraphRequirement bits
+};
+
 /// MaterialOutput pins, in pin order.
 enum class SurfaceOutput : uint8_t {
     BaseColor, Metallic, Roughness, Emissive, NormalMap, RoughnessMap, AoMap, Specular, Opacity, OpacityClip,
@@ -108,11 +124,12 @@ struct MaterialGraphIR {
     std::vector<GraphParameter> parameters; ///< in first-use order
     std::vector<GraphTextureRef> textures;  ///< distinct (path, linear), in first-use order
     std::vector<GraphExtension> extensions;
-    uint32_t requirements = 0;              ///< GraphRequirement bits
+    std::vector<GraphNodeUse> nodes;        ///< every node reached (the Material Output included), first-reach order
+    uint32_t requirements = 0;              ///< GraphRequirement bits: the union of nodes' requirements
     GraphPortability portability = GraphPortability::Portable; ///< the least portable operation reached
     bool ok = true;
-    std::vector<std::string> errors;   ///< why it cannot be compiled (ok false)
-    std::vector<std::string> warnings; ///< authored data no compiler honours as authored
+    std::vector<GraphDiagnostic> errors;   ///< why it cannot be compiled (ok false)
+    std::vector<GraphDiagnostic> warnings; ///< authored data no compiler honours as authored (kept, documented behaviour)
 
     MaterialGraphIR() { outputs.fill(-1); }
 };

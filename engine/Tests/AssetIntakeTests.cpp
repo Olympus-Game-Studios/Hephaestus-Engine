@@ -3,7 +3,7 @@
 #include "Assets/ModelImporter.h"
 #include "Assets/ModelMaterialImport.h"
 #include "UI/MaterialEditor/MaterialAssetSerializer.h"
-#include "UI/MaterialEditor/MaterialGraphEvaluator.h"
+#include "Material/MaterialGraphEvaluator.h"
 
 #include <nlohmann/json.hpp>
 #include "stb_image.h"

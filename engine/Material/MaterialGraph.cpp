@@ -2,6 +2,7 @@
 #include "MaterialNodeDefinitions.h"
 
 #include <unordered_map>
+#include <unordered_set>
 
 namespace MaterialEditor {
 namespace {
@@ -396,6 +397,196 @@ PinID Graph::AllocatePinID() {
 
 LinkID Graph::AllocateLinkID() {
     return m_NextLinkID++;
+}
+
+
+namespace {
+
+using json = nlohmann::json;
+
+void ParseFloat3(const json& value, Float3& out) {
+    if (!value.is_array() || value.size() < 3) {
+        return;
+    }
+    if (value[0].is_number()) out.x = value[0].get<float>();
+    if (value[1].is_number()) out.y = value[1].get<float>();
+    if (value[2].is_number()) out.z = value[2].get<float>();
+}
+
+json ExtractUnknownObjectKeys(const json& objectValue, const std::unordered_set<std::string>& knownKeys) {
+    json unknown = json::object();
+    if (!objectValue.is_object()) {
+        return unknown;
+    }
+    for (auto it = objectValue.begin(); it != objectValue.end(); ++it) {
+        if (knownKeys.find(it.key()) == knownKeys.end()) {
+            unknown[it.key()] = it.value();
+        }
+    }
+    return unknown;
+}
+
+} // namespace
+
+bool ParseMaterialGraph(const nlohmann::json& graphObject, Graph& graph, std::vector<std::string>& warnings) {
+    static const std::unordered_set<std::string> graphKeys = {"nodes", "links"};
+    graph.SetGraphUnknownFields(ExtractUnknownObjectKeys(graphObject, graphKeys));
+
+    bool graphValid = true;
+
+    int nextNodeId = 1;
+    int nextLinkId = 1;
+
+    if (graphObject.contains("nodes") && graphObject["nodes"].is_array()) {
+        for (const json& nodeVal : graphObject["nodes"]) {
+            if (!nodeVal.is_object()) {
+                graphValid = false;
+                warnings.emplace_back("Skipped non-object node entry.");
+                continue;
+            }
+
+            NodeID nodeId = nextNodeId++;
+            if (nodeVal.contains("id") && nodeVal["id"].is_number_integer()) {
+                nodeId = nodeVal["id"].get<NodeID>();
+                nextNodeId = std::max(nextNodeId, static_cast<int>(nodeId) + 1);
+            }
+
+            std::string typeString = "MaterialOutput";
+            if (nodeVal.contains("type") && nodeVal["type"].is_string()) {
+                typeString = nodeVal["type"].get<std::string>();
+            }
+
+            NodeType nodeType = NodeType::MaterialOutput;
+            bool recognized = TryNodeTypeName(typeString, nodeType);
+            if (!recognized && FindCustomNode(typeString)) {
+                nodeType = NodeType::Custom;
+                recognized = true;
+            }
+            if (!recognized) {
+                nodeType = NodeType::Unknown;
+                warnings.emplace_back("Encountered unknown node type: " + typeString +
+                                      " (a plugin node whose plugin is not loaded is kept as it is)");
+            }
+
+            std::string displayName = recognized ? "" : typeString;
+            if (nodeVal.contains("displayName") && nodeVal["displayName"].is_string()) {
+                displayName = nodeVal["displayName"].get<std::string>();
+            }
+
+            Node& node = graph.CreateNodeWithID(nodeId, nodeType, displayName, typeString);
+            node.serializedType = typeString;
+
+            if (nodeVal.contains("scalar") && nodeVal["scalar"].is_number()) node.scalar = nodeVal["scalar"].get<float>();
+            if (nodeVal.contains("color")) ParseFloat3(nodeVal["color"], node.color);
+            if (nodeVal.contains("resourcePath") && nodeVal["resourcePath"].is_string()) node.resourcePath = nodeVal["resourcePath"].get<std::string>();
+            if (nodeVal.contains("worldAlignedScale") && nodeVal["worldAlignedScale"].is_number()) node.worldAlignedScale = nodeVal["worldAlignedScale"].get<float>();
+            if (nodeVal.contains("parameterName") && nodeVal["parameterName"].is_string()) node.parameterName = nodeVal["parameterName"].get<std::string>();
+            if (nodeVal.contains("operation") && nodeVal["operation"].is_string()) node.operation = nodeVal["operation"].get<std::string>();
+            if (nodeVal.contains("sourceSpace") && nodeVal["sourceSpace"].is_string()) node.sourceSpace = nodeVal["sourceSpace"].get<std::string>();
+            if (nodeVal.contains("targetSpace") && nodeVal["targetSpace"].is_string()) node.targetSpace = nodeVal["targetSpace"].get<std::string>();
+            if (nodeVal.contains("boolValue") && nodeVal["boolValue"].is_boolean()) node.boolValue = nodeVal["boolValue"].get<bool>();
+            if (nodeVal.contains("maskR") && nodeVal["maskR"].is_boolean()) node.maskR = nodeVal["maskR"].get<bool>();
+            if (nodeVal.contains("maskG") && nodeVal["maskG"].is_boolean()) node.maskG = nodeVal["maskG"].get<bool>();
+            if (nodeVal.contains("maskB") && nodeVal["maskB"].is_boolean()) node.maskB = nodeVal["maskB"].get<bool>();
+            if (nodeVal.contains("maskA") && nodeVal["maskA"].is_boolean()) node.maskA = nodeVal["maskA"].get<bool>();
+            if (nodeVal.contains("posX") && nodeVal["posX"].is_number()) node.posX = nodeVal["posX"].get<float>();
+            if (nodeVal.contains("posY") && nodeVal["posY"].is_number()) node.posY = nodeVal["posY"].get<float>();
+
+            std::vector<PinID> inputPins;
+            std::vector<PinID> outputPins;
+            if (nodeVal.contains("inputPins") && nodeVal["inputPins"].is_array()) {
+                for (const auto& pin : nodeVal["inputPins"]) {
+                    if (pin.is_number_integer()) {
+                        inputPins.push_back(pin.get<PinID>());
+                    }
+                }
+            }
+            if (nodeVal.contains("outputPins") && nodeVal["outputPins"].is_array()) {
+                for (const auto& pin : nodeVal["outputPins"]) {
+                    if (pin.is_number_integer()) {
+                        outputPins.push_back(pin.get<PinID>());
+                    }
+                }
+            }
+            if (!inputPins.empty() || !outputPins.empty()) {
+                graph.SetPinIDsForNode(node.id, inputPins, outputPins);
+            }
+
+            static const std::unordered_set<std::string> nodeKeys = {
+                "id", "type", "displayName", "parameterName", "operation", "sourceSpace", "targetSpace",
+                "scalar", "color", "resourcePath", "worldAlignedScale", "boolValue",
+                "maskR", "maskG", "maskB", "maskA", "posX", "posY", "inputPins", "outputPins"
+            };
+            node.unknownFields = ExtractUnknownObjectKeys(nodeVal, nodeKeys);
+        }
+    } else {
+        graphValid = false;
+        warnings.emplace_back("Graph has no valid nodes array.");
+    }
+
+    graph.UpdateNextIDs();
+
+    if (graphObject.contains("links") && graphObject["links"].is_array()) {
+        for (const json& linkVal : graphObject["links"]) {
+            if (!linkVal.is_object()) {
+                graphValid = false;
+                warnings.emplace_back("Skipped non-object link entry.");
+                continue;
+            }
+
+            LinkID linkId = nextLinkId++;
+            if (linkVal.contains("id") && linkVal["id"].is_number_integer()) {
+                linkId = linkVal["id"].get<LinkID>();
+                nextLinkId = std::max(nextLinkId, static_cast<int>(linkId) + 1);
+            }
+
+            if (!linkVal.contains("startPin") || !linkVal["startPin"].is_number_integer() ||
+                !linkVal.contains("endPin") || !linkVal["endPin"].is_number_integer()) {
+                graphValid = false;
+                warnings.emplace_back("Skipped link with invalid startPin/endPin.");
+                continue;
+            }
+
+            PinID startPin = linkVal["startPin"].get<PinID>();
+            PinID endPin = linkVal["endPin"].get<PinID>();
+
+            Link* link = graph.CreateLinkWithID(linkId, startPin, endPin);
+            if (!link) {
+                warnings.emplace_back("Skipped duplicate link id=" + std::to_string(static_cast<int>(linkId)));
+                continue;
+            }
+
+            static const std::unordered_set<std::string> linkKeys = {"id", "startPin", "endPin"};
+            link->unknownFields = ExtractUnknownObjectKeys(linkVal, linkKeys);
+
+            if (link->orphan) {
+                warnings.emplace_back("Orphan link id=" + std::to_string(static_cast<int>(link->id)));
+            }
+            if (link->directionRepairedInMemory) {
+                warnings.emplace_back("Repaired swapped link direction in-memory for id=" + std::to_string(static_cast<int>(link->id)));
+            }
+        }
+    } else {
+        graphValid = false;
+        warnings.emplace_back("Graph has no valid links array.");
+    }
+
+    graph.UpdateNextIDs();
+
+    bool hasOutput = false;
+    for (const Node& node : graph.GetNodes()) {
+        if (node.type == NodeType::MaterialOutput) {
+            hasOutput = true;
+            break;
+        }
+    }
+
+    if (!hasOutput) {
+        graphValid = false;
+        warnings.emplace_back("Graph is missing a MaterialOutput node.");
+    }
+
+    return graphValid;
 }
 
 } // namespace MaterialEditor

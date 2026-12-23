@@ -1,10 +1,10 @@
 # Universal Material Graphs (A4.5)
 
-Recorded 2026-12-22. This document describes how material graphs gain a renderer-independent meaning. It covers the audit of the existing graph system (done before choosing the representation), the compatibility matrix, the semantic contract, the intermediate representation (IR), the Standard graph compiler, extensions and custom code, and the compilation and invalidation lifecycle. Measurements and validation are in [A4_5_REPORT.md](A4_5_REPORT.md). The material-level work this builds on is in [UNIVERSAL_MATERIALS_A4.md](UNIVERSAL_MATERIALS_A4.md).
+Recorded 2026-12-22; updated 2026-12-23 for A4.6 (the IR moved to `engine/Material`, the legacy generator was replaced by recorded fingerprints, and warnings now feed [material compatibility](MATERIAL_COMPATIBILITY_ARCHITECTURE.md)). This document describes how material graphs gain a renderer-independent meaning. It covers the audit of the existing graph system (done before choosing the representation), the compatibility matrix, the semantic contract, the intermediate representation (IR), the Standard graph compiler, extensions and custom code, and the compilation and invalidation lifecycle. Measurements and validation are in [A4_5_REPORT.md](A4_5_REPORT.md). The material-level work this builds on is in [UNIVERSAL_MATERIALS_A4.md](UNIVERSAL_MATERIALS_A4.md).
 
 ~~~
 Material Graph (editor, .hematerial "graph")      authored, lossless: the universal graph representation
-      │  LowerMaterialGraph                       engine/UI/MaterialEditor/MaterialGraphIR
+      │  LowerMaterialGraph                       engine/Material/MaterialGraphIR (HephaestusMaterialCore)
       ▼
 MaterialGraphIR                                   validated, typed, dependency-ordered, renderer-independent
       │  GenerateMaterialShader(ir)               engine/UI/MaterialEditor/MaterialShaderGenerator (Standard)
@@ -70,7 +70,7 @@ Classification (`NodePortability`, tested in `MaterialGraphIRTests`):
 | TextureSample, TextureSampleFromObject, Albedo/Normal/Roughness/Metallic/AO TextureSample | Portable with requirements | Texture footprint (filtered sampling; Standard: screen derivatives), mesh UV0 unless a UV is connected |
 | WorldAlignedTexture, TriplanarTexture | Portable with requirements | World position, geometric normal, texture footprint. Triplanar = one world-aligned projection; connected World Position/Normal inputs warn |
 | Custom (plugin) | Renderer-specific | Standard GLSL. Requirements from the builtins it uses (`{screenPos}`: screen position, `{time}`: time, ...) |
-| Transform | Unsupported | Passes its input through; coordinate spaces are not implemented. Warns |
+| Transform | Unsupported | Passes its input through; coordinate spaces are not implemented. Warns on the node; compatibility reports it as a Fallback to the kept legacy behaviour (A4.6) |
 | Unknown (plugin not loaded) | Unsupported | Error; the save keeps the last compiled program |
 | Output: Base Color | Portable with requirements | Vertex colour (multiplied in); its texture's alpha is coverage |
 | Output: Normal Map | Portable with requirements | Tangent frame (Standard: screen derivatives), mesh UV0, geometric normal |
@@ -112,15 +112,15 @@ The authored graph **is** the universal representation. It already has stable no
 
 Editor-only state (positions, display names, link repair flags) never reaches the IR. The IR holds no Vulkan handles, pipeline ids, descriptor layouts, GPU layouts or Standard program ids.
 
-**Where it lives.** `MaterialGraphIR` is in `HephaestusEditorCore` beside the graph, because graphs are compiled at edit time (and later at cook time, A4.8): packaged games load compiled programs and never see a graph. The IR depends only on the graph types and node definitions (no Qt, no renderer), so it can move to the runtime library if a runtime consumer appears. `LowerMaterialAsset` still marks graph materials `MaterialFeature::MaterialGraph` with `standard.materialGraph`: Standard is the only renderer that draws them, and the graph's portability is derived from the document on demand rather than stored twice.
+**Where it lives.** Since A4.6, the graph model, node definitions, `MaterialGraphIR` and the CPU evaluator are in `engine/Material`, in the `HephaestusMaterialCore` library (no Qt, no Vulkan, no glslang). The runtime, the editor and packaging validation all link it. The first runtime consumer is material compatibility: `LowerMaterialAsset` lowers a graph material's IR, derives its requirements from the IR (`ApplyMaterialGraphRequirements`) and keeps the IR with the asset. A graph of core nodes is portable. A custom node makes it renderer-specific (`standard.glsl`), and an IR warning or error makes it unsupported as authored (`graph.<node type>`, `graph.invalid`). The blanket `standard.materialGraph` mark of A4.5 is gone. The Standard GLSL generator and the glslang compiler stay in the editor ([MATERIAL_COMPATIBILITY_ARCHITECTURE.md](MATERIAL_COMPATIBILITY_ARCHITECTURE.md) section 8).
 
 ## 5. Intermediate representation
 
-`engine/UI/MaterialEditor/MaterialGraphIR.h`. The simplest form that meets the requirements: a list of typed values in dependency order (static single assignment), plus tables.
+`engine/Material/MaterialGraphIR.h`. The simplest form that meets the requirements: a list of typed values in dependency order (static single assignment), plus tables.
 
 | Requirement | How |
 |---|---|
-| Validated connections | Lowering follows links from the first Material Output; checks texture/number mismatches, links from non-output pins, cycles, missing output, unknown nodes, texture objects |
+| Validated connections | Lowering follows links from the first Material Output; checks texture/number mismatches, links from non-output pins, cycles, missing output, unknown nodes, texture objects. Errors and warnings are `GraphDiagnostic{node, message, suggestion}`; `nodes` lists every node reached with its type, portability and requirements (A4.6) |
 | Typed operations | Every `GraphValue` has an op (`GraphOp`: 38 operations) and a result type; conversions are explicit `Convert` values |
 | Explicit dependencies | `args` index earlier values; the list is topologically ordered |
 | Stable parameter references | `GraphParameter{node id, name, kind, value, texture}`; `Parameter` values index the table |
@@ -138,13 +138,13 @@ Editor-only state (positions, display names, link repair flags) never reaches th
 
 `GenerateMaterialShader(const MaterialGraphIR&)` in `MaterialShaderGenerator.cpp` turns IR values into GLSL statements inside `evaluateSurfaceCoverage`. `GenerateMaterialShader(const Graph&)` (lower, then compile) keeps every existing caller unchanged. The Standard-specific parts stay in this compiler: `MaterialUBO::graphTextureSlots`, `surface.*`, `fragColor`, `perturbNormal`, `getWorldAlignedUV`, `ubo.*`, the 16-texture limit, and baking parameters as literals.
 
-**Comparison with the generator it replaced.** The pre-A4.5 generator is kept, renamed, only in the test target (`engine/Tests/MaterialShaderGeneratorLegacy.cpp`). `MaterialGraphIRTests` compares both on 5,140 graphs:
+**Comparison with the generator it replaced.** In A4.5 the pre-A4.5 generator was kept, renamed, in the test target, and `MaterialGraphIRTests` compared both on 5,140 graphs with 0 differences. The rendered validation scene was pixel-identical with both compilers' programs. A4.6 removed that copy, after recording what it generated: `engine/Tests/Fixtures/material_graph_standard_glsl.txt` holds a fingerprint of the canonical Standard GLSL for 5,170 graphs. Each fingerprint was checked equal to the legacy generator's output before the legacy generator was deleted. The graphs are:
 - one per node type and output pin, fed and unfed;
-- 5,000 random graphs over every node type and a plugin node, including cycles;
-- every graph asset in the repository and the benchmark projects;
-- a tiled and a 16-texture layered graph.
+- 5,000 random graphs over every node type and a plugin node, including cycles; they come from a portable SplitMix64 generator, so the same graphs are built on every compiler;
+- the tiled and the 16-texture layered graph;
+- the 54 graph validation materials.
 
-Temporaries are substituted into the surface statements and texture slots replaced by their textures, so emission order and numbering do not matter. Result: 0 differences, and the same graphs rejected by both. The rendered validation scene is pixel-identical with both compilers' programs (report section 9). Remove the legacy copy after review.
+The canonical form substitutes temporaries into the surface statements and replaces texture slots by their textures, so emission order and numbering do not matter. 4,538 of the graphs compile, and the rest are recorded as rejected. `MaterialGraphIRTests` regenerates every fingerprint and compares. `--write-fixtures <repo>` re-records them, which is only for a reviewed, intended change of generated GLSL. The semantic tests (validation, determinism, classification, requirements) are unchanged. Graph assets found in local projects are no longer compared, because they are not reproducible fixtures.
 
 **Behaviour changes.**
 - The GLSL text of a graph differs from before in statement order and temporary numbering, so `sourceHash` differs. Nothing compares a stored hash with a regenerated one: existing `.hemshader` files keep loading, and the next save rewrites them.
@@ -159,7 +159,7 @@ Temporaries are substituted into the surface statements and texture slots replac
 | Renderer-specific shader extension | Plugin node (`RegisterCustomNode`) | `GraphExtension` keeps the plugin's owner, type, functions and every GLSL template; `Extension` values keep their operands; requirements come from the builtins used. Standard expands the GLSL; another compiler must provide its own implementation or report it (A4.6) |
 | Arbitrary custom GLSL | Plugin node bodies | Never translated. Kept verbatim in the extension and in the authored graph |
 
-Nothing is discarded: ignored inputs (Transform, Triplanar's World Position/Normal, Refraction) produce warnings in `MaterialGraphIR::warnings`. A missing plugin is an error, and the save keeps the last compiled program (unchanged). Surfacing warnings in the editor, and fallback when a renderer lacks a capability, are A4.6.
+Nothing is discarded: ignored inputs (Transform, Triplanar's World Position/Normal, Refraction, extra Material Outputs) produce warnings in `MaterialGraphIR::warnings`, each attributed to its node with a suggestion. A missing plugin is an error, and the save keeps the last compiled program (unchanged). Since A4.6 these warnings appear in the Material Editor, project validation, runtime logs and MCP through [material compatibility](MATERIAL_COMPATIBILITY_ARCHITECTURE.md), which also decides fallbacks when a renderer lacks a capability.
 
 **Extension point for future compilers.** A Spectra or Canvas graph compiler is a function from `MaterialGraphIR` to its own program, like `GenerateMaterialShader`. It reads the same values, parameters, textures, requirements and extensions, and compares the requirements with what it provides.
 
@@ -186,4 +186,4 @@ Measured reload cost (report section 7): 95–160 ms of material resolve for 54 
 
 ## 9. Out of A4.5
 
-Capability negotiation, diagnostics UI and fallbacks (A4.6); per-material invalidation and pipeline sharing between identical programs (A4.7); cooking (A4.8); Spectra and Canvas compilers; parameter blocks and material instances; editor changes beyond the preview fix; shader language changes.
+Capability negotiation, diagnostics and fallbacks were done in A4.6 ([MATERIAL_COMPATIBILITY_ARCHITECTURE.md](MATERIAL_COMPATIBILITY_ARCHITECTURE.md)). Still outside A4.5: per-material invalidation and pipeline sharing between identical programs (A4.7); cooking (A4.8); Spectra and Canvas compilers; parameter blocks and material instances; editor changes beyond the preview fix; shader language changes.

@@ -1,6 +1,6 @@
-#include "UI/MaterialEditor/MaterialGraph.h"
-#include "UI/MaterialEditor/MaterialGraphEvaluator.h"
-#include "UI/MaterialEditor/MaterialNodeDefinitions.h"
+#include "Material/MaterialGraph.h"
+#include "Material/MaterialGraphEvaluator.h"
+#include "Material/MaterialNodeDefinitions.h"
 
 #include <cmath>
 #include <iostream>

@@ -1,10 +1,10 @@
 // Material graph IR (A4.5): validation, determinism, classification, parameters, requirements, and the IR-based
-// Standard compiler checked against the generator it replaced (MaterialShaderGeneratorLegacy.cpp).
+// Standard compiler checked against recorded fingerprints of the generator it replaced (Fixtures/, A4.6).
 
 #include "../UI/MaterialEditor/MaterialAssetSerializer.h"
-#include "../UI/MaterialEditor/MaterialGraphEvaluator.h"
-#include "../UI/MaterialEditor/MaterialGraphIR.h"
-#include "../UI/MaterialEditor/MaterialNodeDefinitions.h"
+#include "../Material/MaterialGraphEvaluator.h"
+#include "../Material/MaterialGraphIR.h"
+#include "../Material/MaterialNodeDefinitions.h"
 #include "../UI/MaterialEditor/MaterialShaderCompiler.h"
 #include "../UI/MaterialEditor/MaterialShaderGenerator.h"
 #include "Assets/CompiledMaterialShader.h"
@@ -22,9 +22,6 @@
 #include <sstream>
 #include <string>
 
-namespace MaterialEditor {
-MaterialShaderGenerationResult GenerateMaterialShaderLegacy(const Graph& graph);
-}
 
 using namespace MaterialEditor;
 namespace fs = std::filesystem;
@@ -120,47 +117,42 @@ Canonical Canonicalize(const MaterialShaderGenerationResult& generated)
     return out;
 }
 
-struct Comparison {
-    int graphs = 0;
-    int compiled = 0;
-    int failedBoth = 0;
-    int skipped = 0;
-    int mismatches = 0;
-};
-
-void CompareWithLegacy(const Graph& graph, const std::string& label, Comparison& stats)
+/// FNV-1a over a canonical form: what the Standard compiler means for one graph, independent of temporary order.
+std::string Fingerprint(const Canonical& c)
 {
-    ++stats.graphs;
-    const Canonical legacy = Canonicalize(GenerateMaterialShaderLegacy(graph));
-    const Canonical current = Canonicalize(GenerateMaterialShader(graph));
-    if (legacy.tooLarge || current.tooLarge) {
-        ++stats.skipped;
-        return;
-    }
-    if (legacy.ok != current.ok) {
-        ++stats.mismatches;
-        Check(false, label + ": legacy " + (legacy.ok ? "compiles" : "fails") + ", IR " + (current.ok ? "compiles" : "fails"));
-        return;
-    }
-    if (!legacy.ok) {
-        ++stats.failedBoth;
-        return;
-    }
-    ++stats.compiled;
-    if (legacy.statements != current.statements || legacy.declarations != current.declarations ||
-        legacy.samplers != current.samplers) {
-        ++stats.mismatches;
-        if (stats.mismatches <= 5) {
-            std::string detail;
-            for (size_t i = 0; i < std::max(legacy.statements.size(), current.statements.size()); ++i) {
-                const std::string a = i < legacy.statements.size() ? legacy.statements[i] : "<none>";
-                const std::string b = i < current.statements.size() ? current.statements[i] : "<none>";
-                if (a != b) detail += "\n  legacy: " + a.substr(0, 400) + "\n  IR:     " + b.substr(0, 400);
-            }
-            Check(false, label + ": Standard GLSL differs from the legacy generator" + detail);
-        }
-    }
+    if (c.tooLarge) return "large";
+    if (!c.ok) return "rejected";
+    uint64_t hash = 0xcbf29ce484222325ull;
+    const auto add = [&](const std::string& text) {
+        for (const unsigned char ch : text) hash = (hash ^ ch) * 0x100000001b3ull;
+        hash = (hash ^ 0xffu) * 0x100000001b3ull; // separator
+    };
+    for (const std::string& statement : c.statements) add(statement);
+    add("#declarations");
+    for (const std::string& declaration : c.declarations) add(declaration);
+    add("#samplers");
+    for (const std::string& sampler : c.samplers) add(sampler);
+    char text[17];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+    return text;
 }
+
+std::string Fingerprint(const Graph& graph) { return Fingerprint(Canonicalize(GenerateMaterialShader(graph))); }
+
+/// A small portable generator (SplitMix64): the same graphs on every compiler and standard library, unlike
+/// std::uniform_*_distribution, so recorded fingerprints stay valid.
+struct Rng {
+    uint64_t state;
+    uint64_t Next()
+    {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ull);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31);
+    }
+    size_t Pick(size_t n) { return size_t(Next() % n); }
+    float Unit() { return float(Next() >> 40) / float(1u << 24); }
+};
 
 // ---------------------------------------------------------------------------------------------------------------
 
@@ -202,18 +194,17 @@ void RegisterTestNode()
 
 /// A random graph over every core node type and the test plugin node; links go from earlier to later nodes, with
 /// an occasional link back (a cycle when it closes one).
-Graph RandomGraph(std::mt19937& rng)
+Graph RandomGraph(Rng& rng)
 {
     Graph graph;
     const NodeID output = Add(graph, NodeType::MaterialOutput).id;
-    std::uniform_int_distribution<int> countDist(1, 12);
-    std::uniform_real_distribution<float> unit(0.0f, 1.0f);
+    const auto unit = [&](Rng& r) { return r.Unit(); };
     static const float scalars[] = {0.0f, 0.5f, 1.0f, 2.5f, -1.0f, 0.25f};
     static const char* paths[] = {"textures/a.png", "textures/b.png", "textures/c.png", ""};
     static const char* operations[] = {">", "<", "==", ""};
-    const auto pick = [&](size_t n) { return size_t(std::uniform_int_distribution<size_t>(0, n - 1)(rng)); };
+    const auto pick = [&](size_t n) { return rng.Pick(n); };
     std::vector<NodeID> nodes;
-    const int count = countDist(rng);
+    const int count = 1 + int(rng.Pick(12));
     for (int i = 0; i < count; ++i) {
         Node* node = unit(rng) < 0.08f ? graph.CreateNodeOfType("TestPulse")
                                        : &graph.CreateNode(FuzzTypes()[pick(FuzzTypes().size())]);
@@ -253,77 +244,6 @@ Graph RandomGraph(std::mt19937& rng)
         if (unit(rng) < 0.5f) connectFrom(nodes.size(), input);
     }
     return graph;
-}
-
-/// One graph per node type and output pin, wired into every output its type fits.
-void TestEveryNodeMatchesLegacy(Comparison& stats)
-{
-    for (const NodeType type : FuzzTypes()) {
-        const NodeDefinition& definition = GetNodeDefinition(type);
-        for (size_t pin = 0; pin < definition.outputs.size(); ++pin) {
-            for (int variant = 0; variant < 2; ++variant) {
-                Graph graph;
-                const NodeID output = Add(graph, NodeType::MaterialOutput).id;
-                Node& node = graph.CreateNode(type);
-                node.resourcePath = "textures/a.png";
-                node.boolValue = variant == 1;
-                node.operation = variant == 1 ? "==" : "<";
-                const NodeID id = node.id;
-                if (variant == 1) {
-                    // every input fed by a texture sample so operands carry coverage and vectors
-                    const NodeID sample = Add(graph, NodeType::TextureSample).id;
-                    graph.FindNode(sample)->resourcePath = "textures/b.png";
-                    const Node* target = graph.FindNode(id);
-                    for (size_t input = 0; input < target->inputs.size(); ++input) {
-                        const Node* source = graph.FindNode(sample);
-                        for (const PinID out : source->outputs) {
-                            if (graph.CanConnect(out, target->inputs[input])) {
-                                graph.CreateLink(out, target->inputs[input]);
-                                break;
-                            }
-                        }
-                    }
-                }
-                const Node* source = graph.FindNode(id);
-                const Node* sink = graph.FindNode(output);
-                for (const PinID input : sink->inputs) {
-                    if (graph.CanConnect(source->outputs[pin], input)) graph.CreateLink(source->outputs[pin], input);
-                }
-                CompareWithLegacy(graph, std::string(NodeTypeName(type)) + " pin " + std::to_string(pin) +
-                                             (variant ? " fed" : ""), stats);
-            }
-        }
-    }
-}
-
-void TestRandomGraphsMatchLegacy(Comparison& stats, int count)
-{
-    std::mt19937 rng(0xA45u);
-    for (int i = 0; i < count; ++i) {
-        const Graph graph = RandomGraph(rng);
-        CompareWithLegacy(graph, "random graph " + std::to_string(i), stats);
-    }
-}
-
-void TestProjectGraphsMatchLegacy(const fs::path& root, Comparison& stats)
-{
-    for (const char* folder : {"assets", "Projects", "samples", "build/rendering-baseline/project"}) {
-        std::error_code ec;
-        if (!fs::is_directory(root / folder, ec)) continue;
-        for (auto it = fs::recursive_directory_iterator(root / folder, fs::directory_options::skip_permission_denied, ec);
-             it != fs::recursive_directory_iterator(); it.increment(ec)) {
-            if (ec || it->path().extension() != ".hematerial") continue;
-            MaterialComponent material;
-            Graph graph;
-            std::string name;
-            std::string error;
-            if (!LoadMaterialAssetCompat(it->path(), material, name, graph, error) || !graph.HasSourceGraph() ||
-                graph.IsLegacyMode()) {
-                continue;
-            }
-            CompareWithLegacy(graph, it->path().generic_string(), stats);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -424,7 +344,7 @@ void TestValidation()
         Graph graph;
         Add(graph, NodeType::Abs);
         const MaterialGraphIR ir = LowerMaterialGraph(graph);
-        Check(!ir.ok && !ir.errors.empty() && Contains(ir.errors[0], "MaterialOutput"), "a graph needs a Material Output");
+        Check(!ir.ok && !ir.errors.empty() && Contains(ir.errors[0].message, "MaterialOutput"), "a graph needs a Material Output");
     }
     {
         Graph graph;
@@ -558,8 +478,9 @@ void TestClassificationAndRequirements()
         Check((ir.requirements & uint32_t(GraphRequirement::Time)) && (ir.requirements & uint32_t(GraphRequirement::ScreenPosition)),
               "placeholders become requirements");
         Check(ir.portability == GraphPortability::Unsupported, "Transform and Refraction make it unsupported as authored");
-        Check(ir.warnings.size() == 2 && Contains(ir.warnings[0] + ir.warnings[1], "Transform") &&
-                  Contains(ir.warnings[0] + ir.warnings[1], "Refraction"),
+        Check(ir.warnings.size() == 2 && Contains(ir.warnings[0].message + ir.warnings[1].message, "Transform") &&
+                  Contains(ir.warnings[0].message + ir.warnings[1].message, "Refraction") &&
+                  ir.warnings[0].node != 0 && ir.warnings[1].node != 0,
               "nothing ignored silently: Transform and Refraction warn");
         Check(ir.extensions.size() == 2 && ir.extensions[0].definition.owner == "MaterialGraphIRTests" &&
                   ir.extensions[0].definition.functions == "float testPulse(float x) { return fract(x); }",
@@ -648,7 +569,7 @@ void Bench(const fs::path& root)
 {
     const Tiled simple = BuildTiled(false);
     const Graph layered = BuildLayered();
-    std::mt19937 rng(7);
+    Rng rng{7};
     Graph complex;
     size_t best = 0;
     for (int i = 0; i < 400; ++i) { // the largest compiling graph of a few hundred random ones
@@ -668,13 +589,11 @@ void Bench(const fs::path& root)
         volatile size_t sink = 0;
         const double lower = MicrosecondsPer(2000, [&] { sink = sink + LowerMaterialGraph(*graph).values.size(); });
         const double emit = MicrosecondsPer(2000, [&] { sink = sink + GenerateMaterialShader(ir).body.size(); });
-        const double legacy = MicrosecondsPer(2000, [&] { sink = sink + GenerateMaterialShaderLegacy(*graph).body.size(); });
         const double hash = MicrosecondsPer(2000, [&] {
             sink = sink + Hephaestus::HashMaterialShaderSource(BuildMaterialGraphSource(GenerateMaterialShader(*graph)));
         });
         std::cout << "[Bench] " << label << " graph (" << graph->GetNodes().size() << " nodes, " << ir.values.size()
-                  << " IR values): lower " << lower << " us, Standard GLSL " << emit << " us, legacy generator "
-                  << legacy << " us, lower+GLSL+hash " << hash << " us\n";
+                  << " IR values): lower " << lower << " us, Standard GLSL " << emit << " us, lower+GLSL+hash " << hash << " us\n";
         if (compile) {
             const MaterialShaderGenerationResult generated = GenerateMaterialShader(ir);
             MaterialShaderCompileResult compiled;
@@ -692,8 +611,7 @@ void Bench(const fs::path& root)
 // --write-validation <project>: graph validation materials for the A4.5 runtime checks. One material per node type
 // (its inputs fed by textures and parameters, its output wired to the surface) and composite cases (layered, masked,
 // blended, additive, emissive), saved with the IR compiler as <project>/assets/materials/a45/<name>.hematerial and its
-// .hemshader. The same programs compiled from the legacy generator go to <project>/a45_legacy and the IR ones to
-// <project>/a45_ir, so the renderer can draw both from the same scene.
+// .hemshader.
 
 const char* kChecker = "assets/textures/a45/checker.png"; // colour, alpha stripes
 const char* kNoise = "assets/textures/a45/noise.png";     // grey
@@ -859,13 +777,116 @@ std::vector<ValidationMaterial> ValidationMaterials()
     return all;
 }
 
+/// One graph per node type and output pin, wired into every output its type fits.
+void AddPerNodeGraphs(std::vector<std::pair<std::string, Graph>>& out)
+{
+    for (const NodeType type : FuzzTypes()) {
+        const NodeDefinition& definition = GetNodeDefinition(type);
+        for (size_t pin = 0; pin < definition.outputs.size(); ++pin) {
+            for (int variant = 0; variant < 2; ++variant) {
+                Graph graph;
+                const NodeID output = Add(graph, NodeType::MaterialOutput).id;
+                Node& node = graph.CreateNode(type);
+                node.resourcePath = "textures/a.png";
+                node.boolValue = variant == 1;
+                node.operation = variant == 1 ? "==" : "<";
+                const NodeID id = node.id;
+                if (variant == 1) {
+                    // every input fed by a texture sample so operands carry coverage and vectors
+                    const NodeID sample = Add(graph, NodeType::TextureSample).id;
+                    graph.FindNode(sample)->resourcePath = "textures/b.png";
+                    const Node* target = graph.FindNode(id);
+                    for (size_t input = 0; input < target->inputs.size(); ++input) {
+                        const Node* source = graph.FindNode(sample);
+                        for (const PinID out : source->outputs) {
+                            if (graph.CanConnect(out, target->inputs[input])) {
+                                graph.CreateLink(out, target->inputs[input]);
+                                break;
+                            }
+                        }
+                    }
+                }
+                const Node* source = graph.FindNode(id);
+                const Node* sink = graph.FindNode(output);
+                for (const PinID input : sink->inputs) {
+                    if (graph.CanConnect(source->outputs[pin], input)) graph.CreateLink(source->outputs[pin], input);
+                }
+                out.emplace_back(std::string(NodeTypeName(type)) + " pin " + std::to_string(pin) + (variant ? " fed" : ""),
+                                 std::move(graph));
+            }
+        }
+    }
+}
+
+
+/// Every graph whose Standard GLSL is recorded in Fixtures/material_graph_standard_glsl.txt: one per node type and
+/// output pin, random graphs over every node type, the tiled and layered graphs and the graph validation materials.
+/// The fingerprints were recorded from the pre-A4.5 generator and checked equal to the IR compiler before that
+/// generator was removed (A4.6), so they pin the generated meaning of every node.
+std::vector<std::pair<std::string, Graph>> FixtureGraphs()
+{
+    std::vector<std::pair<std::string, Graph>> graphs;
+    AddPerNodeGraphs(graphs);
+    Rng rng{0xA45u};
+    for (int i = 0; i < 5000; ++i) graphs.emplace_back("random " + std::to_string(i), RandomGraph(rng));
+    graphs.emplace_back("tiled", BuildTiled(false).graph);
+    graphs.emplace_back("layered", BuildLayered());
+    for (ValidationMaterial& m : ValidationMaterials()) graphs.emplace_back("validation " + m.name, std::move(m.graph));
+    return graphs;
+}
+
+const char* kFixtures = "engine/Tests/Fixtures/material_graph_standard_glsl.txt";
+
+/// --write-fixtures: records the current fingerprints. Only for a reviewed, intended change of generated GLSL.
+int WriteFixtures(const fs::path& root)
+{
+    std::ofstream out(root / kFixtures, std::ios::binary | std::ios::trunc);
+    out << "# Standard GLSL fingerprints of material graphs (MaterialGraphIRTests.cpp FixtureGraphs): label<TAB>fingerprint\n";
+    size_t compiled = 0;
+    for (const auto& [label, graph] : FixtureGraphs()) {
+        const std::string current = Fingerprint(graph);
+        compiled += current != "rejected" && current != "large";
+        out << label << '\t' << current << '\n';
+    }
+    std::cout << "recorded " << compiled << " compiling graphs in " << (root / kFixtures).generic_string() << "\n";
+    return out ? 0 : 1;
+}
+
+/// The Standard compiler still generates what the fixtures recorded, graph by graph.
+void TestFixtures(const fs::path& root)
+{
+    std::ifstream in(root / kFixtures);
+    if (!Check(bool(in), std::string("fixtures readable: ") + kFixtures)) return;
+    std::map<std::string, std::string> recorded;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t tab = line.find('\t');
+        if (line.empty() || line[0] == '#' || tab == std::string::npos) continue;
+        recorded[line.substr(0, tab)] = line.substr(tab + 1);
+    }
+    size_t compared = 0, compiled = 0, mismatches = 0;
+    for (const auto& [label, graph] : FixtureGraphs()) {
+        const auto it = recorded.find(label);
+        const std::string current = Fingerprint(graph);
+        ++compared;
+        compiled += current != "rejected" && current != "large";
+        if (it == recorded.end() || it->second != current) {
+            if (++mismatches <= 5) {
+                Check(false, label + ": Standard GLSL differs from the recorded fixture (" +
+                                 (it == recorded.end() ? std::string("missing") : it->second) + " -> " + current + ")");
+            }
+        }
+    }
+    std::cout << "[Fixtures] " << compared << " graphs, " << compiled << " compiling, " << mismatches << " mismatches\n";
+    Check(mismatches == 0 && compared == recorded.size(), "generated Standard GLSL matches every recorded fixture");
+    Check(compiled > 1000, "enough compiling graphs recorded");
+}
+
 int WriteValidation(const fs::path& project)
 {
-    const fs::path shaders = fs::current_path() / "shaders";
     const fs::path materials = project / "assets/materials/a45";
     fs::create_directories(materials);
-    fs::create_directories(project / "a45_legacy");
-    fs::create_directories(project / "a45_ir");
     int written = 0;
     for (const ValidationMaterial& m : ValidationMaterials()) {
         const fs::path path = materials / (m.name + ".hematerial");
@@ -881,13 +902,6 @@ int WriteValidation(const fs::path& project)
         const bool own = GraphNeedsCompiledShader(m.graph);
         const fs::path compiled = Hephaestus::CompiledMaterialShaderPath(path);
         Check(!own || fs::exists(compiled), m.name + ": compiled program written");
-        if (own) {
-            fs::copy_file(compiled, project / "a45_ir" / compiled.filename(), fs::copy_options::overwrite_existing);
-            const MaterialShaderCompileResult legacy = CompileMaterialShader(GenerateMaterialShaderLegacy(m.graph), shaders);
-            Check(legacy.ok, m.name + ": legacy program compiles");
-            Check(Hephaestus::WriteCompiledMaterialShader(project / "a45_legacy" / compiled.filename(), legacy.shader, error),
-                  m.name + ": " + error);
-        }
         std::cout << m.name << ": " << (own ? "own program" : "standard shader") << ", " << ir.values.size()
                   << " values, " << GraphPortabilityName(ir.portability) << ", requirements " << ir.requirements;
         for (const std::string& d : diagnostics) std::cout << " [" << d << "]";
@@ -901,6 +915,10 @@ int WriteValidation(const fs::path& project)
 
 int main(int argc, char** argv)
 {
+    if (argc > 2 && std::string(argv[1]) == "--write-fixtures") {
+        RegisterTestNode();
+        return WriteFixtures(argv[2]); // the repository root
+    }
     if (argc > 2 && std::string(argv[1]) == "--write-validation") {
         return WriteValidation(argv[2]); // run from the repository root (shaders/)
     }
@@ -911,20 +929,7 @@ int main(int argc, char** argv)
     TestDeterminismAndIdentity();
     TestClassificationAndRequirements();
 
-    Comparison stats;
-    TestEveryNodeMatchesLegacy(stats);
-    const int perNode = stats.graphs;
-    TestRandomGraphsMatchLegacy(stats, 5000);
-    const int random = stats.graphs - perNode;
-    TestProjectGraphsMatchLegacy(root, stats);
-    CompareWithLegacy(BuildTiled(false).graph, "tiled", stats);
-    CompareWithLegacy(BuildLayered(), "layered", stats);
-    std::cout << "[Legacy] " << stats.graphs << " graphs (" << perNode << " per-node, " << random << " random, "
-              << stats.graphs - perNode - random - 2 << " project assets, tiled, layered): " << stats.compiled << " compiled, "
-              << stats.failedBoth << " rejected by both, " << stats.skipped << " too large to expand, "
-              << stats.mismatches << " mismatches\n";
-    Check(stats.mismatches == 0, "the IR-based Standard compiler matches the legacy generator");
-    Check(stats.compiled > 1000, "enough compiling graphs compared");
+    TestFixtures(root);
 
     Bench(root);
     UnregisterCustomNodes("MaterialGraphIRTests");

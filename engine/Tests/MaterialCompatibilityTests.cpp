@@ -1,6 +1,6 @@
 #include "../UI/MaterialEditor/MaterialAssetSerializer.h"
-#include "../UI/MaterialEditor/MaterialGraphEvaluator.h"
-#include "../UI/MaterialEditor/MaterialNodeDefinitions.h"
+#include "../Material/MaterialGraphEvaluator.h"
+#include "../Material/MaterialNodeDefinitions.h"
 #include "../UI/MaterialEditor/MaterialShaderCompiler.h"
 #include "../UI/MaterialEditor/MaterialShaderGenerator.h"
 

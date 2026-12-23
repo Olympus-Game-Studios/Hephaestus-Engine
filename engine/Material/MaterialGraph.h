@@ -220,4 +220,10 @@ private:
     std::vector<std::string> m_LoadWarnings;
 };
 
+/// Reads a serialized graph (a .hematerial "graph" object) into graph, which should be empty. Nodes, pins and links
+/// keep their ids; unknown keys are kept for resave; a plugin node whose plugin is not registered becomes
+/// NodeType::Unknown. False when the graph is unusable (no node or link array, malformed entries, no MaterialOutput);
+/// warnings say why. Used by the editor's loader and by runtime and packaging consumers alike.
+bool ParseMaterialGraph(const nlohmann::json& graphObject, Graph& graph, std::vector<std::string>& warnings);
+
 } // namespace MaterialEditor

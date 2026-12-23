@@ -1,6 +1,6 @@
 #pragma once
 
-#include "MaterialGraph.h"
+#include "../../Material/MaterialGraph.h"
 #include "MaterialShaderGenerator.h"
 #include "../../Assets/CompiledMaterialShader.h"
 

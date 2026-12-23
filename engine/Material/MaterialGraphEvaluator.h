@@ -1,7 +1,7 @@
 #pragma once
 
 #include "MaterialGraph.h"
-#include "../../Scene/Components.h"
+#include "../Scene/Components.h"
 
 #include <string>
 

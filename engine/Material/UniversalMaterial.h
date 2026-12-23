@@ -15,9 +15,14 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace MaterialEditor {
+struct MaterialGraphIR;
+}
 
 namespace Hephaestus {
 
@@ -103,8 +108,8 @@ struct UniversalSurface {
 };
 
 /// A namespaced, versioned addition to the surface. An extension adds meaning; it never changes what the surface
-/// fields mean. A renderer that does not interpret an optional extension draws the surface without it; a required
-/// one makes the material incompatible with that renderer (A4.6 decides the fallback).
+/// fields mean. A renderer that does not interpret an optional extension draws the surface without it (reported); a
+/// required one makes the material unsupported by that renderer unless a fallback applies (MaterialCompatibility.h).
 struct MaterialExtension {
     std::string id;          ///< "<namespace>.<name>", e.g. "standard.environmentReflection"
     uint32_t version = 1;
@@ -141,11 +146,22 @@ constexpr uint32_t operator|(uint32_t a, MaterialFeature b) { return a | uint32_
 struct MaterialRequirements {
     uint32_t required = 0; ///< MaterialFeature bits without which the result changes what is visible or its colour
     uint32_t optional = 0; ///< bits a renderer may omit, reporting the degradation (shading detail only)
-    /// Capabilities only particular renderers provide, as "<renderer>.<capability>" (e.g. "standard.materialGraph":
-    /// a graph compiled to Standard GLSL). Non-empty: the material is not portable.
+    /// Capabilities only particular renderers provide, as "<renderer>.<capability>" (e.g. "standard.glsl": a graph
+    /// node whose body is Standard GLSL). Non-empty: the material is not portable.
     std::vector<std::string> rendererSpecific;
+    /// Authored features that no renderer implements as authored, as "<area>.<what>" (e.g. "graph.Transform"): the
+    /// material draws with documented legacy behaviour instead (MaterialGraphIR warnings). Non-empty: not portable.
+    std::vector<std::string> unsupported;
     bool Has(MaterialFeature feature) const { return ((required | optional) & uint32_t(feature)) != 0; }
     bool operator==(const MaterialRequirements&) const = default;
+};
+
+/// What a renderer may draw instead when it cannot evaluate a material as authored (authored "compatibility":
+/// {"fallback": ...}). Never applied silently: a compatibility result reports it (MaterialCompatibility.h).
+enum class MaterialFallback : uint8_t {
+    None,       ///< no substitute: the material is unsupported where it cannot be evaluated
+    Surface,    ///< a graph material may be drawn with its surface values (the graph evaluated into flat values)
+    Diagnostic, ///< draw the documented diagnostic material (DiagnosticMaterial()), visibly not the intended look
 };
 
 struct UniversalMaterial {
@@ -155,13 +171,15 @@ struct UniversalMaterial {
     std::vector<MaterialExtension> extensions;  ///< sorted by id
     std::vector<MaterialParameter> parameters;  ///< sorted by name
     MaterialRequirements requirements;
+    MaterialFallback fallback = MaterialFallback::None;
     /// Authored data lowering does not interpret (unknown keys, malformed extensions), kept verbatim so that no
     /// consumer loses it: an object of key to value, or null when there is none (no allocation for the common case:
     /// records' own copies are lowered whenever their cache slot is rebuilt).
     nlohmann::json preserved;
 
-    /// Every renderer that implements version 1 semantics can draw it faithfully: no renderer-specific capability
-    /// and no required extension.
+    /// Every renderer that implements version 1 semantics (and, for a graph, the graph operations) can draw it
+    /// faithfully: no renderer-specific capability, no unsupported feature and no required extension. Portability says
+    /// nothing about which renderers exist or what a device supports (MaterialCompatibility.h).
     bool Portable() const;
     const MaterialExtension* FindExtension(const std::string& id) const;
     bool operator==(const UniversalMaterial&) const = default;
@@ -170,15 +188,36 @@ struct UniversalMaterial {
 /// Extensions lowering produces from Standard fields.
 inline constexpr const char* kStandardEnvironmentReflection = "standard.environmentReflection"; ///< {"strength"}
 inline constexpr const char* kHephaestusRefraction = "hephaestus.refraction"; ///< {"value"}: reserved, unused
-/// Renderer-specific capability of graph materials.
-inline constexpr const char* kStandardMaterialGraph = "standard.materialGraph";
+/// Renderer-specific capability: a graph node whose body is Standard GLSL (a plugin node), compiled into the material's
+/// Standard program; no other renderer can evaluate it.
+inline constexpr const char* kStandardGlsl = "standard.glsl";
+
+/// The documented diagnostic material a renderer draws where an author chose MaterialFallback::Diagnostic: unlit-looking
+/// magenta (emissive), opaque, no textures. Deliberately unlike any intended look.
+const UniversalMaterial& DiagnosticMaterial();
 
 /// Authored surface values to universal semantics. Diagnostics (optional) name what could not be represented as
 /// is; nothing is dropped without one.
 UniversalMaterial LowerMaterial(const MaterialComponent& authored, std::vector<std::string>* diagnostics = nullptr);
-/// A whole material document: its values, plus its authored "extensions", its graph and any keys this build does
-/// not know (kept in preserved).
+/// What a lowered graph adds to a material's requirements: MaterialGraph, standard.glsl for plugin (GLSL) nodes, and
+/// "graph.<node type>" unsupported entries for operations no renderer implements as authored (and "graph.invalid").
+/// LowerMaterialAsset applies it; an editor applies it to the graph being edited.
+void ApplyMaterialGraphRequirements(const MaterialEditor::MaterialGraphIR& ir, MaterialRequirements& requirements);
+
+/// The graph of a material document, as LowerMaterialAsset lowered it.
+struct LoweredMaterialGraph {
+    std::shared_ptr<const MaterialEditor::MaterialGraphIR> ir; ///< null: the document has no graph
+    /// The graph's surface values alone would change its look (GraphNeedsCompiledShader): renderers that compile
+    /// graphs need its program.
+    bool needsProgram = false;
+};
+
+/// A whole material document: its values, plus its authored "extensions" and "compatibility", its graph and any keys
+/// this build does not know (kept in preserved). A graph is parsed and lowered (MaterialGraphIR): its custom GLSL
+/// nodes make the material renderer-specific and its unimplemented operations unsupported. graph (optional) receives
+/// the lowered graph.
 UniversalMaterial LowerMaterialAsset(const MaterialAssetDocument& document,
-                                     std::vector<std::string>* diagnostics = nullptr);
+                                     std::vector<std::string>* diagnostics = nullptr,
+                                     LoweredMaterialGraph* graph = nullptr);
 
 } // namespace Hephaestus

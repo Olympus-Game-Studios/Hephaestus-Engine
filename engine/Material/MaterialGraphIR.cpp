@@ -19,20 +19,39 @@ struct Lowering {
     MaterialGraphIR ir;
     std::unordered_map<PinID, int32_t> cache; // value of each output pin lowered so far
     std::unordered_set<PinID> active;         // output pins being lowered: a repeat is a cycle
-    std::unordered_set<NodeID> warned;
+    std::unordered_map<NodeID, int32_t> uses; // index in ir.nodes
+    int32_t current = -1;                     // the node being lowered: requirements it adds are its own
 
-    void error(std::string message)
+    void error(std::string message, NodeID node = 0)
     {
         ir.ok = false;
-        if (std::find(ir.errors.begin(), ir.errors.end(), message) == ir.errors.end()) {
-            ir.errors.push_back(std::move(message));
+        const auto same = [&](const GraphDiagnostic& d) { return d.message == message; };
+        if (std::none_of(ir.errors.begin(), ir.errors.end(), same)) ir.errors.push_back({node, std::move(message), {}});
+    }
+    void warn(const Node& node, std::string message, std::string suggestion)
+    {
+        const auto same = [&](const GraphDiagnostic& d) { return d.node == node.id && d.message == message; };
+        if (std::none_of(ir.warnings.begin(), ir.warnings.end(), same)) {
+            ir.warnings.push_back({node.id, std::move(message), std::move(suggestion)});
         }
     }
-    void warn(const Node& node, std::string message)
-    {
-        if (warned.insert(node.id).second) ir.warnings.push_back(std::move(message));
-    }
     void classify(GraphPortability portability) { ir.portability = std::max(ir.portability, portability); }
+    void require(uint32_t requirements)
+    {
+        ir.requirements |= requirements;
+        if (current >= 0) ir.nodes[size_t(current)].requirements |= requirements;
+    }
+    int32_t use(const Node& node)
+    {
+        const auto [it, added] = uses.try_emplace(node.id, int32_t(ir.nodes.size()));
+        if (added) {
+            const bool plugin = node.type == NodeType::Custom || node.type == NodeType::Unknown;
+            ir.nodes.push_back({node.id, node.type,
+                                plugin ? node.serializedType : std::string(NodeTypeName(node.type)),
+                                NodePortability(node.type), 0});
+        }
+        return it->second;
+    }
 
     ValueType type(int32_t value) const { return ir.values[size_t(value)].type; }
     int32_t alpha(int32_t value) const { return ir.values[size_t(value)].alpha; }
@@ -62,7 +81,7 @@ struct Lowering {
     }
     int32_t input(GraphOp code, ValueType resultType, uint32_t requirements)
     {
-        ir.requirements |= requirements;
+        require(requirements);
         GraphValue value;
         value.op = code;
         value.type = resultType;
@@ -107,8 +126,9 @@ struct Lowering {
         if (IsNumericValueType(expected) != IsNumericValueType(type(value))) {
             const Pin* pin = graph.FindPin(node.inputs[size_t(index)]);
             error(std::string(GetNodeDefinition(node).displayName) + "'s " + (pin ? pin->name : std::string("input")) +
-                  (IsNumericValueType(expected) ? " needs a number but is connected to a texture."
-                                                : " needs a texture but is connected to a number."));
+                      (IsNumericValueType(expected) ? " needs a number but is connected to a texture."
+                                                    : " needs a texture but is connected to a number."),
+                  node.id);
             return IsNumericValueType(expected) ? zero(expected) : -1;
         }
         return value;
@@ -170,11 +190,12 @@ struct Lowering {
             mapping.type = ValueType::Float2;
             mapping.constant[0] = node.worldAlignedScale;
             mapping.node = node.id;
-            ir.requirements |= GraphRequirement::WorldPosition | GraphRequirement::GeometricNormal;
+            require(GraphRequirement::WorldPosition | GraphRequirement::GeometricNormal);
             uv = add(std::move(mapping));
             if (node.type == NodeType::TriplanarTexture && (connected(node, 0) || connected(node, 1))) {
                 warn(node, "Triplanar Texture samples a single world-aligned projection: its World Position and World "
-                           "Normal inputs are ignored.");
+                           "Normal inputs are ignored.",
+                     "Disconnect World Position and World Normal, or use World Aligned Texture.");
             }
         } else if (node.type == NodeType::TextureSample || node.type == NodeType::TextureSampleFromObject) {
             const int uvInput = node.type == NodeType::TextureSampleFromObject ? 1 : 0;
@@ -185,7 +206,7 @@ struct Lowering {
         } else {
             uv = input(GraphOp::MaterialUv, ValueType::Float2, uint32_t(GraphRequirement::MeshUv0));
         }
-        ir.requirements |= uint32_t(GraphRequirement::TextureFootprint);
+        require(uint32_t(GraphRequirement::TextureFootprint));
         const int32_t sampled = op(GraphOp::Sample, ValueType::Float4, {textureValue, uv}, node);
         const auto channels = [&](const char* swizzle, ValueType resultType, int32_t coverage) {
             const int32_t value = op(GraphOp::Swizzle, resultType, {sampled}, node, coverage);
@@ -219,7 +240,7 @@ struct Lowering {
         const CustomNodeDefinition* custom = FindCustomNode(node.serializedType);
         const int outputIndex = outputIndexOf(node, outputPin);
         if (!custom || outputIndex >= int(custom->outputs.size())) {
-            error("The plugin providing the " + node.serializedType + " node is not loaded.");
+            error("The plugin providing the " + node.serializedType + " node is not loaded.", node.id);
             return constant(ValueType::Float1, {});
         }
         std::vector<int32_t> args;
@@ -244,7 +265,7 @@ struct Lowering {
             {"{screenPos}", uint32_t(GraphRequirement::ScreenPosition)},
         };
         for (const auto& [placeholder, requirement] : builtins) {
-            if (glsl.find(placeholder) != std::string::npos) ir.requirements |= requirement;
+            if (glsl.find(placeholder) != std::string::npos) require(requirement);
         }
         auto existing = std::find_if(ir.extensions.begin(), ir.extensions.end(), [&](const GraphExtension& entry) {
             return entry.definition.typeName == custom->typeName && entry.output == uint32_t(outputIndex);
@@ -274,7 +295,8 @@ struct Lowering {
             return constant(ValueType::Float1, {});
         }
         if (!active.insert(outputPin).second) {
-            error("The graph has a cycle through " + std::string(GetNodeDefinition(*found).displayName) + ".");
+            error("The graph has a cycle through " + std::string(GetNodeDefinition(*found).displayName) + ".",
+                  found->id);
             return constant(ValueType::Float1, {});
         }
         const int32_t value = lower(*found, *pin);
@@ -284,6 +306,15 @@ struct Lowering {
     }
 
     int32_t lower(const Node& node, const Pin& pin)
+    {
+        const int32_t previous = current;
+        current = use(node);
+        const int32_t value = lowerNode(node, pin);
+        current = previous;
+        return value;
+    }
+
+    int32_t lowerNode(const Node& node, const Pin& pin)
     {
         classify(NodePortability(node.type));
         const auto f1 = [&](GraphOp code, std::vector<int32_t> args) {
@@ -322,7 +353,7 @@ struct Lowering {
         case NodeType::TextureSampleFromObject: {
             const int32_t object = in(node, 0, ValueType::Sampler2D);
             if (object < 0 || type(object) != ValueType::Sampler2D) {
-                error("Texture Sample From Object needs a Texture Object or Texture Parameter.");
+                error("Texture Sample From Object needs a Texture Object or Texture Parameter.", node.id);
                 return constant(pin.valueType == ValueType::Sampler2D ? ValueType::Float1 : pin.valueType, {});
             }
             return sample(node, pin, object);
@@ -393,7 +424,9 @@ struct Lowering {
             return value;
         }
         case NodeType::Transform:
-            warn(node, "Transform passes its input through unchanged: coordinate spaces are not implemented.");
+            warn(node, "Transform is not implemented: its input passes through unchanged (kept for existing "
+                       "materials), so no coordinate-space conversion happens.",
+                 "Remove the Transform node and connect its input directly.");
             return in(node, 0, ValueType::Float3);
         case NodeType::TexCoord: return input(GraphOp::MeshUv0, ValueType::Float2, uint32_t(GraphRequirement::MeshUv0));
         case NodeType::TextureTilingOffset: {
@@ -446,7 +479,8 @@ struct Lowering {
         case NodeType::Unknown: break;
         }
         error("Unsupported shader node: " +
-              (node.serializedType.empty() ? std::string(NodeTypeName(node.type)) : node.serializedType));
+                  (node.serializedType.empty() ? std::string(NodeTypeName(node.type)) : node.serializedType),
+              node.id);
         return constant(ValueType::Float1, {});
     }
 };
@@ -480,8 +514,9 @@ MaterialGraphIR LowerMaterialGraph(const Graph& graph)
     for (const Node& node : graph.GetNodes()) {
         if (node.type != NodeType::MaterialOutput) continue;
         if (output) {
-            ir.warnings.push_back("Only the first Material Output is used.");
-            break;
+            lowering.warn(node, "Only the first Material Output is used: this one is ignored.",
+                          "Delete the extra Material Output nodes.");
+            continue;
         }
         output = &node;
     }
@@ -489,20 +524,24 @@ MaterialGraphIR LowerMaterialGraph(const Graph& graph)
         lowering.error("MaterialOutput node is required.");
         return std::move(lowering.ir);
     }
+    const int32_t outputUse = lowering.use(*output);
     for (size_t pin = 0; pin < size_t(SurfaceOutput::Count); ++pin) {
         if (!lowering.connected(*output, int(pin))) continue;
         if (pin == size_t(SurfaceOutput::Refraction)) {
-            ir.warnings.push_back("Refraction is not supported: its input is ignored.");
+            lowering.warn(*output, "Refraction is not implemented: its input is ignored.",
+                          "Disconnect the Refraction input.");
             lowering.classify(GraphPortability::Unsupported);
+            ir.nodes[size_t(outputUse)].portability = GraphPortability::Unsupported;
             continue;
         }
         ir.outputs[pin] = lowering.convert(lowering.in(*output, int(pin), kOutputTypes[pin]), kOutputTypes[pin]);
     }
+    lowering.current = outputUse; // what the surface outputs themselves need
     if (ir.outputs[size_t(SurfaceOutput::BaseColor)] >= 0) {
-        ir.requirements |= uint32_t(GraphRequirement::VertexColor);
+        lowering.require(uint32_t(GraphRequirement::VertexColor));
     }
     if (ir.outputs[size_t(SurfaceOutput::NormalMap)] >= 0) {
-        ir.requirements |= GraphRequirement::TangentFrame | GraphRequirement::MeshUv0 | GraphRequirement::GeometricNormal;
+        lowering.require(GraphRequirement::TangentFrame | GraphRequirement::MeshUv0 | GraphRequirement::GeometricNormal);
     }
     if (ir.requirements != 0) lowering.classify(GraphPortability::PortableWithRequirements);
     return std::move(lowering.ir);
@@ -577,8 +616,8 @@ std::string DescribeMaterialGraphIR(const MaterialGraphIR& ir)
                std::to_string(extension.output) + '\n';
     }
     out += "requirements " + std::to_string(ir.requirements) + ", " + GraphPortabilityName(ir.portability) + '\n';
-    for (const std::string& error : ir.errors) out += "error " + error + '\n';
-    for (const std::string& warning : ir.warnings) out += "warning " + warning + '\n';
+    for (const GraphDiagnostic& error : ir.errors) out += "error " + error.message + '\n';
+    for (const GraphDiagnostic& warning : ir.warnings) out += "warning " + warning.message + '\n';
     return out;
 }
 

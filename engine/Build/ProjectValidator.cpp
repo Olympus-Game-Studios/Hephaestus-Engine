@@ -2,6 +2,9 @@
 
 #include "Assets/AssetPathPolicy.h"
 #include "Assets/AssetReferenceIndex.h"
+#include "Assets/CompiledMaterialShader.h"
+#include "Material/MaterialAsset.h"
+#include "Material/MaterialCompatibility.h"
 
 #include <algorithm>
 #include <cctype>
@@ -135,6 +138,77 @@ std::string JsonStartup(const json& root) {
     return {};
 }
 
+/// The project's material compatibility policy: .heproject {"materialCompatibility": {"strict": true}}.
+Hephaestus::MaterialCompatibilityPolicy MaterialPolicy(const std::vector<std::filesystem::path>& documents) {
+    Hephaestus::MaterialCompatibilityPolicy policy;
+    for (const auto& document : documents) {
+        if (Lower(document.extension().string()) != ".heproject") continue;
+        json root;
+        std::string error;
+        if (!ReadJson(document, root, error) || !root.is_object()) continue;
+        const auto found = root.find("materialCompatibility");
+        if (found != root.end() && found->is_object()) policy.strict = found->value("strict", false);
+    }
+    return policy;
+}
+
+/// Every material against the Standard renderer: one problem per material that is not drawn as authored, with each
+/// responsible property, node, extension or shader in the detail and its suggestion as an action.
+void ValidateMaterials(const std::filesystem::path& projectRoot, const std::vector<std::filesystem::path>& documents,
+                       const Hephaestus::MaterialCompatibilityPolicy& policy, std::vector<EditorProblem>& problems) {
+    using namespace Hephaestus;
+    for (const auto& document : documents) {
+        if (Lower(document.extension().string()) != ".hematerial") continue;
+        MaterialAssetDocument material;
+        std::string error;
+        if (!ReadMaterialAsset(document, material, error)) continue; // malformed JSON is reported by the index scan
+        LoweredMaterialGraph graph;
+        const UniversalMaterial universal = LowerMaterialAsset(material, nullptr, &graph);
+        MaterialCompatibilityRequest request;
+        request.material = &universal;
+        request.graph = graph.ir.get();
+        request.renderer = &StandardRendererProfile();
+        request.policy = policy;
+        request.graphNeedsProgram = graph.needsProgram;
+        std::error_code ec;
+        request.programAvailable = std::filesystem::exists(CompiledMaterialShaderPath(document), ec);
+        const MaterialCompatibility result = EvaluateMaterialCompatibility(request);
+        if (result.level == CompatibilityLevel::Compatible || result.level == CompatibilityLevel::RendererSpecific) {
+            continue;
+        }
+        EditorProblem problem;
+        problem.severity = result.Blocking(policy) ? ProblemSeverity::Error : ProblemSeverity::Warning;
+        switch (result.level) {
+        case CompatibilityLevel::OptionalDisabled:
+            problem.code = "MATERIAL_FEATURE_DISABLED";
+            problem.message = "Material is drawn without an optional feature";
+            break;
+        case CompatibilityLevel::Fallback:
+            problem.code = "MATERIAL_FALLBACK";
+            problem.message = "Material is drawn with a fallback, not as authored";
+            break;
+        case CompatibilityLevel::Invalid:
+            problem.code = "MATERIAL_INVALID";
+            problem.message = "Material graph is invalid";
+            break;
+        default:
+            problem.code = "MATERIAL_UNSUPPORTED";
+            problem.message = "Material uses a feature the Standard renderer cannot draw";
+            break;
+        }
+        problem.detail = DescribeCompatibility(result);
+        if (!problem.detail.empty() && problem.detail.back() == '\n') problem.detail.pop_back();
+        problem.assetPath = KeyFor(projectRoot, document);
+        for (const CompatibilityIssue& issue : result.issues) {
+            if (!issue.suggestion.empty() &&
+                std::find(problem.actions.begin(), problem.actions.end(), issue.suggestion) == problem.actions.end()) {
+                problem.actions.push_back(issue.suggestion);
+            }
+        }
+        problems.push_back(std::move(problem));
+    }
+}
+
 } // namespace
 
 std::string ProjectValidator::determineStartupScene(const std::filesystem::path& projectRoot,
@@ -257,6 +331,10 @@ std::vector<EditorProblem> ProjectValidator::validate(
             }
         }
     }
+
+    Hephaestus::MaterialCompatibilityPolicy materialPolicy = MaterialPolicy(documents);
+    if (options.strictMaterialCompatibility) materialPolicy.strict = *options.strictMaterialCompatibility;
+    ValidateMaterials(projectRoot, documents, materialPolicy, problems);
 
     const std::string startup = options.startupScene.empty()
         ? determineStartupScene(projectRoot, &problems) : options.startupScene;

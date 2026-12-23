@@ -12,7 +12,7 @@
 #include "../../Core/EditorContext.h"
 #include "../../Core/EngineLog.h"
 #include "../../Core/ProjectContext.h"
-#include "../MaterialEditor/MaterialNodeDefinitions.h"
+#include "../../Material/MaterialNodeDefinitions.h"
 #include "../../Plugins/PluginSystem.h"
 #include "../../Construction/ConstructionSystem.h"
 #include "../../Navigation/NavMesh.h"

@@ -62,6 +62,30 @@ int main() {
                 "external absolute path is an error");
     ok &= Check(!Has(problems, "STARTUP_SCENE_MISSING", ProblemSeverity::Error),
                 "existing startup scene is accepted");
+    ok &= Check(!Has(problems, "MATERIAL_UNSUPPORTED", ProblemSeverity::Error),
+                "a project without materials has no material problems");
+
+    // Material compatibility (A4.6): an unknown required extension blocks packaging; an optional one warns, and
+    // blocks only under the project's strict policy.
+    Write(root / "assets" / "materials" / "Sparkle.hematerial",
+          R"({"name":"Sparkle","extensions":{"vendor.sparkle":{"required":true}}})");
+    Write(root / "assets" / "materials" / "Soft.hematerial",
+          R"({"name":"Soft","extensions":{"vendor.soft":{}}})");
+    problems = validator.validate(root);
+    ok &= Check(Has(problems, "MATERIAL_UNSUPPORTED", ProblemSeverity::Error),
+                "an unknown required extension is an error");
+    ok &= Check(Has(problems, "MATERIAL_FEATURE_DISABLED", ProblemSeverity::Warning),
+                "an unknown optional extension is a warning");
+    ProjectValidationOptions strict;
+    strict.strictMaterialCompatibility = true;
+    problems = validator.validate(root, strict);
+    ok &= Check(Has(problems, "MATERIAL_FEATURE_DISABLED", ProblemSeverity::Error),
+                "a strict policy makes a disabled optional feature an error");
+    Write(root / "project.heproject",
+          R"({"name":"Tiny","defaultScene":"assets/scenes/Main.hpscene","materialCompatibility":{"strict":true}})");
+    problems = validator.validate(root);
+    ok &= Check(Has(problems, "MATERIAL_FEATURE_DISABLED", ProblemSeverity::Error),
+                "the project's strict policy is read from .heproject");
 
     Write(root / ".hephaestus" / "project_settings.json",
           R"({"projectInfo":{"defaultScene":"assets/scenes/Absent.hpscene"}})");

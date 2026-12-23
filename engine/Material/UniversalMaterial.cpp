@@ -1,5 +1,8 @@
 #include "UniversalMaterial.h"
 
+#include "MaterialGraphEvaluator.h"
+#include "MaterialGraphIR.h"
+
 #include <algorithm>
 
 namespace Hephaestus {
@@ -95,11 +98,71 @@ bool ParseExtension(const std::string& id, const json& entry, MaterialExtension&
     return true;
 }
 
+void AddOnce(std::vector<std::string>& list, std::string value)
+{
+    if (std::find(list.begin(), list.end(), value) == list.end()) list.push_back(std::move(value));
+}
+
 } // namespace
+
+void ApplyMaterialGraphRequirements(const MaterialEditor::MaterialGraphIR& ir, MaterialRequirements& r)
+{
+    using MaterialEditor::NodeType;
+    r.required |= uint32_t(MaterialFeature::MaterialGraph);
+    for (const MaterialEditor::GraphNodeUse& use : ir.nodes) {
+        if (use.type == NodeType::Custom || use.type == NodeType::Unknown) AddOnce(r.rendererSpecific, kStandardGlsl);
+    }
+    for (const MaterialEditor::GraphDiagnostic& warning : ir.warnings) {
+        const auto use = std::find_if(ir.nodes.begin(), ir.nodes.end(),
+                                      [&](const MaterialEditor::GraphNodeUse& u) { return u.node == warning.node; });
+        AddOnce(r.unsupported, "graph." + (use != ir.nodes.end() ? use->typeName : std::string("MaterialOutput")));
+    }
+    const bool otherErrors = std::any_of(ir.errors.begin(), ir.errors.end(), [&](const MaterialEditor::GraphDiagnostic& e) {
+        return std::none_of(ir.nodes.begin(), ir.nodes.end(), [&](const MaterialEditor::GraphNodeUse& u) {
+            return u.node == e.node && u.type == NodeType::Unknown;
+        });
+    });
+    if (otherErrors) AddOnce(r.unsupported, "graph.invalid");
+    std::sort(r.rendererSpecific.begin(), r.rendererSpecific.end());
+    std::sort(r.unsupported.begin(), r.unsupported.end());
+}
+
+namespace {
+
+bool ParseFallback(const json& value, MaterialFallback& out)
+{
+    if (!value.is_object()) return false;
+    for (const auto& [key, entry] : value.items()) {
+        if (key != "fallback" || !entry.is_string()) return false;
+        const std::string mode = entry.get<std::string>();
+        if (mode == "none") out = MaterialFallback::None;
+        else if (mode == "surface") out = MaterialFallback::Surface;
+        else if (mode == "diagnostic") out = MaterialFallback::Diagnostic;
+        else return false;
+    }
+    return true;
+}
+
+} // namespace
+
+const UniversalMaterial& DiagnosticMaterial()
+{
+    static const UniversalMaterial material = [] {
+        UniversalMaterial m;
+        m.surface.baseColor = {0.0f, 0.0f, 0.0f};
+        m.surface.roughness = 1.0f;
+        m.surface.specular = 0.0f;
+        m.surface.emissionColor = {1.0f, 0.0f, 1.0f};
+        m.surface.emissionIntensity = 1.0f;
+        m.requirements.required = uint32_t(MaterialFeature::Emission);
+        return m;
+    }();
+    return material;
+}
 
 bool UniversalMaterial::Portable() const
 {
-    return requirements.rendererSpecific.empty() &&
+    return requirements.rendererSpecific.empty() && requirements.unsupported.empty() &&
            std::none_of(extensions.begin(), extensions.end(), [](const MaterialExtension& e) { return e.required; });
 }
 
@@ -155,7 +218,8 @@ UniversalMaterial LowerMaterial(const MaterialComponent& m, std::vector<std::str
     return out;
 }
 
-UniversalMaterial LowerMaterialAsset(const MaterialAssetDocument& document, std::vector<std::string>* diagnostics)
+UniversalMaterial LowerMaterialAsset(const MaterialAssetDocument& document, std::vector<std::string>* diagnostics,
+                                     LoweredMaterialGraph* graphOut)
 {
     UniversalMaterial out = LowerMaterial(document.material, diagnostics);
     out.sourceFormatVersion = document.formatVersion;
@@ -166,11 +230,31 @@ UniversalMaterial LowerMaterialAsset(const MaterialAssetDocument& document, std:
                 Note(diagnostics, "\"graph\" is not an object: kept, not interpreted");
                 continue;
             }
-            // The graph stays in the authored document and draws only through the Standard renderer's compiled
-            // program (its IR is derived when it compiles: MaterialGraphIR); its flat values are what other renderers
-            // would draw.
-            out.requirements.required |= uint32_t(MaterialFeature::MaterialGraph);
-            out.requirements.rendererSpecific.push_back(kStandardMaterialGraph);
+            // The graph stays in the authored document; its IR says what it computes and needs. Standard draws it
+            // through the program compiled from that IR (.hemshader); its flat values are the surface fallback.
+            MaterialEditor::Graph graph;
+            std::vector<std::string> graphWarnings;
+            MaterialEditor::MaterialGraphIR ir;
+            bool needsProgram = false;
+            if (MaterialEditor::ParseMaterialGraph(value, graph, graphWarnings)) {
+                ir = MaterialEditor::LowerMaterialGraph(graph);
+                needsProgram = MaterialEditor::GraphNeedsCompiledShader(graph);
+            } else {
+                ir.ok = false;
+                for (std::string& warning : graphWarnings) ir.errors.push_back({0, std::move(warning), {}});
+                if (ir.errors.empty()) ir.errors.push_back({0, "the graph cannot be read", {}});
+            }
+            ApplyMaterialGraphRequirements(ir, out.requirements);
+            if (graphOut) {
+                graphOut->ir = std::make_shared<const MaterialEditor::MaterialGraphIR>(std::move(ir));
+                graphOut->needsProgram = needsProgram;
+            }
+        } else if (key == "compatibility") {
+            if (!ParseFallback(value, out.fallback)) {
+                out.preserved[key] = value;
+                Note(diagnostics, "\"compatibility\" is not {\"fallback\": \"none\", \"surface\" or \"diagnostic\"}: "
+                                  "kept, not interpreted");
+            }
         } else if (key == "extensions") {
             if (!value.is_object()) {
                 out.preserved[key] = value;

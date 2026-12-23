@@ -10,6 +10,8 @@ namespace Hephaestus::Build {
 
 struct ProjectValidationOptions {
     std::string startupScene;
+    /// Overrides the project's material compatibility policy (the .heproject "materialCompatibility" object).
+    std::optional<bool> strictMaterialCompatibility;
     std::optional<RuntimeArtifacts> runtimeArtifacts;
     bool includeUnusedAssetAdvisories = false;
 };

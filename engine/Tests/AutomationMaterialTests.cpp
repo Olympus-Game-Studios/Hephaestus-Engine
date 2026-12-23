@@ -162,6 +162,30 @@ int main()
     ok &= Check(again.Ok() && again.value["converted"].empty() && again.value["skipped"].size() == 1,
                 "a material that already has a graph is left alone");
 
+    // ── compatibility (A4.6) ───────────────────────────────────────────────
+    {
+        std::ofstream vendor(project / "assets" / "materials" / "Vendor.hematerial");
+        vendor << R"({"name":"Vendor","extensions":{"vendor.sparkle":{"version":2,"required":true,"values":{"x":1}}}})";
+    }
+    auto compatibility = Call(service, "material.compatibility", {{"path", "assets/materials/Vendor.hematerial"}});
+    ok &= Check(compatibility.Ok() && compatibility.value["count"] == 1 && compatibility.value["blocking"] == 1 &&
+                    compatibility.value["materials"][0]["results"][0]["level"] == "unsupported" &&
+                    compatibility.value["materials"][0]["results"][0]["issues"][0]["name"] == "vendor.sparkle",
+                "material.compatibility names the unknown required extension that makes a material unsupported");
+    auto everyRenderer = Call(service, "material.compatibility",
+                              {{"path", "assets/materials/AutomationMat.hematerial"}, {"renderer", "all"}});
+    bool plannedUnverified = everyRenderer.Ok() && everyRenderer.value["materials"][0]["results"].size() == 5 &&
+                             everyRenderer.value["materials"][0]["results"][0]["level"] == "compatible";
+    for (size_t i = 1; plannedUnverified && i < 5; ++i) {
+        plannedUnverified = everyRenderer.value["materials"][0]["results"][i]["level"] == "unverified";
+    }
+    ok &= Check(plannedUnverified, "renderers that are not implemented report unverified, never compatible");
+    auto everyMaterial = Call(service, "material.compatibility", Hephaestus::Automation::Json::object());
+    ok &= Check(everyMaterial.Ok() && everyMaterial.value["count"].get<size_t>() >= 3,
+                "material.compatibility without a path reports every project material");
+    auto badRenderer = Call(service, "material.compatibility", {{"renderer", "nonsense"}});
+    ok &= Check(!badRenderer.Ok(), "material.compatibility rejects an unknown renderer");
+
     auto unknown = Call(service, "material.set",
                         {{"path", "assets/materials/AutomationMat.hematerial"},
                          {"properties", {{"nonsense", 1.0}}}});

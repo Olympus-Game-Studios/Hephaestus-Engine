@@ -1,6 +1,6 @@
 #pragma once
 
-#include "MaterialGraphIR.h"
+#include "../../Material/MaterialGraphIR.h"
 
 #include <string>
 #include <vector>

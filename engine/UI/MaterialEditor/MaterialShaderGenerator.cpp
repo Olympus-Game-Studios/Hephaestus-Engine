@@ -1,6 +1,6 @@
 #include "MaterialShaderGenerator.h"
 
-#include "MaterialNodeDefinitions.h"
+#include "../../Material/MaterialNodeDefinitions.h"
 
 #include <algorithm>
 #include <charconv>
@@ -185,7 +185,7 @@ std::string Expression(const MaterialGraphIR& ir, const GraphValue& value, const
 MaterialShaderGenerationResult GenerateMaterialShader(const MaterialGraphIR& ir) {
     MaterialShaderGenerationResult result;
     result.ok = ir.ok;
-    result.diagnostics = ir.errors;
+    for (const GraphDiagnostic& error : ir.errors) result.diagnostics.push_back(error.message);
     if (ir.textures.size() > kMaxGraphTextures) {
         result.ok = false;
         result.diagnostics.push_back("A material graph can use at most " + std::to_string(kMaxGraphTextures) +

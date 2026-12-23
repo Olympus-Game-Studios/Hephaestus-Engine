@@ -638,7 +638,8 @@ void LoweringLegacyCompatibility(const fs::path& repo, const std::vector<fs::pat
         CHECK(a.surface == valuesOnly.surface);
         if (document.Graph()) {
             ++graphs;
-            CHECK(!a.Portable() && a.requirements.rendererSpecific == std::vector<std::string>{kStandardMaterialGraph});
+            // A graph is portable unless it has custom GLSL nodes (Standard-only) or operations no renderer implements.
+            CHECK(a.Portable() == (a.requirements.rendererSpecific.empty() && a.requirements.unsupported.empty()));
             CHECK(a.requirements.Has(MaterialFeature::MaterialGraph));
         } else {
             CHECK(!a.requirements.Has(MaterialFeature::MaterialGraph));
@@ -675,8 +676,8 @@ void LoweringExtensions()
     CHECK(u.preserved["extensions"].size() == 4 && u.preserved["extensions"]["acme.broken"] == 5 &&
           u.preserved["extensions"]["standard.environmentReflection"]["values"]["strength"] == 9);
     CHECK(u.preserved["studio.notes"] == "kept" && notes.size() == 5);
-    CHECK(!u.Portable()); // a graph and a required extension
-    CHECK(u.requirements.rendererSpecific == std::vector<std::string>{kStandardMaterialGraph});
+    CHECK(!u.Portable()); // an empty (invalid) graph and a required extension
+    CHECK(u.requirements.rendererSpecific.empty() && u.requirements.unsupported == std::vector<std::string>{"graph.invalid"});
     // A malformed "graph" or "extensions" value is kept as it is.
     const UniversalMaterial odd = LowerMaterialAsset(Parse(json{{"extensions", 3}}));
     CHECK(odd.extensions.empty() && odd.preserved["extensions"] == 3);

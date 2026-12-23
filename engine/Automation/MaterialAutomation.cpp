@@ -3,10 +3,13 @@
 #include "AutomationToolSupport.h"
 
 #include "Assets/AssetManager.h"
+#include "Assets/CompiledMaterialShader.h"
+#include "Material/MaterialAsset.h"
+#include "Material/MaterialCompatibility.h"
 #include "Scene/PrefabOverrideSystem.h"
 #include "UI/MaterialEditor/MaterialAssetSerializer.h"
-#include "UI/MaterialEditor/MaterialGraph.h"
-#include "UI/MaterialEditor/MaterialGraphEvaluator.h"
+#include "Material/MaterialGraph.h"
+#include "Material/MaterialGraphEvaluator.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -329,6 +332,98 @@ void RegisterMaterialAutomation(AutomationService& service)
                                {"displayName", displayName},
                                {"graphAuthored", graph.HasSourceGraph() && !graph.IsLegacyMode()}}},
                  {"properties", MaterialToJson(material)}});
+        }));
+
+    RegisterOrThrow(service, Definition(
+        "material.compatibility",
+        "Report whether material assets can be evaluated correctly by a renderer: the compatibility level, "
+        "portability, and each property, graph node, extension or shader responsible for a limitation, with the "
+        "fallback drawn and a suggested fix. Without a path, every material under assets/. renderer: a renderer id "
+        "(default \"standard\") or \"all\"; renderers that are not implemented report \"unverified\".",
+        ObjectSchema({{"path", {{"type", "string"}}},
+                      {"renderer", {{"type", "string"}}},
+                      {"strict", {{"type", "boolean"}}}},
+                     Json::array()),
+        [](ToolContext& context, const Json& arguments) -> ToolOutcome {
+            ToolResult failure;
+            Hephaestus::AssetManager* assets = RequireAssets(context, failure);
+            if (!assets) return failure;
+            const std::string rendererId = arguments.value("renderer", std::string("standard"));
+            std::vector<const RendererProfile*> renderers;
+            if (rendererId == "all") {
+                for (const RendererProfile& profile : KnownRendererProfiles()) renderers.push_back(&profile);
+            } else if (const RendererProfile* profile = FindRendererProfile(rendererId)) {
+                renderers.push_back(profile);
+            } else {
+                return Failure(ErrorCode::InvalidArguments, "Unknown renderer: " + rendererId);
+            }
+            MaterialCompatibilityPolicy policy;
+            policy.strict = arguments.value("strict", false);
+
+            std::vector<std::filesystem::path> files;
+            if (arguments.contains("path")) {
+                if (!arguments["path"].is_string()) {
+                    return Failure(ErrorCode::InvalidArguments, "path must be a string");
+                }
+                std::filesystem::path absolute;
+                std::string portable;
+                std::string error;
+                if (!ResolveMaterialPath(*assets, arguments["path"].get<std::string>(), absolute, portable, error)) {
+                    return Failure(ErrorCode::InvalidArguments, error);
+                }
+                files.push_back(absolute);
+            } else {
+                std::error_code ec;
+                const std::filesystem::path root = std::filesystem::path(assets->GetProjectRoot()) / "assets";
+                for (std::filesystem::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+                    if (it->is_regular_file(ec) && it->path().extension() == ".hematerial") files.push_back(it->path());
+                }
+                std::sort(files.begin(), files.end());
+            }
+
+            Json materials = Json::array();
+            size_t blocking = 0;
+            size_t portableCount = 0;
+            for (const std::filesystem::path& file : files) {
+                const std::string key =
+                    AssetPathPolicy::ToPortableKey(assets->GetProjectRoot(), file.generic_string());
+                MaterialAssetDocument document;
+                std::string error;
+                if (!ReadMaterialAsset(file, document, error)) {
+                    materials.push_back({{"path", key}, {"error", error}});
+                    ++blocking;
+                    continue;
+                }
+                LoweredMaterialGraph graph;
+                const UniversalMaterial universal = LowerMaterialAsset(document, nullptr, &graph);
+                std::error_code ec;
+                const bool program = std::filesystem::exists(CompiledMaterialShaderPath(file), ec);
+                Json results = Json::array();
+                bool blocked = false;
+                for (const RendererProfile* renderer : renderers) {
+                    MaterialCompatibilityRequest request;
+                    request.material = &universal;
+                    request.graph = graph.ir.get();
+                    request.renderer = renderer;
+                    request.policy = policy;
+                    request.graphNeedsProgram = graph.needsProgram;
+                    request.programAvailable = program;
+                    const MaterialCompatibility result = EvaluateMaterialCompatibility(request);
+                    blocked = blocked || result.Blocking(policy);
+                    results.push_back(CompatibilityToJson(result));
+                }
+                blocking += blocked ? 1 : 0;
+                portableCount += universal.Portable() ? 1 : 0;
+                materials.push_back({{"path", key},
+                                     {"portable", universal.Portable()},
+                                     {"blocking", blocked},
+                                     {"results", std::move(results)}});
+            }
+            return ToolResult::Success({{"materials", std::move(materials)},
+                                        {"count", files.size()},
+                                        {"portable", portableCount},
+                                        {"blocking", blocking},
+                                        {"strict", policy.strict}});
         }));
 
     RegisterOrThrow(service, Definition(

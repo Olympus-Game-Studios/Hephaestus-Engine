@@ -191,7 +191,7 @@ bool ReadMaterialAsset(const std::filesystem::path& path, MaterialAssetDocument&
 bool IsMaterialAssetKey(const std::string& key)
 {
     static const char* const kKeys[] = {
-        "name", "formatVersion", "graph", "extensions", "albedo", "metallic", "roughness", "ao", "emissive",
+        "name", "formatVersion", "graph", "extensions", "compatibility", "albedo", "metallic", "roughness", "ao", "emissive",
         "emissiveStrength", "reflectionStrength", "specular", "opacity", "opacityMask", "refraction", "blendMode",
         "useAlbedoTexture", "albedoTexturePath", "useNormalTexture", "normalTexturePath", "useRoughnessTexture",
         "roughnessTexturePath", "useMetallicTexture", "metallicTexturePath", "useAoTexture", "aoTexturePath",
