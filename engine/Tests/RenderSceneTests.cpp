@@ -552,6 +552,220 @@ void BuildLadderScene(Scene& scene, int count)
     }
 }
 
+struct FakeMeshBounds : Hephaestus::RenderMeshBoundsSource {
+    float extent = 1.0f;
+    uint64_t revision = 1;
+    bool MeshBounds(size_t handle, Hephaestus::RenderMeshBounds& out) const override
+    {
+        if (handle > 8) return false;
+        out.bounds = AABB(Vec3(-extent, -extent, -extent), Vec3(extent, extent, extent));
+        return true;
+    }
+    uint64_t MeshBoundsRevision() const override { return revision; }
+};
+
+bool Contains(const std::vector<RenderObjectId>& ids, RenderObjectId id)
+{
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+// A5.2: a static scene costs a comparison and writes nothing; the change lists are empty.
+void UnchangedSceneWritesNothing()
+{
+    Scene scene("Static");
+    BuildLadderScene(scene, 9000); // large enough for the comparison to run on several threads
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, {true});
+    CHECK(renderScene.ChangedObjects().size() == 9000);
+    renderScene.Synchronize(scene, {true}); // created records validate their history once
+    std::vector<uint64_t> changed;
+    for (const RenderObject* object : renderScene.Objects()) changed.push_back(object->changedSync);
+    for (int frame = 0; frame < 3; ++frame) {
+        renderScene.Synchronize(scene, {true});
+        const auto& stats = renderScene.Stats();
+        CHECK(stats.created == 0 && stats.destroyed == 0 && stats.transformChanged == 0 && stats.contentChanged == 0);
+        CHECK(stats.recordsUpdated == 0 && renderScene.ChangedObjects().empty() && renderScene.DestroyedObjects().empty());
+        CHECK(!stats.removalScan && stats.worldMatricesEvaluated == 0);
+        CHECK(stats.entitiesVisited == 2 * 9000); // every transform and every mesh instance is still compared
+    }
+    for (size_t i = 0; i < changed.size(); ++i) {
+        CHECK(renderScene.Objects()[i]->changedSync == changed[i] && renderScene.Objects()[i]->historyValid);
+    }
+    ExpectMatchesFresh(renderScene, scene, __func__);
+}
+
+// Writes that bypass every notification (as scripts and plugins can make through the registry) are still found:
+// in-place edits that keep a string's length, vector elements, values flipped and flipped back (undo, redo).
+void InPlaceWritesAreFound()
+{
+    Scene scene("InPlace");
+    std::vector<Entity> entities;
+    for (int i = 0; i < 9000; ++i) {
+        Entity e = AddMesh(scene, "Name_" + std::to_string(10000 + i), Vec3(float(i), 0, 0));
+        auto& mesh = e.GetComponent<MeshRendererComponent>();
+        mesh.meshAssetPath = "assets/meshes/LongEnoughForTheHeap.glb";
+        mesh.appliedMaterialPaths = {"assets/materials/LongEnoughForTheHeap.hematerial"};
+        e.AddComponent<MaterialComponent>().albedoTexturePath = "assets/textures/LongEnoughForTheHeap.png";
+        entities.push_back(e);
+    }
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, {true});
+    renderScene.Synchronize(scene, {true});
+    auto expectChanged = [&](Entity e, const char* what) {
+        renderScene.Synchronize(scene, {true});
+        const RenderObject* object = renderScene.FindByEntity(e);
+        if (!object || !Contains(renderScene.ChangedObjects(), object->id) || renderScene.Stats().recordsUpdated != 1) {
+            std::cerr << "[FAIL] InPlaceWritesAreFound: " << what << " was missed\n";
+            ++g_failures;
+        }
+        ExpectMatchesFresh(renderScene, scene, what);
+    };
+    Entity e = entities[7777];
+    e.GetComponent<TagComponent>().tag[0] = 'X';
+    expectChanged(e, "tag character");
+    e.GetComponent<MeshRendererComponent>().meshAssetPath[14] = 'Q';
+    expectChanged(e, "mesh path character");
+    e.GetComponent<MeshRendererComponent>().appliedMaterialPaths[0][17] = 'Q';
+    expectChanged(e, "material path character");
+    e.GetComponent<MaterialComponent>().albedoTexturePath[16] = 'Q';
+    expectChanged(e, "texture path character");
+    e.GetComponent<MaterialComponent>().roughness = 0.125f;
+    expectChanged(e, "material value");
+    e.GetComponent<MaterialComponent>().roughness = 0.5f; // undo
+    expectChanged(e, "material undo");
+    e.GetComponent<MeshRendererComponent>().castShadows = false;
+    expectChanged(e, "flag");
+    e.GetComponent<MeshRendererComponent>().localBounds.max.x = 0.75f;
+    expectChanged(e, "authored bounds");
+    e.GetComponent<TransformComponent>().scale.z = 2.0f;
+    expectChanged(e, "scale");
+    e.AddComponent<RigidBodyComponent>().isStatic = false;
+    expectChanged(e, "dynamic body added");
+    CHECK(renderScene.FindByEntity(e)->Has(Hephaestus::kRenderDynamicBody));
+    e.GetComponent<RigidBodyComponent>().isStatic = true;
+    expectChanged(e, "body made static");
+}
+
+// New geometry behind the handles (upload, hot reload) changes bounds of records whose components did not change.
+void BoundsSourceRevisionUpdatesEveryRecord()
+{
+    Scene scene("Reload");
+    BuildLadderScene(scene, 9000);
+    FakeMeshBounds meshes;
+    Hephaestus::RenderSceneSyncOptions options;
+    options.meshBounds = &meshes;
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, options);
+    renderScene.Synchronize(scene, options);
+    CHECK(renderScene.ChangedObjects().empty());
+    meshes.extent = 2.0f;
+    ++meshes.revision;
+    renderScene.Synchronize(scene, options);
+    CHECK(renderScene.ChangedObjects().size() == 9000);
+    bool allGrew = true;
+    for (const RenderObject* object : renderScene.Objects()) {
+        allGrew &= !object->boundsUnknown && object->worldBounds.max.y - object->worldBounds.min.y > 3.0f;
+    }
+    CHECK(allGrew);
+    const std::string difference = renderScene.CompareWithFreshExtraction(scene, options);
+    CHECK(difference.empty());
+}
+
+// Random edits of every kind on a scene large enough for the threaded comparison, each sync compared against a
+// fresh extraction: any missed change fails. Edited records must also be in the change list.
+void LargeRandomEditsMatchFreshExtraction()
+{
+    Scene scene("LargeRandom");
+    std::vector<entt::entity> live;
+    for (int i = 0; i < 9000; ++i) {
+        Entity e = AddMesh(scene, "Entity_" + std::to_string(100000 + i), Vec3(float(i % 97), 0, float(i / 97)));
+        if (i % 3 == 0) e.AddComponent<MaterialComponent>().albedoTexturePath = "assets/textures/Shared_Albedo.png";
+        if (i % 50 == 0) {
+            auto& character = e.AddComponent<CharacterComponent>();
+            character.runtimeReady = true;
+            character.bonePalette.assign(4, Mat4::Identity());
+            character.worldPose.assign(4, Mat4::Identity());
+            if (i % 100 == 0) e.GetComponent<MeshRendererComponent>().runtimeGenerated = true;
+        }
+        if (i % 10 == 9) scene.SetParent(e, Entity(live.back(), &scene));
+        live.push_back(e);
+    }
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, {true});
+    uint32_t rng = 777;
+    auto next = [&]() { return rng = rng * 1664525u + 1013904223u, rng >> 8; };
+#ifdef NDEBUG
+    constexpr int kSteps = 120;
+#else
+    constexpr int kSteps = 12; // each step compares 9,000 records against a fresh extraction
+#endif
+    for (int step = 0; step < kSteps; ++step) {
+        std::vector<entt::entity> edited; // entities whose record must change this sync
+        const int edits = 1 + static_cast<int>(next() % 24);
+        for (int k = 0; k < edits; ++k) {
+            if (live.empty()) live.push_back(AddMesh(scene, "Refill", Vec3(0, 0, 0)));
+            Entity target(live[next() % live.size()], &scene);
+            if (!scene.GetRegistry().all_of<MeshRendererComponent>(target)) { // removed earlier: add it back
+                auto& restored = target.AddComponent<MeshRendererComponent>();
+                restored.meshHandle = 2;
+                restored.meshAssetPath = "builtin://sphere";
+                continue;
+            }
+            auto& mesh = target.GetComponent<MeshRendererComponent>();
+            switch (next() % 14) {
+            case 0: target.GetComponent<TransformComponent>().position.y += 0.25f; edited.push_back(target); break;
+            case 1: target.GetComponent<TransformComponent>().rotation.x += 0.1f; edited.push_back(target); break;
+            case 2: scene.SetParent(target, Entity(live[next() % live.size()], &scene)); break;
+            case 3: scene.RemoveParent(target); break;
+            case 4:
+                scene.DestroyEntity(target);
+                live.erase(std::find(live.begin(), live.end(), static_cast<entt::entity>(target)));
+                break;
+            case 5: live.push_back(AddMesh(scene, "Spawned_" + std::to_string(step), Vec3(1, float(k), 0))); break;
+            case 6: target.GetComponent<TagComponent>().tag[1] ^= 1; edited.push_back(target); break;
+            case 7: mesh.visible = !mesh.visible; edited.push_back(target); break;
+            case 8: mesh.meshHandle = next() % 6; break;
+            case 9:
+                if (auto* material = scene.GetRegistry().try_get<MaterialComponent>(target)) {
+                    material->metallic += 0.125f;
+                    edited.push_back(target);
+                } else {
+                    target.AddComponent<MaterialComponent>().opacity = 0.5f;
+                    edited.push_back(target);
+                }
+                break;
+            case 10:
+                if (target.HasComponent<MaterialComponent>()) {
+                    target.RemoveComponent<MaterialComponent>();
+                    edited.push_back(target);
+                }
+                break;
+            case 11:
+                if (auto* character = scene.GetRegistry().try_get<CharacterComponent>(target)) {
+                    character->bonePalette[next() % 4].m[12] += 0.5f;
+                    character->worldPose[1].m[13] = -0.25f * float(next() % 4);
+                    edited.push_back(target);
+                }
+                break;
+            case 12: mesh.appliedMaterialPaths.assign(1, next() % 2 ? "assets/materials/A.hematerial" : ""); break;
+            case 13: target.RemoveComponent<MeshRendererComponent>(); break;
+            }
+        }
+        renderScene.Synchronize(scene, {true});
+        for (entt::entity handle : edited) {
+            const RenderObject* object = renderScene.FindByEntity(handle);
+            if (object && !Contains(renderScene.ChangedObjects(), object->id)) {
+                std::cerr << "[FAIL] LargeRandomEdits: edited record missing from the change list at step " << step
+                          << "\n";
+                ++g_failures;
+                break;
+            }
+        }
+        for (RenderObjectId id : renderScene.DestroyedObjects()) CHECK(!renderScene.IsValid(id));
+        ExpectMatchesFresh(renderScene, scene, "LargeRandomEdits");
+    }
+}
+
 void LargeSceneScalability()
 {
     const bool bench = std::getenv("HEPHAESTUS_RENDER_SCENE_BENCH") != nullptr;
@@ -577,6 +791,15 @@ void LargeSceneScalability()
                   << perObjectUs << " us/object), no-op sync " << noOpMs << " ms, memory "
                   << renderScene.Stats().memoryBytes / 1024 << " KiB\n";
         if (bench) {
+            // The editor's sync also extracts billboard icons.
+            renderScene.Synchronize(scene, {true});
+            start = std::chrono::steady_clock::now();
+            for (int f = 0; f < kFrames; ++f) renderScene.Synchronize(scene, {true});
+            std::cout << "[RenderSceneBench] " << count << " objects: no-op sync with editor data " << MsSince(start) / kFrames
+                      << " ms/frame\n";
+            std::cout << "[RenderSceneWork] " << count << " objects, no-op: visited " << renderScene.Stats().entitiesVisited
+                      << ", updated " << renderScene.Stats().recordsUpdated << ", removal scan "
+                      << renderScene.Stats().removalScan << "\n";
             auto& registry = scene.GetRegistry();
             std::vector<entt::entity> handles;
             for (entt::entity h : registry.view<MeshRendererComponent>()) handles.push_back(h);
@@ -708,6 +931,10 @@ int main()
     PlayModeTransitions();
     ParticlesAndProbeVolumes();
     RandomEditsMatchFreshExtraction();
+    UnchangedSceneWritesNothing();
+    InPlaceWritesAreFound();
+    BoundsSourceRevisionUpdatesEveryRecord();
+    LargeRandomEditsMatchFreshExtraction();
     LargeSceneScalability();
     if (g_failures) {
         std::cerr << g_failures << " render scene check(s) failed\n";

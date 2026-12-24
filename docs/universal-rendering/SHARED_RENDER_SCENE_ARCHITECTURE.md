@@ -65,6 +65,8 @@ host frame:
 
 Initial extraction is the same code with empty caches: linear in entity count. Steady state still visits every transform and object to compare (polling, not journaling), but evaluates no world matrices and writes no records when nothing changed. The decision to poll is deliberate: components are mutated through references from Lua, C++ plugins, physics, animation, the editor and undo, so EnTT `on_update` signals would miss writes, and threading change notifications through every writer would touch far more code. The A3 report gives the measured cost of the polling pass.
 
+**A5.2.** Both passes still compare everything, but in two phases: a read-only comparison on worker threads, then an in-order apply on the owning thread that touches only new, changed or parented records. Unchanged records and nodes are never written, and removal sweeps run only when an entity left a view. The last sync's created or changed and destroyed ids are published (`ChangedObjects`, `DestroyedObjects`). See [INCREMENTAL_RENDER_SCENE_ARCHITECTURE.md](INCREMENTAL_RENDER_SCENE_ARCHITECTURE.md).
+
 `HEPHAESTUS_RENDER_SCENE_VERIFY=N` compares the incremental state with a fresh extraction every N syncs and logs any difference to stderr. `CompareWithFreshExtraction` is also used by the unit tests after every kind of edit.
 
 ## Lifecycle

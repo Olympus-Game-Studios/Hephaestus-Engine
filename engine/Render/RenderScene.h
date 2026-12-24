@@ -113,7 +113,6 @@ struct RenderObject {
     /// its transform, pose or bounds: what resolved materials depend on. Compare for equality only: stamps come from
     /// one per-scene counter, so a new one never repeats an older one.
     mutable uint64_t contentSync = 0;
-    uint64_t seenSync = 0;
     uint64_t worldVersion = 0;          ///< version of the transform node world was copied from
 
     bool Has(uint32_t flag) const { return (flags & flag) != 0; }
@@ -234,6 +233,10 @@ struct RenderSceneStats {
     uint32_t contentChanged = 0;        ///< records whose mesh, material, flags or bounds changed
     uint32_t posesChanged = 0;
     uint32_t worldMatricesEvaluated = 0;
+    uint32_t entitiesVisited = 0;       ///< transforms plus mesh instances read this sync
+    uint32_t recordsUpdated = 0;        ///< records created or changed this sync (ChangedObjects)
+    /// Last sync had to walk every slot or node for removals, because something left the views since the sync before.
+    bool removalScan = false;
     uint64_t totalCreated = 0;
     uint64_t totalDestroyed = 0;
     size_t memoryBytes = 0;             ///< estimate from container capacities
@@ -246,9 +249,10 @@ public:
     RenderScene(const RenderScene&) = delete;
     RenderScene& operator=(const RenderScene&) = delete;
 
-    /// Bring the records up to date with the scene. Linear in the number of entities with a transform;
-    /// only changed records are rebuilt. A different scene, or a scene reconstructed from its source,
-    /// resets first, so ids from the previous scene become stale.
+    /// Bring the records up to date with the scene. Every entity with a transform is compared against its record
+    /// (polling: any writer, including scripts and plugins with registry access, is seen); only changed records are
+    /// written. Removal scans run only when an entity left the views. A different scene, or a scene reconstructed from
+    /// its source, resets first, so ids from the previous scene become stale.
     void Synchronize(Scene& scene, const RenderSceneSyncOptions& options = {});
     /// Destroy every record (scene unloaded, or a host-side lifecycle boundary such as leaving Play).
     void Reset();
@@ -292,6 +296,11 @@ public:
     /// Newest RenderObject::contentSync handed out. It only grows for the life of this RenderScene (Reset included), so
     /// a consumer that remembers it knows in O(1) whether any record was created or changed its content since.
     uint64_t ContentStamp() const { return m_contentStamp; }
+    /// Records the last Synchronize created or changed (transform, content, pose or bounds), in view order. Compare
+    /// the record's fields to tell what changed: historyValid is false when created, contentSync for content.
+    const std::vector<RenderObjectId>& ChangedObjects() const { return m_changed; }
+    /// Records the last Synchronize destroyed; their ids are already stale.
+    const std::vector<RenderObjectId>& DestroyedObjects() const { return m_destroyed; }
 
     /// Development check: compare against a fresh full extraction of the same scene. Returns an empty
     /// string when every record matches, otherwise a description of the first differences.
@@ -304,12 +313,11 @@ private:
         Vec3 rotation;
         Vec3 scale;
         entt::entity parent = entt::null;
-        Mat4 world;
-        uint64_t seenSync = 0;
-        uint64_t resolvedSync = 0;
+        uint64_t resolvedSync = 0;       ///< memo for parented nodes; roots never need it
         uint64_t worldVersion = 0;       ///< advances on every recompute (globally unique, 0 = never computed)
         uint64_t parentVersionUsed = 0;  ///< parent's worldVersion when world was computed (0 = no parent world)
         bool dirty = true;               ///< local values changed since world was computed
+        Mat4 world;                      ///< last: the compare pass reads only the fields above
     };
 
     void beginScene(Scene& scene);
@@ -317,6 +325,10 @@ private:
     void syncTransforms(Scene& scene, const RenderSceneSyncOptions& options);
     const TransformNode* resolveWorld(uint32_t index, int depth);
     void syncObjects(Scene& scene, const RenderSceneSyncOptions& options);
+    /// Everything the full sync path compares besides transforms: true when the record already matches the entity.
+    /// Reads only (worker threads call it).
+    bool contentMatches(const entt::registry& registry, entt::entity entity, const MeshRendererComponent& mesh,
+                        const RenderObject& object) const;
     void computeBounds(RenderObject& object, const CharacterComponent* character,
                        const RenderMeshBoundsSource* source, AABB& bounds, bool& unknown) const;
     void syncOthers(Scene& scene);
@@ -325,7 +337,7 @@ private:
     void releaseMaterialIds();
     /// The record's own material copy and its identity follow the entity's MaterialComponent (or its absence).
     bool syncMaterial(RenderObject& object, const MaterialComponent* material);
-    size_t estimateMemory() const;
+    size_t estimateMemory();
 
     const Scene* m_source = nullptr;
     uint64_t m_sourceIdentity = 0;
@@ -339,6 +351,15 @@ private:
     std::vector<uint32_t> m_entitySlot; ///< by entt::to_entity(entity); UINT32_MAX when none
     std::vector<const RenderObject*> m_ordered;
     std::vector<uint32_t> m_movedLastSync;
+    std::vector<RenderObjectId> m_changed;
+    std::vector<entt::entity> m_scratchEntities; ///< per sync: the view being synchronized, in order
+    std::vector<uint8_t> m_scratchState;         ///< per view entity: comparison result
+    std::vector<uint32_t> m_scratchSlots;        ///< per view entity: its record slot when classified
+    std::vector<RenderObjectId> m_destroyed;
+    uint32_t m_liveObjects = 0;
+    uint32_t m_liveNodes = 0;
+    size_t m_recordHeapBytes = 0;       ///< estimateMemory's per-record and path part, refreshed when they change
+    bool m_recordHeapDirty = true;
 
     std::vector<TransformNode> m_transforms; ///< by entt::to_entity(entity)
 

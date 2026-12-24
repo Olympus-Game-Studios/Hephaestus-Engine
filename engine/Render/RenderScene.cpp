@@ -5,8 +5,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <sstream>
+#include <thread>
 
 namespace Hephaestus {
 
@@ -67,6 +69,48 @@ bool SameParts(const std::vector<size_t>& parts, const MeshRendererComponent& me
     return parts.empty();
 }
 
+// HEPHAESTUS_RENDER_SCENE_FULL_SCAN=1: removal scans, model recomputation and the memory estimate every sync, as
+// before A5.2. For comparisons; the results are identical.
+bool FullScan()
+{
+    static const bool full = [] {
+        const char* value = std::getenv("HEPHAESTUS_RENDER_SCENE_FULL_SCAN");
+        return value && *value && *value != '0';
+    }();
+    return full;
+}
+
+// Runs fn(begin, end) over [0, count) in chunks on worker threads when count is large enough to pay for them. fn must
+// only read shared state and write its own index range.
+// shortcut: std::async per chunk (pooled threads on MSVC, new threads elsewhere); use a shared job system once the
+// engine has one.
+template <typename Fn>
+void ParallelFor(size_t count, const Fn& fn)
+{
+    constexpr size_t kMinChunk = 4096;
+    static const size_t maxChunks = [] {
+        if (const char* value = std::getenv("HEPHAESTUS_RENDER_SCENE_THREADS")) {
+            return static_cast<size_t>(std::max(1L, std::strtol(value, nullptr, 10)));
+        }
+        return std::clamp<size_t>(std::thread::hardware_concurrency() / 2, 1, 8);
+    }();
+    const size_t chunks = std::min(maxChunks, count / kMinChunk);
+    if (chunks < 2) {
+        fn(size_t{0}, count);
+        return;
+    }
+    const size_t step = (count + chunks - 1) / chunks;
+    std::vector<std::future<void>> jobs;
+    jobs.reserve(chunks - 1);
+    for (size_t c = 1; c < chunks; ++c) {
+        jobs.push_back(std::async(std::launch::async, [&fn, c, step, count] {
+            fn(c * step, std::min(count, (c + 1) * step));
+        }));
+    }
+    fn(size_t{0}, step);
+    for (std::future<void>& job : jobs) job.get();
+}
+
 uint32_t ObjectFlags(const entt::registry& registry, entt::entity entity, const MeshRendererComponent& mesh)
 {
     uint32_t flags = 0;
@@ -88,6 +132,15 @@ uint32_t ObjectFlags(const entt::registry& registry, entt::entity entity, const 
     const auto* body = registry.try_get<RigidBodyComponent>(entity);
     set(body && !body->IsStatic(), kRenderDynamicBody);
     return flags;
+}
+
+bool SamePose(const RenderObject& object, const CharacterComponent* character)
+{
+    const bool poseReady = character && character->runtimeReady && !character->bonePalette.empty();
+    if (!poseReady) return !object.pose;
+    return object.pose && object.pose->bonePalette.size() == character->bonePalette.size() &&
+           SameBits(object.pose->bonePalette.data(), character->bonePalette.data(),
+                    character->bonePalette.size() * sizeof(Mat4));
 }
 
 } // namespace
@@ -183,7 +236,13 @@ void RenderScene::Reset()
     release(m_entitySlot);
     release(m_ordered);
     release(m_movedLastSync);
+    release(m_changed);
+    release(m_destroyed);
     release(m_transforms);
+    m_liveObjects = 0;
+    m_liveNodes = 0;
+    m_recordHeapBytes = 0;
+    m_recordHeapDirty = true;
     m_spatial.Clear();
     m_meshBoundsSource = nullptr;
     m_meshBoundsRevision = 0;
@@ -227,6 +286,11 @@ void RenderScene::Synchronize(Scene& scene, const RenderSceneSyncOptions& option
     const bool fullRebuild = m_slots.empty() && m_transforms.empty();
     m_stats.created = m_stats.destroyed = m_stats.transformChanged = m_stats.contentChanged = 0;
     m_stats.posesChanged = m_stats.worldMatricesEvaluated = 0;
+    m_stats.entitiesVisited = 0;
+    m_stats.removalScan = false;
+    m_changed.clear();
+    m_destroyed.clear();
+    const size_t pathsBefore = m_paths.size();
 
     syncTransforms(scene, options);
     m_spatial.BeginSync();
@@ -238,6 +302,11 @@ void RenderScene::Synchronize(Scene& scene, const RenderSceneSyncOptions& option
     m_stats.fullRebuild = fullRebuild;
     m_stats.objects = static_cast<uint32_t>(m_ordered.size());
     m_stats.lights = static_cast<uint32_t>(m_lights.size());
+    m_stats.recordsUpdated = static_cast<uint32_t>(m_changed.size());
+    if (m_stats.created || m_stats.destroyed || m_stats.contentChanged || m_stats.posesChanged ||
+        m_paths.size() != pathsBefore || FullScan()) {
+        m_recordHeapDirty = true;
+    }
     m_stats.memoryBytes = estimateMemory();
     m_stats.syncMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (fullRebuild) {
@@ -263,7 +332,27 @@ void RenderScene::syncTransforms(Scene& scene, const RenderSceneSyncOptions& opt
 {
     auto& registry = scene.GetRegistry();
     auto view = registry.view<TransformComponent>();
-    for (entt::entity entity : view) {
+    m_scratchEntities.assign(view.begin(), view.end());
+    const auto visited = static_cast<uint32_t>(m_scratchEntities.size());
+    m_scratchState.resize(visited);
+    // Compare every transform with its node on worker threads (reads only), then apply the differences in order.
+    // Unchanged nodes are never written, so a static scene costs the comparison alone.
+    const bool full = FullScan();
+    ParallelFor(visited, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const entt::entity entity = m_scratchEntities[i];
+            const auto index = static_cast<size_t>(entt::to_entity(entity));
+            const TransformComponent& transform = view.get<TransformComponent>(entity);
+            const TransformNode* node = index < m_transforms.size() ? &m_transforms[index] : nullptr;
+            m_scratchState[i] = full || !node || node->entity != entity || node->worldVersion == 0 ||
+                                !SameVec3(node->position, transform.position) ||
+                                !SameVec3(node->rotation, transform.rotation) ||
+                                !SameVec3(node->scale, transform.scale) || node->parent != transform.parent;
+        }
+    });
+    for (uint32_t i = 0; i < visited; ++i) {
+        if (!m_scratchState[i]) continue;
+        const entt::entity entity = m_scratchEntities[i];
         const TransformComponent& transform = view.get<TransformComponent>(entity);
         const auto index = static_cast<size_t>(entt::to_entity(entity));
         if (index >= m_transforms.size()) {
@@ -271,6 +360,7 @@ void RenderScene::syncTransforms(Scene& scene, const RenderSceneSyncOptions& opt
         }
         TransformNode& node = m_transforms[index];
         if (node.entity != entity) {
+            if (node.entity == entt::null) ++m_liveNodes; // otherwise a stale node of a reused index is replaced
             node = TransformNode{};
             node.entity = entity;
         }
@@ -283,18 +373,20 @@ void RenderScene::syncTransforms(Scene& scene, const RenderSceneSyncOptions& opt
             node.parent = transform.parent;
             node.dirty = true;
         }
-        node.seenSync = m_syncSerial;
     }
-    uint32_t tracked = 0;
-    for (TransformNode& node : m_transforms) {
-        if (node.entity == entt::null) continue;
-        if (node.seenSync != m_syncSerial) {
-            node = TransformNode{};
-        } else {
-            ++tracked;
+    // Every live node whose entity is in the view was visited, so more live nodes than visits means some left it.
+    if (m_liveNodes != visited || FullScan()) {
+        m_stats.removalScan = true;
+        for (TransformNode& node : m_transforms) {
+            if (node.entity != entt::null &&
+                !(registry.valid(node.entity) && registry.all_of<TransformComponent>(node.entity))) {
+                node = TransformNode{};
+                --m_liveNodes;
+            }
         }
     }
-    m_stats.transformsTracked = tracked;
+    m_stats.transformsTracked = m_liveNodes;
+    m_stats.entitiesVisited += visited;
 
     m_icons.clear();
     if (options.editorData) {
@@ -317,6 +409,17 @@ void RenderScene::syncTransforms(Scene& scene, const RenderSceneSyncOptions& opt
 const RenderScene::TransformNode* RenderScene::resolveWorld(uint32_t index, int depth)
 {
     TransformNode& node = m_transforms[index];
+    if (node.parent == entt::null) {
+        // A root needs no memo: its world depends on its own values only, and the check is a read.
+        if (node.dirty || node.worldVersion == 0 || node.parentVersionUsed != 0) {
+            node.world = LocalMatrix(node.position, node.rotation, node.scale);
+            node.worldVersion = ++m_worldVersionCounter;
+            node.parentVersionUsed = 0;
+            node.dirty = false;
+            ++m_stats.worldMatricesEvaluated;
+        }
+        return &node;
+    }
     if (node.resolvedSync == m_syncSerial || depth > kMaxHierarchyDepth) {
         return &node;
     }
@@ -354,7 +457,9 @@ void RenderScene::destroyObject(uint32_t slot)
         }
     }
     if (m_materialStore) m_materialStore->Destroy(object.materialId);
+    m_destroyed.push_back(object.id);
     object = RenderObject{};
+    --m_liveObjects;
     m_spatial.Remove(slot);
     m_freeSlots.push_back(slot);
     ++m_stats.destroyed;
@@ -409,6 +514,29 @@ void RenderScene::computeBounds(RenderObject& object, const CharacterComponent* 
     unknown = !IsUsableAabb(bounds);
 }
 
+bool RenderScene::contentMatches(const entt::registry& registry, entt::entity entity, const MeshRendererComponent& mesh,
+                                 const RenderObject& object) const
+{
+    const uint32_t flags = ObjectFlags(registry, entity, mesh);
+    if (object.flags != flags || object.meshHandle != mesh.meshHandle || object.submeshCount != mesh.submeshCount ||
+        !SameAabb(object.localBounds, mesh.localBounds) || !SameParts(object.meshParts, mesh) ||
+        Path(object.meshAsset) != mesh.meshAssetPath ||
+        object.materialPaths.size() != mesh.appliedMaterialPaths.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < object.materialPaths.size(); ++i) {
+        if (Path(object.materialPaths[i]) != mesh.appliedMaterialPaths[i]) return false;
+    }
+    const auto* tag = registry.try_get<TagComponent>(entity);
+    if (object.name != (tag ? tag->tag : m_paths[0])) return false;
+    const auto* material = registry.try_get<MaterialComponent>(entity);
+    if (static_cast<bool>(material) != static_cast<bool>(object.material) ||
+        (material && !SameMaterial(*material, *object.material))) {
+        return false;
+    }
+    return SamePose(object, (flags & kRenderCharacter) ? registry.try_get<CharacterComponent>(entity) : nullptr);
+}
+
 void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& options)
 {
     auto& registry = scene.GetRegistry();
@@ -432,7 +560,54 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
     const std::vector<uint32_t> movedLastSync = std::move(m_movedLastSync);
     m_movedLastSync.clear();
 
-    for (entt::entity entity : view) {
+    m_scratchEntities.assign(view.begin(), view.end());
+    const auto visited = static_cast<uint32_t>(m_scratchEntities.size());
+    m_scratchState.resize(visited);
+    m_scratchSlots.resize(visited);
+    // Classify on worker threads, reading only. kContentSame records match their entity in everything the full path
+    // below compares except the transform; kClean ones also kept their world; kCheckWorld ones have a parent, whose
+    // world is resolved in order below. Everything else (new, changed, unsure) takes the full path, which compares
+    // and applies.
+    enum : uint8_t { kClean, kCheckWorld, kContentSame, kFullPath };
+    const bool full = FullScan() || boundsSourceChanged;
+    const entt::registry& reader = registry; // const access never creates pools, so workers can share it
+    ParallelFor(visited, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            const entt::entity entity = m_scratchEntities[i];
+            const auto entityIndex = static_cast<size_t>(entt::to_entity(entity));
+            const uint32_t slot = entityIndex < m_entitySlot.size() ? m_entitySlot[entityIndex] : UINT32_MAX;
+            m_scratchSlots[i] = slot;
+            m_scratchState[i] = kFullPath;
+            if (full || slot == UINT32_MAX) continue;
+            const RenderObject& object = m_slots[slot];
+            const MeshRendererComponent& mesh = reader.get<MeshRendererComponent>(entity);
+            // historyValid false: created last sync, the full path validates its history now.
+            if (object.entity != entity || !object.historyValid || mesh.runtimeGenerated ||
+                !contentMatches(reader, entity, mesh, object)) {
+                continue;
+            }
+            const TransformNode& node = m_transforms[entityIndex];
+            if (node.parent != entt::null) {
+                m_scratchState[i] = kCheckWorld;
+            } else {
+                const bool sameWorld = !node.dirty && node.parentVersionUsed == 0 && node.worldVersion == object.worldVersion;
+                m_scratchState[i] = sameWorld ? kClean : kContentSame;
+            }
+        }
+    });
+
+    for (uint32_t i = 0; i < visited; ++i) {
+        const entt::entity entity = m_scratchEntities[i];
+        uint8_t state = m_scratchState[i];
+        if (state == kCheckWorld) {
+            const uint64_t version = resolveWorld(static_cast<uint32_t>(entt::to_entity(entity)), 0)->worldVersion;
+            state = version == m_slots[m_scratchSlots[i]].worldVersion ? kClean : kContentSame;
+        }
+        if (state == kClean) {
+            order.push_back(m_scratchSlots[i]);
+            continue;
+        }
+        const bool contentSame = state == kContentSame; // compared already: only the transform changed
         const MeshRendererComponent& mesh = view.get<MeshRendererComponent>(entity);
         const auto entityIndex = static_cast<size_t>(entt::to_entity(entity));
         if (entityIndex >= m_entitySlot.size()) {
@@ -457,22 +632,22 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
             fresh.id = RenderObjectId{slot, ++m_generationCounter};
             fresh.entity = entity;
             fresh.entityId = static_cast<uint32_t>(entity);
+            ++m_liveObjects;
             ++m_stats.created;
             ++m_stats.totalCreated;
         }
         RenderObject& object = m_slots[slot];
-        object.seenSync = m_syncSerial;
-        order.push_back(slot);
+        order.push_back(slot); // unchanged records are only read below
 
         // Content: flags, mesh, materials, bounds, name.
-        const uint32_t flags = ObjectFlags(registry, entity, mesh);
-        const auto* tag = registry.try_get<TagComponent>(entity);
+        const uint32_t flags = contentSame ? object.flags : ObjectFlags(registry, entity, mesh);
+        const auto* tag = contentSame ? nullptr : registry.try_get<TagComponent>(entity);
         const std::string& name = tag ? tag->tag : m_paths[0];
-        bool contentChanged = created || object.flags != flags || object.meshHandle != mesh.meshHandle ||
+        bool contentChanged = !contentSame && (created || object.flags != flags || object.meshHandle != mesh.meshHandle ||
                               object.submeshCount != mesh.submeshCount || !SameAabb(object.localBounds, mesh.localBounds) ||
                               !SameParts(object.meshParts, mesh) || Path(object.meshAsset) != mesh.meshAssetPath ||
-                              object.materialPaths.size() != mesh.appliedMaterialPaths.size() || object.name != name;
-        if (!contentChanged) {
+                              object.materialPaths.size() != mesh.appliedMaterialPaths.size() || object.name != name);
+        if (!contentChanged && !contentSame) {
             for (size_t i = 0; i < object.materialPaths.size(); ++i) {
                 if (Path(object.materialPaths[i]) != mesh.appliedMaterialPaths[i]) {
                     contentChanged = true;
@@ -493,14 +668,16 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
             }
             object.name = name;
         }
-        contentChanged |= syncMaterial(object, registry.try_get<MaterialComponent>(entity));
+        if (!contentSame) contentChanged |= syncMaterial(object, registry.try_get<MaterialComponent>(entity));
 
         // Deformation input: the character's bone palette.
         const CharacterComponent* character =
             (flags & kRenderCharacter) ? registry.try_get<CharacterComponent>(entity) : nullptr;
         const bool poseReady = character && character->runtimeReady && !character->bonePalette.empty();
         bool poseChanged = false;
-        if (poseReady) {
+        if (contentSame) {
+            // the pose matched too
+        } else if (poseReady) {
             if (!object.pose) {
                 object.pose = std::make_unique<RenderPose>();
             }
@@ -520,21 +697,27 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
         // the current pose because bind-pose bounds miss planted feet.
         const TransformNode* node = resolveWorld(static_cast<uint32_t>(entityIndex), 0);
         const bool worldChanged = created || node->worldVersion != object.worldVersion;
-        object.worldVersion = node->worldVersion;
-        Mat4 model = node->world;
-        if (mesh.runtimeGenerated) {
-            float minY = mesh.localBounds.min.y;
-            if (character && character->runtimeReady) {
-                for (const Mat4& pose : character->worldPose) {
-                    minY = std::min(minY, pose.m[13]);
+        if (worldChanged) object.worldVersion = node->worldVersion;
+        // The draw matrix depends on world, the runtime-generated flag and bounds (content), and the pose: with none
+        // of them changed it is the one already stored.
+        Mat4 model;
+        bool modelChanged = false;
+        if (worldChanged || contentChanged || mesh.runtimeGenerated || FullScan()) {
+            model = node->world;
+            if (mesh.runtimeGenerated) {
+                float minY = mesh.localBounds.min.y;
+                if (character && character->runtimeReady) {
+                    for (const Mat4& pose : character->worldPose) {
+                        minY = std::min(minY, pose.m[13]);
+                    }
+                }
+                if (minY < -1.0e-3f) {
+                    model = Mat4::Multiply(model, Mat4::Translation(Vec3(0.0f, -minY, 0.0f)));
                 }
             }
-            if (minY < -1.0e-3f) {
-                model = Mat4::Multiply(model, Mat4::Translation(Vec3(0.0f, -minY, 0.0f)));
-            }
+            modelChanged = created || !SameMat4(model, object.model);
         }
-        const bool modelChanged = created || !SameMat4(model, object.model);
-        object.historyValid = !created;
+        if (object.historyValid == created) object.historyValid = !created;
         if (worldChanged || modelChanged) {
             object.previousWorld = created ? node->world : object.world;
             object.world = node->world;
@@ -543,6 +726,7 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
             ++m_stats.transformChanged;
         }
         const bool recordChanged = worldChanged || modelChanged || contentChanged || poseChanged;
+        bool changed = recordChanged;
         if (recordChanged || boundsSourceChanged) {
             AABB bounds;
             bool unknown = true;
@@ -550,11 +734,13 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
             const bool boundsChanged = !SameAabb(bounds, object.worldBounds) || unknown != object.boundsUnknown;
             object.worldBounds = bounds;
             object.boundsUnknown = unknown;
-            if (recordChanged || boundsChanged) object.changedSync = m_syncSerial;
+            changed |= boundsChanged;
+            if (changed) object.changedSync = m_syncSerial;
             if (created || boundsChanged) {
                 m_spatial.Upsert(slot, object.id.generation, bounds, unknown, m_syncSerial);
             }
         }
+        if (changed) m_changed.push_back(object.id);
         if (contentChanged) object.contentSync = ++m_contentStamp;
         if (contentChanged && !created) ++m_stats.contentChanged;
         if (poseChanged) ++m_stats.posesChanged;
@@ -568,11 +754,18 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
         }
     }
 
-    for (uint32_t slot = 0; slot < m_slots.size(); ++slot) {
-        if (m_slots[slot].id && m_slots[slot].seenSync != m_syncSerial) {
-            destroyObject(slot);
+    // Each visit matched one live record, so more live records than visits means some entity left the view.
+    if (m_liveObjects != visited || FullScan()) {
+        m_stats.removalScan = true;
+        for (uint32_t slot = 0; slot < m_slots.size(); ++slot) {
+            const entt::entity entity = m_slots[slot].entity;
+            if (m_slots[slot].id && !(registry.valid(entity) &&
+                                      registry.all_of<TransformComponent, MeshRendererComponent>(entity))) {
+                destroyObject(slot);
+            }
         }
     }
+    m_stats.entitiesVisited += visited;
 
     m_ordered.clear();
     m_ordered.reserve(order.size());
@@ -654,7 +847,7 @@ void RenderScene::syncOthers(Scene& scene)
     m_particles.resize(particleCount);
 }
 
-size_t RenderScene::estimateMemory() const
+size_t RenderScene::estimateMemory()
 {
     size_t bytes = m_slots.capacity() * sizeof(RenderObject) + m_freeSlots.capacity() * sizeof(uint32_t) +
                    m_entitySlot.capacity() * sizeof(uint32_t) + m_ordered.capacity() * sizeof(void*) +
@@ -663,15 +856,22 @@ size_t RenderScene::estimateMemory() const
                    m_cameras.capacity() * sizeof(RenderCameraEntity) +
                    m_probeVolumes.capacity() * sizeof(RenderProbeVolume) +
                    m_particles.capacity() * sizeof(RenderParticleEmitter) + m_icons.capacity() * sizeof(RenderEditorIcon);
-    for (const RenderObject& object : m_slots) {
-        bytes += object.meshParts.capacity() * sizeof(size_t) + object.materialPaths.capacity() * sizeof(uint32_t);
-        if (object.name.capacity() > 15) bytes += object.name.capacity();
-        if (object.material) bytes += sizeof(MaterialComponent);
-        if (object.pose) bytes += sizeof(RenderPose) + object.pose->bonePalette.capacity() * sizeof(Mat4);
+    // Record heap data changes only with records and paths: walk them only then.
+    if (m_recordHeapDirty) {
+        m_recordHeapBytes = 0;
+        for (const RenderObject& object : m_slots) {
+            m_recordHeapBytes +=
+                object.meshParts.capacity() * sizeof(size_t) + object.materialPaths.capacity() * sizeof(uint32_t);
+            if (object.name.capacity() > 15) m_recordHeapBytes += object.name.capacity();
+            if (object.material) m_recordHeapBytes += sizeof(MaterialComponent);
+            if (object.pose) m_recordHeapBytes += sizeof(RenderPose) + object.pose->bonePalette.capacity() * sizeof(Mat4);
+        }
+        for (const std::string& path : m_paths) {
+            m_recordHeapBytes += sizeof(std::string) + path.capacity() + 2 * sizeof(void*) + sizeof(uint32_t); // map node
+        }
+        m_recordHeapDirty = false;
     }
-    for (const std::string& path : m_paths) {
-        bytes += sizeof(std::string) + path.capacity() + 2 * sizeof(void*) + sizeof(uint32_t); // plus map node
-    }
+    bytes += m_recordHeapBytes;
     for (const RenderParticleEmitter& emitter : m_particles) {
         bytes += emitter.particles.capacity() * sizeof(Particle);
     }
