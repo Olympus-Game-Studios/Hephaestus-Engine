@@ -535,14 +535,26 @@ add_library(HephaestusEditorCore STATIC
     engine/UI/CharacterDocument.cpp
     engine/UI/InspectorSelectionModel.cpp
     engine/UI/ComponentClipboard.cpp
-    engine/UI/MaterialEditor/MaterialShaderGenerator.cpp
-    engine/UI/MaterialEditor/MaterialShaderCompiler.cpp
+    engine/UI/MaterialEditor/MaterialShaderSources.cpp
     engine/UI/MaterialEditor/MaterialAssetSerializer.cpp
     engine/UI/MaterialEditor/TextureDiscovery.cpp
 )
-target_link_libraries(HephaestusEditorCore PUBLIC HephaestusRuntime)
+# ─────────────────────────────────────────────────────────────────────────────
+# HephaestusStandardMaterialCompiler (A4.8): the Standard renderer's material
+# graph code generator and its glslang compiler. Used by the editor (save,
+# preview) and by packaging (material cooking, HephaestusBuildCore). Never
+# linked into the packaged game: games load cooked programs.
+# ─────────────────────────────────────────────────────────────────────────────
+add_library(HephaestusStandardMaterialCompiler STATIC
+    engine/UI/MaterialEditor/MaterialShaderGenerator.cpp
+    engine/UI/MaterialEditor/MaterialShaderCompiler.cpp
+)
+target_include_directories(HephaestusStandardMaterialCompiler PUBLIC engine extern)
+target_link_libraries(HephaestusStandardMaterialCompiler PUBLIC HephaestusMaterialCore)
+target_link_libraries(HephaestusEditorCore PUBLIC HephaestusRuntime HephaestusStandardMaterialCompiler)
 target_link_libraries(HephaestusEditorCore PRIVATE lightusd_static)
-# Material graphs compile to SPIR-V in the editor only; packaged games load the result (CompiledMaterialShader).
+# Material graphs compile to SPIR-V in the editor and the packaging tools only; packaged games load the result
+# (CompiledMaterialShader).
 set(HEPHAESTUS_GLSLANG_EXTRA_FOUND TRUE)
 set(HEPHAESTUS_GLSLANG_EXTRA_LIBS)
 # glslang-default-resource-limits and the SPIR-V optimizer glslang calls are not part of Vulkan::glslang.
@@ -559,8 +571,8 @@ foreach(_lib glslang-default-resource-limits SPIRV-Tools-opt)
     endif()
 endforeach()
 if(TARGET Vulkan::glslang AND TARGET Vulkan::SPIRV-Tools AND HEPHAESTUS_GLSLANG_EXTRA_FOUND)
-    target_link_libraries(HephaestusEditorCore PRIVATE Vulkan::glslang ${HEPHAESTUS_GLSLANG_EXTRA_LIBS} Vulkan::SPIRV-Tools)
-    target_compile_definitions(HephaestusEditorCore PRIVATE HEPHAESTUS_MATERIAL_SHADER_COMPILER=1)
+    target_link_libraries(HephaestusStandardMaterialCompiler PRIVATE Vulkan::glslang ${HEPHAESTUS_GLSLANG_EXTRA_LIBS} Vulkan::SPIRV-Tools)
+    target_compile_definitions(HephaestusStandardMaterialCompiler PRIVATE HEPHAESTUS_MATERIAL_SHADER_COMPILER=1)
     message(STATUS "Material graph shader compiler: glslang from the Vulkan SDK")
 else()
     message(WARNING "glslang not found in the Vulkan SDK; material graphs with per-pixel nodes cannot be compiled")
@@ -572,12 +584,14 @@ target_include_directories(HephaestusEditorCore PRIVATE "${CMAKE_CURRENT_SOURCE_
 add_library(HephaestusBuildCore STATIC
     engine/Build/BuildManifest.cpp
     engine/Build/BuildService.cpp
+    engine/Build/MaterialCooker.cpp
     engine/Build/PackageStager.cpp
     engine/Build/ProjectValidator.cpp
     engine/Build/RuntimeLocator.cpp
 )
 target_include_directories(HephaestusBuildCore PUBLIC engine extern)
-target_link_libraries(HephaestusBuildCore PUBLIC HephaestusPluginCore HephaestusMaterialCore)
+target_link_libraries(HephaestusBuildCore PUBLIC HephaestusPluginCore HephaestusMaterialCore
+                      HephaestusStandardMaterialCompiler)
 if(UNIX)
     # PackageStager loads script language modules with dlopen.
     target_link_libraries(HephaestusBuildCore PRIVATE ${CMAKE_DL_LIBS})
@@ -1788,6 +1802,21 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         extern/entt/single_include
     )
     add_test(NAME StandardMaterialCompiler COMMAND StandardMaterialCompilerTests ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # A4.8 material cooking: needs the editor's serializer (to save fixtures as the editor does) and the cooker.
+    add_executable(MaterialCookTests
+        engine/Tests/MaterialCookTests.cpp
+    )
+    target_link_libraries(MaterialCookTests PRIVATE HephaestusEditorCore HephaestusBuildCore)
+    target_include_directories(MaterialCookTests PRIVATE
+        engine
+        extern
+        extern/entt/single_include
+    )
+    add_test(NAME MaterialCook COMMAND MaterialCookTests)
+    if(TARGET Shaders)
+        add_dependencies(MaterialCookTests Shaders) # the runtime's shaders/source, found beside the test
+    endif()
 
     # engine/Tests/Fixtures/material_graph_standard_glsl.txt: Standard GLSL fingerprints recorded from the pre-A4.5
     # generator (removed in A4.6), which the IR-based Standard compiler is checked against.

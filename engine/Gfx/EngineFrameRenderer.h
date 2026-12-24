@@ -22,6 +22,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <deque>
 #include <filesystem>
@@ -774,6 +775,8 @@ private:
     using MaterialIdMap = std::unordered_map<Hephaestus::MaterialId, std::unique_ptr<MaterialShaderProgram>,
                                              Hephaestus::MaterialIdHash>;
     MaterialIdMap m_materialShaderPrograms; // asset materials' compiled graphs
+    // Graph materials already reported as drawn on a skinned mesh, which has no graph permutation.
+    std::unordered_set<Hephaestus::MaterialId, Hephaestus::MaterialIdHash> m_skinnedGraphWarnings;
     // Overrides by entity, and this frame's map from that entity's material identity in the RenderScene to it.
     std::unordered_map<uint32_t, std::unique_ptr<MaterialShaderProgram>> m_materialShaderOverrides;
     std::unordered_map<Hephaestus::MaterialId, MaterialShaderProgram*, Hephaestus::MaterialIdHash>

@@ -105,4 +105,6 @@ Standard's `Vertex` has a fixed layout: position, normal, colour and UV, with no
 
 - At most 4,096 parameters per program (reader cap). A material's runtime parameters are one contiguous block.
 - The parameter buffer is fragment-stage only. Vertex-stage graph parameters would need the binding in the vertex stage too.
-- Version 1 `.hemshader` files keep their baked values until the material is saved again.
+- Version 1 `.hemshader` files keep their baked values in the editor until the material is saved again. Packaging recompiles them (A4.8): a package never ships a version 1 program.
+
+**A4.8.** Packages store the program once per identity and each material's bindings separately; see [MATERIAL_COOKING_ARCHITECTURE.md](MATERIAL_COOKING_ARCHITECTURE.md). The compiler identity (`StandardMaterialCompilerIdentity()`) is now part of `surfaceHash`.

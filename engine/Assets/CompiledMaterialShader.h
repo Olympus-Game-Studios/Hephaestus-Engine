@@ -47,12 +47,28 @@ struct CompiledMaterialShader {
 /// `Foo.hematerial` -> `Foo.hemshader`.
 std::filesystem::path CompiledMaterialShaderPath(const std::filesystem::path& materialPath);
 
+/// Writes the material's bindings and, unless both SPIR-V builds are empty, its program. A file with no SPIR-V (cooked
+/// packages, A4.8) names its program by sourceHash and surfaceHash; the program is stored once, beside every other
+/// cooked program (WriteCompiledMaterialProgram).
 bool WriteCompiledMaterialShader(const std::filesystem::path& path, const CompiledMaterialShader& shader,
                                  std::string& outError);
 
-/// False when the file is missing, malformed or built for an interface version this build does not read.
+/// False when the file is missing, malformed or built for an interface version this build does not read. A file that
+/// stores its program separately loads it from programDirectory (cooked packages: `<content>/shaders/materials`); it
+/// fails, saying so, when the directory is not given or the program is missing, malformed or for other hashes.
 bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMaterialShader& outShader,
-                                std::string& outError);
+                                std::string& outError, const std::filesystem::path& programDirectory = {});
+
+/// Where cooked packages keep their programs, relative to the content root.
+inline constexpr const char* kCookedMaterialProgramDirectory = "shaders/materials";
+/// `<sourceHash>-<surfaceHash>.hemprogram` (16 hex digits each): one file per program, shared by every material using it.
+std::string CompiledMaterialProgramFileName(const CompiledMaterialShader& shader);
+/// The program part of shader (interface version, hashes and both SPIR-V builds), for a cooked package.
+bool WriteCompiledMaterialProgram(const std::filesystem::path& path, const CompiledMaterialShader& shader,
+                                  std::string& outError);
+/// Fills shader's SPIR-V from a program file; false unless the file holds shader's interface version and hashes.
+bool ReadCompiledMaterialProgram(const std::filesystem::path& path, CompiledMaterialShader& shader,
+                                 std::string& outError);
 
 /// FNV-1a, stable across runs and platforms.
 std::uint64_t HashMaterialShaderSource(const std::string& source);

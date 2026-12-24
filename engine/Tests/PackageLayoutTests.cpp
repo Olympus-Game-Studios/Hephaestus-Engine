@@ -82,6 +82,8 @@ int main(int argc, char** argv) {
     Write(runtime / kPlayerExecutable, "fake executable");
     Write(runtime / "lua.dll", "fake lua");
     Write(runtime / "shaders" / "basic.vert.spv", "fake shader");
+    Write(runtime / "shaders" / "source" / "triangle.frag", "void main() {}");
+    Write(project / "assets" / "materials" / "ship.hemshader", "a program no material needs");
     const std::string pluginManifest =
         R"({"version":1,"apiVersion":1,"id":"ID","name":"Test","author":"Tests",)"
         R"("pluginVersion":"1.0.0","engineVersion":">=2026.9.0","type":"editor",)"
@@ -204,6 +206,15 @@ int main(int argc, char** argv) {
                 "physics_layers.json is packaged");
     ok &= Check(!fs::exists(content / ".hephaestus" / "private.json"),
                 "other .hephaestus editor state is excluded");
+    ok &= Check(fs::exists(content / "shaders" / "basic.vert.spv") &&
+                    !fs::exists(content / "shaders" / "source"),
+                "compiled shaders ship; the material compiler's shader sources do not");
+    ok &= Check(fs::exists(content / "assets" / "materials" / "ship.hematerial") &&
+                    !fs::exists(content / "assets" / "materials" / "ship.hemshader"),
+                "a compiled material program no material needs is not packaged");
+    ok &= Check(HasStage(stages, "Cooking materials ") && result.materialCook.materials == 1 &&
+                    result.materialCook.needPrograms == 0 && !result.materialCookSummary.empty(),
+                "materials are cooked while staging");
     ok &= Check(fs::exists(package / "build_manifest.json"), "JSON manifest exists");
     ok &= Check(fs::exists(package / "export_manifest.txt"), "export manifest exists");
     {

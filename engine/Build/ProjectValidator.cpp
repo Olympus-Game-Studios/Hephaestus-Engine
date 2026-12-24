@@ -5,6 +5,7 @@
 #include "Assets/CompiledMaterialShader.h"
 #include "Material/MaterialAsset.h"
 #include "Material/MaterialCompatibility.h"
+#include "UI/MaterialEditor/MaterialShaderCompiler.h"
 
 #include <algorithm>
 #include <cctype>
@@ -171,7 +172,9 @@ void ValidateMaterials(const std::filesystem::path& projectRoot, const std::vect
         request.policy = policy;
         request.graphNeedsProgram = graph.needsProgram;
         std::error_code ec;
-        request.programAvailable = std::filesystem::exists(CompiledMaterialShaderPath(document), ec);
+        // Packaging cooks the program (MaterialCooker) when this tool can compile; a cook failure is reported then.
+        request.programAvailable = std::filesystem::exists(CompiledMaterialShaderPath(document), ec) ||
+                                   MaterialEditor::MaterialShaderCompilerAvailable();
         const MaterialCompatibility result = EvaluateMaterialCompatibility(request);
         if (result.level == CompatibilityLevel::Compatible || result.level == CompatibilityLevel::RendererSpecific) {
             continue;

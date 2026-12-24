@@ -4133,7 +4133,12 @@ void EngineFrameRenderer::loadMaterialShaderProgram(const Hephaestus::MaterialAs
     std::optional<CompiledMaterialShader> compiled;
     if (asset.shaderTime != std::filesystem::file_time_type{} && !asset.compatibility.drawDiagnostic) {
         std::string shaderError;
-        if (!ReadCompiledMaterialShader(CompiledMaterialShaderPath(asset.path), compiled.emplace(), shaderError)) {
+        // A cooked package stores each program once under its content root (A4.8); editor projects hold whole files.
+        const std::filesystem::path programs =
+            std::filesystem::path(m_projectRoot.empty() ? std::string(".") : m_projectRoot) /
+            kCookedMaterialProgramDirectory;
+        if (!ReadCompiledMaterialShader(CompiledMaterialShaderPath(asset.path), compiled.emplace(), shaderError,
+                                        programs)) {
             std::cerr << "[EngineFrameRenderer] " << shaderError << "; drawing " << asset.path.generic_string()
                       << " with the standard surface shader\n";
             compiled.reset();
@@ -4257,6 +4262,9 @@ const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(Hephaestus:
             program.pipelinesFailed = true;
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        // Pipelines are built when a program is first drawn, so this can land in gameplay: logged, not hidden.
+        std::cout << "[EngineFrameRenderer] Built material pipelines for program " << std::hex << program.key
+                  << std::dec << " in " << ms << " ms (frame " << m_frameSerial << ")\n";
         ++m_programStats.pipelinesCreated;
         m_programStats.pipelineMs += ms;
         m_programStats.framePipelineMs += static_cast<float>(ms);
@@ -5051,6 +5059,13 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                         if (const SurfacePipelines* own = materialShaderPipelines(resolved.id)) {
                             surfacePipeline = backfaceCulling ? own->opaqueBackface : own->opaque;
                         }
+                    } else if (skinned && resolved.program && m_skinnedGraphWarnings.insert(resolved.id).second) {
+                        // No skinned permutation of graph programs exists: said once per material, not silently.
+                        const auto* asset = m_materialAssets.Find(resolved.id);
+                        std::cerr << "[EngineFrameRenderer] Material "
+                                  << (asset ? asset->path.generic_string() : std::to_string(resolved.id.index))
+                                  << " has a compiled graph program, but skinned meshes have no graph permutation; "
+                                     "drawn with the standard surface shader\n";
                     }
                     Hephaestus::DrawItem item;
                     item.key.layer = static_cast<uint32_t>(depthLayer);

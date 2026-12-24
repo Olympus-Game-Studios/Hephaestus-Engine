@@ -16,10 +16,20 @@ struct MaterialShaderCompileResult {
     Hephaestus::CompiledMaterialShader shader;
 };
 
-/// False when the editor was built without glslang (HEPHAESTUS_MATERIAL_SHADER_COMPILER).
+/// False when this tool was built without glslang (HEPHAESTUS_MATERIAL_SHADER_COMPILER).
 bool MaterialShaderCompilerAvailable();
 
-/// The folder holding triangle.frag and its includes that the build copies to `shaders/source`; empty if not found.
+/// Bumped when the compiler's own behaviour changes (options, preamble, targets) without its sources changing, so
+/// every program built by the previous behaviour is rebuilt: it is part of each program's surfaceHash.
+inline constexpr int kStandardMaterialCompilerVersion = 1;
+/// This compiler and its glslang version, e.g. "standard-material-compiler 1; glslang 16.6.0".
+std::string StandardMaterialCompilerIdentity();
+/// The surfaceHash a program compiled now against these sources would get; 0 when the sources are missing or this
+/// tool has no compiler.
+std::uint64_t StandardMaterialSurfaceHash(const std::filesystem::path& shaderSourceDirectory);
+
+/// The folder holding triangle.frag and its includes that the build copies to `shaders/source`, found beside the
+/// running editor; empty if not found. Defined in HephaestusEditorCore: packaging uses the runtime's own sources.
 std::filesystem::path FindMaterialShaderSourceDirectory();
 
 /// Compiles the graph into triangle.frag's raster and ray-traced-shadow builds. The program (SPIR-V) is compiled only

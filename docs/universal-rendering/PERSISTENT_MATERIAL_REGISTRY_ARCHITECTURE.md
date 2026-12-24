@@ -149,3 +149,5 @@ The registry stores opaque fixed-size data and knows nothing about `MaterialUBO`
 - move to bindless arrays: IDs are already dense, stable while referenced and change-logged
 
 None of that needs a change to the cache or invalidation model. What A4 should not do is resolve materials in passes directly; it should extend `RenderMaterialSource` so that every pass keeps reading the record cache.
+
+**A4.8.** Cooking changes what a packaged game reads from disk (bindings plus a shared program file), not what the registry or record cache stores. The `SharedEntry` growth in A4.7 (40 → 72 B: `stale`, `dependents`, `compacted`) is the fixed +32 B per shared entry seen in `cacheBytes`; see [A4_8_REPORT.md](A4_8_REPORT.md) section 6.

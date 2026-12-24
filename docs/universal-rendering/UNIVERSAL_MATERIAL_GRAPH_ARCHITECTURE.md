@@ -189,4 +189,4 @@ Measured reload cost (report section 7): 95–160 ms of material resolve for 54 
 
 ## 9. Out of A4.5
 
-Capability negotiation, diagnostics and fallbacks were done in A4.6 ([MATERIAL_COMPATIBILITY_ARCHITECTURE.md](MATERIAL_COMPATIBILITY_ARCHITECTURE.md)). Still outside A4.5: per-material invalidation and pipeline sharing between identical programs (A4.7); cooking (A4.8); Spectra and Canvas compilers; parameter blocks and material instances; editor changes beyond the preview fix; shader language changes.
+Capability negotiation, diagnostics and fallbacks were done in A4.6 ([MATERIAL_COMPATIBILITY_ARCHITECTURE.md](MATERIAL_COMPATIBILITY_ARCHITECTURE.md)). Still outside A4.5: per-material invalidation and pipeline sharing between identical programs (A4.7); cooking (A4.8, [MATERIAL_COOKING_ARCHITECTURE.md](MATERIAL_COOKING_ARCHITECTURE.md): the IR is regenerated and compiled at packaging, each program packaged once); Spectra and Canvas compilers; parameter blocks and material instances; editor changes beyond the preview fix; shader language changes.

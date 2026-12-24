@@ -1,0 +1,68 @@
+#pragma once
+
+#include "Build/BuildTypes.h"
+#include "Build/EditorProblem.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace Hephaestus::Build {
+
+/// The renderer a material is cooked for. Only Standard has a cooked representation; Standard Performance, Spectra
+/// and Canvas get one when they are implemented, and nothing is cooked or packaged for them until then
+/// (docs/universal-rendering/MATERIAL_COOKING_ARCHITECTURE.md).
+enum class MaterialCookTarget { Standard };
+
+struct MaterialCookRequest {
+    MaterialCookTarget target = MaterialCookTarget::Standard;
+    /// The staged package content: every .hematerial under it is cooked in place. Its `.hemshader` files (copied from
+    /// the project and plugins) are the editor's programs; each is replaced by the material's bindings, with its
+    /// program written once to kCookedMaterialProgramDirectory.
+    std::filesystem::path content;
+    /// The previous package's content, whose cooked programs are reused (no compile) when their key matches; optional.
+    std::filesystem::path previousContent;
+    /// Staged folder -> the folder it was copied from. Materials and editor programs under a staged folder are read
+    /// from its source (the same bytes): on-access antivirus scans a just-copied file when it is first opened, measured
+    /// at ~1.7 ms a file, most of a no-compile cook. Optional; everything is still written under content.
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> sources;
+    /// triangle.frag and its includes, as shipped with the runtime being packaged (`<runtime>/shaders/source`).
+    std::filesystem::path shaderSourceDirectory;
+    /// Release: a material that cannot be cooked, or whose program cannot be verified, fails the package.
+    bool release = false;
+    CancellationCallback isCancelled;
+    ProgressCallback onProgress;
+};
+
+struct MaterialCookStats {
+    std::size_t materials = 0;      ///< material documents read
+    std::size_t needPrograms = 0;   ///< materials whose graph needs a compiled program
+    std::size_t compiled = 0;       ///< programs compiled (glslang) during this cook
+    std::size_t reused = 0;         ///< programs taken from this cook, the editor's file or the previous package
+    std::size_t reusedPrevious = 0; ///< of reused: from the previous package
+    std::size_t programs = 0;       ///< distinct program files written
+    std::size_t staleEditorFiles = 0; ///< editor .hemshader files missing or out of date (not used as shipped)
+    std::size_t removedFiles = 0;   ///< .hemshader files no material needs (not shipped)
+    std::uintmax_t programBytes = 0;
+    std::uintmax_t bindingBytes = 0;
+    double milliseconds = 0.0;
+    double compileMs = 0.0;
+};
+
+struct MaterialCookResult {
+    bool success = false;
+    bool cancelled = false;
+    MaterialCookStats stats;
+    std::vector<EditorProblem> problems;
+    std::string summary; ///< one line for build logs
+};
+
+/// Cooks every material under request.content for request.target. Deterministic: the same materials, shader sources
+/// and compiler give the same bytes. A program is compiled only when no equal one is known (this cook, the editor's
+/// file when its hashes match, the previous package); parameter values and texture paths are bindings, never a reason
+/// to compile.
+MaterialCookResult CookMaterials(const MaterialCookRequest& request);
+
+} // namespace Hephaestus::Build

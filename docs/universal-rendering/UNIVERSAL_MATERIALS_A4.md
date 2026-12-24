@@ -418,3 +418,7 @@ Parameter values are now separate from compiled programs, and a change rebuilds 
 - **Invalidation replaces the epoch for reloads.** The rows of the invalidation table above that said "Every slot (the asset's reload)" and "graph override set or removed" now rebuild only the records using that material (`InvalidateMaterial`) or that entity (`InvalidateRecord`). The global epoch remains for project root changes, a path resolving to another asset, model default changes and the cache-off switch.
 - **`vkDeviceWaitIdle` on a compiled-shader reload is gone.** Pipelines whose last program user goes are destroyed after `MAX_FRAMES_IN_FLIGHT` frames.
 - **Compatibility** is re-evaluated on reload only when `CompatibilityInputKey` changes. Value edits keep the result.
+
+## A4.8: material cooking and A4 closeout
+
+Packaging now cooks Standard's representation of each material instead of copying the editor's files: each graph program once (`shaders/materials/*.hemprogram`), each material's `.hemshader` as bindings only, no shader compiler sources, no unused programs. The authored `.hematerial` (graph, extensions, universal semantics) is packaged unchanged, so later renderers cook from the same source. The game links no shader compiler. Design: [MATERIAL_COOKING_ARCHITECTURE.md](MATERIAL_COOKING_ARCHITECTURE.md); report: [A4_8_REPORT.md](A4_8_REPORT.md); A4 review: [UNIVERSAL_MATERIAL_SYSTEM_FINAL_REVIEW.md](UNIVERSAL_MATERIAL_SYSTEM_FINAL_REVIEW.md).

@@ -1,4 +1,5 @@
 #include "Build/PackageStager.h"
+#include "Build/MaterialCooker.h"
 #include "../PluginAPI/ScriptLanguageAPI.h"
 #include "../Plugins/PluginContent.h"
 
@@ -87,12 +88,19 @@ bool CopyOne(const std::filesystem::path& source,
     return true;
 }
 
+// The material shader sources (shaders/source) are the editor's and the packaging tools' compiler input; the game
+// loads compiled SPIR-V and cooked material programs only.
+bool IsShaderCompilerSource(const std::filesystem::path& relative) {
+    return !relative.empty() && *relative.begin() == "source";
+}
+
 bool CopyTree(const std::filesystem::path& source,
               const std::filesystem::path& destination,
               const std::filesystem::path& previous,
               const std::string& stageName,
               const BuildRequest& request,
-              PackageStageResult& result) {
+              PackageStageResult& result,
+              bool (*skip)(const std::filesystem::path& relative) = nullptr) {
     std::error_code ec;
     if (!std::filesystem::exists(source, ec)) {
         return true;
@@ -101,7 +109,8 @@ bool CopyTree(const std::filesystem::path& source,
     for (std::filesystem::recursive_directory_iterator it(
              source, std::filesystem::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
-        if (it->is_regular_file(ec) && !it->is_symlink(ec) && !IsAuthoringOnlyFile(it->path())) {
+        if (it->is_regular_file(ec) && !it->is_symlink(ec) && !IsAuthoringOnlyFile(it->path()) &&
+            !(skip && skip(it->path().lexically_relative(source)))) {
             files.push_back(it->path());
         }
     }
@@ -511,7 +520,7 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         !CopyTree(request.projectRoot / ".engine", content / ".engine",
                   previousContent / ".engine", "Copying project runtime content", request, result) ||
         !CopyTree(runtime.shadersDirectory, content / "shaders", previousContent / "shaders",
-                  "Copying shaders", request, result)) {
+                  "Copying shaders", request, result, IsShaderCompilerSource)) {
         return fail();
     }
 
@@ -578,6 +587,8 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
 
     std::vector<Hephaestus::Plugins::StagedPluginMount> stagedMounts;
     std::vector<std::pair<std::filesystem::path, std::string>> languageModules;
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> cookSources{
+        {content / "assets", request.projectRoot / "assets"}};
     const auto pluginContent = Hephaestus::Plugins::CollectEnabledPluginContent(
         request.engineRoot, request.projectRoot);
     for (const auto& plugin : pluginContent) {
@@ -585,6 +596,7 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         Hephaestus::Plugins::StagedPluginMount mount{plugin.id, {}, {}};
         if (!plugin.sourceRoot.empty()) {
             const auto relative = pluginRelative / "Content";
+            cookSources.emplace_back(content / relative, plugin.sourceRoot);
             if (!CopyTree(plugin.sourceRoot, content / relative, previousContent / relative,
                           "Copying plugin content " + plugin.id, request, result)) {
                 return fail();
@@ -641,6 +653,28 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         if (!Hephaestus::Plugins::WriteStagedPluginMounts(content, stagedMounts, mountsError)) {
             Problem(result, ProblemSeverity::Error, "PACKAGE_PLUGIN_MOUNTS_FAILED",
                     "Could not write staged plugin content mounts", mountsError);
+            return fail();
+        }
+    }
+    // Every staged material (project, project .engine and plugin content) is cooked for the Standard renderer.
+    {
+        MaterialCookRequest cook;
+        cook.content = content;
+        cook.sources = cookSources;
+        if (request.incremental && !request.clean) cook.previousContent = previousContent;
+        cook.shaderSourceDirectory = runtime.shadersDirectory / "source";
+        cook.release = request.configuration == BuildConfiguration::Release;
+        cook.isCancelled = request.isCancelled;
+        cook.onProgress = request.onProgress;
+        MaterialCookResult cooked = CookMaterials(cook);
+        result.problems.insert(result.problems.end(), cooked.problems.begin(), cooked.problems.end());
+        result.materialCook = cooked.stats;
+        result.materialCookSummary = cooked.summary;
+        if (cooked.cancelled) {
+            result.cancelled = true;
+            return fail();
+        }
+        if (!cooked.success) {
             return fail();
         }
     }

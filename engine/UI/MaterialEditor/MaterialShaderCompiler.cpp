@@ -1,7 +1,6 @@
 #include "MaterialShaderCompiler.h"
 
 #include "MaterialShaderGenerator.h"
-#include "../../Core/AppPaths.h"
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +10,7 @@
 #include <mutex>
 
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
+#include <glslang/build_info.h>
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
@@ -31,7 +31,8 @@ bool ReadText(const std::filesystem::path& path, std::string& out) {
     return true;
 }
 
-/// Hash of triangle.frag and every .glsl beside it (its includes), in name order: what a program is compiled against.
+/// Hash of triangle.frag and every .glsl beside it (its includes), in name order, and of the compiler that builds them
+/// (StandardMaterialCompilerIdentity): what a program is compiled against and with.
 std::uint64_t SurfaceSourceHash(const std::filesystem::path& directory, const std::string& surfaceSource) {
     std::vector<std::filesystem::path> includes;
     std::error_code ec;
@@ -39,7 +40,7 @@ std::uint64_t SurfaceSourceHash(const std::filesystem::path& directory, const st
         if (entry.path().extension() == ".glsl") includes.push_back(entry.path());
     }
     std::sort(includes.begin(), includes.end());
-    std::string all = surfaceSource;
+    std::string all = StandardMaterialCompilerIdentity() + '\0' + surfaceSource;
     std::string text;
     for (const std::filesystem::path& include : includes) {
         if (include.filename() == kGraphInclude) continue;
@@ -137,31 +138,33 @@ bool CompileVariant(const std::string& surfaceSource, const std::filesystem::pat
 
 } // namespace
 
+std::string StandardMaterialCompilerIdentity() {
+#if HEPHAESTUS_MATERIAL_SHADER_COMPILER
+    return "standard-material-compiler " + std::to_string(kStandardMaterialCompilerVersion) + "; glslang " +
+           std::to_string(GLSLANG_VERSION_MAJOR) + "." + std::to_string(GLSLANG_VERSION_MINOR) + "." +
+           std::to_string(GLSLANG_VERSION_PATCH) + GLSLANG_VERSION_FLAVOR;
+#else
+    return "standard-material-compiler " + std::to_string(kStandardMaterialCompilerVersion) + "; no compiler";
+#endif
+}
+
+std::uint64_t StandardMaterialSurfaceHash(const std::filesystem::path& shaderSourceDirectory) {
+#if HEPHAESTUS_MATERIAL_SHADER_COMPILER
+    std::string surfaceSource;
+    if (shaderSourceDirectory.empty() || !ReadText(shaderSourceDirectory / kSurfaceShader, surfaceSource)) return 0;
+    return SurfaceSourceHash(shaderSourceDirectory, surfaceSource);
+#else
+    (void)shaderSourceDirectory;
+    return 0;
+#endif
+}
+
 bool MaterialShaderCompilerAvailable() {
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
     return true;
 #else
     return false;
 #endif
-}
-
-std::filesystem::path FindMaterialShaderSourceDirectory() {
-    const std::filesystem::path executable = Hephaestus::ExecutableDirectory();
-    std::vector<std::filesystem::path> candidates;
-    if (!executable.empty()) {
-        candidates.push_back(executable / "shaders/source");
-        candidates.push_back(executable.parent_path() / "shaders/source");
-    }
-    for (const char* relative : {"shaders/source", "build/Release/shaders/source"}) {
-        candidates.emplace_back(relative);
-    }
-    for (const std::filesystem::path& candidate : candidates) {
-        std::error_code ec;
-        if (std::filesystem::exists(candidate / kSurfaceShader, ec)) {
-            return std::filesystem::absolute(candidate, ec);
-        }
-    }
-    return {};
 }
 
 MaterialShaderCompileStats GetMaterialShaderCompileStats() {
