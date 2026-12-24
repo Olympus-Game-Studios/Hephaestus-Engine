@@ -4142,6 +4142,11 @@ void EditorMainWindow::onFrameRendered(float dt)
                                     .arg(sample.shadowKeptRecords)
                                     .arg(sample.shadowEligibleRecords);
                     }
+                    // Material pipelines built after the scene was prepared (edits, spawns) or while drawing: each
+                    // cost the frame it appeared in.
+                    if (const uint64_t late = sample.pipelinesLateTotal + sample.pipelinesDrawTimeTotal) {
+                        text += QString(" \u00B7 Late pipelines %1").arg(late);
+                    }
                 }
                 m_overlayDrawCallsLabel->setText(text);
             }

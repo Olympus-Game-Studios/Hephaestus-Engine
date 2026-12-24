@@ -90,9 +90,9 @@ Static switches are compile-time: each combination a material uses is a differen
 | Case | Behaviour |
 |---|---|
 | Cooked program present | loaded once per program, shared by every binding (`GraphProgram` dedup by key and SPIR-V) |
-| Program file missing | error log naming the material and file, "repackage the game"; drawn with the standard surface |
-| Program from another engine version or malformed | error log "malformed or from another engine version"; standard surface |
-| Program does not match the material's hashes | error log "stale cooked data"; standard surface |
+| Program file missing | error log naming the material and file, "repackage the game"; drawn with the material's fallback: the diagnostic material when the author chose `diagnostic`, otherwise the standard surface (A5.1; before, always the standard surface) |
+| Program from another engine version or malformed | error log "malformed or from another engine version"; the material's fallback, as above |
+| Program does not match the material's hashes | error log "stale cooked data"; the material's fallback, as above |
 | Bindings without a program directory | error; standard surface |
 | Runtime-created material (code, no graph) | Standard surface parameters; nothing to cook |
 | Runtime-generated graph that needs a program | no compiler in the game: compatibility evaluation reports `Fallback` with the graph-program requirement; standard surface |
@@ -102,15 +102,17 @@ Static switches are compile-time: each combination a material uses is a differen
 
 ## 7. Pipelines
 
-Graph pipelines (opaque, opaque two-sided, alpha blend, additive) are created on a program's first visible draw and logged:
+Graph pipelines (opaque, opaque two-sided, alpha blend, additive) are prepared before the frame that first draws them (A5.1, [pipeline preparation](PIPELINE_PREPARATION_ARCHITECTURE.md)): the packaged game builds every set its scene needs while loading the scene, in parallel, and logs
 
 ```
-[EngineFrameRenderer] Built material pipelines for program <key> in X ms (frame N)
+[EngineFrameRenderer] Prepared N material pipeline sets (scene load) in X ms on T threads (...)
 ```
+
+A set still built at draw time is logged as unexpected (`Built material pipelines at draw time for <material> ...`) and counted in `pipelinesDrawTimeTotal`.
 
 The persistent `VkPipelineCache` lives in user data, keyed by vendor and device and validated by `pipelineCacheUUID`; it is a device cache and is never packaged (it is not portable across GPUs or drivers). `HEPHAESTUS_PIPELINE_CACHE=0` disables it for cold measurements.
 
-Pipeline creation still happens on first visibility. Moving it to load time (enumerate the programs and render states a scene's materials use, build them before the first frame) is a separate milestone: measured costs are in the A4.8 report, and binding-time warm-up was rejected because binding is itself lazy (first visibility), so it would move no work.
+Build time and runtime differ in what they can know: packaging knows every material a project ships, so it cooks programs (shader source to SPIR-V) for all of them; only the running game knows the GPU, driver and render passes, so driver pipelines are created at runtime, at scene load, from the cooked programs. A program missing or outdated at runtime is never compiled there (the game has no compiler); it takes the material's fallback above.
 
 ## 8. Incremental packaging and determinism
 

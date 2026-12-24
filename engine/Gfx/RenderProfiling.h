@@ -120,8 +120,14 @@ struct FrameSample {
     uint32_t graphBindings = 0;           ///< materials (assets and editor overrides) drawn with one of them
     uint64_t programLoadsTotal = 0;       ///< programs created
     uint64_t programReusesTotal = 0;      ///< bindings that found their program already loaded
-    uint64_t pipelinesCreatedTotal = 0;   ///< graph pipeline sets built
+    uint64_t pipelinesCreatedTotal = 0;   ///< graph pipeline sets built (prepared and draw-time)
     float pipelineCreateMs = 0.0f;        ///< building them this frame
+    // A5.1 pipeline preparation: sets built before recording, from the materials the scene's records name.
+    uint64_t pipelinesPreparedTotal = 0;  ///< sets built by preparation (scene load, new records, edits, recreation)
+    uint64_t pipelinesLateTotal = 0;      ///< of those, for requirements that appeared after the scene was prepared
+    uint64_t pipelinesDrawTimeTotal = 0;  ///< sets built while recording draws: not prepared (expected 0)
+    float pipelinePrepareMs = 0.0f;       ///< preparation this frame: record scan, material loads and set builds
+    uint32_t pipelinePrepareRecords = 0;  ///< records scanned by it
     uint64_t pipelinesRetiredTotal = 0;   ///< pipeline sets retired (destroyed after the frames in flight)
     uint32_t pipelinesRetiredPending = 0; ///< retired and not destroyed yet
     uint32_t parameterBlocks = 0;         ///< live parameter blocks
@@ -206,6 +212,13 @@ struct RenderCost {
 struct RenderCosts {
     RenderCost graphicsPipelines;
     RenderCost computePipelines;
+    RenderCost shaderModules;  ///< vkCreateShaderModule (engine renderer and probe GI)
+    /// Graphics pipelines the driver reported as found (hit) or not (miss) in the application's pipeline cache
+    /// (VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT, Vulkan 1.3). Both stay 0 without feedback.
+    /// A miss can still be fast when the driver's own shader cache holds the compiled code.
+    std::atomic<uint64_t> pipelineCacheHits{0};
+    std::atomic<uint64_t> pipelineCacheMisses{0};
+    std::atomic<bool> pipelineFeedback{false}; ///< creation feedback is requested (device supports Vulkan 1.3)
     RenderCost textureLoads;   ///< decode, mips and upload of image files
     RenderCost meshUploads;    ///< static, skinned and dynamic mesh buffers
 };
@@ -234,6 +247,9 @@ VkResult CreateComputePipelinesCounted(VkDevice device, VkPipelineCache cache, u
                                        const VkAllocationCallbacks* allocator, VkPipeline* pipelines);
 /// Registered by VulkanDevice, which owns the cache; pass VK_NULL_HANDLE to unregister before destroying it.
 void SetDefaultPipelineCache(VkDevice device, VkPipelineCache cache);
+/// vkCreateShaderModule that also records count and time in Costs().shaderModules.
+VkResult CreateShaderModuleCounted(VkDevice device, const VkShaderModuleCreateInfo* info,
+                                   const VkAllocationCallbacks* allocator, VkShaderModule* module);
 
 /**
  * GPU pass timing with timestamp queries, one query range per swapchain image. Results for an image are read when

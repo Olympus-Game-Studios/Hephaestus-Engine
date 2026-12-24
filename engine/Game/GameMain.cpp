@@ -633,6 +633,7 @@ int main(int argc, char* argv[]) {
         Bootstrap::Shutdown();
         return -1;
     }
+    frameRenderer.SetAssetChangeChecks(false); // packaged assets don't change while the game runs
     HP_LOG(Info, "Swapchain extent: " + std::to_string(swap.extent.width) + "x" + std::to_string(swap.extent.height));
     
     Bootstrap::EndStage(InitStage::Renderer, true);
@@ -1203,6 +1204,17 @@ int main(int argc, char* argv[]) {
     loadSceneMeshes();
     
     HP_LOG(Info, "Loaded " + std::to_string(frameRenderer.GetMeshCount()) + " unique meshes to GPU");
+
+    // Materials, compiled programs and their pipelines while the scene loads (A5.1), not on the frames that first draw
+    // them. The frame loop's synchronization then finds nothing new; what appears later is prepared before the frame
+    // that draws it.
+    auto prepareSceneRendering = [&]() {
+        Hephaestus::SceneLifecycleStage stage("renderPrepare");
+        renderScene.Synchronize(scene, {/*editorData=*/false, /*meshBounds=*/&frameRenderer,
+                                        /*materials=*/frameRenderer.Materials()});
+        frameRenderer.PrepareScene(renderScene);
+    };
+    prepareSceneRendering();
     
     // ── Find Active Camera ────────────────────────
     HP_LOG(Info, "Finding active camera...");
@@ -1375,6 +1387,7 @@ int main(int argc, char* argv[]) {
         loadSceneMeshes();
         const fs::path characterRoot = !g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot;
         Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer);
+        prepareSceneRendering();
         luaEngine.OnSimulationStarted();
         cppScripts.AwakeScripts();
         if (!physicsFailed && g_Config.physicsEnabled) {

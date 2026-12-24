@@ -44,7 +44,7 @@ VkShaderModule LoadShader(VkDevice device, const std::string& name) {
         info.codeSize = code.size();
         info.pCode = reinterpret_cast<const uint32_t*>(code.data());
         VkShaderModule module = VK_NULL_HANDLE;
-        return vkCreateShaderModule(device, &info, nullptr, &module) == VK_SUCCESS ? module : VK_NULL_HANDLE;
+        return Hephaestus::CreateShaderModuleCounted(device, &info, nullptr, &module) == VK_SUCCESS ? module : VK_NULL_HANDLE;
     }
     std::cerr << "[ProbeRayTracer] Missing shader " << name << "\n";
     return VK_NULL_HANDLE;

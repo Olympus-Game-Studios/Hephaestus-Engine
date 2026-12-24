@@ -73,4 +73,9 @@ bool ReadCompiledMaterialProgram(const std::filesystem::path& path, CompiledMate
 /// FNV-1a, stable across runs and platforms.
 std::uint64_t HashMaterialShaderSource(const std::string& source);
 
+/// The identity a renderer shares a loaded program (and its pipelines) under: graph code, engine shader sources and
+/// interface version. Parameter values, textures and render state are bindings and never change it. Equal keys are
+/// confirmed by comparing SPIR-V before sharing (EngineFrameRenderer::bindMaterialProgram).
+std::uint64_t MaterialProgramKey(const CompiledMaterialShader& shader);
+
 } // namespace Hephaestus

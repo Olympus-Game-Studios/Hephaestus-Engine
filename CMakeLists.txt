@@ -417,6 +417,7 @@ add_library(HephaestusRuntime STATIC
     engine/Render/RenderScene.cpp
     engine/Render/RenderVisibility.cpp
     engine/Render/RenderBatching.cpp
+    engine/Render/RenderPreparation.cpp
     engine/Render/RenderMaterialRegistry.cpp
     engine/Material/MaterialAssetLibrary.cpp
     engine/Material/MaterialStore.cpp

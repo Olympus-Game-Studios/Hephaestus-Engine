@@ -31,6 +31,14 @@ Pin commit, build flags, scene hash, profile and effective fallback, OS, driver,
 
 Capture CPU simulation, extraction, submission, wait and UI latency, GPU timestamps per pass and critical path, median/p95/p99 time, stalls over twice budget, requested versus resident GPU bytes, VMA allocation peaks, system working set, attachment traffic estimates versus hardware counters, draw and descriptor counts, AS build/update time, shader variants, cold compile and PSO stalls, load time, startup, streaming misses and package bytes. Poll timestamp results after completion. Record timestamp support and period. Separate validation-enabled correctness runs from performance runs.
 
+## Gameplay pipeline creation and frame pacing (A5.1)
+
+The [performance charter](HEPHAESTUS_PERFORMANCE_CHARTER.md) adds standing checks to every validation run from A5.1 on:
+
+- `pipelinesDrawTimeTotal` is 0 (no graph pipeline set built at draw time); `pipelinesLateTotal` is reported, and in packaged runs is 0 before any spawn or edit.
+- Startup and scene load report the `renderPrepare` stage and the `Prepared N material pipeline sets` line beside first-frame CPU (`[RenderStats] first frames`), with the application pipeline cache warm and disabled (`HEPHAESTUS_PIPELINE_CACHE=0`), and A5.1's behaviour against preparation off (`HEPHAESTUS_PIPELINE_PREPARE=0`). A cold driver shader cache is stated as untested unless measured with approval.
+- Steady-state results give p99 and maximum with the frame numbers of spikes (`renderer.profile` `spikes`), and scene-switch sequences (a heavy scene, then a light one) are measured as well as each scene alone.
+
 ## Proposed gates referenced by roadmap
 
 - **G0 — Evidence.** Repeat captures and logs identify all inputs. Flag unstable baselines above 3% median run spread for investigation before accepting a regression claim.

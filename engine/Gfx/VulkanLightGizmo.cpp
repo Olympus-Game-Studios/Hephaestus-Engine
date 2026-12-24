@@ -30,7 +30,7 @@ static VkShaderModule createShaderModule(VkDevice device,
     ci.codeSize = code.size();
     ci.pCode    = reinterpret_cast<const uint32_t*>(code.data());
     VkShaderModule sm;
-    if (vkCreateShaderModule(device, &ci, nullptr, &sm) != VK_SUCCESS)
+    if (Hephaestus::CreateShaderModuleCounted(device, &ci, nullptr, &sm) != VK_SUCCESS)
         throw std::runtime_error("VulkanLightGizmo: failed to create shader module");
     return sm;
 }

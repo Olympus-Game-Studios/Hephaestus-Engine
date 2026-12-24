@@ -65,7 +65,7 @@ VkShaderModule LoadShader(VkDevice device, const std::string& name) {
         info.codeSize = code.size();
         info.pCode = reinterpret_cast<const uint32_t*>(code.data());
         VkShaderModule module = VK_NULL_HANDLE;
-        if (vkCreateShaderModule(device, &info, nullptr, &module) == VK_SUCCESS) {
+        if (Hephaestus::CreateShaderModuleCounted(device, &info, nullptr, &module) == VK_SUCCESS) {
             return module;
         }
         return VK_NULL_HANDLE;

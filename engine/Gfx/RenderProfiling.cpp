@@ -135,9 +135,39 @@ VkResult CreateGraphicsPipelinesCounted(VkDevice device, VkPipelineCache cache, 
                                         const VkGraphicsPipelineCreateInfo* infos,
                                         const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
 {
-    return CountPipelines(Costs().graphicsPipelines, count, [&] {
-        return vkCreateGraphicsPipelines(device, ResolveCache(device, cache), count, infos, allocator, pipelines);
+    RenderCosts& costs = Costs();
+    constexpr uint32_t kMaxFeedback = 8; // every caller creates one to four at a time
+    const VkPipelineCache resolved = ResolveCache(device, cache);
+    if (!costs.pipelineFeedback.load(std::memory_order_relaxed) || count > kMaxFeedback || resolved == VK_NULL_HANDLE) {
+        return CountPipelines(costs.graphicsPipelines, count, [&] {
+            return vkCreateGraphicsPipelines(device, resolved, count, infos, allocator, pipelines);
+        });
+    }
+    // Ask the driver whether each pipeline came from the application's cache; the caller's chain follows ours.
+    std::array<VkGraphicsPipelineCreateInfo, kMaxFeedback> chained{};
+    std::array<VkPipelineCreationFeedback, kMaxFeedback> feedback{};
+    std::array<VkPipelineCreationFeedbackCreateInfo, kMaxFeedback> feedbackInfo{};
+    for (uint32_t i = 0; i < count; ++i) {
+        feedbackInfo[i] = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, infos[i].pNext, &feedback[i], 0,
+                           nullptr};
+        chained[i] = infos[i];
+        chained[i].pNext = &feedbackInfo[i];
+    }
+    const VkResult result = CountPipelines(costs.graphicsPipelines, count, [&] {
+        return vkCreateGraphicsPipelines(device, resolved, count, chained.data(), allocator, pipelines);
     });
+    for (uint32_t i = 0; i < count && result == VK_SUCCESS; ++i) {
+        if (!(feedback[i].flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT)) continue;
+        const bool hit = (feedback[i].flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
+        (hit ? costs.pipelineCacheHits : costs.pipelineCacheMisses).fetch_add(1, std::memory_order_relaxed);
+    }
+    return result;
+}
+
+VkResult CreateShaderModuleCounted(VkDevice device, const VkShaderModuleCreateInfo* info,
+                                   const VkAllocationCallbacks* allocator, VkShaderModule* module)
+{
+    return CountPipelines(Costs().shaderModules, 1, [&] { return vkCreateShaderModule(device, info, allocator, module); });
 }
 
 VkResult CreateComputePipelinesCounted(VkDevice device, VkPipelineCache cache, uint32_t count,

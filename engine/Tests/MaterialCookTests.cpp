@@ -121,7 +121,35 @@ fs::path Stage(const fs::path& source, const fs::path& stage) {
 
 } // namespace
 
+// The key a renderer shares programs and their pipeline sets under (A5.1): bindings never change it, the program's
+// graph code, engine shaders and interface do.
+bool ProgramKeyTests() {
+    bool ok = true;
+    CompiledMaterialShader a;
+    a.sourceHash = 0x1234;
+    a.surfaceHash = 0x5678;
+    CompiledMaterialShader b = a;
+    b.parameters.push_back({7, 4, {1.0f, 0.5f, 0.25f, 1.0f}});
+    b.textures.push_back({"textures/rock.png", false});
+    ok &= Check(Hephaestus::MaterialProgramKey(a) == Hephaestus::MaterialProgramKey(b),
+                "parameter values and textures share the program key (and its pipelines)");
+    CompiledMaterialShader graph = a;
+    graph.sourceHash = 0x1235;
+    CompiledMaterialShader surface = a;
+    surface.surfaceHash = 0x5679;
+    CompiledMaterialShader version = a;
+    version.interfaceVersion = a.interfaceVersion + 1;
+    ok &= Check(Hephaestus::MaterialProgramKey(graph) != Hephaestus::MaterialProgramKey(a),
+                "different graph code is another program");
+    ok &= Check(Hephaestus::MaterialProgramKey(surface) != Hephaestus::MaterialProgramKey(a),
+                "a changed engine shader include is another program");
+    ok &= Check(Hephaestus::MaterialProgramKey(version) != Hephaestus::MaterialProgramKey(a),
+                "another binding interface is another program");
+    return ok;
+}
+
 int main() {
+    if (!ProgramKeyTests()) return 1;
     const fs::path root = fs::temp_directory_path() / "hephaestus_material_cook_tests";
     fs::remove_all(root);
     const fs::path shaders = FindMaterialShaderSourceDirectory();

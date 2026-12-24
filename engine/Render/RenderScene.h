@@ -289,6 +289,9 @@ public:
     const std::string& SceneName() const { return m_sceneName; }
     const RenderSceneStats& Stats() const { return m_stats; }
     uint64_t SyncSerial() const { return m_syncSerial; }
+    /// Newest RenderObject::contentSync handed out. It only grows for the life of this RenderScene (Reset included), so
+    /// a consumer that remembers it knows in O(1) whether any record was created or changed its content since.
+    uint64_t ContentStamp() const { return m_contentStamp; }
 
     /// Development check: compare against a fresh full extraction of the same scene. Returns an empty
     /// string when every record matches, otherwise a description of the first differences.

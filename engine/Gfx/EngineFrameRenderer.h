@@ -47,6 +47,7 @@
 #include "../Core/EditorDebugDraw.h"
 #include "../Render/RenderBatching.h"
 #include "../Render/RenderMaterialRegistry.h"
+#include "../Render/RenderPreparation.h"
 #include "../Render/RenderScene.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
 
@@ -236,6 +237,32 @@ public:
     /// Draws an entity's own MaterialComponent (the Material Editor preview's) with a compiled graph; null removes it.
     /// The same program again with other textures keeps its pipelines.
     void SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader);
+
+    /**
+     * @brief Prepares what the scene's records need before they are drawn: loads the material assets and compiled
+     * graph programs they name and builds the programs' pipelines (in parallel). Hosts call it while loading a scene,
+     * after synchronizing it, so the first frames do not build them. RenderFrame prepares anything new (spawned
+     * records, edited materials, hot reloads, shader overrides, swapchain recreation) the same way before it
+     * records; HEPHAESTUS_PIPELINE_PREPARE=0 turns preparation off (pipelines are then built at first draw).
+     * @return Milliseconds spent.
+     */
+    double PrepareScene(const RenderScene& scene, bool playing = true);
+    /// Pipeline preparation totals since the renderer started, for diagnostics.
+    struct PipelinePreparationInfo {
+        bool enabled = true;
+        int threads = -1;          ///< HEPHAESTUS_PIPELINE_PREPARE value; -1 automatic
+        uint64_t passes = 0;       ///< preparations that built at least one pipeline set
+        double totalMs = 0.0;      ///< all preparation, record scans included
+        double buildMs = 0.0;      ///< graph pipeline set builds, summed over threads (prepared and draw-time)
+        double longestSetMs = 0.0; ///< slowest single set
+        uint64_t longestSetFrame = 0;
+    };
+    PipelinePreparationInfo GetPipelinePreparationInfo() const
+    {
+        return {m_pipelinePrepareThreads != 0, m_pipelinePrepareThreads, m_programStats.preparePasses,
+                m_programStats.prepareMs, m_programStats.pipelineMs, m_programStats.longestSetMs,
+                m_programStats.longestSetFrame};
+    }
     /// Material identities this renderer resolves (assets, built-ins). Hosts pass it to RenderScene::Synchronize
     /// (RenderSceneSyncOptions::materials) so records' own materials get identities in the same store.
     const std::shared_ptr<Hephaestus::MaterialStore>& Materials() const { return m_materialStore; }
@@ -355,6 +382,9 @@ public:
     /// every record's materials and rebuilds their data every frame, as before the registry, for comparisons; the
     /// registry still deduplicates and uploads only changed entries.
     void SetMaterialCacheEnabled(bool enabled) { m_materialCacheEnabled = enabled; }
+    /// Whether material files and model defaults are rechecked on disk while rendering (editor hot reload). A packaged
+    /// game's assets don't change, so its host turns this off and resolved paths stay as first loaded.
+    void SetAssetChangeChecks(bool enabled) { m_assetChangeChecks = enabled; }
     bool GetMaterialCacheEnabled() const { return m_materialCacheEnabled; }
 
     /// One shadow view of the last prepared frame (renderer.get_stats).
@@ -721,6 +751,10 @@ private:
         SurfacePipelines pipelines;
         bool pipelinesFailed = false;
         uint32_t users = 0;
+        double buildMs = 0.0; // last pipeline build (preparation workers write it, the frame thread reads it)
+        // A record that draws with graph pipelines uses it (a rigid mesh part, visible): preparation builds only
+        // these. A program bound only for skinned or hidden records never gets pipelines it would not draw with.
+        bool needed = false;
     };
     // A material's compiled graph: its bindings (textures, parameter values; compiled.spirv is moved to the program),
     // the program they bind and the material's parameter block. version changes with every rebinding.
@@ -757,7 +791,31 @@ private:
         double pipelineMs = 0.0;
         uint64_t pipelinesRetired = 0;
         float framePipelineMs = 0.0f;  // this frame
+        uint64_t pipelinesPrepared = 0; // sets built by preparation
+        uint64_t pipelinesLate = 0;     // of those, requirements that appeared after the scene was prepared
+        uint64_t pipelinesDrawTime = 0; // sets built while recording (not prepared)
+        uint64_t preparePasses = 0;     // preparations that built at least one set
+        double prepareMs = 0.0;         // all preparation, record scans included
+        float framePrepareMs = 0.0f;    // this frame (or the PrepareScene before it)
+        uint32_t framePrepareRecords = 0;
+        double longestSetMs = 0.0;      // slowest single set build so far, and its frame
+        uint64_t longestSetFrame = 0;
     } m_programStats;
+    // A5.1 pipeline preparation (PrepareScene). A program built for the first time gets its pipelines before the frame
+    // records, from the records that name its material; the draw path builds only what preparation missed.
+    enum class PipelinePrepareReason : uint8_t { SceneLoad, Incremental, Recreated };
+    Hephaestus::RenderPreparationTracker m_preparationTracker;
+    std::vector<const RenderObject*> m_preparationRecords;
+    bool m_pipelinesPending = false;   // some program has no pipelines (new binding, hot reload, swapchain recreation)
+    bool m_pipelinesRecreated = false; // ... because the swapchain's pipeline layout was recreated
+    int m_pipelinePrepareThreads = -1; // HEPHAESTUS_PIPELINE_PREPARE: 0 off, n threads, -1 automatic
+    /// Loads what new records name and builds the missing pipelines of every program a drawable record uses (playing:
+    /// hidden-in-game records do not draw); returns milliseconds spent.
+    double preparePipelines(const RenderScene* scene, bool sceneLoad, bool playing);
+    /// Builds one program's pipelines (the ray-traced build on GPUs with ray queries); safe on worker threads.
+    double buildProgramPipelines(GraphProgram& program, bool rayTraced);
+    /// A material that binds the program, for diagnostics.
+    std::string programMaterialName(const GraphProgram* program) const;
     // Editor overrides' binding versions as last applied to their records, by entity.
     std::unordered_map<uint32_t, uint64_t> m_appliedOverrideVersions;
     // Material identities and loaded assets (renderer-independent, engine/Material); the renderer keeps what it
@@ -777,13 +835,17 @@ private:
     MaterialIdMap m_materialShaderPrograms; // asset materials' compiled graphs
     // Graph materials already reported as drawn on a skinned mesh, which has no graph permutation.
     std::unordered_set<Hephaestus::MaterialId, Hephaestus::MaterialIdHash> m_skinnedGraphWarnings;
+    // Materials whose compiled program could not be read (missing, stale or malformed cooked data) and whose author
+    // chose the diagnostic fallback: drawn as DiagnosticMaterial(), as compatibility would have, not with surface values.
+    std::unordered_set<Hephaestus::MaterialId, Hephaestus::MaterialIdHash> m_unreadableProgramDiagnostics;
     // Overrides by entity, and this frame's map from that entity's material identity in the RenderScene to it.
     std::unordered_map<uint32_t, std::unique_ptr<MaterialShaderProgram>> m_materialShaderOverrides;
     std::unordered_map<Hephaestus::MaterialId, MaterialShaderProgram*, Hephaestus::MaterialIdHash>
         m_frameMaterialOverrides;
     MaterialShaderProgram* materialShaderProgram(Hephaestus::MaterialId material) const;
-    /// The compiled graph's pipelines for a material, or null to draw it with the standard surface shader.
-    const SurfacePipelines* materialShaderPipelines(Hephaestus::MaterialId material);
+    /// The compiled graph's pipelines for a material, or null to draw it with the standard surface shader. Builds them
+    /// if preparation did not (draw-time creation, reported with the pass).
+    const SurfacePipelines* materialShaderPipelines(Hephaestus::MaterialId material, const char* pass);
     void destroyMaterialShaderPipelines();
     /// Reads (or drops) an asset's compiled graph after the asset was loaded or reloaded.
     void loadMaterialShaderProgram(const Hephaestus::MaterialAssetLibrary::Asset& asset);
@@ -794,6 +856,9 @@ private:
     };
     std::unordered_map<std::string, MaterialPathCheck> m_materialPathChecks;
     static constexpr std::chrono::milliseconds kMaterialRecheckInterval{500};
+    static constexpr std::chrono::microseconds kMaterialRecheckBudget{250};
+    bool m_recheckDefaultsFirst = false;
+    bool m_assetChangeChecks = true;
     // Each model's default slot materials (MeshSettings, <model>.hpmesh), rechecked like material paths.
     struct MeshDefaultsCheck {
         std::vector<std::string> materials;

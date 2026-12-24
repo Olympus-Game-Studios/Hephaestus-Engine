@@ -447,6 +447,8 @@ void VulkanDevice::createPipelineCache() {
   const bool persistent = !(toggle && std::strcmp(toggle, "0") == 0);
   VkPhysicalDeviceProperties props{};
   vkGetPhysicalDeviceProperties(physicalDevice, &props);
+  // Creation feedback (core in 1.3; the instance asks for 1.3) reports application pipeline cache hits and misses.
+  Hephaestus::Costs().pipelineFeedback = props.apiVersion >= VK_API_VERSION_1_3;
 
   std::vector<char> data;
   std::string reason = "disabled";

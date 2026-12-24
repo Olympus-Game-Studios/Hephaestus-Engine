@@ -38,7 +38,7 @@ VkShaderModule VulkanPipeline::createShaderModule(const std::vector<char>& code)
     ci.pCode = reinterpret_cast<const uint32_t*>(code.data());
 
     VkShaderModule module;
-    if (vkCreateShaderModule(device, &ci, nullptr, &module) != VK_SUCCESS)
+    if (Hephaestus::CreateShaderModuleCounted(device, &ci, nullptr, &module) != VK_SUCCESS)
         throw std::runtime_error("Failed to create shader module");
     return module;
 }
@@ -342,10 +342,16 @@ bool VulkanPipeline::CreateSurfacePipelines(const std::vector<std::uint32_t>& fr
     ci.codeSize = fragmentSpirv.size() * sizeof(std::uint32_t);
     ci.pCode = fragmentSpirv.data();
     VkShaderModule fragShader = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(device, &ci, nullptr, &fragShader) != VK_SUCCESS) {
+    if (Hephaestus::CreateShaderModuleCounted(device, &ci, nullptr, &fragShader) != VK_SUCCESS) {
         return false;
     }
-    const bool built = buildSurfacePipelines(fragShader, false, out);
+    // Called from preparation worker threads too: a failed vertex module is a failed build, never an escaping throw.
+    bool built = false;
+    try {
+        built = buildSurfacePipelines(fragShader, false, out);
+    } catch (const std::exception&) {
+        built = false;
+    }
     vkDestroyShaderModule(device, fragShader, nullptr);
     return built;
 }

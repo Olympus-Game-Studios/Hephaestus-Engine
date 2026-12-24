@@ -39,7 +39,8 @@ struct VulkanPipeline {
     void CreateOutlinePipeline();
     void Cleanup();
 
-    /// Pipelines sharing this layout and vertex shader, with a material's own fragment shader (no wireframe).
+    /// Pipelines sharing this layout and vertex shader, with a material's own fragment shader (no wireframe). Safe to
+    /// call from several threads at once for different outputs: it reads this object and writes only out.
     bool CreateSurfacePipelines(const std::vector<std::uint32_t>& fragmentSpirv, SurfacePipelines& out);
     void DestroySurfacePipelines(SurfacePipelines& pipelines) const;
 

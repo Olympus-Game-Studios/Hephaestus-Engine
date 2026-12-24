@@ -158,6 +158,11 @@ Json ToJson(const FrameSample& s)
               {"programReusesTotal", s.programReusesTotal},
               {"pipelinesCreatedTotal", s.pipelinesCreatedTotal},
               {"pipelineCreateMs", s.pipelineCreateMs},
+              {"pipelinesPreparedTotal", s.pipelinesPreparedTotal},
+              {"pipelinesLateTotal", s.pipelinesLateTotal},
+              {"pipelinesDrawTimeTotal", s.pipelinesDrawTimeTotal},
+              {"pipelinePrepareMs", s.pipelinePrepareMs},
+              {"pipelinePrepareRecords", s.pipelinePrepareRecords},
               {"pipelinesRetiredTotal", s.pipelinesRetiredTotal},
               {"pipelinesRetiredPending", s.pipelinesRetiredPending},
               {"parameterBlocks", s.parameterBlocks},
@@ -597,9 +602,22 @@ Json DescribeRendererState(const EngineFrameRenderer& renderer, bool detailed)
     if (const FrameSample* gpu = renderer.FrameHistory().Find(renderer.LatestGpuFrame())) {
         state["lastGpuFrame"] = ToJson(*gpu);
     }
+    const EngineFrameRenderer::PipelinePreparationInfo prepare = renderer.GetPipelinePreparationInfo();
+    state["pipelinePreparation"] = {{"enabled", prepare.enabled},
+                                    {"threads", prepare.threads},
+                                    {"passes", prepare.passes},
+                                    {"totalMs", prepare.totalMs},
+                                    {"buildMs", prepare.buildMs},
+                                    {"longestSetMs", prepare.longestSetMs},
+                                    {"longestSetFrame", prepare.longestSetFrame}};
     const RenderCosts& costs = Costs();
     state["costs"] = {{"graphicsPipelines", ToJson(costs.graphicsPipelines)},
                       {"computePipelines", ToJson(costs.computePipelines)},
+                      {"shaderModules", ToJson(costs.shaderModules)},
+                      {"pipelineCacheFeedback",
+                       {{"available", costs.pipelineFeedback.load()},
+                        {"hits", costs.pipelineCacheHits.load()},
+                        {"misses", costs.pipelineCacheMisses.load()}}},
                       {"textureLoads", ToJson(costs.textureLoads)},
                       {"meshUploads", ToJson(costs.meshUploads)},
                       {"pipelineCache", device ? device->pipelineCacheStatus : std::string()}};
@@ -707,6 +725,7 @@ Json SummarizeRendererProfile(const EngineFrameRenderer& renderer, uint64_t firs
          ToJson(column([](const FrameSample& s) { return static_cast<double>(s.materialIdentityBytes); }))},
         {"graphPrograms", ToJson(column([](const FrameSample& s) { return s.graphPrograms; }))},
         {"pipelineCreateMs", ToJson(column([](const FrameSample& s) { return s.pipelineCreateMs; }))},
+        {"pipelinePrepareMs", ToJson(column([](const FrameSample& s) { return s.pipelinePrepareMs; }))},
         {"parameterUploadBytes",
          ToJson(column([](const FrameSample& s) { return static_cast<double>(s.parameterUploadBytes); }))},
         {"parameterBufferBytes",
@@ -721,10 +740,39 @@ Json SummarizeRendererProfile(const EngineFrameRenderer& renderer, uint64_t firs
             {"programLoads", last.programLoadsTotal - first.programLoadsTotal},
             {"programReuses", last.programReusesTotal - first.programReusesTotal},
             {"pipelinesCreated", last.pipelinesCreatedTotal - first.pipelinesCreatedTotal},
+            {"pipelinesPrepared", last.pipelinesPreparedTotal - first.pipelinesPreparedTotal},
+            {"pipelinesLate", last.pipelinesLateTotal - first.pipelinesLateTotal},
+            {"pipelinesDrawTime", last.pipelinesDrawTimeTotal - first.pipelinesDrawTimeTotal},
             {"pipelinesRetired", last.pipelinesRetiredTotal - first.pipelinesRetiredTotal},
             {"invalidations", last.invalidationsTotal - first.invalidationsTotal},
             {"materialInvalidations", last.materialInvalidationsTotal - first.materialInvalidationsTotal},
             {"recordsInvalidated", last.recordsInvalidatedTotal - first.recordsInvalidatedTotal}};
+    }
+    // The slowest frames and what they built: frame numbers to look up in the log, and whether pipeline work explains
+    // the spike. Frames that built pipelines are listed even when they were not among the slowest.
+    {
+        std::vector<const FrameSample*> order;
+        order.reserve(samples.size());
+        for (const FrameSample& s : samples) order.push_back(&s);
+        std::sort(order.begin(), order.end(),
+                  [](const FrameSample* a, const FrameSample* b) { return a->cpuFrameMs > b->cpuFrameMs; });
+        auto describe = [](const FrameSample& s) {
+            return Json{{"frame", s.frame},
+                        {"cpuFrameMs", s.cpuFrameMs},
+                        {"gpuFrameMs", s.gpuFrameMs},
+                        {"pipelineCreateMs", s.pipelineCreateMs},
+                        {"pipelinePrepareMs", s.pipelinePrepareMs}};
+        };
+        Json spikes = Json::array();
+        for (size_t i = 0; i < order.size() && i < 5; ++i) spikes.push_back(describe(*order[i]));
+        Json building = Json::array();
+        for (const FrameSample& s : samples) {
+            if ((s.pipelineCreateMs > 0.0f || s.pipelinePrepareMs >= 1.0f) && building.size() < 32) {
+                building.push_back(describe(s));
+            }
+        }
+        out["spikes"] = std::move(spikes);
+        out["pipelineFrames"] = std::move(building);
     }
     out["shadowCulling"] = {
         {"mode", samples.empty() ? "off" : VisibilityModeName(static_cast<VisibilityMode>(samples.back().shadowCullingMode))},

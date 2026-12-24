@@ -242,6 +242,11 @@ bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMater
     return true;
 }
 
+std::uint64_t MaterialProgramKey(const CompiledMaterialShader& shader) {
+    return (shader.sourceHash * 0x9e3779b97f4a7c15ull) ^ shader.surfaceHash ^
+           (std::uint64_t(shader.interfaceVersion) << 56);
+}
+
 std::uint64_t HashMaterialShaderSource(const std::string& source) {
     std::uint64_t hash = 14695981039346656037ull;
     for (unsigned char ch : source) {

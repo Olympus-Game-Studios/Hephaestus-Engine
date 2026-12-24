@@ -29,6 +29,8 @@
 #include <filesystem>
 #include <optional>
 #include <cassert>
+#include <atomic>
+#include <thread>
 
 namespace Hephaestus {
 
@@ -82,7 +84,7 @@ static VkShaderModule LoadSpvModule(VkDevice device, const std::string& name) {
         createInfo.codeSize = code.size();
         createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
         VkShaderModule module = VK_NULL_HANDLE;
-        if (vkCreateShaderModule(device, &createInfo, nullptr, &module) != VK_SUCCESS) {
+        if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &module) != VK_SUCCESS) {
             return VK_NULL_HANDLE;
         }
         return module;
@@ -296,6 +298,9 @@ bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain,
     m_device = device;
     m_swapchain = swapchain;
     m_deviceLost = false;
+    if (const char* prepare = std::getenv("HEPHAESTUS_PIPELINE_PREPARE"); prepare && *prepare) {
+        m_pipelinePrepareThreads = std::max(0, std::atoi(prepare)); // 0: build at first draw, as before A5.1
+    }
 
     if (!m_probeGI.Init(m_device)) {
         std::cerr << "[EngineFrameRenderer] Failed to create probe GI layouts\n";
@@ -879,6 +884,8 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     const auto prepareStart = ProfileClock::now();
     
     m_programStats.framePipelineMs = 0.0f;
+    m_programStats.framePrepareMs = 0.0f;
+    m_programStats.framePrepareRecords = 0;
 
     // Shader overrides of entity materials follow the entity's material copy in this frame's render scene. A record
     // whose override was set, rebound or removed since the last frame is rebuilt; no other record is.
@@ -909,6 +916,8 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         }
     }
     beginMaterialFrame(scene);
+    // Before anything is collected or recorded: new records' materials and every program's missing pipelines.
+    preparePipelines(scene, false, config.isPlaying);
 
     // Update uniform buffers
     updateCameraUBO(imageIndex, camera, config);
@@ -1281,6 +1290,11 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     sample.programReusesTotal = m_programStats.reuses;
     sample.pipelinesCreatedTotal = m_programStats.pipelinesCreated;
     sample.pipelineCreateMs = m_programStats.framePipelineMs;
+    sample.pipelinesPreparedTotal = m_programStats.pipelinesPrepared;
+    sample.pipelinesLateTotal = m_programStats.pipelinesLate;
+    sample.pipelinesDrawTimeTotal = m_programStats.pipelinesDrawTime;
+    sample.pipelinePrepareMs = m_programStats.framePrepareMs;
+    sample.pipelinePrepareRecords = m_programStats.framePrepareRecords;
     sample.pipelinesRetiredTotal = m_programStats.pipelinesRetired;
     sample.pipelinesRetiredPending = static_cast<uint32_t>(m_retiredPipelines.size());
     sample.parameterBlocks = m_parameterBlocks.LiveBlocks();
@@ -1323,6 +1337,10 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         // GPU times arrive a few frames late, so summarize the interval that ended a few frames ago.
         const uint64_t first = sample.frame - m_statsLogInterval - 4 + 1;
         std::cout << "[RenderStats] " << SummarizeRendererProfile(*this, first, m_statsLogInterval).dump() << std::endl; // flushed: runs are often killed
+    }
+    if (m_statsLogInterval && sample.frame == 14) {
+        // Once: the first ten frames (startup work such as texture loads and pipeline builds lands there).
+        std::cout << "[RenderStats] first frames " << SummarizeRendererProfile(*this, 1, 10).dump() << std::endl;
     }
     return true;
 }
@@ -3087,7 +3105,7 @@ bool EngineFrameRenderer::createShadowResources()
             createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
             
             VkShaderModule shaderModule;
-            if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
+            if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
                 return VK_NULL_HANDLE;
             }
             return shaderModule;
@@ -3389,7 +3407,7 @@ bool EngineFrameRenderer::createBillboardResources()
                 ci.codeSize = code.size();
                 ci.pCode = reinterpret_cast<const uint32_t*>(code.data());
                 VkShaderModule sm;
-                if (vkCreateShaderModule(device, &ci, nullptr, &sm) == VK_SUCCESS) return sm;
+                if (Hephaestus::CreateShaderModuleCounted(device, &ci, nullptr, &sm) == VK_SUCCESS) return sm;
             }
             return VK_NULL_HANDLE;
         };
@@ -4104,7 +4122,8 @@ Hephaestus::MaterialRef EngineFrameRenderer::resolveMaterialFromPath(const std::
     if (materialPath.empty()) return {};
     const auto now = std::chrono::steady_clock::now();
     auto known = m_materialPathChecks.find(materialPath);
-    if (known != m_materialPathChecks.end() && now - known->second.checkedAt < kMaterialRecheckInterval) {
+    if (known != m_materialPathChecks.end() &&
+        (!m_assetChangeChecks || now - known->second.checkedAt < kMaterialRecheckInterval)) {
         return known->second.material;
     }
     const Hephaestus::MaterialRef material = loadMaterialFromPath(materialPath);
@@ -4122,15 +4141,17 @@ Hephaestus::MaterialRef EngineFrameRenderer::loadMaterialFromPath(const std::str
     // Reloaded in place (values, graph or compiled program changed): only the records drawing it rebuild.
     if (result == Load::Reloaded) m_materialCache.InvalidateMaterial(asset->id);
     if (result != Load::Unchanged) loadMaterialShaderProgram(*asset);
-    // An author-chosen diagnostic fallback is drawn instead of the material (reported when the asset loaded).
-    const Hephaestus::UniversalMaterial* universal =
-        asset->compatibility.drawDiagnostic ? &Hephaestus::DiagnosticMaterial() : &asset->universal;
+    // An author-chosen diagnostic fallback is drawn instead of the material (reported when the asset loaded, or when
+    // its compiled program turned out unreadable).
+    const bool diagnostic = asset->compatibility.drawDiagnostic || m_unreadableProgramDiagnostics.count(asset->id);
+    const Hephaestus::UniversalMaterial* universal = diagnostic ? &Hephaestus::DiagnosticMaterial() : &asset->universal;
     return {asset->id, &asset->values, universal};
 }
 
 void EngineFrameRenderer::loadMaterialShaderProgram(const Hephaestus::MaterialAssetLibrary::Asset& asset)
 {
     std::optional<CompiledMaterialShader> compiled;
+    m_unreadableProgramDiagnostics.erase(asset.id);
     if (asset.shaderTime != std::filesystem::file_time_type{} && !asset.compatibility.drawDiagnostic) {
         std::string shaderError;
         // A cooked package stores each program once under its content root (A4.8); editor projects hold whole files.
@@ -4139,8 +4160,12 @@ void EngineFrameRenderer::loadMaterialShaderProgram(const Hephaestus::MaterialAs
             kCookedMaterialProgramDirectory;
         if (!ReadCompiledMaterialShader(CompiledMaterialShaderPath(asset.path), compiled.emplace(), shaderError,
                                         programs)) {
+            // Compatibility counted the program as present (its bindings exist), so apply the author's fallback here.
+            const bool diagnostic = asset.universal.fallback == Hephaestus::MaterialFallback::Diagnostic;
+            if (diagnostic) m_unreadableProgramDiagnostics.insert(asset.id);
             std::cerr << "[EngineFrameRenderer] " << shaderError << "; drawing " << asset.path.generic_string()
-                      << " with the standard surface shader\n";
+                      << (diagnostic ? " with the diagnostic material (its fallback)\n"
+                                     : " with the standard surface shader\n");
             compiled.reset();
         }
     }
@@ -4169,8 +4194,7 @@ void EngineFrameRenderer::bindMaterialProgram(MaterialShaderProgram& binding, Co
                                               const Hephaestus::UniversalMaterial* universal)
 {
     // The program: shared with every binding of the same graph code, engine shaders and interface (equal SPIR-V).
-    const uint64_t key = (compiled.sourceHash * 0x9e3779b97f4a7c15ull) ^ compiled.surfaceHash ^
-                         (uint64_t(compiled.interfaceVersion) << 56);
+    const uint64_t key = MaterialProgramKey(compiled);
     GraphProgram* program = nullptr;
     for (auto [it, end] = m_graphPrograms.equal_range(key); it != end; ++it) {
         if (it->second->spirv == compiled.spirv && it->second->spirvRayTraced == compiled.spirvRayTraced) {
@@ -4200,6 +4224,11 @@ void EngineFrameRenderer::bindMaterialProgram(MaterialShaderProgram& binding, Co
     binding.universal = universal;
     binding.parameterBase = acquireParameterBlock(binding);
     binding.program = program;
+    if (oldProgram && oldProgram->needed && !program->needed) {
+        // Rebound (hot reload, edit): the records drawing the old program draw this one; prepared before they do.
+        program->needed = true;
+        m_pipelinesPending = true;
+    }
     m_parameterBlocks.Release(oldBase);
     MaterialShaderProgram old;
     old.program = oldProgram;
@@ -4247,27 +4276,201 @@ void EngineFrameRenderer::destroyRetiredPipelines(bool all)
     m_retiredPipelines.clear();
 }
 
-const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(Hephaestus::MaterialId material)
+double EngineFrameRenderer::buildProgramPipelines(GraphProgram& program, bool rayTraced)
+{
+    const auto start = std::chrono::steady_clock::now();
+    program.pipelinesFailed =
+        !m_pipeline->CreateSurfacePipelines(rayTraced ? program.spirvRayTraced : program.spirv, program.pipelines);
+    program.buildMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    return program.buildMs;
+}
+
+std::string EngineFrameRenderer::programMaterialName(const GraphProgram* program) const
+{
+    for (const auto& [id, binding] : m_materialShaderPrograms) {
+        if (binding->program != program) continue;
+        const auto* asset = m_materialAssets.Find(id);
+        return asset ? asset->path.generic_string() : "material " + std::to_string(id.index);
+    }
+    for (const auto& [entity, binding] : m_materialShaderOverrides) {
+        if (binding->program == program) return "shader override of entity " + std::to_string(entity);
+    }
+    return "an unbound program";
+}
+
+double EngineFrameRenderer::PrepareScene(const RenderScene& scene, bool playing)
+{
+    return preparePipelines(&scene, true, playing);
+}
+
+double EngineFrameRenderer::preparePipelines(const RenderScene* scene, bool sceneLoad, bool playing)
+{
+    if (!m_pipeline || m_pipelinePrepareThreads == 0) return 0.0;
+    const auto start = std::chrono::steady_clock::now();
+    using Scope = Hephaestus::RenderPreparationTracker::Scope;
+    Scope scope = Scope::None;
+    if (scene) {
+        // Resolve what new and changed records name, exactly as drawing will: material assets load and their compiled
+        // programs bind. Records that would draw with graph pipelines (visible, a rigid mesh part: skinned parts and
+        // particles use the standard surface) mark their programs needed. Neighbours with the same flags, mesh and
+        // material paths resolve the same way. A record hidden now is prepared when it shows (a flags change).
+        m_preparationRecords.clear();
+        scope = m_preparationTracker.Collect(*scene, m_preparationRecords);
+        if (scope == Scope::Scene) {
+            // A new scene: forget the previous scene's file checks (they would keep being rechecked); the resolves
+            // below check this scene's files again.
+            m_materialPathChecks.clear();
+            m_meshDefaultMaterials.clear();
+        }
+        const RenderObject* previous = nullptr;
+        for (const RenderObject* object : m_preparationRecords) {
+            if (!object->Has(kRenderVisible) || !object->Has(kRenderHasMesh) ||
+                (playing && object->Has(kRenderHideInGame))) {
+                continue;
+            }
+            const bool rigid = std::any_of(object->meshParts.begin(), object->meshParts.end(), [this](size_t handle) {
+                return handle < m_meshLibrary.size() && !m_meshLibrary[handle].skinned;
+            });
+            if (!rigid) continue;
+            if (previous && previous->flags == object->flags && previous->meshAsset == object->meshAsset &&
+                previous->materialPaths == object->materialPaths && previous->meshParts == object->meshParts &&
+                previous->submeshCount == object->submeshCount) {
+                continue;
+            }
+            const size_t slots = m_materialSource.SlotCount(*object);
+            for (size_t slot = 0; slot < slots; ++slot) {
+                const Hephaestus::MaterialRef material = resolveMaterialForSlot(*scene, *object, static_cast<int>(slot));
+                MaterialShaderProgram* binding = material.values ? materialShaderProgram(material.id) : nullptr;
+                if (binding && binding->program && !binding->program->needed) {
+                    binding->program->needed = true;
+                    m_pipelinesPending = true;
+                }
+            }
+            previous = object;
+        }
+        m_programStats.framePrepareRecords += static_cast<uint32_t>(m_preparationRecords.size());
+    }
+    const auto resolved = std::chrono::steady_clock::now();
+    std::vector<GraphProgram*> pending;
+    if (m_pipelinesPending) {
+        for (auto& [key, program] : m_graphPrograms) {
+            if (program->needed && program->pipelines.opaque == VK_NULL_HANDLE && !program->pipelinesFailed) {
+                pending.push_back(program.get());
+            }
+        }
+    }
+    const PipelinePrepareReason reason = m_pipelinesRecreated ? PipelinePrepareReason::Recreated
+                                         : sceneLoad || scope == Scope::Scene ? PipelinePrepareReason::SceneLoad
+                                                                              : PipelinePrepareReason::Incremental;
+    m_pipelinesPending = m_pipelinesRecreated = false;
+
+    unsigned threads = 0;
+    Hephaestus::RenderCosts& costs = Hephaestus::Costs();
+    const uint64_t hitsBefore = costs.pipelineCacheHits.load(), missesBefore = costs.pipelineCacheMisses.load();
+    if (!pending.empty()) {
+        // Programs build independently (each writes only its own pipelines), so they are spread over a few threads;
+        // this thread works too and waits for the rest. The persistent pipeline cache is internally synchronized.
+        const unsigned automatic = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+        threads = static_cast<unsigned>(std::min<size_t>(
+            pending.size(), m_pipelinePrepareThreads > 0 ? static_cast<unsigned>(m_pipelinePrepareThreads) : automatic));
+        const bool rayTraced = m_probeGI.HardwareRayTracingAvailable();
+        std::atomic<size_t> next{0};
+        auto work = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < pending.size();) {
+                buildProgramPipelines(*pending[i], rayTraced && !pending[i]->spirvRayTraced.empty());
+            }
+        };
+        std::vector<std::thread> workers;
+        for (unsigned t = 1; t < threads; ++t) {
+            try {
+                workers.emplace_back(work);
+            } catch (const std::system_error&) {
+                break; // fewer threads; this one still builds everything left
+            }
+        }
+        work();
+        for (std::thread& worker : workers) worker.join();
+        threads = static_cast<unsigned>(workers.size()) + 1;
+    }
+
+    double longest = 0.0, building = 0.0;
+    std::vector<std::string> failed;
+    for (GraphProgram* program : pending) {
+        building += program->buildMs;
+        longest = std::max(longest, program->buildMs);
+        if (program->pipelinesFailed) failed.push_back(programMaterialName(program));
+    }
+    const auto end = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(end - start).count();
+    m_programStats.prepareMs += ms;
+    m_programStats.framePrepareMs += static_cast<float>(ms);
+    if (pending.empty()) return ms;
+
+    const size_t built = pending.size() - failed.size();
+    ++m_programStats.preparePasses;
+    m_programStats.pipelinesCreated += built;
+    m_programStats.pipelinesPrepared += built;
+    if (reason == PipelinePrepareReason::Incremental) m_programStats.pipelinesLate += built;
+    m_programStats.pipelineMs += building;
+    m_programStats.framePipelineMs += static_cast<float>(building);
+    if (longest > m_programStats.longestSetMs) {
+        m_programStats.longestSetMs = longest;
+        m_programStats.longestSetFrame = m_frameSerial;
+    }
+    static constexpr const char* kReasons[] = {"scene load", "new requirements", "swapchain recreation"};
+    std::cout << "[EngineFrameRenderer] Prepared " << built << " material pipeline set" << (built == 1 ? "" : "s")
+              << " (" << kReasons[static_cast<int>(reason)] << ") in " << ms << " ms on " << threads << " thread"
+              << (threads == 1 ? "" : "s") << " (materials "
+              << std::chrono::duration<double, std::milli>(resolved - start).count() << " ms, pipelines "
+              << std::chrono::duration<double, std::milli>(end - resolved).count() << " ms), longest set " << longest
+              << " ms (" << (sceneLoad ? "before frame " : "frame ") << m_frameSerial + (sceneLoad ? 1 : 0) << ")";
+    // Other threads create no pipelines meanwhile, so the difference is this preparation's (none without a cache).
+    const uint64_t hits = costs.pipelineCacheHits.load() - hitsBefore;
+    const uint64_t misses = costs.pipelineCacheMisses.load() - missesBefore;
+    if (hits + misses > 0) std::cout << ", application cache " << hits << " hit / " << misses << " miss";
+    if (reason == PipelinePrepareReason::Incremental) {
+        // Requirements that appeared after the scene was prepared: name them, since they cost this gameplay frame.
+        std::cout << ":";
+        for (size_t i = 0; i < pending.size() && i < 4; ++i) std::cout << " " << programMaterialName(pending[i]);
+        if (pending.size() > 4) std::cout << " and " << pending.size() - 4 << " more";
+    }
+    std::cout << "\n";
+    for (const std::string& material : failed) {
+        std::cerr << "[EngineFrameRenderer] The compiled graph of " << material
+                  << " failed to build its pipelines; drawing it with the standard surface shader\n";
+    }
+    return ms;
+}
+
+const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(Hephaestus::MaterialId material, const char* pass)
 {
     if (!m_pipeline) return nullptr;
     MaterialShaderProgram* found = materialShaderProgram(material);
     if (!found || !found->program) return nullptr;
     GraphProgram& program = *found->program;
     if (program.pipelines.opaque == VK_NULL_HANDLE && !program.pipelinesFailed) {
-        const auto start = std::chrono::steady_clock::now();
-        const bool rayTraced = m_probeGI.HardwareRayTracingAvailable() && !program.spirvRayTraced.empty();
-        if (!m_pipeline->CreateSurfacePipelines(rayTraced ? program.spirvRayTraced : program.spirv, program.pipelines)) {
-            std::cerr << "[EngineFrameRenderer] A compiled material shader failed to build; drawing it with the "
-                         "standard surface shader\n";
-            program.pipelinesFailed = true;
+        // Preparation runs before recording, so this is a requirement it did not see (or preparation is off). Needed
+        // from now on: rebuilt by preparation after a swapchain recreation.
+        program.needed = true;
+        const double ms = buildProgramPipelines(
+            program, m_probeGI.HardwareRayTracingAvailable() && !program.spirvRayTraced.empty());
+        const std::string name = programMaterialName(&program);
+        if (program.pipelinesFailed) {
+            std::cerr << "[EngineFrameRenderer] The compiled graph of " << name
+                      << " failed to build its pipelines; drawing it with the standard surface shader\n";
+        } else {
+            ++m_programStats.pipelinesCreated;
+            ++m_programStats.pipelinesDrawTime;
         }
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        // Pipelines are built when a program is first drawn, so this can land in gameplay: logged, not hidden.
-        std::cout << "[EngineFrameRenderer] Built material pipelines for program " << std::hex << program.key
-                  << std::dec << " in " << ms << " ms (frame " << m_frameSerial << ")\n";
-        ++m_programStats.pipelinesCreated;
+        std::cout << "[EngineFrameRenderer] Built material pipelines at draw time for " << name << " (program "
+                  << std::hex << program.key << std::dec << ", " << pass << " pass) in " << ms << " ms (frame "
+                  << m_frameSerial << "): not prepared before recording\n";
         m_programStats.pipelineMs += ms;
         m_programStats.framePipelineMs += static_cast<float>(ms);
+        if (ms > m_programStats.longestSetMs) {
+            m_programStats.longestSetMs = ms;
+            m_programStats.longestSetFrame = m_frameSerial;
+        }
     }
     return program.pipelinesFailed ? nullptr : &program.pipelines;
 }
@@ -4290,6 +4493,11 @@ void EngineFrameRenderer::SetMaterialShaderOverride(entt::entity entity, const C
     }
     CompiledMaterialShader copy = *shader;
     bindMaterialProgram(*existing->second, std::move(copy), nullptr);
+    // An override is drawn by its entity (the Material Editor preview): prepared before the next frame records.
+    if (GraphProgram* program = existing->second->program; program && !program->needed) {
+        program->needed = true;
+        m_pipelinesPending = true;
+    }
 }
 
 EngineFrameRenderer::MaterialShaderProgram* EngineFrameRenderer::materialShaderProgram(Hephaestus::MaterialId material) const
@@ -4310,6 +4518,8 @@ void EngineFrameRenderer::destroyMaterialShaderPipelines()
         m_pipeline->DestroySurfacePipelines(program->pipelines);
         program->pipelinesFailed = false;
     }
+    // The pipeline layout and render pass they used are recreated with the swapchain: rebuilt by the next preparation.
+    m_pipelinesPending = m_pipelinesRecreated = !m_graphPrograms.empty();
 }
 
 uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPath, bool linear)
@@ -4651,17 +4861,37 @@ void EngineFrameRenderer::beginMaterialFrame(const RenderScene* scene)
         m_materialRetryAt = start + kMaterialRecheckInterval;
     }
     // Material files and model defaults are rechecked on the interval draws used to recheck them, so edits on disk
-    // still reach every record; a changed result invalidates the cache.
-    std::vector<std::string> stale;
-    for (const auto& [path, check] : m_materialPathChecks) {
-        if (start - check.checkedAt >= kMaterialRecheckInterval) stale.push_back(path);
+    // still reach every record; a changed result invalidates the cache. Checks stop for the frame once they take
+    // kMaterialRecheckBudget (the rest wait a frame), so thousands of files spread out instead of one spike per
+    // interval; at least one file is checked per frame. Material files and model defaults take turns going first.
+    if (m_assetChangeChecks) {
+        bool spent = false;
+        auto recheck = [&](const auto& checks, auto&& check) {
+            std::vector<std::string> stale;
+            for (const auto& [path, entry] : checks) {
+                if (start - entry.checkedAt >= kMaterialRecheckInterval) stale.push_back(path);
+            }
+            for (const std::string& path : stale) {
+                if (spent) return;
+                check(path);
+                spent = std::chrono::steady_clock::now() - start >= kMaterialRecheckBudget;
+            }
+        };
+        auto materials = [&] {
+            recheck(m_materialPathChecks, [this](const std::string& path) { resolveMaterialFromPath(path); });
+        };
+        auto defaults = [&] {
+            recheck(m_meshDefaultMaterials, [this](const std::string& path) { meshDefaultMaterials(path); });
+        };
+        m_recheckDefaultsFirst = !m_recheckDefaultsFirst;
+        if (m_recheckDefaultsFirst) {
+            defaults();
+            materials();
+        } else {
+            materials();
+            defaults();
+        }
     }
-    for (const std::string& path : stale) resolveMaterialFromPath(path);
-    stale.clear();
-    for (const auto& [path, check] : m_meshDefaultMaterials) {
-        if (start - check.checkedAt >= kMaterialRecheckInterval) stale.push_back(path);
-    }
-    for (const std::string& path : stale) meshDefaultMaterials(path);
     m_materialFrame.sourcesMs =
         std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
     m_materialCache.BeginFrame(scene);
@@ -4739,7 +4969,8 @@ const std::vector<std::string>& EngineFrameRenderer::meshDefaultMaterials(const 
 {
     const auto now = std::chrono::steady_clock::now();
     MeshDefaultsCheck& entry = m_meshDefaultMaterials[meshAssetPath];
-    if (entry.checkedAt != std::chrono::steady_clock::time_point{} && now - entry.checkedAt < kMaterialRecheckInterval) {
+    if (entry.checkedAt != std::chrono::steady_clock::time_point{} &&
+        (!m_assetChangeChecks || now - entry.checkedAt < kMaterialRecheckInterval)) {
         return entry.materials;
     }
     const bool checkedBefore = entry.checkedAt != std::chrono::steady_clock::time_point{};
@@ -5056,7 +5287,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                     }
                     VkPipeline surfacePipeline = desiredPipeline;
                     if (!skinned && !wantWireframe && resolved.program) {
-                        if (const SurfacePipelines* own = materialShaderPipelines(resolved.id)) {
+                        if (const SurfacePipelines* own = materialShaderPipelines(resolved.id, "main")) {
                             surfacePipeline = backfaceCulling ? own->opaqueBackface : own->opaque;
                         }
                     } else if (skinned && resolved.program && m_skinnedGraphWarnings.insert(resolved.id).second) {
@@ -5730,7 +5961,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         for (const TranslucentDraw& draw : lists.translucent) {
             VkPipeline translucentPipeline =
                 m_pipeline->GetTranslucentPipeline(draw.blendMode);
-            if (const SurfacePipelines* own = materialShaderPipelines(draw.materialId)) {
+            if (const SurfacePipelines* own = materialShaderPipelines(draw.materialId, "translucent")) {
                 translucentPipeline = draw.blendMode == StandardBlendMode(MaterialCoverage::Additive) ? own->additive
                                                                                                       : own->alphaBlend;
             }
@@ -6615,7 +6846,7 @@ VkShaderModule EngineFrameRenderer::Skybox::CreateShaderModule(VkDevice device, 
     createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
 
     VkShaderModule shaderModule;
-    if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
+    if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
     return shaderModule;
@@ -6885,7 +7116,7 @@ void EngineFrameRenderer::EditorGrid::Init(VkDevice device, VkRenderPass renderP
             createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
             
             VkShaderModule shaderModule;
-            if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
+            if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
                 return VK_NULL_HANDLE;
             }
             return shaderModule;
@@ -7588,7 +7819,7 @@ bool EngineFrameRenderer::createDebugOverlayResources()
             createInfo.codeSize = code.size();
             createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
             VkShaderModule module = VK_NULL_HANDLE;
-            if (vkCreateShaderModule(m_device->device, &createInfo, nullptr, &module) == VK_SUCCESS) {
+            if (Hephaestus::CreateShaderModuleCounted(m_device->device, &createInfo, nullptr, &module) == VK_SUCCESS) {
                 return module;
             }
         }
@@ -7826,7 +8057,7 @@ void EngineFrameRenderer::OutlineRenderer::Init(VkDevice device, VkRenderPass re
             createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
             
             VkShaderModule shaderModule;
-            if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
+            if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
                 return VK_NULL_HANDLE;
             }
             return shaderModule;
@@ -8308,7 +8539,7 @@ bool EngineFrameRenderer::createIdPickerResources()
             createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
             
             VkShaderModule shaderModule;
-            if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
+            if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
                 return VK_NULL_HANDLE;
             }
             return shaderModule;

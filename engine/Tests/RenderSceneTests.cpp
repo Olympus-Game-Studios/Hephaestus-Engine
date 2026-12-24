@@ -2,6 +2,7 @@
 //
 // HEPHAESTUS_RENDER_SCENE_COUNTS="1000,25000" overrides the scalability ladder.
 // HEPHAESTUS_RENDER_SCENE_BENCH=1 also prints steady-state and dynamic synchronization timings.
+#include "Render/RenderPreparation.h"
 #include "Render/RenderScene.h"
 #include "Scene/Components.h"
 #include "Scene/Scene.h"
@@ -626,8 +627,74 @@ void LargeSceneScalability()
 
 } // namespace
 
+// A5.1: the records a renderer must prepare (materials, programs, pipelines) before drawing: everything when a scene
+// is first seen, then only what was created or changed its content. Moving records and unchanged frames cost nothing.
+void PreparationTracking()
+{
+    using Scope = Hephaestus::RenderPreparationTracker::Scope;
+    Scene scene("Prepare");
+    Entity a = AddMesh(scene, "A", Vec3(0, 0, 0));
+    Entity b = AddMesh(scene, "B", Vec3(2, 0, 0));
+    b.GetComponent<MeshRendererComponent>().appliedMaterialPaths = {"assets/materials/Rock.hematerial"};
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, {true});
+    Hephaestus::RenderPreparationTracker tracker;
+    std::vector<const RenderObject*> records;
+    CHECK(tracker.Collect(renderScene, records) == Scope::Scene);
+    CHECK(records.size() == 2);
+
+    records.clear();
+    CHECK(tracker.Collect(renderScene, records) == Scope::None);
+    renderScene.Synchronize(scene, {true});
+    CHECK(tracker.Collect(renderScene, records) == Scope::None);
+    CHECK(records.empty());
+
+    // A moved record needs nothing new.
+    a.GetComponent<TransformComponent>().position = Vec3(5, 0, 0);
+    renderScene.Synchronize(scene, {true});
+    CHECK(tracker.Collect(renderScene, records) == Scope::None);
+
+    // A spawned record, then a material assignment on an existing one: only that record each time.
+    Entity c = AddMesh(scene, "C", Vec3(4, 0, 0));
+    renderScene.Synchronize(scene, {true});
+    CHECK(tracker.Collect(renderScene, records) == Scope::Incremental);
+    CHECK(records.size() == 1 && records[0]->entity == static_cast<entt::entity>(c));
+    records.clear();
+    a.GetComponent<MeshRendererComponent>().appliedMaterialPaths = {"assets/materials/Graph.hematerial"};
+    renderScene.Synchronize(scene, {true});
+    CHECK(tracker.Collect(renderScene, records) == Scope::Incremental);
+    CHECK(records.size() == 1 && records[0]->entity == static_cast<entt::entity>(a));
+    records.clear();
+
+    // A destroyed record leaves nothing to prepare.
+    scene.DestroyEntity(c);
+    renderScene.Synchronize(scene, {true});
+    CHECK(tracker.Collect(renderScene, records) == Scope::None);
+
+    // Another scene loaded into the same RenderScene: every record again, under the new scene.
+    Scene other("Other");
+    AddMesh(other, "X", Vec3(0, 0, 0));
+    AddMesh(other, "Y", Vec3(1, 0, 0));
+    AddMesh(other, "Z", Vec3(2, 0, 0));
+    renderScene.Synchronize(other, {true});
+    CHECK(tracker.Collect(renderScene, records) == Scope::Scene);
+    CHECK(records.size() == 3);
+    records.clear();
+
+    // Another RenderScene (a second view or host), or a tracker reset: the whole scene.
+    RenderScene second;
+    second.Synchronize(scene, {true});
+    CHECK(tracker.Collect(second, records) == Scope::Scene);
+    CHECK(records.size() == 2);
+    records.clear();
+    tracker.Reset();
+    CHECK(tracker.Collect(second, records) == Scope::Scene);
+    CHECK(records.size() == 2);
+}
+
 int main()
 {
+    PreparationTracking();
     InitialExtraction();
     StableIdentityAndNoOp();
     DeletionAndRecreation();
