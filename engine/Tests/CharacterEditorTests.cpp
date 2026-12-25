@@ -47,13 +47,13 @@ using Hephaestus::SkeletonBuilder;
 
 namespace Hephaestus {
 
-bool CharacterRuntime::UploadVisual(Entity, const std::filesystem::path&, EngineFrameRenderer*,
+bool CharacterRuntime::UploadVisual(Entity, const std::filesystem::path&, GpuMeshLibrary*,
                                     std::string& outError, bool) {
     outError.clear();
     return true;
 }
 
-bool CharacterRuntime::BindScene(Scene&, const std::filesystem::path&, EngineFrameRenderer*) {
+bool CharacterRuntime::BindScene(Scene&, const std::filesystem::path&, GpuMeshLibrary*) {
     return true;
 }
 

@@ -2,6 +2,8 @@
 
 Use statically selectable official modules behind an internal registry. Keep the current renderer as the default factory. Compile out optional modules in minimal player variants. Dynamic third-party support follows a second working implementation and a demonstrated extension use case. A settings preset, cartoon BRDF or post filter usually needs only a material or feature extension. A voxel scene renderer may justify its own pipeline. VR changes view and presentation contracts. A software renderer needs a CPU output bridge. Do not advertise these last two until tested.
 
+**A5.3:** the internal registry exists: `RegisteredRenderers()` and `CreateRenderer(id)` in `engine/Render/Renderer.h`, with Standard Fidelity as the default and only entry ([design](RENDERER_INTERFACE_ARCHITECTURE.md)). It is a static list compiled into the engine. There is no plugin-loaded renderer and no descriptor beyond the A4.6 `RendererProfile`.
+
 ## Integrating Plugin System 1.0
 
 Reuse plugin IDs, manifests, enablement, content mounts, settings, importer, validation, automation and material-node registrations from PluginAPI/PluginAPI.h and existing host services. Reuse Build/PackageStager.cpp runtime entries and content staging. The script-language packaging hook is a precedent for specialized tooling. It cannot initialize a graphics device. Keep HP_GetPluginExports and API 1 compatible. Do not make the game instantiate EditorPluginHost or load Qt.

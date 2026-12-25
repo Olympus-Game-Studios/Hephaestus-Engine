@@ -28,7 +28,7 @@ class ScriptEngine;
 
 namespace Hephaestus {
 
-struct RenderCamera;           // EngineFrameRenderer.h
+struct RenderCamera;           // Render/Renderer.h
 struct EditorCamera;           // EditorContext.h
 class EditorCameraController;  // EditorCameraController.h
 

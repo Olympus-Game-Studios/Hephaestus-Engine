@@ -83,7 +83,7 @@
 #include "../../Scene/Entity.h"
 #include "../../Scene/SceneAuthoring.h"
 #include "../../Gfx/VulkanSwapchain.h"
-#include "../../Gfx/RendererDiagnostics.h"
+#include "../../Gfx/GpuMeshLibrary.h"
 #include "../../Scripting/ScriptComponent.h"
 #include "../../Scripting/LuaScriptComponent.h"
 #include "../../Scripting/ScriptLanguageRegistry.h"
@@ -709,8 +709,7 @@ public:
 
     Automation::Json GetViewportState() const override
     {
-        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
-        auto* swapchain = renderer ? renderer->GetSwapchain() : nullptr;
+        const VulkanSwapchain* swapchain = m_owner->m_engine ? m_owner->m_engine->GetSwapchain() : nullptr;
         const bool available = m_owner->m_engine && m_owner->m_engine->IsReadyToRender() &&
             m_owner->m_viewportWindow && m_owner->m_viewportWindow->IsReadyForRendering() &&
             swapchain && swapchain->extent.width && swapchain->extent.height;
@@ -796,7 +795,7 @@ public:
     Automation::Json GetRendererDiagnostics(bool detailed) const override
     {
         auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
-        return renderer ? DescribeRendererState(*renderer, detailed) : Automation::Json{{"available", false}};
+        return renderer ? renderer->DescribeState(detailed) : Automation::Json{{"available", false}};
     }
     std::uint64_t RenderedFrameCount() const override
     {
@@ -806,7 +805,7 @@ public:
     Automation::Json GetRendererProfile(std::uint64_t firstFrame, std::uint64_t frameCount) const override
     {
         auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
-        return renderer ? SummarizeRendererProfile(*renderer, firstFrame, frameCount)
+        return renderer ? renderer->SummarizeProfile(firstFrame, frameCount)
                         : Automation::Json{{"available", false}};
     }
     bool SetRendererVisibilityMode(std::string_view mode, std::string& outError) override
@@ -821,7 +820,9 @@ public:
             outError = "mode must be off, linear or spatial";
             return false;
         }
-        renderer->SetVisibilityMode(parsed);
+        Hephaestus::RendererOptimizations optimizations = renderer->GetOptimizations();
+        optimizations.visibility = parsed;
+        renderer->SetOptimizations(optimizations);
         return true;
     }
     bool SetRendererInstancing(bool enabled, std::string& outError) override
@@ -831,7 +832,9 @@ public:
             outError = "RendererUnavailable: no initialized renderer";
             return false;
         }
-        renderer->SetInstancingEnabled(enabled);
+        Hephaestus::RendererOptimizations optimizations = renderer->GetOptimizations();
+        optimizations.instancing = enabled;
+        renderer->SetOptimizations(optimizations);
         return true;
     }
     bool SetRendererMaterialCache(bool enabled, std::string& outError) override
@@ -841,7 +844,9 @@ public:
             outError = "RendererUnavailable: no initialized renderer";
             return false;
         }
-        renderer->SetMaterialCacheEnabled(enabled);
+        Hephaestus::RendererOptimizations optimizations = renderer->GetOptimizations();
+        optimizations.materialCache = enabled;
+        renderer->SetOptimizations(optimizations);
         return true;
     }
     bool SetRendererShadowCulling(std::string_view mode, std::string& outError) override
@@ -856,7 +861,9 @@ public:
             outError = "mode must be off, linear or spatial";
             return false;
         }
-        renderer->SetShadowCullingMode(parsed);
+        Hephaestus::RendererOptimizations optimizations = renderer->GetOptimizations();
+        optimizations.shadowCulling = parsed;
+        renderer->SetOptimizations(optimizations);
         return true;
     }
 
@@ -864,7 +871,7 @@ public:
     {
         auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
         if (!renderer) { outError = "ViewportUnavailable"; return true; }
-        EngineFrameRenderer::FrameCapture frame;
+        Hephaestus::RendererFrameCapture frame;
         if (!renderer->PollFrameCapture(frame, outError)) return false;
         pixels.width = frame.width;
         pixels.height = frame.height;
@@ -2960,7 +2967,7 @@ void EditorMainWindow::setupDockWidgets()
 
                 // Check if mesh is already in the library, or load it
                 std::string normalizedKey = meshPath.lexically_normal().generic_string();
-                size_t meshHandle = frameRenderer->GetMeshHandle(normalizedKey);
+                size_t meshHandle = frameRenderer->Meshes().GetMeshHandle(normalizedKey);
 
                 if (meshHandle == SIZE_MAX) {
                     // Try loading the mesh
@@ -2989,7 +2996,7 @@ void EditorMainWindow::setupDockWidgets()
                     std::string relativeKey = std::filesystem::path(relativePath.toStdString())
                                                   .lexically_normal().generic_string();
                     if (relativeKey != normalizedKey) {
-                        frameRenderer->AddMeshAlias(relativeKey, meshHandle);
+                        frameRenderer->Meshes().AddMeshAlias(relativeKey, meshHandle);
                     }
                     // Also register the project-root-relative key
                     std::string projectRelKey = relativeKey;
@@ -2997,7 +3004,7 @@ void EditorMainWindow::setupDockWidgets()
                         projectRelKey = "assets/" + projectRelKey;
                     }
                     if (projectRelKey != normalizedKey && projectRelKey != relativeKey) {
-                        frameRenderer->AddMeshAlias(projectRelKey, meshHandle);
+                        frameRenderer->Meshes().AddMeshAlias(projectRelKey, meshHandle);
                     }
                 }
 
@@ -3024,7 +3031,7 @@ void EditorMainWindow::setupDockWidgets()
                 }
 
                 // Configure MeshRenderer
-                MeshGPU* meshGPU = frameRenderer->GetMesh(meshHandle);
+                MeshGPU* meshGPU = frameRenderer->Meshes().GetMesh(meshHandle);
                 int subCount = (meshGPU && !meshGPU->submeshes.empty())
                     ? static_cast<int>(meshGPU->submeshes.size()) : 1;
                 AABB bounds = meshGPU ? meshGPU->bounds : AABB{};
@@ -3971,8 +3978,8 @@ void EditorMainWindow::onViewportReady()
 
         // Gate Wireframe shading on device/pipeline capability
         if (m_viewModeWireframeAction) {
-            const bool wireOk = m_engine->GetFrameRenderer()
-                && m_engine->GetFrameRenderer()->SupportsWireframe();
+            const bool wireOk = m_engine->GetRendererEditorFeatures()
+                && m_engine->GetRendererEditorFeatures()->SupportsWireframe();
             m_viewModeWireframeAction->setEnabled(wireOk);
             if (!wireOk) {
                 m_viewModeWireframeAction->setToolTip(tr("Wireframe requires GPU fillModeNonSolid support"));
@@ -4071,7 +4078,7 @@ void EditorMainWindow::onFrameRendered(float dt)
         float fps = (dt > 0.0f) ? (1.0f / dt) : 0.0f;
         auto* frameRenderer = m_engine ? m_engine->GetFrameRenderer() : nullptr;
         const FrameSample* gpuSample =
-            frameRenderer ? frameRenderer->FrameHistory().Find(frameRenderer->LatestGpuFrame()) : nullptr;
+            frameRenderer ? frameRenderer->LatestGpuSample() : nullptr;
         if (m_statusFps) {
             QString text = QStringLiteral("%1 fps \u00B7 %2 ms").arg(fps, 0, 'f', 0).arg(dt * 1000.0f, 0, 'f', 1);
             if (gpuSample && gpuSample->gpuFrameMs >= 0.0f) {
@@ -4103,7 +4110,7 @@ void EditorMainWindow::onFrameRendered(float dt)
                 uint64_t triangles = 0;
                 for (entt::entity handle : ctx->GetSelectedEntities()) {
                     if (!renderer || !registry.valid(handle) || !registry.all_of<MeshRendererComponent>(handle)) continue;
-                    if (const MeshGPU* mesh = renderer->GetMesh(registry.get<MeshRendererComponent>(handle).meshHandle)) {
+                    if (const MeshGPU* mesh = renderer->Meshes().GetMesh(registry.get<MeshRendererComponent>(handle).meshHandle)) {
                         triangles += mesh->indexCount / 3;
                     }
                 }
@@ -4163,7 +4170,7 @@ void EditorMainWindow::onFrameRendered(float dt)
                     for (entt::entity entity : meshes) {
                         const auto& meshComponent =
                             registry.get<MeshRendererComponent>(entity);
-                        if (const MeshGPU* mesh = renderer->GetMesh(
+                        if (const MeshGPU* mesh = renderer->Meshes().GetMesh(
                                 meshComponent.meshHandle)) {
                             triangles += mesh->indexCount / 3;
                         }
@@ -7012,7 +7019,7 @@ void EditorMainWindow::setupProjectCallbacks()
                                                                  characterAbs.generic_string());
                 Hephaestus::CharacterRuntime::Invalidate(portable);
                 if (auto* renderer = m_engine->GetFrameRenderer()) {
-                    Hephaestus::CharacterRuntime::InvalidateGpuMeshes(renderer, portable);
+                    Hephaestus::CharacterRuntime::InvalidateGpuMeshes(&renderer->Meshes(), portable);
                 }
                 rebuildSceneVisuals();
                 refreshDetailsPanel();
@@ -8108,15 +8115,15 @@ void EditorMainWindow::rebuildComponentInspectors()
                 [this](const QString& typeName) { resetInspectorComponent(typeName.toStdString()); });
         if (auto* probeVolume = qobject_cast<ProbeVolumeInspector*>(insp)) {
             connect(probeVolume, &ProbeVolumeInspector::bakeRequested, this, &EditorMainWindow::bakeSelectedProbeVolumes);
-            if (m_engine && m_engine->GetFrameRenderer()) {
+            if (m_engine && m_engine->GetRendererEditorFeatures()) {
                 probeVolume->SetHardwareRayTracingAvailable(
-                    m_engine->GetFrameRenderer()->ProbeHardwareRayTracingAvailable());
+                    m_engine->GetRendererEditorFeatures()->ProbeHardwareRayTracingAvailable());
             }
             probeVolume->SetGeometrySignatureProvider([this]() -> uint64_t {
                 auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr;
-                if (!ctx || !ctx->HasActiveScene() || !m_engine->GetFrameRenderer()) return 0;
+                if (!ctx || !ctx->HasActiveScene() || !m_engine->GetRendererEditorFeatures()) return 0;
                 return ProbeBakeGeometrySignature(
-                    m_engine->GetFrameRenderer()->CollectProbeBakeGeometry(*ctx->GetActiveScene()));
+                    m_engine->GetRendererEditorFeatures()->CollectProbeBakeGeometry(*ctx->GetActiveScene()));
             });
         }
 
@@ -8360,7 +8367,7 @@ void EditorMainWindow::bakeSelectedProbeVolumes()
 
 void EditorMainWindow::bakeProbeVolumes(const std::vector<entt::entity>& volumes)
 {
-    if (!m_engine || !m_engine->GetFrameRenderer()) return;
+    if (!m_engine || !m_engine->GetRendererEditorFeatures()) return;
     auto* ctx = m_engine->GetEditorContext();
     if (!ctx || !ctx->HasActiveScene()) return;
     if (ctx->GetScenePath().empty() || !m_projectContext || !m_projectContext->HasProject()) {
@@ -8376,7 +8383,7 @@ void EditorMainWindow::bakeProbeVolumes(const std::vector<entt::entity>& volumes
     const fs::path scenePath(ctx->GetScenePath());
     QApplication::setOverrideCursor(Qt::WaitCursor);
     const auto started = std::chrono::steady_clock::now();
-    const ProbeBakeGeometry geometry = m_engine->GetFrameRenderer()->CollectProbeBakeGeometry(*scene);
+    const ProbeBakeGeometry geometry = m_engine->GetRendererEditorFeatures()->CollectProbeBakeGeometry(*scene);
     EditorUndoManager::PushSnapshot(ctx, "Bake Probes");
     size_t probes = 0, moved = 0;
     QString failure;
@@ -8910,12 +8917,12 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
         namespace fs = std::filesystem;
         const std::string assetPath = entry.assetPath.toStdString();
         if (assetPath.rfind("builtin://", 0) == 0) {
-            size_t meshHandle = frameRenderer->GetMeshHandle(assetPath);
+            size_t meshHandle = frameRenderer->Meshes().GetMeshHandle(assetPath);
             if (meshHandle == SIZE_MAX) {
                 statusBar()->showMessage(tr("Builtin mesh not loaded: %1").arg(entry.assetPath), 3000);
                 return;
             }
-            MeshGPU* meshGPU = frameRenderer->GetMesh(meshHandle);
+            MeshGPU* meshGPU = frameRenderer->Meshes().GetMesh(meshHandle);
             int subCount = (meshGPU && !meshGPU->submeshes.empty())
                 ? static_cast<int>(meshGPU->submeshes.size()) : 1;
             AABB bounds = meshGPU ? meshGPU->bounds : AABB{};
@@ -8965,14 +8972,14 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
         std::cout << "[SpawnDrop] resolved meshPath: " << meshPath << "\n"; std::cout.flush();
 
         std::string normalizedKey = meshPath.lexically_normal().generic_string();
-        size_t meshHandle = frameRenderer->GetMeshHandle(normalizedKey);
+        size_t meshHandle = frameRenderer->Meshes().GetMeshHandle(normalizedKey);
         std::cout << "[SpawnDrop] lookup normalizedKey='" << normalizedKey << "' -> handle=" << meshHandle << "\n"; std::cout.flush();
 
         // Also try the relative asset path as a lookup key (alias)
         if (meshHandle == SIZE_MAX) {
             std::string relativeKey = fs::path(entry.assetPath.toStdString())
                                          .lexically_normal().generic_string();
-            meshHandle = frameRenderer->GetMeshHandle(relativeKey);
+            meshHandle = frameRenderer->Meshes().GetMeshHandle(relativeKey);
             std::cout << "[SpawnDrop] lookup relativeKey='" << relativeKey << "' -> handle=" << meshHandle << "\n"; std::cout.flush();
         }
 
@@ -8998,7 +9005,7 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
         }
 
         std::cout << "[SpawnDrop] Final meshHandle=" << meshHandle
-                  << " librarySize=" << frameRenderer->GetMeshCount() << "\n"; std::cout.flush();
+                  << " librarySize=" << frameRenderer->Meshes().GetMeshCount() << "\n"; std::cout.flush();
 
         // Register the portable relative asset path as an alias so that
         // RebuildSceneMeshes can find this mesh after scene reload / play-mode exit.
@@ -9006,7 +9013,7 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
             std::string relativeKey = std::filesystem::path(entry.assetPath.toStdString())
                                           .lexically_normal().generic_string();
             if (relativeKey != normalizedKey) {
-                frameRenderer->AddMeshAlias(relativeKey, meshHandle);
+                frameRenderer->Meshes().AddMeshAlias(relativeKey, meshHandle);
             }
         }
 
@@ -9015,7 +9022,7 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
         if (!created) { std::cout << "[SpawnDrop] ABORT: CreateEntity failed\n"; break; }
 
         std::cout << "[SpawnDrop] Getting MeshGPU for handle " << meshHandle << "...\n"; std::cout.flush();
-        MeshGPU* meshGPU = frameRenderer->GetMesh(meshHandle);
+        MeshGPU* meshGPU = frameRenderer->Meshes().GetMesh(meshHandle);
         std::cout << "[SpawnDrop] meshGPU=" << (void*)meshGPU << "\n"; std::cout.flush();
         int subCount = (meshGPU && !meshGPU->submeshes.empty())
             ? static_cast<int>(meshGPU->submeshes.size()) : 1;

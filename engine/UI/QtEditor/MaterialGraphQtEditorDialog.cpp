@@ -2416,7 +2416,7 @@ private:
     }
 
     void updatePreviewShader() {
-        EngineFrameRenderer* renderer = m_previewEngine ? m_previewEngine->GetFrameRenderer() : nullptr;
+        Hephaestus::RendererEditorFeatures* renderer = m_previewEngine ? m_previewEngine->GetRendererEditorFeatures() : nullptr;
         if (!renderer) {
             return;
         }

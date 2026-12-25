@@ -49,6 +49,8 @@
 #include "../Render/RenderMaterialRegistry.h"
 #include "../Render/RenderPreparation.h"
 #include "../Render/RenderScene.h"
+#include "../Render/Renderer.h"
+#include "GpuMeshLibrary.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
 
 // Forward declarations
@@ -63,110 +65,14 @@ class VulkanHUIRenderer;
 
 namespace Hephaestus {
 
-/**
- * @brief Camera projection mode for rendering.
- */
-enum class ProjectionMode {
-    Perspective = 0,
-    Orthographic = 1
-};
 
 /**
- * @brief Viewport shading mode (editor view modes).
+ * @brief Standard Fidelity: the Standard renderer behind the Renderer interface (CreateRenderer("standard")).
+ *
+ * Hosts use it through Renderer and RendererEditorFeatures. The rest of its public surface is Standard's own
+ * diagnostics (RendererDiagnostics reads it) and is not part of the interface.
  */
-enum class ViewShadingMode {
-    Lit = 0,
-    Unlit = 1,
-    Wireframe = 2
-};
-
-/**
- * @brief Camera data for rendering - platform agnostic.
- */
-struct RenderCamera {
-    float positionX = 0.0f;
-    float positionY = 0.0f;
-    float positionZ = 5.0f;
-    float yawDeg = 90.0f;
-    float pitchDeg = 0.0f;
-    float rollDeg = 0.0f;
-    float nearPlane = 0.1f;
-    float farPlane = 10000.0f;
-    float fovDeg = 60.0f;
-    float orthoHalfExtent = 10.0f;
-    ProjectionMode projectionMode = ProjectionMode::Perspective;
-    
-    // Helper to compute forward direction
-    void GetForwardDirection(float& outX, float& outY, float& outZ) const;
-    
-    // Helper to get camera position as array
-    void GetPosition(float* outPos) const {
-        outPos[0] = positionX;
-        outPos[1] = positionY;
-        outPos[2] = positionZ;
-    }
-};
-
-/**
- * @brief Configuration for frame rendering.
- */
-struct FrameRenderConfig {
-    bool renderSkybox = true;
-    bool renderShadows = true;
-    bool renderGizmo = true;
-    bool renderBillboards = true;
-    bool renderOutlines = true;
-    bool renderGrid = true;         // World grid overlay (editor viewport only)
-    bool isEditorMode = false;      // Editor sets true; game / standalone defaults off
-    bool isPlaying = false;
-    bool isPaused = false;
-    ViewShadingMode shadingMode = ViewShadingMode::Lit;
-    
-    // Clear color (used if no skybox)
-    float clearColorR = 0.1f;
-    float clearColorG = 0.2f;
-    float clearColorB = 0.3f;
-    
-    // Selection for outline rendering (entt::entity as uint32_t)
-    uint32_t selectedEntity = static_cast<uint32_t>(-1); // entt::null (primary)
-    std::vector<uint32_t> selectedEntities;               // All selected entities for multi-select outlines
-    std::vector<uint32_t> editorHiddenEntities; ///< sorted ascending
-    std::vector<uint32_t> editorIsolatedEntities;
-    std::vector<uint32_t> editorLockedEntities;
-    
-    // Gizmo configuration (read from EditorContext)
-    int gizmoMode = 1;      // 0=None, 1=Translate, 2=Rotate, 3=Scale
-    int gizmoSpace = 0;     // 0=World, 1=Local
-    bool enableSnap = false;
-    float snapValue = 1.0f; // Current snap value based on mode
-
-    std::vector<EditorDebugLine> debugLines;
-    std::vector<EditorDebugPoint> debugPoints;
-};
-
-/**
- * @brief Per-frame rendering statistics collected during RenderFrame().
- */
-struct FrameStats {
-    int drawCalls   = 0;
-    int meshesDrawn = 0;
-    int entitiesSkipped = 0;
-    float probeGIGpuMs = -1.0f;  // last measured probe GI update, negative when unknown or inactive
-    FrameSample sample;          // CPU phase times and command counts for this frame (its GPU times arrive later)
-    RenderSceneStats renderScene; // the render scene this frame consumed, as of its last synchronization
-};
-
-/**
- * @brief Shared frame rendering system.
- * 
- * Usage:
- * 1. Create instance
- * 2. Call Init() with device/swapchain
- * 3. Each frame: call RenderFrame()
- * 4. On resize: call OnResize()
- * 5. On shutdown: call Shutdown()
- */
-class EngineFrameRenderer : public Hephaestus::RenderMeshBoundsSource {
+class EngineFrameRenderer final : public Renderer, public RendererEditorFeatures {
 public:
     EngineFrameRenderer();
     ~EngineFrameRenderer() override;
@@ -175,69 +81,15 @@ public:
     EngineFrameRenderer(const EngineFrameRenderer&) = delete;
     EngineFrameRenderer& operator=(const EngineFrameRenderer&) = delete;
 
-    /**
-     * @brief Initialize the renderer with Vulkan resources.
-     * @param device Initialized VulkanDevice (must outlive renderer)
-     * @param swapchain Initialized VulkanSwapchain (must outlive renderer)
-     * @param editorOverlays Create grid, gizmo, billboard, outline, ID-picker and debug-overlay resources
-     * @return true if initialization succeeded
-     */
-    bool Init(VulkanDevice* device, VulkanSwapchain* swapchain, bool editorOverlays);
+    // --- Renderer ---
+    const RendererProfile& Profile() const override;
+    bool Init(const RendererCreateInfo& info) override;
+    void Shutdown() override;
+    bool IsInitialized() const override { return m_initialized; }
+    bool HasDeviceLost() const override { return m_deviceLost; }
 
-    /**
-     * @brief Handle viewport resize.
-     * @param width New width
-     * @param height New height
-     */
-    void OnResize(uint32_t width, uint32_t height);
-
-    /**
-     * @brief Render a frame.
-     * @param scene Extracted scene to render, synchronized by the host for this frame (null for an empty frame).
-     *        Every pass reads it; none reads the ECS.
-     * @param camera Camera data for view/projection
-     * @param config Render configuration
-     * @param deltaTime Time since last frame in seconds
-     * @return true if frame was rendered successfully
-     */
-    bool RenderFrame(const RenderScene* scene, const RenderCamera& camera, 
-                     const FrameRenderConfig& config, float deltaTime);
-
-    /**
-     * @brief Seconds between the last two frames' pacing points (where waiting for the GPU and the swapchain
-     * returns), or 0 when the last RenderFrame did not reach it. Gameplay stepped by it moves evenly on screen.
-     */
-    double PacedFrameSeconds() const { return m_pacedFrameSeconds; }
-
-    /**
-     * @brief Shutdown and cleanup all resources.
-     */
-    void Shutdown();
-
-    /**
-     * @brief Check if renderer is initialized and ready.
-     */
-    bool IsInitialized() const { return m_initialized; }
-    bool HasDeviceLost() const { return m_deviceLost; }
-
-    const FrameStats& GetLastFrameStats() const { return m_lastFrameStats; }
-
-    /**
-     * @brief Set the project root directory for resolving relative asset paths (HDRI, fonts, UI images).
-     */
-    void SetProjectRoot(const std::string& root);
-    const std::string& GetProjectRoot() const { return m_projectRoot; }
-
-    /**
-     * @brief Caps material textures to this many pixels on their longer side (0 = their full size). Textures
-     * already loaded are reloaded at the new size, so this waits for the GPU to go idle when anything changes.
-     */
-    void SetMaxMaterialTextureSize(uint32_t pixels);
-
-    /// Draws an entity's own MaterialComponent (the Material Editor preview's) with a compiled graph; null removes it.
-    /// The same program again with other textures keeps its pipelines.
-    void SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader);
-
+    void SetProjectRoot(const std::string& root) override;
+    const std::string& GetProjectRoot() const override { return m_projectRoot; }
     /**
      * @brief Prepares what the scene's records need before they are drawn: loads the material assets and compiled
      * graph programs they name and builds the programs' pipelines (in parallel). Hosts call it while loading a scene,
@@ -246,7 +98,63 @@ public:
      * records; HEPHAESTUS_PIPELINE_PREPARE=0 turns preparation off (pipelines are then built at first draw).
      * @return Milliseconds spent.
      */
-    double PrepareScene(const RenderScene& scene, bool playing = true);
+    double PrepareScene(const RenderScene& scene, bool playing = true) override;
+    GpuMeshLibrary& Meshes() override { return m_meshes; }
+    const GpuMeshLibrary& Meshes() const override { return m_meshes; }
+    const std::shared_ptr<Hephaestus::MaterialStore>& Materials() const override { return m_materialStore; }
+    /// Textures already loaded are reloaded at the new size, so this waits for the GPU to go idle when anything
+    /// changes.
+    void SetMaxMaterialTextureSize(uint32_t pixels) override;
+    uint32_t GetMaxMaterialTextureSize() const override { return m_maxMaterialTextureSize; }
+
+    void SubmitHUICommands(const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands) override;
+    /// Every pass reads the render scene; none reads the ECS.
+    bool RenderFrame(const RenderScene* scene, const RenderCamera& camera, const FrameRenderConfig& config,
+                     float deltaTime) override;
+    double PacedFrameSeconds() const override { return m_pacedFrameSeconds; }
+    void SetScopeLens(const ScopeLens& lens) override { m_scopeLens = lens; }
+    const ScopeLens& GetScopeLens() const { return m_scopeLens; }
+
+    void OnResize(uint32_t width, uint32_t height) override;
+    bool RequestFrameCapture(std::string& outError) override;
+    bool PollFrameCapture(RendererFrameCapture& out, std::string& outError) override;
+    void CancelFrameCapture() override;
+
+    const FrameStats& GetLastFrameStats() const override { return m_lastFrameStats; }
+    uint64_t RenderedFrameCount() const override { return m_renderedFrameCount; }
+    const FrameSample* LatestGpuSample() const override { return m_frameHistory.Find(m_latestGpuFrame); }
+    nlohmann::json DescribeState(bool detailed) const override;
+    nlohmann::json SummarizeProfile(uint64_t firstFrame, uint64_t frameCount) const override;
+    RendererOptimizations GetOptimizations() const override
+    {
+        return {m_visibilityMode, m_shadowCullingMode, m_instancingEnabled, m_materialCacheEnabled};
+    }
+    void SetOptimizations(const RendererOptimizations& optimizations) override;
+
+    RendererEditorFeatures* EditorFeatures() override { return m_editorOverlays ? this : nullptr; }
+
+    // --- RendererEditorFeatures ---
+    /// Queues a GPU pick at swapchain pixel coordinates (see QtEditorEngine toPixelCoords).
+    uint32_t PickEntityAt(uint32_t screenX, uint32_t screenY) override;
+    /// If a pick readback finished at the start of the last RenderFrame, the entity id once.
+    bool TakeViewportPickResult(uint32_t& outEntityId) override;
+    bool IsPickingAvailable() const override { return m_idPicker.initialized; }
+    VulkanGizmo* GetGizmo() override { return &m_gizmo; }
+    bool IsGizmoAvailable() const override { return m_gizmoInitialized; }
+    void UpdateGizmoState(uint32_t selectedEntity, const Mat4& transform, const Mat4& viewMatrix,
+                          const Mat4& projMatrix, const Vec3& cameraPos, int mode, int space) override;
+    bool CheckGizmoHover(float screenX, float screenY, const Mat4& viewMatrix, const Mat4& projMatrix,
+                         int& outAxis) override;
+    /** True when a wireframe graphics pipeline was created (requires fillModeNonSolid). */
+    bool SupportsWireframe() const override;
+    /// The same program again with other textures keeps its pipelines.
+    void SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader) override;
+    // Editor only: packaged games keep no CPU copy. Extracts its own RenderScene from the scene, as an offline
+    // consumer.
+    ProbeBakeGeometry CollectProbeBakeGeometry(Scene& scene) override;
+    bool ProbeHardwareRayTracingAvailable() const override { return m_probeGI.HardwareRayTracingAvailable(); }
+
+    // --- Standard Fidelity diagnostics and comparison switches (RendererDiagnostics, SetOptimizations) ---
     /// Pipeline preparation totals since the renderer started, for diagnostics.
     struct PipelinePreparationInfo {
         bool enabled = true;
@@ -263,128 +171,20 @@ public:
                 m_programStats.prepareMs, m_programStats.pipelineMs, m_programStats.longestSetMs,
                 m_programStats.longestSetFrame};
     }
-    /// Material identities this renderer resolves (assets, built-ins). Hosts pass it to RenderScene::Synchronize
-    /// (RenderSceneSyncOptions::materials) so records' own materials get identities in the same store.
-    const std::shared_ptr<Hephaestus::MaterialStore>& Materials() const { return m_materialStore; }
-    uint32_t GetMaxMaterialTextureSize() const { return m_maxMaterialTextureSize; }
-
-    /**
-     * @brief A full-screen rifle scope drawn by the tone map pass: the scene through a round lens (barrel
-     * distortion, colour fringing and darker edges), a dark tube around it, black outside and an optional
-     * mil-dot reticle. A radius of 0 turns it off.
-     */
-    struct ScopeLens {
-        float radius = 0.0f;         ///< lens radius as a fraction of the screen height
-        float distortion = 0.12f;    ///< barrel distortion at the lens edge
-        float aberration = 0.006f;   ///< colour fringing at the edge, as a fraction of the radius
-        float edgeDarkening = 0.45f; ///< 0 to 1
-        float ringWidth = 0.14f;     ///< the tube's width, as a fraction of the radius
-        float opacity = 1.0f;        ///< fades the whole scope in and out
-        bool reticle = true;
-    };
-    void SetScopeLens(const ScopeLens& lens) { m_scopeLens = lens; }
-    const ScopeLens& GetScopeLens() const { return m_scopeLens; }
-
-    // --- Runtime HUI Overlay ---
-
-    /**
-     * @brief Provide the current HUI draw commands to render as an overlay.
-     * The vector must stay alive until RenderFrame() (which consumes it)
-     * returns. Pass an empty list or skip calling to draw no overlay.
-     */
-    void SubmitHUICommands(const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands);
-
-    /** @brief True when the Vulkan HUI overlay backend was initialized. */
-    bool HasHUIOverlay() const;
-
-    // --- Mesh Library Management ---
-
-    /**
-     * @brief Add a mesh to the library.
-     * @param mesh MeshGPU to add (takes ownership)
-     * @return Handle to the mesh
-     */
-    size_t AddMesh(MeshGPU mesh);
-
-    /**
-     * @brief Upload static mesh data to device-local buffers and add it to the library.
-     * @return Mesh handle, or MeshRendererComponent::InvalidMesh when there is no geometry
-     */
-    size_t AddStaticMesh(const std::string& name, const MeshData& data,
-                         const std::filesystem::path& sourcePath, bool imported);
-
-    /**
-     * @brief Upload a skinned mesh (rest-pose bone UBO, eval/palette joint indices).
-     */
-    size_t AddSkinnedMesh(const std::string& name,
-                          const std::vector<SkinnedVertex>& vertices,
-                          const std::vector<uint32_t>& indices,
-                          const std::vector<MeshData::Submesh>& submeshes,
-                          const AABB& bounds,
-                          const std::vector<Mat4>& bonePalette,
-                          const std::filesystem::path& sourcePath,
-                          bool imported = false);
-
-    /**
-     * @brief Get mesh by handle.
-     * @param handle Mesh handle from AddMesh
-     * @return Pointer to mesh or nullptr if invalid
-     */
-    MeshGPU* GetMesh(size_t handle);
-
-    /**
-     * @brief Get mesh handle by source key.
-     * @param sourceKey Mesh source key (path)
-     * @return Handle or SIZE_MAX if not found
-     */
-    size_t GetMeshHandle(const std::string& sourceKey) const;
-
-    // Static, visible mesh triangles in world space for probe baking. Editor only: packaged games keep no CPU copy.
-    // Extracts its own RenderScene from the scene, as an offline consumer.
-    ProbeBakeGeometry CollectProbeBakeGeometry(Scene& scene);
-    bool ProbeHardwareRayTracingAvailable() const { return m_probeGI.HardwareRayTracingAvailable(); }
-
-    /**
-     * @brief Register an additional lookup key (alias) for an existing mesh.
-     * @param aliasKey Alternative key (e.g. relative asset path)
-     * @param handle   Handle returned by AddMesh
-     *
-     * This allows the same mesh to be found by both its absolute source
-     * path and a portable relative path such as "assets/meshes/Cube.glb".
-     */
-    void AddMeshAlias(const std::string& aliasKey, size_t handle);
-
-    /** Destroy GPU mesh data keyed by source/alias so the next upload recreates it. */
-    void InvalidateMesh(const std::string& sourceKey);
-
-    /// RenderMeshBoundsSource: bounds of the geometry behind a handle. Hosts pass the renderer as
-    /// RenderSceneSyncOptions::meshBounds so render scene bounds describe what is drawn.
-    bool MeshBounds(size_t meshHandle, Hephaestus::RenderMeshBounds& out) const override;
-    uint64_t MeshBoundsRevision() const override { return m_meshBoundsRevision; }
 
     /// Main-view camera culling of the main and ID passes (default spatial; HEPHAESTUS_VISIBILITY=off|linear|spatial
     /// at startup). Off draws every eligible record, for comparisons with identical camera and settings.
-    void SetVisibilityMode(Hephaestus::VisibilityMode mode) { m_visibilityMode = mode; }
     Hephaestus::VisibilityMode GetVisibilityMode() const { return m_visibilityMode; }
-
     /// Automatic instancing of compatible draws (default on; HEPHAESTUS_INSTANCING=0 at startup turns it off).
     /// Off issues one draw per instance from the same rows, stream and order, for comparisons.
-    void SetInstancingEnabled(bool enabled) { m_instancingEnabled = enabled; }
     bool GetInstancingEnabled() const { return m_instancingEnabled; }
-
     /// Per-view shadow caster culling of the cascade, spot and point face passes (default spatial;
     /// HEPHAESTUS_SHADOW_CULLING=off|linear|spatial at startup). Independent of main-view visibility and instancing.
     /// Off draws every caster in every cascade and every caster within a local light's range, as before culling.
-    void SetShadowCullingMode(Hephaestus::VisibilityMode mode) { m_shadowCullingMode = mode; }
     Hephaestus::VisibilityMode GetShadowCullingMode() const { return m_shadowCullingMode; }
-
     /// Persistent resolved materials (default on; HEPHAESTUS_MATERIAL_CACHE=0 at startup turns it off). Off resolves
     /// every record's materials and rebuilds their data every frame, as before the registry, for comparisons; the
     /// registry still deduplicates and uploads only changed entries.
-    void SetMaterialCacheEnabled(bool enabled) { m_materialCacheEnabled = enabled; }
-    /// Whether material files and model defaults are rechecked on disk while rendering (editor hot reload). A packaged
-    /// game's assets don't change, so its host turns this off and resolved paths stay as first loaded.
-    void SetAssetChangeChecks(bool enabled) { m_assetChangeChecks = enabled; }
     bool GetMaterialCacheEnabled() const { return m_materialCacheEnabled; }
 
     /// One shadow view of the last prepared frame (renderer.get_stats).
@@ -405,113 +205,14 @@ public:
     };
     const std::vector<ShadowViewStats>& LastShadowViews() const { return m_shadowViewStats; }
 
-    /**
-     * @brief Upload a mesh that is replaced often (construction shapes) into host-visible buffers.
-     * Replacing never waits on the GPU: the previous buffers are released once no frame in flight reads them.
-     * @param handle Slot to replace, or MeshRendererComponent::InvalidMesh for a new slot
-     * @return The slot holding the mesh, or InvalidMesh when there is no geometry
-     */
-    size_t UploadDynamicMesh(size_t handle, const std::string& name, const MeshData& data);
-    /** Free a slot from UploadDynamicMesh; its buffers are released after the frames in flight. */
-    void ReleaseDynamicMesh(size_t handle);
-
-    /** Wait until in-flight frames finish. Required before destroying GPU meshes. */
-    void WaitGpuIdle();
-
-    /**
-     * @brief Get total mesh count.
-     */
-    size_t GetMeshCount() const { return m_meshLibrary.size(); }
-
-    /**
-     * @brief Access mesh library directly (for compatibility with existing code).
-     */
-    std::vector<MeshGPU>& GetMeshLibrary() { return m_meshLibrary; }
-    const std::vector<MeshGPU>& GetMeshLibrary() const { return m_meshLibrary; }
-
-    // --- Entity ID Picking ---
-
-    /**
-     * @brief Queue a GPU pick at swapchain pixel coordinates (see QtEditorEngine toPixelCoords).
-     * @return Stale lastPickedEntity; use TakeViewportPickResult after the next successful frame
-     *         to read the resolved id once GPU readback completes (typically one frame later).
-     */
-    uint32_t PickEntityAt(uint32_t screenX, uint32_t screenY);
-
-    /**
-     * @brief If a pick readback finished at the start of the last RenderFrame, return the entity id once.
-     * @param outEntityId Raw uint32 entity handle; UINT32_MAX means empty / background.
-     */
-    bool TakeViewportPickResult(uint32_t& outEntityId);
-
-    /**
-     * @brief Check if ID picking is available.
-     */
-    bool IsPickingAvailable() const { return m_idPicker.initialized; }
-
-    // One-shot readback of the completed editor frame, after 3D/editor/HUI drawing.
-    // Request on the render thread; PollFrameCapture never waits for the GPU.
-    struct FrameCapture {
-        uint32_t width = 0, height = 0;
-        uint64_t frame = 0;
-        std::vector<uint8_t> rgba;
-    };
-    bool RequestFrameCapture(std::string& outError);
-    bool PollFrameCapture(FrameCapture& out, std::string& outError);
-    void CancelFrameCapture();
-
-    // --- Transform Gizmo (Editor only) ---
-
-    /**
-     * @brief Get the transform gizmo for direct manipulation.
-     */
-    VulkanGizmo* GetGizmo() { return &m_gizmo; }
-    
-    /**
-     * @brief Check if gizmo is available.
-     */
-    bool IsGizmoAvailable() const { return m_gizmoInitialized; }
-
-    /**
-     * @brief Update gizmo state for rendering.
-     * @param selectedEntity Entity handle to manipulate (entt::null if none)
-     * @param transform Transform of the selected entity
-     * @param viewMatrix Current view matrix
-     * @param projMatrix Current projection matrix
-     * @param cameraPos Camera position
-     * @param mode Gizmo mode (translate/rotate/scale)
-     * @param space Coordinate space (world/local)
-     */
-    void UpdateGizmoState(uint32_t selectedEntity, const Mat4& transform,
-                          const Mat4& viewMatrix, const Mat4& projMatrix,
-                          const Vec3& cameraPos, int mode, int space);
-
-    /**
-     * @brief Check if gizmo is being hovered at screen coordinates.
-     * @param screenX X coordinate in viewport pixels
-     * @param screenY Y coordinate in viewport pixels  
-     * @param outAxis Output: hovered axis (-1 if none)
-     * @return true if hovering over gizmo
-     */
-    bool CheckGizmoHover(float screenX, float screenY, const Mat4& viewMatrix, 
-                         const Mat4& projMatrix, int& outAxis);
-
-    // --- Accessors ---
-
     VulkanDevice* GetDevice() const { return m_device; }
     VulkanSwapchain* GetSwapchain() const { return m_swapchain; }
-
-    // --- Profiling (read-only; see RendererDiagnostics.h) ---
     const FrameSampleHistory& FrameHistory() const { return m_frameHistory; }
-    uint64_t RenderedFrameCount() const { return m_renderedFrameCount; }
     const GpuPassTimer& GpuTimer() const { return m_gpuTimer; }
     /** Most recent frame whose GPU timestamps have been read (0 when none). */
     uint64_t LatestGpuFrame() const { return m_latestGpuFrame; }
     VulkanPipeline* GetPipeline() const { return m_pipeline.get(); }
-
-    /** True when a wireframe graphics pipeline was created (requires fillModeNonSolid). */
-    bool SupportsWireframe() const;
-
+    bool HasHUIOverlay() const;
 private:
     // Initialization helpers
     bool createPipeline();
@@ -652,9 +353,8 @@ private:
     // Dummy texture for unbound slots
     VulkanTexture m_dummyTexture;
 
-    // Mesh library
-    std::vector<MeshGPU> m_meshLibrary;
-    std::unordered_map<std::string, size_t> m_meshLibraryLookup;
+    // Meshes records draw (shared service; this renderer drives its retirement and attaches bone sets)
+    GpuMeshLibrary m_meshes;
 
     struct SkinnedPass {
         bool layoutReady = false;
@@ -687,16 +387,7 @@ private:
     std::unordered_map<uint64_t, CharacterBoneGpu> m_characterBonePalettes;
     // Renderer-owned derived state per render object: generation of the object whose hidden-mesh textures were
     // loaded, by RenderObjectId::index.
-    struct RetiredMesh {
-        MeshGPU mesh;
-        uint64_t lastUsedFrame = 0;
-    };
-    std::unordered_map<uint64_t, RetiredMesh> m_retiredMeshes;
-    uint64_t m_nextRetiredMesh = 0;
-    std::vector<size_t> m_freeDynamicMeshSlots;
-    void retireMesh(MeshGPU&& mesh);
     uint64_t m_frameSerial = 0;
-    uint64_t m_meshBoundsRevision = 1;
     // Main-view visibility for this frame (computed after the camera uniforms, read by the main and ID passes).
     Hephaestus::VisibilityMode m_visibilityMode = Hephaestus::VisibilityMode::Spatial;
     Hephaestus::RenderVisibilitySet m_mainVisibility;
@@ -1337,19 +1028,5 @@ private:
 
     bool m_editorOverlays = false;
 };
-
-// Releases and erases the entries (with a lastUsedFrame) that no frame still in flight can be reading.
-template <typename Map, typename Release>
-void RetireIdleEntries(Map& entries, uint64_t frame, uint64_t framesInFlight, Release&& release)
-{
-    for (auto it = entries.begin(); it != entries.end();) {
-        if (frame - it->second.lastUsedFrame >= framesInFlight) {
-            release(it->second);
-            it = entries.erase(it);
-        } else {
-            ++it;
-        }
-    }
-}
 
 } // namespace Hephaestus

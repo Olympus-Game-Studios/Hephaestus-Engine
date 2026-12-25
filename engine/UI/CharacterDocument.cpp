@@ -138,7 +138,7 @@ void CharacterDocument::rebuildPreviewWorld() {
     gizmo.AddComponent<EditorOnlyComponent>();
 }
 
-bool CharacterDocument::BindPreview(EngineFrameRenderer* renderer, bool applyAssetDefaults,
+bool CharacterDocument::BindPreview(GpuMeshLibrary* meshes, bool applyAssetDefaults,
                                     bool forceGpuReload, std::string& outError) {
     outError.clear();
     Entity preview = FindPreviewCharacter();
@@ -173,7 +173,7 @@ bool CharacterDocument::BindPreview(EngineFrameRenderer* renderer, bool applyAss
     previewExtraClipSources_.clear();
     SyncPreviewClipMetadata();
 
-    if (!CharacterRuntime::UploadVisual(preview, projectRoot_, renderer, outError, forceGpuReload)) {
+    if (!CharacterRuntime::UploadVisual(preview, projectRoot_, meshes, outError, forceGpuReload)) {
         lastError_ = outError;
         return false;
     }

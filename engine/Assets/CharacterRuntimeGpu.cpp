@@ -1,7 +1,7 @@
 #include "CharacterRuntime.h"
 
 #include "../Animation/Skeleton.h"
-#include "../Gfx/EngineFrameRenderer.h"
+#include "../Gfx/GpuMeshLibrary.h"
 #include "../Gfx/Vertex.h"
 #include "../Scene/Components.h"
 #include "../Scene/Entity.h"
@@ -66,29 +66,29 @@ std::vector<MeshData::Submesh> ToSubmeshes(const SkinnedMeshPart& part, int slot
 
 } // namespace
 
-void CharacterRuntime::InvalidateGpuMeshes(EngineFrameRenderer* renderer,
+void CharacterRuntime::InvalidateGpuMeshes(GpuMeshLibrary* meshes,
                                            const std::string& portableCharacterPath) {
-    if (!renderer || portableCharacterPath.empty()) {
+    if (!meshes || portableCharacterPath.empty()) {
         return;
     }
-    renderer->WaitGpuIdle();
-    renderer->InvalidateMesh(portableCharacterPath);
+    meshes->WaitGpuIdle();
+    meshes->InvalidateMesh(portableCharacterPath);
     for (size_t i = 1; i < 64; ++i) {
         const std::string partKey = MeshPartSourceKey(portableCharacterPath, i);
-        if (renderer->GetMeshHandle(partKey) == SIZE_MAX) {
+        if (meshes->GetMeshHandle(partKey) == SIZE_MAX) {
             break;
         }
-        renderer->InvalidateMesh(partKey);
+        meshes->InvalidateMesh(partKey);
     }
 }
 
 bool CharacterRuntime::UploadVisual(Entity entity,
                                     const std::filesystem::path& projectRoot,
-                                    EngineFrameRenderer* renderer,
+                                    GpuMeshLibrary* meshes,
                                     std::string& outError,
                                     bool forceReload) {
     outError.clear();
-    if (!renderer) {
+    if (!meshes) {
         return true;
     }
     if (!entity || !entity.HasComponent<CharacterComponent>() ||
@@ -115,18 +115,18 @@ bool CharacterRuntime::UploadVisual(Entity entity,
     bool needsUpload = forceReload;
     if (!needsUpload) {
         for (size_t i = 0; i < data.imported.meshes.size(); ++i) {
-            if (renderer->GetMeshHandle(MeshPartSourceKey(key, i)) == SIZE_MAX) {
+            if (meshes->GetMeshHandle(MeshPartSourceKey(key, i)) == SIZE_MAX) {
                 needsUpload = true;
                 break;
             }
         }
         if (!needsUpload &&
-            renderer->GetMeshHandle(MeshPartSourceKey(key, data.imported.meshes.size())) != SIZE_MAX) {
+            meshes->GetMeshHandle(MeshPartSourceKey(key, data.imported.meshes.size())) != SIZE_MAX) {
             needsUpload = true;
         }
     }
     if (needsUpload) {
-        InvalidateGpuMeshes(renderer, key);
+        InvalidateGpuMeshes(meshes, key);
         std::vector<Mat4> palette;
         SkeletonBuilder::FillRestBonePalette(data.imported.skeleton, palette);
         int slotBase = 0;
@@ -143,14 +143,14 @@ bool CharacterRuntime::UploadVisual(Entity entity,
             const std::string partName = data.asset.name.empty() ? "Character" : data.asset.name;
             const std::string gpuName =
                 part.name.empty() ? partName : (partName + "/" + part.name);
-            const size_t handle = renderer->AddSkinnedMesh(
+            const size_t handle = meshes->AddSkinnedMesh(
                 gpuName, vertices, part.indices, submeshes, part.bounds, palette,
                 std::filesystem::path(MeshPartSourceKey(key, i)), true);
             if (handle == SIZE_MAX) {
                 outError = "Failed to upload character mesh.";
                 return false;
             }
-            renderer->AddMeshAlias(MeshPartSourceKey(key, i), handle);
+            meshes->AddMeshAlias(MeshPartSourceKey(key, i), handle);
             handles.push_back(handle);
             slotBase += static_cast<int>(part.submeshes.empty() ? 1 : part.submeshes.size());
         }
@@ -160,7 +160,7 @@ bool CharacterRuntime::UploadVisual(Entity entity,
         std::vector<size_t> handles;
         handles.reserve(data.imported.meshes.size());
         for (size_t i = 0; i < data.imported.meshes.size(); ++i) {
-            handles.push_back(renderer->GetMeshHandle(MeshPartSourceKey(key, i)));
+            handles.push_back(meshes->GetMeshHandle(MeshPartSourceKey(key, i)));
         }
         mesh.meshHandle = handles.front();
         mesh.meshPartHandles = std::move(handles);
@@ -179,7 +179,7 @@ bool CharacterRuntime::UploadVisual(Entity entity,
 
 bool CharacterRuntime::BindScene(Scene& scene,
                                  const std::filesystem::path& projectRoot,
-                                 EngineFrameRenderer* renderer) {
+                                 GpuMeshLibrary* meshes) {
     bool ok = true;
     std::vector<entt::entity> entities;
     auto view = scene.GetEntitiesWith<CharacterComponent>();
@@ -201,13 +201,13 @@ bool CharacterRuntime::BindScene(Scene& scene,
             }
         }
         // Already showing the current upload: UploadVisual would reload and copy the whole character to find that out.
-        if (renderer && entity.HasComponent<MeshRendererComponent>() &&
+        if (meshes && entity.HasComponent<MeshRendererComponent>() &&
             !entity.GetComponent<MeshRendererComponent>().meshPartHandles.empty() &&
-            renderer->GetMeshHandle(character.characterPath) ==
+            meshes->GetMeshHandle(character.characterPath) ==
                 entity.GetComponent<MeshRendererComponent>().meshPartHandles.front()) {
             continue;
         }
-        if (!UploadVisual(entity, projectRoot, renderer, error)) {
+        if (!UploadVisual(entity, projectRoot, meshes, error)) {
             ok = false;
         }
     }

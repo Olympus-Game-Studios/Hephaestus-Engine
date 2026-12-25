@@ -23,7 +23,8 @@
 #include "../../Gfx/VulkanDevice.h"
 #include "../../Gfx/VulkanSwapchain.h"
 #include "../../Gfx/VulkanPipeline.h"
-#include "../../Gfx/EngineFrameRenderer.h"
+#include "../../Gfx/GpuMeshLibrary.h"
+#include "../../Gfx/VulkanGizmo.h"
 #include "../../Gfx/Vertex.h"
 #include "../../Scene/ActiveCameraSync.h"
 #include "../../Scene/Scene.h"
@@ -221,12 +222,12 @@ void QtEditorEngine::ensureConstructionSink()
 {
     Hephaestus::Construction::MeshSink sink;
     sink.upload = [this](size_t existing, const std::string& name, const MeshData& mesh) {
-        return m_frameRenderer ? m_frameRenderer->UploadDynamicMesh(existing, name, mesh)
+        return m_frameRenderer ? m_frameRenderer->Meshes().UploadDynamicMesh(existing, name, mesh)
                                : MeshRendererComponent::InvalidMesh;
     };
     sink.release = [this](size_t handle) {
         if (m_frameRenderer) {
-            m_frameRenderer->ReleaseDynamicMesh(handle);
+            m_frameRenderer->Meshes().ReleaseDynamicMesh(handle);
         }
     };
     sink.loadMesh = [this](MeshRendererComponent& renderer) { loadRendererMesh(renderer); };
@@ -574,11 +575,11 @@ bool QtEditorEngine::createSwapchain()
         );
         
         // Initialize the frame renderer
-        m_frameRenderer = std::make_unique<Hephaestus::EngineFrameRenderer>();
-        if (!m_frameRenderer->Init(m_device.get(), m_swapchain.get(), true)) {
+        m_frameRenderer = Hephaestus::CreateRenderer();
+        if (!m_frameRenderer->Init({m_device.get(), m_swapchain.get(), /*editorOverlays=*/true})) {
             throw std::runtime_error("Failed to initialize frame renderer");
         }
-        m_frameRenderer->GetGizmo()->SetSizeMultiplier(m_gizmoSize);
+        if (auto* features = m_frameRenderer->EditorFeatures()) features->GetGizmo()->SetSizeMultiplier(m_gizmoSize);
         
         // Create a default scene only if one wasn't already loaded
         // (e.g. project startup may load a configured default scene first).
@@ -819,7 +820,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
         if (m_playModeManager.ShouldSuppressEditorInteraction()) {
             return false;
         }
-        if (!m_frameRenderer || !m_frameRenderer->IsGizmoAvailable()) {
+        if (!GetRendererEditorFeatures() || !GetRendererEditorFeatures()->IsGizmoAvailable()) {
             return false;
         }
         if (!m_editorContext.HasActiveScene()) {
@@ -877,9 +878,9 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
     };
 
     auto endGizmoDrag = [&]() {
-        if (m_gizmoDragging && m_frameRenderer && m_frameRenderer->IsGizmoAvailable()) {
-            m_frameRenderer->GetGizmo()->EndDrag();
-            m_frameRenderer->GetGizmo()->SetHoveredAxis(-1);
+        if (m_gizmoDragging && GetRendererEditorFeatures() && GetRendererEditorFeatures()->IsGizmoAvailable()) {
+            GetRendererEditorFeatures()->GetGizmo()->EndDrag();
+            GetRendererEditorFeatures()->GetGizmo()->SetHoveredAxis(-1);
         }
         m_gizmoDragging = false;
         m_gizmoActiveAxis = -1;
@@ -977,7 +978,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                     float py = event.y;
                     toPixelCoords(event.x, event.y, px, py);
                     int hoveredAxis = -1;
-                    if (m_frameRenderer->CheckGizmoHover(px, py, viewMatrix, projMatrix, hoveredAxis)) {
+                    if (GetRendererEditorFeatures()->CheckGizmoHover(px, py, viewMatrix, projMatrix, hoveredAxis)) {
                         Ray gizmoRay = buildRayFromScreen(px, py, viewMatrix, projMatrix);
                         EditorUndoManager::PushSnapshot(
                             &m_editorContext,
@@ -1002,7 +1003,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                                 }
                             }
                         }
-                        m_frameRenderer->GetGizmo()->BeginDrag(gizmoRay, hoveredAxis);
+                        GetRendererEditorFeatures()->GetGizmo()->BeginDrag(gizmoRay, hoveredAxis);
                         m_gizmoDragging = true;
                         m_gizmoActiveAxis = hoveredAxis;
                         m_pickPressValid = false; // gizmo owns this click
@@ -1070,7 +1071,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
             // Suppress picking during play mode; skip while Alt+orbit is active so release does not clear selection
             if (!m_inputState.rmbDown && !m_playModeManager.ShouldSuppressEditorInteraction() &&
                 !m_cameraController.IsOrbitModeActive() &&
-                m_frameRenderer && m_frameRenderer->IsPickingAvailable() &&
+                GetRendererEditorFeatures() && GetRendererEditorFeatures()->IsPickingAvailable() &&
                 m_pickPressValid) {
                 // Use the press position (not release) for accuracy - avoids jitter drift
                 float px = m_pickPressX;
@@ -1105,7 +1106,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                             m_viewportPickOpening = opening;
                         }
                     }
-                    m_frameRenderer->PickEntityAt(pixX, pixY);
+                    GetRendererEditorFeatures()->PickEntityAt(pixX, pixY);
                 }
             }
             m_pickPressValid = false;
@@ -1264,10 +1265,10 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                                 } else if (m_editorContext.GetGizmoMode() == Hephaestus::GizmoMode::Scale) {
                                     snapIncrement = snap.scaleSnap;
                                 }
-                                m_frameRenderer->GetGizmo()->SetSnapSettings(
+                                GetRendererEditorFeatures()->GetGizmo()->SetSnapSettings(
                                     snap.enableSnap, snapIncrement);
                                 Mat4 newWorldPrimary =
-                                    m_frameRenderer->GetGizmo()->HandleDrag(
+                                    GetRendererEditorFeatures()->GetGizmo()->HandleDrag(
                                         gizmoRay, m_inputState.ctrlDown);
                                 if (m_editorContext.GetGizmoMode() ==
                                         Hephaestus::GizmoMode::Translate &&
@@ -1371,8 +1372,8 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
 
                                 m_editorContext.MarkDirty();
 
-                                m_frameRenderer->GetGizmo()->SetHoveredAxis(m_gizmoActiveAxis);
-                                m_frameRenderer->UpdateGizmoState(
+                                GetRendererEditorFeatures()->GetGizmo()->SetHoveredAxis(m_gizmoActiveAxis);
+                                GetRendererEditorFeatures()->UpdateGizmoState(
                                     static_cast<uint32_t>(selectedEntity),
                                     scene->GetWorldTransform(primaryEntity),
                                     viewMatrix, projMatrix, camPos,
@@ -1396,10 +1397,10 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                     float py = event.y;
                     toPixelCoords(event.x, event.y, px, py);
                     int hoveredAxis = -1;
-                    m_frameRenderer->CheckGizmoHover(px, py, viewMatrix, projMatrix, hoveredAxis);
+                    GetRendererEditorFeatures()->CheckGizmoHover(px, py, viewMatrix, projMatrix, hoveredAxis);
                 }
-            } else if (m_frameRenderer && m_frameRenderer->IsGizmoAvailable()) {
-                m_frameRenderer->GetGizmo()->SetHoveredAxis(-1);
+            } else if (GetRendererEditorFeatures() && GetRendererEditorFeatures()->IsGizmoAvailable()) {
+                GetRendererEditorFeatures()->GetGizmo()->SetHoveredAxis(-1);
             }
             
             // Notify camera controller if any navigation mode is active
@@ -2364,7 +2365,7 @@ void QtEditorEngine::renderFrame()
     std::string sceneName = scene->GetName();
     if (sceneName != lastSceneName) {
         std::cout << "[QtEditorEngine::renderFrame] NEW scene: " << sceneName 
-                  << " meshLibrary.size=" << m_frameRenderer->GetMeshCount() << "\n";
+                  << " meshLibrary.size=" << m_frameRenderer->Meshes().GetMeshCount() << "\n";
         lastSceneName = sceneName;
     }
     
@@ -2389,7 +2390,7 @@ void QtEditorEngine::renderFrame()
             m_renderConfig.shadingMode = Hephaestus::ViewShadingMode::Unlit;
             break;
         case 2:
-            m_renderConfig.shadingMode = (m_frameRenderer && m_frameRenderer->SupportsWireframe())
+            m_renderConfig.shadingMode = (GetRendererEditorFeatures() && GetRendererEditorFeatures()->SupportsWireframe())
                 ? Hephaestus::ViewShadingMode::Wireframe
                 : Hephaestus::ViewShadingMode::Lit;
             break;
@@ -2451,7 +2452,8 @@ void QtEditorEngine::renderFrame()
     
     // Update gizmo state for selected entity
     entt::entity selectedEntity = m_editorContext.GetSelectedEntity();
-    if (selectedEntity != entt::null && scene && m_frameRenderer->IsGizmoAvailable()) {
+    Hephaestus::RendererEditorFeatures* editorFeatures = GetRendererEditorFeatures();
+    if (selectedEntity != entt::null && scene && editorFeatures && editorFeatures->IsGizmoAvailable()) {
         Entity entity(selectedEntity, scene);
         if (entity.HasComponent<TransformComponent>()) {
             Mat4 worldTransform = scene->GetWorldTransform(entity);
@@ -2505,7 +2507,7 @@ void QtEditorEngine::renderFrame()
                                                  aspect, cam.nearPlane, cam.farPlane);
             }
             
-            m_frameRenderer->UpdateGizmoState(
+            editorFeatures->UpdateGizmoState(
                 static_cast<uint32_t>(selectedEntity),
                 worldTransform,
                 viewMatrix, projMatrix,
@@ -2514,14 +2516,14 @@ void QtEditorEngine::renderFrame()
                 m_renderConfig.gizmoSpace
             );
         } else {
-            m_frameRenderer->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), 
+            editorFeatures->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), 
                                                Mat4::Identity(), Mat4::Identity(),
                                                Vec3(0,0,0), 0, 0);
         }
     } else {
         // No selection - clear gizmo
-        if (m_frameRenderer->IsGizmoAvailable()) {
-            m_frameRenderer->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), 
+        if (editorFeatures && editorFeatures->IsGizmoAvailable()) {
+            editorFeatures->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), 
                                                Mat4::Identity(), Mat4::Identity(),
                                                Vec3(0,0,0), 0, 0);
         }
@@ -2536,8 +2538,7 @@ void QtEditorEngine::renderFrame()
     // done, so the render scene takes its copy now and every pass of the frame reads that copy.
     Scene* activeScene = m_editorContext.GetActiveScene();
     if (activeScene) {
-        m_renderScene.Synchronize(*activeScene, {/*editorData=*/true, /*meshBounds=*/m_frameRenderer.get(),
-                                                 /*materials=*/m_frameRenderer->Materials()});
+        m_renderScene.Synchronize(*activeScene, m_frameRenderer->SceneSyncOptions(/*editorData=*/true));
     } else {
         m_renderScene.Reset();
     }
@@ -2575,11 +2576,11 @@ void QtEditorEngine::renderFrame()
 
 void QtEditorEngine::tryApplyCompletedViewportPick()
 {
-    if (!m_viewportPickWaitingReadback || !m_frameRenderer) {
+    if (!m_viewportPickWaitingReadback || !GetRendererEditorFeatures()) {
         return;
     }
     uint32_t raw = UINT32_MAX;
-    if (!m_frameRenderer->TakeViewportPickResult(raw)) {
+    if (!GetRendererEditorFeatures()->TakeViewportPickResult(raw)) {
         return;
     }
     entt::entity picked = entt::null;
@@ -2671,7 +2672,7 @@ void QtEditorEngine::createBuiltinMeshes()
         return;
     }
 
-    Hephaestus::AddBuiltinMeshes(*m_frameRenderer);
+    Hephaestus::AddBuiltinMeshes(m_frameRenderer->Meshes());
     m_builtinMeshesCreated = true;
     std::cout << "[QtEditorEngine] Builtin meshes created\n";
 }
@@ -2680,7 +2681,7 @@ void QtEditorEngine::createBuiltinMeshes()
 void QtEditorEngine::loadEditorCameraMesh(const std::filesystem::path& projectRoot)
 {
     constexpr const char* kKey = ".engine/meshes/Camera.glb";
-    if (!m_frameRenderer || m_frameRenderer->GetMeshHandle(kKey) != SIZE_MAX) {
+    if (!m_frameRenderer || m_frameRenderer->Meshes().GetMeshHandle(kKey) != SIZE_MAX) {
         return;
     }
     namespace fs = std::filesystem;
@@ -2697,7 +2698,7 @@ void QtEditorEngine::loadEditorCameraMesh(const std::filesystem::path& projectRo
         }
         const size_t handle = uploadMeshToGPU("Camera", data, path, true);
         if (handle != MeshRendererComponent::InvalidMesh) {
-            m_frameRenderer->AddMeshAlias(kKey, handle);
+            m_frameRenderer->Meshes().AddMeshAlias(kKey, handle);
         }
         return;
     }
@@ -2716,7 +2717,7 @@ size_t QtEditorEngine::uploadMeshToGPU(const std::string& name, const MeshData& 
         return MeshRendererComponent::InvalidMesh;
     }
 
-    size_t handle = m_frameRenderer->AddStaticMesh(name, data, sourcePath, imported);
+    size_t handle = m_frameRenderer->Meshes().AddStaticMesh(name, data, sourcePath, imported);
     std::cout << "[QtEditorEngine] Uploaded mesh '" << name << "' as handle " << handle << "\n";
     return handle;
 }
@@ -2859,7 +2860,7 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
     // loaded from the build output while the asset path is stored as a
     // relative string).
     if (renderer.meshHandle != MeshRendererComponent::InvalidMesh) {
-        MeshGPU* existing = m_frameRenderer->GetMesh(renderer.meshHandle);
+        MeshGPU* existing = m_frameRenderer->Meshes().GetMesh(renderer.meshHandle);
         if (existing) {
             int subCount = existing->submeshes.empty()
                 ? 1 : static_cast<int>(existing->submeshes.size());
@@ -2875,9 +2876,9 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
     }
 
     // Check if mesh already in library
-    size_t existingHandle = m_frameRenderer->GetMeshHandle(lookupKey);
+    size_t existingHandle = m_frameRenderer->Meshes().GetMeshHandle(lookupKey);
     if (existingHandle != SIZE_MAX) {
-        MeshGPU* mesh = m_frameRenderer->GetMesh(existingHandle);
+        MeshGPU* mesh = m_frameRenderer->Meshes().GetMesh(existingHandle);
         if (mesh) {
             int subCount = mesh->submeshes.empty() ? 1 : static_cast<int>(mesh->submeshes.size());
             renderer.SetMesh(existingHandle, mesh->bounds, mesh->sourceKey, mesh->imported, subCount);
@@ -2888,9 +2889,9 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
 
     // Handle builtin meshes
     if (renderer.meshAssetPath.rfind("builtin://", 0) == 0) {
-        size_t handle = m_frameRenderer->GetMeshHandle(renderer.meshAssetPath);
+        size_t handle = m_frameRenderer->Meshes().GetMeshHandle(renderer.meshAssetPath);
         if (handle != SIZE_MAX) {
-            MeshGPU* mesh = m_frameRenderer->GetMesh(handle);
+            MeshGPU* mesh = m_frameRenderer->Meshes().GetMesh(handle);
             if (mesh) {
                 int subCount = mesh->submeshes.empty() ? 1 : static_cast<int>(mesh->submeshes.size());
                 renderer.SetMesh(handle, mesh->bounds, mesh->sourceKey, mesh->imported, subCount);
@@ -2935,7 +2936,7 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
     size_t handle = uploadMeshToGPU(meshName, meshData, meshPath, true);
 
     if (handle != MeshRendererComponent::InvalidMesh) {
-        MeshGPU* mesh = m_frameRenderer->GetMesh(handle);
+        MeshGPU* mesh = m_frameRenderer->Meshes().GetMesh(handle);
         int subCount = mesh ? (mesh->submeshes.empty() ? 1 : static_cast<int>(mesh->submeshes.size())) : 1;
         renderer.SetMesh(handle, meshData.bounds, lookupKey, true, subCount);
         syncMaterialSlots(renderer, subCount);
@@ -2943,7 +2944,7 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
         // Register the relative asset path as an alias so that future
         // lookups (e.g. after the next play-mode cycle) find this mesh
         // without hitting disk again.
-        m_frameRenderer->AddMeshAlias(lookupKey, handle);
+        m_frameRenderer->Meshes().AddMeshAlias(lookupKey, handle);
 
         std::cout << "[QtEditorEngine]   -> Uploaded: handle " << handle << "\n";
     }
@@ -2958,9 +2959,9 @@ void QtEditorEngine::ReloadMeshFiles(const std::vector<std::string>& meshAssetPa
     for (const std::string& path : meshAssetPaths) {
         keys.insert(normalizeAssetPath(path));
     }
-    m_frameRenderer->WaitGpuIdle();
+    m_frameRenderer->Meshes().WaitGpuIdle();
     for (const std::string& key : keys) {
-        m_frameRenderer->InvalidateMesh(key);
+        m_frameRenderer->Meshes().InvalidateMesh(key);
     }
     Scene* scene = m_editorContext.GetActiveScene();
     for (auto handle : scene->GetEntitiesWith<MeshRendererComponent>()) {
@@ -3039,7 +3040,7 @@ void QtEditorEngine::RebuildSceneMeshes()
     loadEditorCameraMesh(projectRoot);
     {
         Hephaestus::SceneLifecycleStage stage("characterBind");
-        Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot, m_frameRenderer.get());
+        Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot, &m_frameRenderer->Meshes());
     }
 
     // -----------------------------------------------------------------
@@ -3163,7 +3164,7 @@ void QtEditorEngine::RebuildSceneMeshes()
     const double registrationMs = msSince(registrationStart);
     Hephaestus::SceneLifecycleTrace::AddStage("meshRegister", registrationMs);
     std::cout << "[QtEditorEngine] Mesh rebuild complete. Library size: " 
-              << m_frameRenderer->GetMeshCount() << "\n";
+              << m_frameRenderer->Meshes().GetMeshCount() << "\n";
 
     // No per-mesh listing: the library spans every scene opened this session and each unit-buffered log line
     // flushes, so the listing grew to hundreds of milliseconds per open and Play stop.
@@ -3773,7 +3774,8 @@ bool QtEditorEngine::reloadRuntimeScene(const std::string& scenePath, std::strin
         projectRoot = fs::path(sourcePath).parent_path();
     }
     loadEditorCameraMesh(projectRoot);
-    Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot, m_frameRenderer.get());
+    Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot,
+                                            m_frameRenderer ? &m_frameRenderer->Meshes() : nullptr);
     m_editorContext.RequestRebuildSceneVisuals();
     if (physicsActive() && m_joltPhysicsSystem && m_playPhysicsEnabled) {
         try {
@@ -3841,8 +3843,8 @@ void QtEditorEngine::handlePlayPhysicsError(const std::exception& e)
 void QtEditorEngine::SetGizmoSize(float size)
 {
     m_gizmoSize = size;
-    if (m_frameRenderer) {
-        m_frameRenderer->GetGizmo()->SetSizeMultiplier(size);
+    if (Hephaestus::RendererEditorFeatures* features = GetRendererEditorFeatures()) {
+        features->GetGizmo()->SetSizeMultiplier(size);
     }
 }
 

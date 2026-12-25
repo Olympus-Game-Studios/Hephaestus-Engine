@@ -36,7 +36,7 @@
 #include "../Assets/AssetMountRegistry.h"
 #include "../Assets/AssetPathPolicy.h"
 #include "../Assets/CharacterRuntime.h"
-#include "../Gfx/EngineFrameRenderer.h"
+#include "../Render/Renderer.h"
 #include "../Animation/CharacterPlayback.h"
 #include "../Scene/CharacterComponent.h"
 #include "../Core/EngineLog.h"
@@ -331,7 +331,7 @@ void LuaScriptEngine::SetProjectRoot(const std::filesystem::path& rootPath) {
     RebuildSearchPaths();
 }
 
-void LuaScriptEngine::SetFrameRenderer(Hephaestus::EngineFrameRenderer* renderer) {
+void LuaScriptEngine::SetFrameRenderer(Hephaestus::Renderer* renderer) {
     m_FrameRenderer = renderer;
 }
 
@@ -1580,7 +1580,7 @@ int LuaScriptEngine::Lua_Graphics_getMaxTextureSize(lua_State* L) {
 int LuaScriptEngine::Lua_Graphics_setScopeLens(lua_State* L) {
 #if LUA_AVAILABLE
     LuaScriptEngine* engine = GetInstance();
-    Hephaestus::EngineFrameRenderer::ScopeLens lens;
+    Hephaestus::ScopeLens lens;
     if (!lua_isnoneornil(L, 1)) {
         luaL_checktype(L, 1, LUA_TTABLE);
         auto number = [L](const char* key, float& out) {
@@ -4696,7 +4696,7 @@ void LuaScriptEngine::EndScriptPass(Scene& scene) {
     // upload inside Scene.instantiate (Director onUpdate) can abort the spawn.
     if (!m_ProjectRoot.empty()) {
         try {
-            Hephaestus::CharacterRuntime::BindScene(scene, m_ProjectRoot, m_FrameRenderer);
+            Hephaestus::CharacterRuntime::BindScene(scene, m_ProjectRoot, m_FrameRenderer ? &m_FrameRenderer->Meshes() : nullptr);
         } catch (const std::exception& ex) {
             std::cerr << "[Lua] Character bind after spawn failed: " << ex.what() << "\n";
         } catch (...) {

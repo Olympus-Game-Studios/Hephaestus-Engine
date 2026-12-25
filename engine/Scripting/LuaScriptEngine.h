@@ -31,7 +31,7 @@ class PluginScriptHost;
 class Scene;
 namespace Hephaestus {
 class InputSystem;
-class EngineFrameRenderer;
+class Renderer;
 }
 namespace Hephaestus::Navigation {
 class NavMesh;
@@ -264,7 +264,7 @@ public:
     /**
      * Renderer used to upload Character visuals when Scene.instantiate spawns a prefab.
      */
-    void SetFrameRenderer(Hephaestus::EngineFrameRenderer* renderer);
+    void SetFrameRenderer(Hephaestus::Renderer* renderer);
 
     /**
      * Shutdown and cleanup
@@ -418,7 +418,7 @@ private:
     std::uint32_t m_NavRandomState = 0x2545F491u;
     GLFWwindow* m_Window = nullptr;
     std::filesystem::path m_ProjectRoot;
-    Hephaestus::EngineFrameRenderer* m_FrameRenderer = nullptr;
+    Hephaestus::Renderer* m_FrameRenderer = nullptr;
     CameraBinding m_CameraBinding{};
     PhysicsBinding m_PhysicsBinding{};
     CharacterBinding m_CharacterBinding{};

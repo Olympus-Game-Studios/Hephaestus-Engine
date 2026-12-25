@@ -49,7 +49,7 @@ struct alignas(16) UniformBufferObject {
 
 // MaterialUBO: StandardMaterialCompiler.h
 
-constexpr VkDeviceSize kBoneUboSize = 128 * sizeof(Mat4);
+constexpr VkDeviceSize kBoneUboSize = kSkinBoneUboSize;
 constexpr float kLightIconHalfExtent = 0.045f; // fraction of the viewport half-height
 
 // Layout must match shaders/shadowmap_masked.vert:MaskedShadowPush (128 bytes, the guaranteed push constant size).
@@ -282,22 +282,57 @@ EngineFrameRenderer::~EngineFrameRenderer()
 
 static bool FindShadowCastingSun(const RenderScene* scene, Vec3& outDirection);
 
-bool EngineFrameRenderer::Init(VulkanDevice* device, VulkanSwapchain* swapchain, bool editorOverlays)
+const RendererProfile& EngineFrameRenderer::Profile() const
+{
+    return Hephaestus::StandardRendererProfile();
+}
+
+nlohmann::json EngineFrameRenderer::DescribeState(bool detailed) const
+{
+    nlohmann::json state = DescribeRendererState(*this, detailed);
+    state["renderer"] = {{"id", Profile().id}, {"name", Profile().name}};
+    return state;
+}
+
+nlohmann::json EngineFrameRenderer::SummarizeProfile(uint64_t firstFrame, uint64_t frameCount) const
+{
+    return SummarizeRendererProfile(*this, firstFrame, frameCount);
+}
+
+void EngineFrameRenderer::SetOptimizations(const RendererOptimizations& optimizations)
+{
+    m_visibilityMode = optimizations.visibility;
+    m_shadowCullingMode = optimizations.shadowCulling;
+    m_instancingEnabled = optimizations.instancing;
+    m_materialCacheEnabled = optimizations.materialCache;
+}
+
+bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
 {
     if (m_initialized) {
         std::cerr << "[EngineFrameRenderer] Already initialized\n";
         return false;
     }
-    m_editorOverlays = editorOverlays;
+    m_editorOverlays = info.editorOverlays;
+    m_assetChangeChecks = info.assetChangeChecks;
     
-    if (!device || !swapchain) {
+    if (!info.device || !info.target) {
         std::cerr << "[EngineFrameRenderer] Invalid device or swapchain\n";
         return false;
     }
     
-    m_device = device;
-    m_swapchain = swapchain;
+    m_device = info.device;
+    m_swapchain = info.target;
     m_deviceLost = false;
+    m_meshes.Init(m_device, m_editorOverlays,
+                  {[this](MeshGPU& mesh) { allocateSkinnedBoneDescriptor(mesh); },
+                   [this](MeshGPU& mesh) {
+                       m_probeGI.ForgetMesh(mesh.vertexBuffer.buffer);
+                       if (mesh.boneDescriptorSet != VK_NULL_HANDLE && m_skinned.bonePool != VK_NULL_HANDLE) {
+                           vkFreeDescriptorSets(m_device->device, m_skinned.bonePool, 1, &mesh.boneDescriptorSet);
+                           mesh.boneDescriptorSet = VK_NULL_HANDLE;
+                       }
+                   }});
     if (const char* prepare = std::getenv("HEPHAESTUS_PIPELINE_PREPARE"); prepare && *prepare) {
         m_pipelinePrepareThreads = std::max(0, std::atoi(prepare)); // 0: build at first draw, as before A5.1
     }
@@ -604,7 +639,7 @@ void EngineFrameRenderer::finishCapture()
     m_capture.fence = VK_NULL_HANDLE;
 }
 
-bool EngineFrameRenderer::PollFrameCapture(FrameCapture& out, std::string& outError)
+bool EngineFrameRenderer::PollFrameCapture(RendererFrameCapture& out, std::string& outError)
 {
     finishCapture();
     if (!m_capture.error.empty()) {
@@ -824,10 +859,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     ++m_frameSerial;
     RetireIdleEntries(m_characterBonePalettes, m_frameSerial, MAX_FRAMES_IN_FLIGHT,
                       [this](CharacterBoneGpu& gpu) { releaseCharacterBonePalette(gpu); });
-    RetireIdleEntries(m_retiredMeshes, m_frameSerial, MAX_FRAMES_IN_FLIGHT, [this](RetiredMesh& retired) {
-        m_probeGI.ForgetMesh(retired.mesh.vertexBuffer.buffer);
-        retired.mesh.Destroy(m_device->allocator);
-    });
+    m_meshes.BeginFrame(m_frameSerial, MAX_FRAMES_IN_FLIGHT);
     destroyRetiredPipelines(false); // programs no material uses any more
     
     // Deferred readback fallback: if the immediate readback below didn't run
@@ -933,7 +965,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     if (scene) {
         // Bounds from a sync that predates the current mesh library may be stale: draw everything this frame.
         m_frameVisibility.mode =
-            scene->SyncedMeshBoundsRevision() == m_meshBoundsRevision ? m_visibilityMode : VisibilityMode::Off;
+            scene->SyncedMeshBoundsRevision() == m_meshes.MeshBoundsRevision() ? m_visibilityMode : VisibilityMode::Off;
         const Frustum frustum = Frustum::FromViewProjection(m_frameViewMatrix, m_frameProjectionMatrix);
         m_frameVisibility.query = QueryVisibility(*scene, frustum, m_frameVisibility.mode, m_mainVisibility);
         m_mainVisibilityCulls = m_frameVisibility.mode != VisibilityMode::Off && frustum.valid;
@@ -952,9 +984,9 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
                 const auto* material = reinterpret_cast<const MaterialUBO*>(
                     m_materialRegistry.Data(resolvedMaterial(*scene, *object, 0).entry));
                 for (size_t meshHandle : object->meshParts) {
-                    if (meshHandle >= m_meshLibrary.size() || m_meshLibrary[meshHandle].skinned) continue;
+                    if (meshHandle >= m_meshes.Entries().size() || m_meshes.Entries()[meshHandle].skinned) continue;
                     ProbeTraceInstance instance;
-                    instance.mesh = &m_meshLibrary[meshHandle];
+                    instance.mesh = &m_meshes.Entries()[meshHandle];
                     instance.world = object->world;
                     instance.albedo = material->albedo;
                     instance.emissive = vscale(material->emissive, material->emissiveStrength);
@@ -1364,317 +1396,6 @@ void EngineFrameRenderer::Shutdown()
 // ============================================================================
 // Mesh Library Management
 // ============================================================================
-
-size_t EngineFrameRenderer::AddMesh(MeshGPU mesh)
-{
-    ++m_meshBoundsRevision;
-    m_meshLibrary.push_back(std::move(mesh));
-    size_t handle = m_meshLibrary.size() - 1;
-    allocateSkinnedBoneDescriptor(m_meshLibrary[handle]);
-    
-    if (!m_meshLibrary[handle].sourceKey.empty()) {
-        m_meshLibraryLookup[m_meshLibrary[handle].sourceKey] = handle;
-    }
-    
-    return handle;
-}
-
-size_t EngineFrameRenderer::AddStaticMesh(const std::string& name, const MeshData& data,
-                                          const std::filesystem::path& sourcePath, bool imported)
-{
-    ScopedRenderCost uploadCost(Costs().meshUploads);
-    if (!m_device || data.vertices.empty() || data.indices.empty()) {
-        return MeshRendererComponent::InvalidMesh;
-    }
-
-    VmaAllocator allocator = m_device->allocator;
-    VkDevice device = m_device->device;
-
-    MeshGPU mesh{};
-    mesh.name = name;
-    mesh.sourcePath = sourcePath;
-    mesh.sourceKey = sourcePath.generic_string();
-    mesh.vertexCount = static_cast<uint32_t>(data.vertices.size());
-    mesh.indexCount = static_cast<uint32_t>(data.indices.size());
-    mesh.submeshes = data.submeshes;
-    mesh.bounds = data.bounds;
-    mesh.imported = imported;
-    if (m_editorOverlays) {
-        mesh.cpuPositions.reserve(data.vertices.size());
-        for (const Vertex& v : data.vertices) {
-            mesh.cpuPositions.emplace_back(v.pos[0], v.pos[1], v.pos[2]);
-        }
-        mesh.cpuIndices = data.indices;
-    }
-
-    // Ray-traced probes build acceleration structures from these buffers and read triangles by address.
-    const VkBufferUsageFlags rayTracingUsage = m_device->SupportsRayQuery()
-        ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
-        : 0;
-    const VkDeviceSize vbSize = data.vertices.size() * sizeof(Vertex);
-    mesh.vertexBuffer.Create(allocator, vbSize,
-        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rayTracingUsage,
-        VMA_MEMORY_USAGE_GPU_ONLY);
-    const VkDeviceSize ibSize = data.indices.size() * sizeof(uint32_t);
-    mesh.indexBuffer.Create(allocator, ibSize,
-        VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rayTracingUsage,
-        VMA_MEMORY_USAGE_GPU_ONLY);
-
-    VulkanBuffer stagingVB;
-    stagingVB.Create(allocator, vbSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
-    void* mapped = nullptr;
-    vmaMapMemory(allocator, stagingVB.allocation, &mapped);
-    std::memcpy(mapped, data.vertices.data(), static_cast<size_t>(vbSize));
-    vmaUnmapMemory(allocator, stagingVB.allocation);
-
-    VulkanBuffer stagingIB;
-    stagingIB.Create(allocator, ibSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
-    vmaMapMemory(allocator, stagingIB.allocation, &mapped);
-    std::memcpy(mapped, data.indices.data(), static_cast<size_t>(ibSize));
-    vmaUnmapMemory(allocator, stagingIB.allocation);
-
-    VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    cmdAlloc.commandPool = m_device->commandPool;
-    cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cmdAlloc.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    vkAllocateCommandBuffers(device, &cmdAlloc, &cmd);
-
-    VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(cmd, &beginInfo);
-    VkBufferCopy copyRegion{};
-    copyRegion.size = vbSize;
-    vkCmdCopyBuffer(cmd, stagingVB.buffer, mesh.vertexBuffer.buffer, 1, &copyRegion);
-    copyRegion.size = ibSize;
-    vkCmdCopyBuffer(cmd, stagingIB.buffer, mesh.indexBuffer.buffer, 1, &copyRegion);
-    vkEndCommandBuffer(cmd);
-
-    VkSubmitInfo submitInfo{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &cmd;
-    vkQueueSubmit(m_device->graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
-    vkQueueWaitIdle(m_device->graphicsQueue);
-
-    vkFreeCommandBuffers(device, m_device->commandPool, 1, &cmd);
-    stagingVB.Destroy(allocator);
-    stagingIB.Destroy(allocator);
-
-    return AddMesh(std::move(mesh));
-}
-
-void EngineFrameRenderer::retireMesh(MeshGPU&& mesh)
-{
-    if (!mesh.vertexBuffer.buffer && !mesh.indexBuffer.buffer) {
-        return;
-    }
-    RetiredMesh retired;
-    retired.mesh = std::move(mesh);
-    retired.lastUsedFrame = m_frameSerial;
-    m_retiredMeshes.emplace(m_nextRetiredMesh++, std::move(retired));
-    mesh = MeshGPU{};
-}
-
-size_t EngineFrameRenderer::UploadDynamicMesh(size_t handle, const std::string& name, const MeshData& data)
-{
-    ScopedRenderCost uploadCost(Costs().meshUploads);
-    if (!m_device || data.vertices.empty() || data.indices.empty()) {
-        ReleaseDynamicMesh(handle);
-        return MeshRendererComponent::InvalidMesh;
-    }
-    VmaAllocator allocator = m_device->allocator;
-    MeshGPU mesh{};
-    mesh.name = name;
-    mesh.vertexCount = static_cast<uint32_t>(data.vertices.size());
-    mesh.indexCount = static_cast<uint32_t>(data.indices.size());
-    mesh.submeshes = data.submeshes;
-    mesh.bounds = data.bounds;
-    if (m_editorOverlays) {
-        mesh.cpuPositions.reserve(data.vertices.size());
-        for (const Vertex& v : data.vertices) {
-            mesh.cpuPositions.emplace_back(v.pos[0], v.pos[1], v.pos[2]);
-        }
-        mesh.cpuIndices = data.indices;
-    }
-    const VkBufferUsageFlags rayTracingUsage = m_device->SupportsRayQuery()
-        ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
-        : 0;
-    // Host-visible, written directly: no staging copy and no queue wait.
-    mesh.vertexBuffer.Create(allocator, data.vertices.size() * sizeof(Vertex),
-                             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | rayTracingUsage, VMA_MEMORY_USAGE_CPU_TO_GPU,
-                             const_cast<Vertex*>(data.vertices.data()));
-    mesh.indexBuffer.Create(allocator, data.indices.size() * sizeof(uint32_t),
-                            VK_BUFFER_USAGE_INDEX_BUFFER_BIT | rayTracingUsage, VMA_MEMORY_USAGE_CPU_TO_GPU,
-                            const_cast<uint32_t*>(data.indices.data()));
-
-    ++m_meshBoundsRevision;
-    if (handle < m_meshLibrary.size()) {
-        retireMesh(std::move(m_meshLibrary[handle]));
-        m_meshLibrary[handle] = std::move(mesh);
-        return handle;
-    }
-    if (!m_freeDynamicMeshSlots.empty()) {
-        const size_t slot = m_freeDynamicMeshSlots.back();
-        m_freeDynamicMeshSlots.pop_back();
-        m_meshLibrary[slot] = std::move(mesh);
-        return slot;
-    }
-    m_meshLibrary.push_back(std::move(mesh));
-    return m_meshLibrary.size() - 1;
-}
-
-void EngineFrameRenderer::ReleaseDynamicMesh(size_t handle)
-{
-    if (handle >= m_meshLibrary.size()) {
-        return;
-    }
-    retireMesh(std::move(m_meshLibrary[handle]));
-    m_meshLibrary[handle] = MeshGPU{};
-    ++m_meshBoundsRevision;
-    m_freeDynamicMeshSlots.push_back(handle);
-}
-
-size_t EngineFrameRenderer::AddSkinnedMesh(const std::string& name,
-                                           const std::vector<SkinnedVertex>& vertices,
-                                           const std::vector<uint32_t>& indices,
-                                           const std::vector<MeshData::Submesh>& submeshes,
-                                           const AABB& bounds,
-                                           const std::vector<Mat4>& bonePalette,
-                                           const std::filesystem::path& sourcePath,
-                                           bool imported)
-{
-    ScopedRenderCost uploadCost(Costs().meshUploads);
-    if (!m_device || vertices.empty() || indices.empty()) {
-        return SIZE_MAX;
-    }
-
-    MeshGPU mesh{};
-    mesh.name = name;
-    mesh.sourcePath = sourcePath;
-    mesh.sourceKey = sourcePath.generic_string();
-    mesh.vertexCount = static_cast<uint32_t>(vertices.size());
-    mesh.indexCount = static_cast<uint32_t>(indices.size());
-    mesh.submeshes = submeshes;
-    mesh.bounds = bounds;
-    mesh.imported = imported;
-    mesh.skinned = true;
-    mesh.boneCount = static_cast<uint32_t>(
-        std::min(bonePalette.size(), static_cast<size_t>(128)));
-
-    const VkDeviceSize vbSize = sizeof(SkinnedVertex) * vertices.size();
-    mesh.vertexBuffer.Create(m_device->allocator, vbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                             VMA_MEMORY_USAGE_CPU_TO_GPU);
-    void* mapped = nullptr;
-    if (vmaMapMemory(m_device->allocator, mesh.vertexBuffer.allocation, &mapped) == VK_SUCCESS) {
-        std::memcpy(mapped, vertices.data(), static_cast<size_t>(vbSize));
-        vmaFlushAllocation(m_device->allocator, mesh.vertexBuffer.allocation, 0, VK_WHOLE_SIZE);
-        vmaUnmapMemory(m_device->allocator, mesh.vertexBuffer.allocation);
-    }
-
-    const VkDeviceSize ibSize = sizeof(uint32_t) * indices.size();
-    mesh.indexBuffer.Create(m_device->allocator, ibSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                            VMA_MEMORY_USAGE_CPU_TO_GPU);
-    if (vmaMapMemory(m_device->allocator, mesh.indexBuffer.allocation, &mapped) == VK_SUCCESS) {
-        std::memcpy(mapped, indices.data(), static_cast<size_t>(ibSize));
-        vmaFlushAllocation(m_device->allocator, mesh.indexBuffer.allocation, 0, VK_WHOLE_SIZE);
-        vmaUnmapMemory(m_device->allocator, mesh.indexBuffer.allocation);
-    }
-
-    std::vector<Mat4> palette(128, Mat4::Identity());
-    const size_t copyCount = std::min(bonePalette.size(), palette.size());
-    for (size_t i = 0; i < copyCount; ++i) {
-        palette[i] = bonePalette[i];
-    }
-    mesh.skinBounds = BuildSkinBounds(vertices, palette.size());
-    if (mesh.skinBounds.valid) {
-        mesh.restPoseBounds = PosedSkinBounds(mesh.skinBounds, palette.data(), palette.size());
-    }
-    mesh.boneBuffer.Create(m_device->allocator, kBoneUboSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                           VMA_MEMORY_USAGE_CPU_TO_GPU);
-    if (vmaMapMemory(m_device->allocator, mesh.boneBuffer.allocation, &mapped) == VK_SUCCESS) {
-        std::memcpy(mapped, palette.data(), static_cast<size_t>(kBoneUboSize));
-        vmaFlushAllocation(m_device->allocator, mesh.boneBuffer.allocation, 0, VK_WHOLE_SIZE);
-        vmaUnmapMemory(m_device->allocator, mesh.boneBuffer.allocation);
-    }
-
-    return AddMesh(std::move(mesh));
-}
-
-MeshGPU* EngineFrameRenderer::GetMesh(size_t handle)
-{
-    if (handle >= m_meshLibrary.size()) return nullptr;
-    return &m_meshLibrary[handle];
-}
-
-size_t EngineFrameRenderer::GetMeshHandle(const std::string& sourceKey) const
-{
-    auto it = m_meshLibraryLookup.find(sourceKey);
-    if (it != m_meshLibraryLookup.end()) {
-        return it->second;
-    }
-    return SIZE_MAX;
-}
-
-void EngineFrameRenderer::AddMeshAlias(const std::string& aliasKey, size_t handle)
-{
-    if (aliasKey.empty() || handle >= m_meshLibrary.size()) return;
-    // Only insert if the key is not already mapped
-    m_meshLibraryLookup.emplace(aliasKey, handle);
-}
-
-void EngineFrameRenderer::WaitGpuIdle()
-{
-    if (m_device && m_device->device) {
-        vkDeviceWaitIdle(m_device->device);
-    }
-}
-
-void EngineFrameRenderer::InvalidateMesh(const std::string& sourceKey)
-{
-    if (sourceKey.empty()) {
-        return;
-    }
-    auto it = m_meshLibraryLookup.find(sourceKey);
-    if (it == m_meshLibraryLookup.end()) {
-        return;
-    }
-    const size_t handle = it->second;
-    for (auto lookup = m_meshLibraryLookup.begin(); lookup != m_meshLibraryLookup.end();) {
-        if (lookup->second == handle) {
-            lookup = m_meshLibraryLookup.erase(lookup);
-        } else {
-            ++lookup;
-        }
-    }
-    if (handle < m_meshLibrary.size() && m_device) {
-        MeshGPU& mesh = m_meshLibrary[handle];
-        m_probeGI.ForgetMesh(mesh.vertexBuffer.buffer);
-        if (mesh.boneDescriptorSet != VK_NULL_HANDLE && m_skinned.bonePool != VK_NULL_HANDLE) {
-            vkFreeDescriptorSets(m_device->device, m_skinned.bonePool, 1, &mesh.boneDescriptorSet);
-            mesh.boneDescriptorSet = VK_NULL_HANDLE;
-        }
-        mesh.Destroy(m_device->allocator);
-        ++m_meshBoundsRevision;
-    }
-}
-
-bool EngineFrameRenderer::MeshBounds(size_t meshHandle, RenderMeshBounds& out) const
-{
-    if (meshHandle >= m_meshLibrary.size()) return false;
-    const MeshGPU& mesh = m_meshLibrary[meshHandle];
-    // Same test the passes use to skip a part.
-    if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
-        mesh.indexBuffer.buffer == VK_NULL_HANDLE) {
-        return false;
-    }
-    out.bounds = mesh.bounds;
-    out.skinned = mesh.skinned;
-    out.skin = mesh.skinned ? &mesh.skinBounds : nullptr;
-    out.restPoseBounds = mesh.restPoseBounds;
-    return true;
-}
 
 // ============================================================================
 // Private: Resource Creation
@@ -2532,7 +2253,7 @@ void EngineFrameRenderer::cleanupSkinnedResources()
         m_skinned.boneSetLayout = VK_NULL_HANDLE;
     }
     m_skinned.layoutReady = false;
-    for (auto& mesh : m_meshLibrary) {
+    for (auto& mesh : m_meshes.Entries()) {
         mesh.boneDescriptorSet = VK_NULL_HANDLE;
     }
 }
@@ -3903,8 +3624,8 @@ void EngineFrameRenderer::collectShadowCasters(const RenderScene& scene, const F
         const ResolvedMaterial surface = slotMaterial(0);
 
         for (size_t handle : object->meshParts) {
-            if (handle >= m_meshLibrary.size()) continue;
-            const MeshGPU& mesh = m_meshLibrary[handle];
+            if (handle >= m_meshes.Entries().size()) continue;
+            const MeshGPU& mesh = m_meshes.Entries()[handle];
             if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
             VkDescriptorSet boneSet = resolveSkinnedBoneSet(*object, mesh);
             const bool skinned = mesh.skinned && boneSet != VK_NULL_HANDLE &&
@@ -4329,7 +4050,7 @@ double EngineFrameRenderer::preparePipelines(const RenderScene* scene, bool scen
                 continue;
             }
             const bool rigid = std::any_of(object->meshParts.begin(), object->meshParts.end(), [this](size_t handle) {
-                return handle < m_meshLibrary.size() && !m_meshLibrary[handle].skinned;
+                return handle < m_meshes.Entries().size() && !m_meshes.Entries()[handle].skinned;
             });
             if (!rigid) continue;
             if (previous && previous->flags == object->flags && previous->meshAsset == object->meshAsset &&
@@ -4831,8 +4552,8 @@ size_t EngineFrameRenderer::MaterialSourceAdapter::SlotCount(const RenderObject&
 {
     size_t slots = std::max({size_t(1), static_cast<size_t>(std::max(object.submeshCount, 0)), object.materialPaths.size()});
     for (size_t handle : object.meshParts) {
-        if (handle >= renderer.m_meshLibrary.size()) continue;
-        for (const auto& submesh : renderer.m_meshLibrary[handle].submeshes) {
+        if (handle >= renderer.m_meshes.Entries().size()) continue;
+        for (const auto& submesh : renderer.m_meshes.Entries()[handle].submeshes) {
             slots = std::max(slots, static_cast<size_t>(std::max(submesh.materialSlot, 0)) + 1);
         }
     }
@@ -5075,10 +4796,10 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
                         m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14]);
         };
         for (size_t meshHandle : object->meshParts) {
-            if (meshHandle >= m_meshLibrary.size()) {
+            if (meshHandle >= m_meshes.Entries().size()) {
                 continue;
             }
-            const MeshGPU& mesh = m_meshLibrary[meshHandle];
+            const MeshGPU& mesh = m_meshes.Entries()[meshHandle];
             if (mesh.skinned || mesh.cpuIndices.empty()) {
                 continue;
             }
@@ -5170,7 +4891,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
         return stats;
     };
 
-    if (scene && !m_meshLibrary.empty()) {
+    if (scene && !m_meshes.Entries().empty()) {
         if (config.isPlaying) {
             if (const auto& activeCamera = scene->ActiveCamera()) {
                 Mat4 rebase = Mat4::Multiply(m_frameViewFrame, Mat4::Invert(activeCamera->world));
@@ -5216,8 +4937,8 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 // Draws this record would have issued, for "before culling" diagnostics.
                 ++m_frameVisibility.culled;
                 for (size_t handle : object.meshParts) {
-                    if (handle >= m_meshLibrary.size()) continue;
-                    const MeshGPU& mesh = m_meshLibrary[handle];
+                    if (handle >= m_meshes.Entries().size()) continue;
+                    const MeshGPU& mesh = m_meshes.Entries()[handle];
                     if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
                     if (mesh.submeshes.empty()) {
                         ++m_frameVisibility.culledDraws;
@@ -5249,10 +4970,10 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
             };
             bool drewAny = false;
             for (size_t handle : object.meshParts) {
-                if (handle >= m_meshLibrary.size()) {
+                if (handle >= m_meshes.Entries().size()) {
                     continue;
                 }
-                const MeshGPU& mesh = m_meshLibrary[handle];
+                const MeshGPU& mesh = m_meshes.Entries()[handle];
                 if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
                     mesh.indexBuffer.buffer == VK_NULL_HANDLE) {
                     continue;
@@ -5325,9 +5046,9 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
             }
         }
 
-        const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
-        if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0) {
-            const MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
+        const size_t cameraMeshHandle = m_meshes.GetMeshHandle(kEditorCameraMeshKey);
+        if (cameraMeshHandle < m_meshes.Entries().size() && m_meshes.Entries()[cameraMeshHandle].indexCount > 0) {
+            const MeshGPU& mesh = m_meshes.Entries()[cameraMeshHandle];
             static const MaterialComponent cameraMaterial(Vec3(0.6f, 0.6f, 0.7f));
             const VkPipeline pipeline = m_pipeline->GetPipeline(false, wantWireframe);
             if (pipeline != VK_NULL_HANDLE) {
@@ -5349,9 +5070,9 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
         lists.mainBatchMs = std::chrono::duration<float, std::milli>(Clock::now() - mainBatchStart).count();
 
         // Particles: camera-facing quads of the built-in plane, coloured and faded over each particle's life.
-        const size_t planeHandle = GetMeshHandle("builtin://plane");
-        if (planeHandle < m_meshLibrary.size() && m_meshLibrary[planeHandle].indexCount > 0) {
-            const MeshGPU& plane = m_meshLibrary[planeHandle];
+        const size_t planeHandle = m_meshes.GetMeshHandle("builtin://plane");
+        if (planeHandle < m_meshes.Entries().size() && m_meshes.Entries()[planeHandle].indexCount > 0) {
+            const MeshGPU& plane = m_meshes.Entries()[planeHandle];
             const float* v = m_frameViewMatrix.m;
             const Vec3 viewRight(v[0], v[4], v[8]);
             const Vec3 viewUp(v[1], v[5], v[9]);
@@ -5425,7 +5146,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
         const bool localShadows = config.renderShadows && m_localShadow.IsValid() && !m_localShadowJobs.empty();
         if (directionalShadow || localShadows) {
             // Bounds from a sync that predates the current mesh library may be stale: cull nothing this frame.
-            lists.shadowMode = scene->SyncedMeshBoundsRevision() == m_meshBoundsRevision ? m_shadowCullingMode
+            lists.shadowMode = scene->SyncedMeshBoundsRevision() == m_meshes.MeshBoundsRevision() ? m_shadowCullingMode
                                                                                          : Hephaestus::VisibilityMode::Off;
             const auto queryStart = Clock::now();
             if (directionalShadow) {
@@ -5537,8 +5258,8 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 const uint32_t row =
                     SameMatrix(object->world, object->model) ? object->id.index : transientRow(object->world, object->entityId);
                 for (size_t meshHandle : object->meshParts) {
-                    if (meshHandle >= m_meshLibrary.size()) continue;
-                    const MeshGPU& mesh = m_meshLibrary[meshHandle];
+                    if (meshHandle >= m_meshes.Entries().size()) continue;
+                    const MeshGPU& mesh = m_meshes.Entries()[meshHandle];
                     if (mesh.skinned || mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
                     Hephaestus::DrawItem item;
                     item.key.pipeline = HandleKey(m_directionalShadow.pipeline);
@@ -5561,8 +5282,8 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 if (mainViewCulls(*object)) continue; // the ID image uses the main camera's matrices
                 const bool backfaceCulling = object->Has(kRenderBackfaceCulling);
                 for (size_t handle : object->meshParts) {
-                    if (handle >= m_meshLibrary.size()) continue;
-                    const MeshGPU& mesh = m_meshLibrary[handle];
+                    if (handle >= m_meshes.Entries().size()) continue;
+                    const MeshGPU& mesh = m_meshes.Entries()[handle];
                     if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
                         mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
                     const VkDescriptorSet boneSet = resolveSkinnedBoneSet(*object, mesh);
@@ -5582,10 +5303,10 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                     lists.items.push_back(item);
                 }
             }
-            const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
-            if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0 &&
+            const size_t cameraMeshHandle = m_meshes.GetMeshHandle(kEditorCameraMeshKey);
+            if (cameraMeshHandle < m_meshes.Entries().size() && m_meshes.Entries()[cameraMeshHandle].indexCount > 0 &&
                 m_idPicker.pipeline != VK_NULL_HANDLE) {
-                const MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
+                const MeshGPU& mesh = m_meshes.Entries()[cameraMeshHandle];
                 for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
                     if (ContainsEntityId(config.editorLockedEntities, handle)) continue;
                     Hephaestus::DrawItem item;
@@ -5875,7 +5596,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         }
     }
     
-    if (scene && !m_meshLibrary.empty()) {
+    if (scene && !m_meshes.Entries().empty()) {
         const FrameDrawLists& lists = m_drawLists;
         int drawnCount = 0;
         VkBuffer currentVertexBuffer = VK_NULL_HANDLE;
@@ -5988,7 +5709,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         m_lastFrameStats = {};
         if (debugPrint) {
             std::cout << "[EngineFrameRenderer] No scene or empty mesh library: scene=" << (void*)scene 
-                      << " meshLibrary.size=" << m_meshLibrary.size() << "\n";
+                      << " meshLibrary.size=" << m_meshes.Entries().size() << "\n";
         }
     }
     
@@ -6114,8 +5835,8 @@ void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd, uint32_t imageInde
         if (!object.Has(kRenderHasMesh)) return;
         const Mat4& modelMatrix = object.model;
         for (size_t handle : object.meshParts) {
-            if (handle >= m_meshLibrary.size()) continue;
-            const MeshGPU& mesh = m_meshLibrary[handle];
+            if (handle >= m_meshes.Entries().size()) continue;
+            const MeshGPU& mesh = m_meshes.Entries()[handle];
             if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE ||
                 mesh.indexBuffer.buffer == VK_NULL_HANDLE) continue;
 
@@ -6161,9 +5882,9 @@ void EngineFrameRenderer::recordOutlines(VkCommandBuffer cmd, uint32_t imageInde
         drawOutline(*object, hiddenOutline);
     }
 
-    const size_t cameraMeshHandle = GetMeshHandle(kEditorCameraMeshKey);
-    if (cameraMeshHandle < m_meshLibrary.size() && m_meshLibrary[cameraMeshHandle].indexCount > 0) {
-        const MeshGPU& mesh = m_meshLibrary[cameraMeshHandle];
+    const size_t cameraMeshHandle = m_meshes.GetMeshHandle(kEditorCameraMeshKey);
+    if (cameraMeshHandle < m_meshes.Entries().size() && m_meshes.Entries()[cameraMeshHandle].indexCount > 0) {
+        const MeshGPU& mesh = m_meshes.Entries()[cameraMeshHandle];
         for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
             if (isSelected(handle)) {
                 m_outlineRenderer.Draw(cmd, m_descriptorSets[imageIndex], mesh.vertexBuffer.buffer,
@@ -6506,18 +6227,7 @@ void EngineFrameRenderer::destroyAllResources()
     
     cleanupSkinnedResources();
 
-    // Cleanup mesh library
-    for (auto& mesh : m_meshLibrary) {
-        mesh.Destroy(m_device->allocator);
-    }
-    m_meshLibrary.clear();
-    ++m_meshBoundsRevision;
-    m_meshLibraryLookup.clear();
-    for (auto& retired : m_retiredMeshes) {
-        retired.second.mesh.Destroy(m_device->allocator);
-    }
-    m_retiredMeshes.clear();
-    m_freeDynamicMeshSlots.clear();
+    m_meshes.Shutdown();
     
     cleanupBillboardResources();
     for (auto& texture : m_editorIconTextures) {

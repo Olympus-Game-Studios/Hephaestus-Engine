@@ -2,7 +2,9 @@
 //
 // HEPHAESTUS_RENDER_SCENE_COUNTS="1000,25000" overrides the scalability ladder.
 // HEPHAESTUS_RENDER_SCENE_BENCH=1 also prints steady-state and dynamic synchronization timings.
+#include "Gfx/GpuMeshLibrary.h"
 #include "Render/RenderPreparation.h"
+#include "Render/Renderer.h"
 #include "Render/RenderScene.h"
 #include "Scene/Components.h"
 #include "Scene/Scene.h"
@@ -915,6 +917,63 @@ void PreparationTracking()
     CHECK(records.size() == 2);
 }
 
+// The renderer interface without a device: registration, identity, the scene inputs it hands hosts, comparison
+// switches, and that a failed Init leaves nothing behind.
+void RendererInterfaceContract()
+{
+    using namespace Hephaestus;
+    const std::vector<RendererRegistration>& registrations = RegisteredRenderers();
+    CHECK(registrations.size() == 1);
+    CHECK(!registrations.empty() && registrations.front().profile().id == StandardRendererProfile().id);
+    CHECK(!registrations.empty() && registrations.front().profile().implemented);
+    CHECK(CreateRenderer("no-such-renderer") == nullptr);
+    CHECK(CreateRenderer(StandardRendererProfile().id) != nullptr);
+
+    std::unique_ptr<Renderer> renderer = CreateRenderer();
+    CHECK(renderer != nullptr);
+    if (!renderer) return;
+    CHECK(&renderer->Profile() == &StandardRendererProfile());
+    CHECK(!renderer->IsInitialized());
+    CHECK(!renderer->Init({}));
+    CHECK(!renderer->IsInitialized());
+    CHECK(renderer->EditorFeatures() == nullptr);
+
+    // Meshes need a device: uploads fail cleanly instead of reaching Vulkan.
+    MeshData quad;
+    quad.vertices.resize(3);
+    quad.indices = {0, 1, 2};
+    CHECK(renderer->Meshes().AddStaticMesh("quad", quad, "test://quad", false) == MeshRendererComponent::InvalidMesh);
+    CHECK(renderer->Meshes().GetMeshHandle("test://quad") == SIZE_MAX);
+    CHECK(renderer->Meshes().GetMeshCount() == 0);
+
+    // Hosts synchronize with what the renderer resolves: its mesh bounds and its material store.
+    const RenderSceneSyncOptions options = renderer->SceneSyncOptions(true);
+    CHECK(options.editorData);
+    CHECK(options.meshBounds == &renderer->Meshes());
+    CHECK(options.materials && options.materials == renderer->Materials());
+    Scene scene;
+    Entity entity = scene.CreateEntity("Mesh");
+    entity.AddComponent<MeshRendererComponent>().meshAssetPath = "builtin://cube";
+    RenderScene renderScene;
+    renderScene.Synchronize(scene, options);
+    CHECK(renderScene.Objects().size() == 1);
+    CHECK(renderScene.SyncedMeshBoundsRevision() == renderer->Meshes().MeshBoundsRevision());
+
+    RendererOptimizations optimizations = renderer->GetOptimizations();
+    optimizations.visibility = VisibilityMode::Off;
+    optimizations.shadowCulling = VisibilityMode::Linear;
+    optimizations.instancing = false;
+    optimizations.materialCache = false;
+    renderer->SetOptimizations(optimizations);
+    const RendererOptimizations roundTrip = renderer->GetOptimizations();
+    CHECK(roundTrip.visibility == VisibilityMode::Off && roundTrip.shadowCulling == VisibilityMode::Linear);
+    CHECK(!roundTrip.instancing && !roundTrip.materialCache);
+
+    renderer->Shutdown();
+    renderer->Shutdown();
+    CHECK(!renderer->IsInitialized());
+}
+
 int main()
 {
     PreparationTracking();
@@ -936,6 +995,7 @@ int main()
     BoundsSourceRevisionUpdatesEveryRecord();
     LargeRandomEditsMatchFreshExtraction();
     LargeSceneScalability();
+    RendererInterfaceContract();
     if (g_failures) {
         std::cerr << g_failures << " render scene check(s) failed\n";
         return 1;

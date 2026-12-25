@@ -14,8 +14,7 @@
 #include "../Automation/UIAutomation.h"
 #include "../Automation/ViewportAutomation.h"
 #include "../Core/SimulationExecutionMode.h"
-#include "../Gfx/EngineFrameRenderer.h"
-#include "../Gfx/RendererDiagnostics.h"
+#include "../Render/Renderer.h"
 #include "../Physics/CharacterControllerSystem.h"
 #include "../Physics/JoltPhysicsEngine.h"
 #include "../Physics/JoltPhysicsSystem.h"
@@ -37,7 +36,7 @@ public:
     RuntimeBackend(Scene& scene, InputSystem& input, HephaestusUI::UISystem& ui,
                    HephaestusUI::UIContext& uiContext, Physics::JoltPhysicsEngine& physicsEngine,
                    Physics::JoltPhysicsSystem& physics, Physics::CharacterControllerSystem& characterControllers,
-                   Hephaestus::EngineFrameRenderer& frameRenderer, std::string rootDir, std::string projectName,
+                   Hephaestus::Renderer& frameRenderer, std::string rootDir, std::string projectName,
                    std::function<void(float)> stepFrame)
         : m_scene(scene), m_input(input), m_ui(ui), m_uiContext(uiContext),
           m_physicsEngine(physicsEngine), m_physics(physics), m_characterControllers(characterControllers),
@@ -155,7 +154,7 @@ public:
     }
     bool PollViewportCapture(Automation::AutomationBackend::ViewportPixels& pixels, std::string& outError) override
     {
-        Hephaestus::EngineFrameRenderer::FrameCapture frame;
+        Hephaestus::RendererFrameCapture frame;
         if (!m_frameRenderer.PollFrameCapture(frame, outError)) return false;
         pixels.width = frame.width;
         pixels.height = frame.height;
@@ -167,12 +166,12 @@ public:
 
     Automation::Json GetRendererDiagnostics(bool detailed) const override
     {
-        return DescribeRendererState(m_frameRenderer, detailed);
+        return m_frameRenderer.DescribeState(detailed);
     }
     std::uint64_t RenderedFrameCount() const override { return m_frameRenderer.RenderedFrameCount(); }
     Automation::Json GetRendererProfile(std::uint64_t firstFrame, std::uint64_t frameCount) const override
     {
-        return SummarizeRendererProfile(m_frameRenderer, firstFrame, frameCount);
+        return m_frameRenderer.SummarizeProfile(firstFrame, frameCount);
     }
     bool SetRendererVisibilityMode(std::string_view mode, std::string& outError) override
     {
@@ -181,17 +180,23 @@ public:
             outError = "mode must be off, linear or spatial";
             return false;
         }
-        m_frameRenderer.SetVisibilityMode(parsed);
+        RendererOptimizations optimizations = m_frameRenderer.GetOptimizations();
+        optimizations.visibility = parsed;
+        m_frameRenderer.SetOptimizations(optimizations);
         return true;
     }
     bool SetRendererInstancing(bool enabled, std::string&) override
     {
-        m_frameRenderer.SetInstancingEnabled(enabled);
+        RendererOptimizations optimizations = m_frameRenderer.GetOptimizations();
+        optimizations.instancing = enabled;
+        m_frameRenderer.SetOptimizations(optimizations);
         return true;
     }
     bool SetRendererMaterialCache(bool enabled, std::string&) override
     {
-        m_frameRenderer.SetMaterialCacheEnabled(enabled);
+        RendererOptimizations optimizations = m_frameRenderer.GetOptimizations();
+        optimizations.materialCache = enabled;
+        m_frameRenderer.SetOptimizations(optimizations);
         return true;
     }
     bool SetRendererShadowCulling(std::string_view mode, std::string& outError) override
@@ -201,7 +206,9 @@ public:
             outError = "mode must be off, linear or spatial";
             return false;
         }
-        m_frameRenderer.SetShadowCullingMode(parsed);
+        RendererOptimizations optimizations = m_frameRenderer.GetOptimizations();
+        optimizations.shadowCulling = parsed;
+        m_frameRenderer.SetOptimizations(optimizations);
         return true;
     }
 
@@ -215,7 +222,7 @@ private:
     Physics::JoltPhysicsEngine& m_physicsEngine;
     Physics::JoltPhysicsSystem& m_physics;
     Physics::CharacterControllerSystem& m_characterControllers;
-    Hephaestus::EngineFrameRenderer& m_frameRenderer;
+    Hephaestus::Renderer& m_frameRenderer;
     std::string m_rootDir;
     std::string m_projectName;
     std::function<void(float)> m_stepFrame;
@@ -228,7 +235,7 @@ PackagedAutomation::PackagedAutomation(Scene& scene, InputSystem& input,
                                        Physics::JoltPhysicsEngine& physicsEngine,
                                        Physics::JoltPhysicsSystem& physics,
                                        Physics::CharacterControllerSystem& characterControllers,
-                                       Hephaestus::EngineFrameRenderer& frameRenderer, std::string rootDir,
+                                       Hephaestus::Renderer& frameRenderer, std::string rootDir,
                                        std::string projectName, std::function<void(float)> stepFrame)
     : m_backend(std::make_unique<RuntimeBackend>(scene, input, ui, uiContext, physicsEngine, physics,
                                                  characterControllers, frameRenderer, std::move(rootDir),

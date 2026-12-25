@@ -58,7 +58,8 @@
 // Engine core
 #include "../Gfx/VulkanBuffer.h"
 #include "../Gfx/VulkanDevice.h"
-#include "../Gfx/EngineFrameRenderer.h"
+#include "../Gfx/GpuMeshLibrary.h"
+#include "../Render/Renderer.h"
 #include "../Gfx/VulkanSwapchain.h"
 
 // Physics
@@ -621,8 +622,10 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
-    Hephaestus::EngineFrameRenderer frameRenderer;
-    if (!frameRenderer.Init(&vkdev, &swap, false)) {
+    // The renderer outlives nothing it borrows: it is shut down before the swapchain and the device below.
+    const std::unique_ptr<Hephaestus::Renderer> rendererInstance = Hephaestus::CreateRenderer();
+    Hephaestus::Renderer& frameRenderer = *rendererInstance;
+    if (!frameRenderer.Init({&vkdev, &swap, /*editorOverlays=*/false, /*assetChangeChecks=*/false})) {
         Bootstrap::ShowFatalError("Renderer Error", "Failed to initialize the frame renderer.");
         frameRenderer.Shutdown();
         swap.Cleanup();
@@ -633,7 +636,6 @@ int main(int argc, char* argv[]) {
         Bootstrap::Shutdown();
         return -1;
     }
-    frameRenderer.SetAssetChangeChecks(false); // packaged assets don't change while the game runs
     HP_LOG(Info, "Swapchain extent: " + std::to_string(swap.extent.width) + "x" + std::to_string(swap.extent.height));
     
     Bootstrap::EndStage(InitStage::Renderer, true);
@@ -686,9 +688,9 @@ int main(int argc, char* argv[]) {
     {
         Hephaestus::Construction::MeshSink sink;
         sink.upload = [&frameRenderer](size_t existing, const std::string& name, const MeshData& mesh) {
-            return frameRenderer.UploadDynamicMesh(existing, name, mesh);
+            return frameRenderer.Meshes().UploadDynamicMesh(existing, name, mesh);
         };
-        sink.release = [&frameRenderer](size_t handle) { frameRenderer.ReleaseDynamicMesh(handle); };
+        sink.release = [&frameRenderer](size_t handle) { frameRenderer.Meshes().ReleaseDynamicMesh(handle); };
         construction.SetMeshSink(std::move(sink));
     }
     if (const int built = [&] {
@@ -900,7 +902,7 @@ int main(int argc, char* argv[]) {
     scriptsStartStage.reset();
 
     // ── Generate Builtin Primitive Meshes ─────────────────────────
-    Hephaestus::AddBuiltinMeshes(frameRenderer);
+    Hephaestus::AddBuiltinMeshes(frameRenderer.Meshes());
     HP_LOG(Info, "Generated builtin primitive meshes");
 
     // ── Load Scene Meshes ─────────────────────────
@@ -908,7 +910,7 @@ int main(int argc, char* argv[]) {
     {
         const fs::path characterRoot = !g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot;
         Hephaestus::SceneLifecycleStage stage("characterBind");
-        Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer);
+        Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer.Meshes());
     }
     
     // Resolves, loads and uploads one renderer's mesh; used for the scene and for prefabs spawned by scripts.
@@ -931,7 +933,7 @@ int main(int argc, char* argv[]) {
             // Normalize to lowercase for comparison
             std::transform(builtinKey.begin(), builtinKey.end(), builtinKey.begin(), ::tolower);
 
-            size_t builtinHandle = frameRenderer.GetMeshHandle(builtinKey);
+            size_t builtinHandle = frameRenderer.Meshes().GetMeshHandle(builtinKey);
             if (builtinHandle != SIZE_MAX) {
                 renderer.meshHandle = builtinHandle;
                 loaded = true;
@@ -952,12 +954,12 @@ int main(int argc, char* argv[]) {
         std::string meshKey = renderer.meshAssetPath;
 
         // Check if already loaded
-        size_t cachedIdx = frameRenderer.GetMeshHandle(meshKey);
+        size_t cachedIdx = frameRenderer.Meshes().GetMeshHandle(meshKey);
         if (cachedIdx != SIZE_MAX) {
             renderer.meshHandle = cachedIdx;
 
             // Sync submesh count from cached mesh
-            const MeshGPU& cachedMesh = *frameRenderer.GetMesh(cachedIdx);
+            const MeshGPU& cachedMesh = *frameRenderer.Meshes().GetMesh(cachedIdx);
             int cachedSubmeshCount = cachedMesh.submeshes.empty() ? 1 : static_cast<int>(cachedMesh.submeshes.size());
             if (renderer.submeshCount != cachedSubmeshCount) {
                 HP_LOG(Info, "    Syncing submeshCount from cached mesh: " + std::to_string(renderer.submeshCount) + " -> " + std::to_string(cachedSubmeshCount));
@@ -1100,7 +1102,7 @@ int main(int argc, char* argv[]) {
                 // Lowercase for builtin:// key matching
                 std::transform(stem.begin(), stem.end(), stem.begin(), ::tolower);
                 std::string builtinKey = "builtin://" + stem;
-                size_t builtinHandle = frameRenderer.GetMeshHandle(builtinKey);
+                size_t builtinHandle = frameRenderer.Meshes().GetMeshHandle(builtinKey);
                 if (builtinHandle != SIZE_MAX) {
                     renderer.meshHandle = builtinHandle;
                     HP_LOG(Warning, "  " + entityName + ": mesh file " + renderer.meshAssetPath + " is missing; using " + builtinKey + " instead, which may differ in size");
@@ -1122,14 +1124,14 @@ int main(int argc, char* argv[]) {
 
         if (ModelImporter::LoadModel(meshPath, meshData, importError)) {
             HP_LOG(Info, "    Model imported, uploading to GPU...");
-            size_t idx = frameRenderer.AddStaticMesh(meshKey, meshData, meshKey, false);
+            size_t idx = frameRenderer.Meshes().AddStaticMesh(meshKey, meshData, meshKey, false);
             if (idx != MeshRendererComponent::InvalidMesh) {
                 renderer.meshHandle = idx;
-                frameRenderer.AddMeshAlias(meshKey, idx);
-                frameRenderer.AddMeshAlias(meshPath.lexically_normal().generic_string(), idx);
+                frameRenderer.Meshes().AddMeshAlias(meshKey, idx);
+                frameRenderer.Meshes().AddMeshAlias(meshPath.lexically_normal().generic_string(), idx);
 
                 // Update submesh count from the loaded mesh data
-                const MeshGPU& loadedMesh = *frameRenderer.GetMesh(idx);
+                const MeshGPU& loadedMesh = *frameRenderer.Meshes().GetMesh(idx);
                 int newSubmeshCount = loadedMesh.submeshes.empty() ? 1 : static_cast<int>(loadedMesh.submeshes.size());
                 if (renderer.submeshCount != newSubmeshCount) {
                     HP_LOG(Info, "    Updating submeshCount: " + std::to_string(renderer.submeshCount) + " -> " + std::to_string(newSubmeshCount));
@@ -1203,15 +1205,14 @@ int main(int argc, char* argv[]) {
     };
     loadSceneMeshes();
     
-    HP_LOG(Info, "Loaded " + std::to_string(frameRenderer.GetMeshCount()) + " unique meshes to GPU");
+    HP_LOG(Info, "Loaded " + std::to_string(frameRenderer.Meshes().GetMeshCount()) + " unique meshes to GPU");
 
     // Materials, compiled programs and their pipelines while the scene loads (A5.1), not on the frames that first draw
     // them. The frame loop's synchronization then finds nothing new; what appears later is prepared before the frame
     // that draws it.
     auto prepareSceneRendering = [&]() {
         Hephaestus::SceneLifecycleStage stage("renderPrepare");
-        renderScene.Synchronize(scene, {/*editorData=*/false, /*meshBounds=*/&frameRenderer,
-                                        /*materials=*/frameRenderer.Materials()});
+        renderScene.Synchronize(scene, frameRenderer.SceneSyncOptions(/*editorData=*/false));
         frameRenderer.PrepareScene(renderScene);
     };
     prepareSceneRendering();
@@ -1252,7 +1253,7 @@ int main(int argc, char* argv[]) {
             Entity entity(entityHandle, &scene);
             auto& renderer = entity.GetComponent<MeshRendererComponent>();
             
-            if (!renderer.HasValidMesh() || renderer.meshHandle >= frameRenderer.GetMeshCount()) {
+            if (!renderer.HasValidMesh() || renderer.meshHandle >= frameRenderer.Meshes().GetMeshCount()) {
                 continue;
             }
             
@@ -1261,7 +1262,7 @@ int main(int argc, char* argv[]) {
                 entityName = entity.GetComponent<TagComponent>().tag;
             }
             
-            const MeshGPU& mesh = *frameRenderer.GetMesh(renderer.meshHandle);
+            const MeshGPU& mesh = *frameRenderer.Meshes().GetMesh(renderer.meshHandle);
             size_t submeshCount = mesh.submeshes.empty() ? 1 : mesh.submeshes.size();
             size_t materialSlotCount = renderer.appliedMaterialPaths.size();
             
@@ -1386,7 +1387,7 @@ int main(int argc, char* argv[]) {
         construction.Update(scene);
         loadSceneMeshes();
         const fs::path characterRoot = !g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot;
-        Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer);
+        Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer.Meshes());
         prepareSceneRendering();
         luaEngine.OnSimulationStarted();
         cppScripts.AwakeScripts();
@@ -1547,8 +1548,7 @@ int main(int argc, char* argv[]) {
         frameRenderer.SubmitHUICommands(uiRenderer.GetDrawCommands());
 
         // Synchronization point: gameplay, animation and render interpolation are done for this frame.
-        renderScene.Synchronize(scene, {/*editorData=*/false, /*meshBounds=*/&frameRenderer,
-                                        /*materials=*/frameRenderer.Materials()});
+        renderScene.Synchronize(scene, frameRenderer.SceneSyncOptions(/*editorData=*/false));
         const bool rendered = frameRenderer.RenderFrame(&renderScene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
         physicsSystem.RestoreSimulationPoses(scene);
         if (!rendered) {

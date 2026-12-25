@@ -32,7 +32,7 @@
 
 #include "QtViewportWindow.h"
 #include "../../Gfx/NativeSurface.h"
-#include "../../Gfx/EngineFrameRenderer.h"
+#include "../../Render/Renderer.h"
 #include "../HephaestusUI/UIRenderer.h"
 #include "../../Core/EditorContext.h"
 #include "../../Core/EditorCameraController.h"
@@ -207,7 +207,14 @@ public:
     /**
      * @brief Get the frame renderer (for direct mesh library access if needed).
      */
-    Hephaestus::EngineFrameRenderer* GetFrameRenderer() { return m_frameRenderer.get(); }
+    Hephaestus::Renderer* GetFrameRenderer() { return m_frameRenderer.get(); }
+    /// Editor composition of the renderer (picking, gizmo, wireframe, material preview), or null.
+    Hephaestus::RendererEditorFeatures* GetRendererEditorFeatures()
+    {
+        return m_frameRenderer ? m_frameRenderer->EditorFeatures() : nullptr;
+    }
+    /// The viewport's presentation target, or null before the renderer starts.
+    const VulkanSwapchain* GetSwapchain() const { return m_swapchain.get(); }
 
     void SetPreRenderCallback(std::function<void(float dt)> callback) {
         m_preRenderCallback = std::move(callback);
@@ -407,7 +414,7 @@ private:
     void connectViewport(QtViewportWindow* window);
     bool createSwapchain();
     void renderFrame();
-    /** Applies GPU viewport pick once readback completes (see EngineFrameRenderer::TakeViewportPickResult). */
+    /** Applies GPU viewport pick once readback completes (see RendererEditorFeatures::TakeViewportPickResult). */
     void tryApplyCompletedViewportPick();
     void createTestMesh();
     void cleanupVulkanResources();
@@ -461,7 +468,7 @@ private:
     std::unique_ptr<VulkanSwapchain> m_swapchain;
     
     // Shared frame renderer
-    std::unique_ptr<Hephaestus::EngineFrameRenderer> m_frameRenderer;
+    std::unique_ptr<Hephaestus::Renderer> m_frameRenderer;
     // Render-relevant state extracted from the active scene once per frame, just before RenderFrame.
     Hephaestus::RenderScene m_renderScene;
     std::function<void(float dt)> m_preRenderCallback;

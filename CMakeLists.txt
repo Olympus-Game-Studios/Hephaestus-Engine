@@ -411,6 +411,8 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/ProbeGI.cpp
     engine/Gfx/ProbeRayTracer.cpp
     engine/Gfx/EngineFrameRenderer.cpp
+    engine/Gfx/GpuMeshLibrary.cpp
+    engine/Gfx/RendererRegistry.cpp
     engine/Gfx/StandardMaterialCompiler.cpp
     engine/Gfx/RenderProfiling.cpp
     engine/Gfx/RendererDiagnostics.cpp

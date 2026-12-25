@@ -4,7 +4,7 @@
  */
 
 #include "EditorCameraController.h"
-#include "../Gfx/EngineFrameRenderer.h"
+#include "../Render/Renderer.h"
 #include <algorithm>
 #include <cmath>
 

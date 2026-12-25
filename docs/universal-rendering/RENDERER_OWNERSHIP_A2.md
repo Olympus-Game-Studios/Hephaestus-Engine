@@ -2,6 +2,8 @@
 
 Recorded 2026-12-19 against the working tree based on `ea15a53`. This maps what exists today, what triggers each lifetime, and where each responsibility should land according to [the target architecture](UNIVERSAL_RENDERING_ARCHITECTURE.md#ownership-and-minimum-contracts). A2 moved no code between owners. It fixed lifetimes where a contained fix existed and wrote down the rest so that A3 and later milestones can make the moves one at a time. Measurements are in [the A2 report](RENDERING_A2_REPORT.md).
 
+**A5.3 update.** Hosts no longer construct `EngineFrameRenderer`. They create a `Renderer` through `CreateRenderer`, and the mesh library moved into `GpuMeshLibrary`, still at renderer lifetime. The current ownership and destruction order is in [RENDERER_INTERFACE_ARCHITECTURE.md](RENDERER_INTERFACE_ARCHITECTURE.md). The tables below describe the state A2 recorded.
+
 ## Lifetimes that exist today
 
 | Lifetime | Begins | Ends | Examples |

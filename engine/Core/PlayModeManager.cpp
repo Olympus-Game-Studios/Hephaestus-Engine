@@ -14,7 +14,7 @@
 #include "../Scripting/PluginScriptHost.h"
 #include "../Scripting/ScriptEngine.h"
 #include "../Scripting/LuaScriptComponent.h"
-#include "../Gfx/EngineFrameRenderer.h"
+#include "../Render/Renderer.h"
 #include "EditorContext.h"
 
 #include <iostream>
