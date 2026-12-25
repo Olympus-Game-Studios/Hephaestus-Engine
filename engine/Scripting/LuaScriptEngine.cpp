@@ -1546,6 +1546,15 @@ void LuaScriptEngine::RegisterGraphicsBindings() {
     lua_setfield(m_State, -2, "getMaxTextureSize");
     lua_pushcfunction(m_State, Lua_Graphics_setScopeLens);
     lua_setfield(m_State, -2, "setScopeLens");
+    const luaL_Reg quality[] = {{"getRenderer", Lua_Graphics_getRenderer},
+                                {"getRenderers", Lua_Graphics_getRenderers},
+                                {"setRenderer", Lua_Graphics_setRenderer},
+                                {"getQualityProfile", Lua_Graphics_getQualityProfile},
+                                {"setQualityProfile", Lua_Graphics_setQualityProfile},
+                                {"getQualitySettings", Lua_Graphics_getQualitySettings},
+                                {"setQualitySetting", Lua_Graphics_setQualitySetting},
+                                {nullptr, nullptr}};
+    luaL_setfuncs(m_State, quality, 0);
     lua_setglobal(m_State, "Graphics");
 #endif
 }
@@ -1571,6 +1580,169 @@ int LuaScriptEngine::Lua_Graphics_getMaxTextureSize(lua_State* L) {
     LuaScriptEngine* engine = GetInstance();
     lua_pushinteger(L, engine && engine->m_FrameRenderer ? engine->m_FrameRenderer->GetMaxMaterialTextureSize() : 0);
     return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+#if LUA_AVAILABLE
+int LuaScriptEngine::applyGraphicsChoice(lua_State* L) {
+    lua_newtable(L);
+    if (!m_Graphics || !m_FrameRenderer) return 1;
+    Hephaestus::GraphicsRequest& request = m_Graphics->request;
+    std::vector<std::string> messages;
+    const Hephaestus::RendererQualitySettings wanted = Hephaestus::ResolveQuality(
+        request.config, m_FrameRenderer->Profile(), m_Graphics->profile, request.user.custom, messages);
+    m_FrameRenderer->SetQuality(wanted);
+    std::vector<std::string> restart = Hephaestus::QualityChangesNeedingRestart(m_FrameRenderer->GetQuality(), wanted);
+    const Hephaestus::GraphicsSelection next = Hephaestus::ResolveGraphics(request);
+    if (next.renderer && next.renderer->id != m_FrameRenderer->Profile().id) restart.push_back("renderer");
+    if (!m_Graphics->userPath.empty()) {
+        std::string error;
+        if (!Hephaestus::SaveUserGraphicsSettings(m_Graphics->userPath, request.user, error)) messages.push_back(error);
+    }
+    for (const std::string& message : messages) {
+        Hephaestus::EngineLog::Write(Hephaestus::EngineLogLevel::Warning, message, "Graphics");
+    }
+    for (size_t i = 0; i < restart.size(); ++i) {
+        lua_pushstring(L, restart[i].c_str());
+        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    }
+    return 1;
+}
+#endif
+
+int LuaScriptEngine::Lua_Graphics_getRenderer(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_pushstring(L, engine && engine->m_FrameRenderer ? engine->m_FrameRenderer->Profile().id.c_str() : "");
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_getRenderers(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_newtable(L);
+    if (!engine || !engine->m_Graphics) return 1;
+    lua_Integer index = 0;
+    const Hephaestus::GraphicsRequest& request = engine->m_Graphics->request;
+    for (const std::string& id : request.config.allowedRenderers) {
+        const Hephaestus::RendererProfile* profile = Hephaestus::FindRendererProfile(id);
+        if (!profile) continue;
+        const std::string why = Hephaestus::WhyRendererUnavailable(*profile, request.config, request.device);
+        lua_newtable(L);
+        lua_pushstring(L, profile->id.c_str());
+        lua_setfield(L, -2, "id");
+        lua_pushstring(L, profile->name.c_str());
+        lua_setfield(L, -2, "name");
+        lua_pushboolean(L, why.empty());
+        lua_setfield(L, -2, "available");
+        lua_pushstring(L, why.c_str());
+        lua_setfield(L, -2, "reason");
+        lua_rawseti(L, -2, ++index);
+    }
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setRenderer(lua_State* L) {
+#if LUA_AVAILABLE
+    const char* id = luaL_checkstring(L, 1);
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine || !engine->m_Graphics) return engine ? engine->applyGraphicsChoice(L) : 0;
+    Hephaestus::GraphicsRequest& request = engine->m_Graphics->request;
+    const Hephaestus::RendererProfile* profile = Hephaestus::FindRendererProfile(id);
+    const auto& allowed = request.config.allowedRenderers;
+    if (*id && (!profile || std::find(allowed.begin(), allowed.end(), profile->id) == allowed.end())) {
+        return luaL_error(L, "Graphics.setRenderer: \"%s\" is not a renderer this game supports", id);
+    }
+    request.user.renderer = *id ? profile->id : std::string();
+    return engine->applyGraphicsChoice(L);
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_getQualityProfile(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_pushstring(L, engine && engine->m_Graphics ? engine->m_Graphics->profile.c_str() : "");
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setQualityProfile(lua_State* L) {
+#if LUA_AVAILABLE
+    const char* profile = luaL_checkstring(L, 1);
+    if (!Hephaestus::IsQualityProfile(profile)) {
+        return luaL_error(L, "Graphics.setQualityProfile: \"%s\" is not low, medium, high, ultra or custom", profile);
+    }
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) return 0;
+    if (engine->m_Graphics) engine->m_Graphics->profile = engine->m_Graphics->request.user.profile = profile;
+    return engine->applyGraphicsChoice(L);
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_getQualitySettings(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_newtable(L);
+    if (!engine || !engine->m_FrameRenderer) return 1;
+    const Hephaestus::RendererQualitySettings& settings = engine->m_FrameRenderer->GetQuality();
+    for (const Hephaestus::QualitySettingInfo& info : Hephaestus::QualitySettings()) {
+        const double value = info.get(settings);
+        if (info.kind == Hephaestus::QualitySettingKind::Toggle) lua_pushboolean(L, value != 0.0);
+        else if (info.kind == Hephaestus::QualitySettingKind::Scale) lua_pushnumber(L, value);
+        else lua_pushinteger(L, static_cast<lua_Integer>(value));
+        lua_setfield(L, -2, info.key);
+    }
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setQualitySetting(lua_State* L) {
+#if LUA_AVAILABLE
+    const char* key = luaL_checkstring(L, 1);
+    const Hephaestus::QualitySettingInfo* info = Hephaestus::FindQualitySetting(key);
+    if (!info) return luaL_error(L, "Graphics.setQualitySetting: there is no setting \"%s\"", key);
+    const bool toggle = info->kind == Hephaestus::QualitySettingKind::Toggle;
+    if (toggle) luaL_checktype(L, 2, LUA_TBOOLEAN);
+    const double value = toggle ? lua_toboolean(L, 2) : luaL_checknumber(L, 2);
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) return 0;
+    if (engine->m_Graphics && engine->m_FrameRenderer) {
+        Hephaestus::UserGraphicsSettings& user = engine->m_Graphics->request.user;
+        // The custom profile starts from what is on screen now, with everything but this setting unchanged.
+        std::vector<std::string> ignored;
+        Hephaestus::RendererQualitySettings settings = Hephaestus::ResolveQuality(
+            engine->m_Graphics->request.config, engine->m_FrameRenderer->Profile(), engine->m_Graphics->profile,
+            user.custom, ignored);
+        Hephaestus::SetQualitySetting(settings, *info, value);
+        user.custom = Hephaestus::QualityToJson(settings);
+        // What this renderer never provides is not the player's choice for another one.
+        for (const std::string& missing : engine->m_FrameRenderer->Profile().unsupportedSettings) user.custom.erase(missing);
+        engine->m_Graphics->profile = user.profile = Hephaestus::kCustomQualityProfile;
+    }
+    return engine->applyGraphicsChoice(L);
 #else
     (void)L;
     return 0;

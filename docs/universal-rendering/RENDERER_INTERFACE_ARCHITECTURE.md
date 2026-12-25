@@ -95,9 +95,11 @@ host
 
 The editor and the packaged game run the same production renderer: both call `CreateRenderer()` with no id and get `EngineFrameRenderer`.
 
-## What Multi-Renderer 1.0 builds on
+## What Multi-Renderer 1.0 built on this
 
-- **Registration.** Add Standard Performance's profile to `KnownRendererProfiles` with its real capabilities, and add a `RendererRegistration` beside Standard's. `CreateRenderer(id)` already selects by profile id.
-- **Selection.** Project and startup selection only choose the id that is passed to `CreateRenderer`. Device capability validation (`Profile().requiredDevice`) happens before `Init`.
-- **Implementation sharing.** Fidelity and Performance differ in passes, features and defaults (plan). The smallest step: turn `EngineFrameRenderer`'s Standard core into the shared implementation, with a feature set chosen at `Init`, and register two profiles over it. The mesh library, render scene, materials, visibility, batching and preparation are already shared.
-- **Ids.** The current profile id is `standard`, with the name "Standard", and the planned one is `standard.performance`. Whether `standard` becomes `standard.fidelity` is a compatibility decision for A6/A7, because material compatibility results name the id.
+Implemented 2026-12-25 ([architecture](MULTI_RENDERER_ARCHITECTURE.md)). The interface above gained only quality: `RendererCreateInfo::quality`, `SetQuality`, `GetQuality`.
+
+- **Registration.** Two registrations over one shared core, with a `prepareTarget` hook that lets a renderer choose the scene colour format before the swapchain is created.
+- **Selection.** `ResolveGraphics` chooses the id that is passed to `CreateRenderer`, after `requiredDevice` is checked and before `Init`.
+- **Implementation sharing.** `EngineFrameRenderer` takes a `StandardFeatures` value at construction. No pass, library or material code was copied.
+- **Ids.** The profile id is now `standard.fidelity`. `standard`, the id used in this document and the A5.3 report, stays valid as an alias.

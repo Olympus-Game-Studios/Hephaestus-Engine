@@ -82,6 +82,7 @@ int main(int argc, char** argv) {
     Write(runtime / kPlayerExecutable, "fake executable");
     Write(runtime / "lua.dll", "fake lua");
     Write(runtime / "shaders" / "basic.vert.spv", "fake shader");
+    Write(runtime / "shaders" / "triangle_rt.frag.spv", "fake ray-traced shader");
     Write(runtime / "shaders" / "source" / "triangle.frag", "void main() {}");
     Write(project / "assets" / "materials" / "ship.hemshader", "a program no material needs");
     const std::string pluginManifest =
@@ -204,6 +205,24 @@ int main(int argc, char** argv) {
                 "builtin HDRIs are packaged");
     ok &= Check(fs::exists(content / ".hephaestus" / "physics_layers.json"),
                 "physics_layers.json is packaged");
+    ok &= Check(fs::exists(content / "shaders" / "triangle_rt.frag.spv") &&
+                    !fs::exists(content / ".hephaestus" / "graphics.json"),
+                "a project without graphics settings ships Standard Fidelity's shaders");
+    {
+        // Another output, so that the packages compared below are untouched.
+        BuildRequest rasterOnly = request;
+        rasterOnly.outputRoot = root / "output-performance";
+        const fs::path rasterContent = PackageStager::contentDirectory(rasterOnly.outputRoot / "Tiny_Game", "Tiny_Game");
+        Write(project / ".hephaestus" / "graphics.json", R"({"defaultRenderer":"standard.performance"})");
+        ok &= Check(stager.stage(rasterOnly, artifacts).success &&
+                        fs::exists(rasterContent / ".hephaestus" / "graphics.json") &&
+                        fs::exists(rasterContent / "shaders" / "basic.vert.spv") &&
+                        !fs::exists(rasterContent / "shaders" / "triangle_rt.frag.spv"),
+                    "a Standard Performance package has its settings and no ray-traced shaders");
+        Write(project / ".hephaestus" / "graphics.json", R"({"defaultRenderer":"canvas"})");
+        ok &= Check(!stager.stage(rasterOnly, artifacts).success, "a renderer that is not available is not packaged");
+        fs::remove(project / ".hephaestus" / "graphics.json");
+    }
     ok &= Check(!fs::exists(content / ".hephaestus" / "private.json"),
                 "other .hephaestus editor state is excluded");
     ok &= Check(fs::exists(content / "shaders" / "basic.vert.spv") &&

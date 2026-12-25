@@ -209,6 +209,7 @@ bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wiref
     fragStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     fragStage.module = fragShader;
     fragStage.pName = "main";
+    fragStage.pSpecializationInfo = &m_specialization;
 
     VkPipelineShaderStageCreateInfo stages[] = { vertStage, fragStage };
 

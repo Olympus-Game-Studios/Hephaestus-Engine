@@ -146,6 +146,14 @@ If the script's entity has a Camera component, these move that entity instead.
 | --- | --- |
 | `Graphics.setMaxTextureSize(pixels)` / `Graphics.getMaxTextureSize()` | Loads material textures at most this many pixels on their longer side, halving larger ones (0, the default, keeps every texture at its full size). Textures already loaded are reloaded at the new size, which takes a moment, so call it from a settings change rather than every frame. For a texture quality setting. |
 | `Graphics.setScopeLens(options)` / `Graphics.setScopeLens(nil)` | Draws a full-screen rifle scope over the view: the scene through a round lens with barrel distortion, colour fringing and darker edges, a dark tube around it, black outside and a mil-dot reticle with a red centre dot. `options`: `radius` (lens radius as a fraction of the screen height, 0.45), `distortion` (0.12), `aberration` (0.006), `edgeDarkening` (0.45), `ringWidth` (tube width as a fraction of the radius, 0.14), `opacity` (0 to 1, to fade it in and out), `reticle` (true). `nil` turns it off; it also goes when the scene changes or play stops. Zoom with the camera's field of view. |
+| `Graphics.getRenderer()` | The id of the renderer drawing the game, `"standard.fidelity"` or `"standard.performance"`. |
+| `Graphics.getRenderers()` | The renderers this game supports: a list of `id`, `name`, `available` (it runs on this PC) and `reason` (why not). |
+| `Graphics.setRenderer(id)` | Saves the player's renderer for the next start; `""` returns to the game's own choice. An error for a renderer the game doesn't support. Returns the changes that wait for a restart. |
+| `Graphics.getQualityProfile()` / `Graphics.setQualityProfile(name)` | The quality profile: `"low"`, `"medium"`, `"high"`, `"ultra"` or `"custom"`. Setting one applies it at once and saves it for the next start. Returns a list of what waits for a restart (`"rayTracing"`, `"renderer"`), empty when everything is applied. |
+| `Graphics.getQualitySettings()` | A table of every quality setting in use. The names are in [Renderers and graphics quality](graphics-settings.md#quality-profiles). |
+| `Graphics.setQualitySetting(name, value)` | Changes one setting, keeps the others as they are, and switches to the custom profile. Values outside a setting's range are clamped. Returns what waits for a restart. Changing shadow sizes or texture size pauses for a moment, so call it from a settings menu. |
+
+Quality choices made while playing in the editor end when Play stops.
 
 ## Physics
 

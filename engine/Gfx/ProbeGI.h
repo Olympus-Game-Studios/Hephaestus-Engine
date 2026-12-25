@@ -28,9 +28,14 @@ public:
     static constexpr uint32_t kSunMapResolution = 2048;
 
     // Layouts and placeholder data every lit draw binds; must succeed before the surface pipelines are built.
-    bool Init(VulkanDevice* device);
+    /// Without rayTracing the device's ray queries are not used: volumes draw their bakes.
+    bool Init(VulkanDevice* device, bool rayTracing = true);
     // Optional: without it the probes see the sun unoccluded.
     bool InitSunMap(VkRenderPass depthOnlyRenderPass);
+    /// Releases it; the device must be idle.
+    void ReleaseSunMap();
+    /// Live quality: no volumes at all, or no hardware tracing (volumes then use their bakes).
+    void SetQuality(bool volumes, bool rayTracing) { m_volumesEnabled = volumes; m_tracingEnabled = rayTracing; }
     void Shutdown();
     void ForgetMesh(VkBuffer vertexBuffer) { m_tracer.ForgetMesh(vertexBuffer); }
 
@@ -94,6 +99,9 @@ private:
     VkImageView m_sunView = VK_NULL_HANDLE;
     VkFramebuffer m_sunFramebuffer = VK_NULL_HANDLE;
     Mat4 m_sunViewProj;
+    bool m_volumesEnabled = true;
+    bool m_tracingEnabled = true;
+    bool m_reportedUnbaked = false;
     bool m_sunValid = false;
 
     // Swapchain-sized resources.

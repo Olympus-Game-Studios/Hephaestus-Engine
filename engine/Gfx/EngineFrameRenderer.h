@@ -66,15 +66,30 @@ class VulkanHUIRenderer;
 namespace Hephaestus {
 
 
+/// What sets one Standard renderer apart from the other on the shared core. Fixed for a renderer's life; everything a
+/// user can change is a RendererQualitySettings value instead.
+struct StandardFeatures {
+    const RendererProfile& (*profile)();
+    bool rayTracing;      ///< hardware ray queries, where the device, the settings and the scene use them
+    bool fastShadows;     ///< shadow maps filtered with four gathers, without penumbra search or cascade cross-fade
+    bool onDemandTargets; ///< shadow maps, the probe sun map and bloom exist only while the scene uses them
+    bool nearestLights;   ///< scenes with too many lights keep the nearest, not the first
+};
+/// PBR with the full shadow filter, penumbrae and optional ray tracing; its targets are allocated up front.
+const StandardFeatures& StandardFidelityFeatures();
+/// The same materials and scene for frame rate and memory (docs/universal-rendering/STANDARD_PERFORMANCE_ARCHITECTURE.md).
+const StandardFeatures& StandardPerformanceFeatures();
+
 /**
- * @brief Standard Fidelity: the Standard renderer behind the Renderer interface (CreateRenderer("standard")).
+ * @brief The shared core of the Standard renderers behind the Renderer interface; StandardFeatures makes it Standard
+ * Fidelity or Standard Performance.
  *
  * Hosts use it through Renderer and RendererEditorFeatures. The rest of its public surface is Standard's own
  * diagnostics (RendererDiagnostics reads it) and is not part of the interface.
  */
 class EngineFrameRenderer final : public Renderer, public RendererEditorFeatures {
 public:
-    EngineFrameRenderer();
+    explicit EngineFrameRenderer(const StandardFeatures& features = StandardFidelityFeatures());
     ~EngineFrameRenderer() override;
 
     // Non-copyable
@@ -82,7 +97,7 @@ public:
     EngineFrameRenderer& operator=(const EngineFrameRenderer&) = delete;
 
     // --- Renderer ---
-    const RendererProfile& Profile() const override;
+    const RendererProfile& Profile() const override { return m_features.profile(); }
     bool Init(const RendererCreateInfo& info) override;
     void Shutdown() override;
     bool IsInitialized() const override { return m_initialized; }
@@ -106,6 +121,9 @@ public:
     /// changes.
     void SetMaxMaterialTextureSize(uint32_t pixels) override;
     uint32_t GetMaxMaterialTextureSize() const override { return m_maxMaterialTextureSize; }
+
+    const RendererQualitySettings& GetQuality() const override { return m_quality; }
+    void SetQuality(const RendererQualitySettings& quality) override;
 
     void SubmitHUICommands(const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands) override;
     /// Every pass reads the render scene; none reads the ECS.
@@ -154,7 +172,17 @@ public:
     ProbeBakeGeometry CollectProbeBakeGeometry(Scene& scene) override;
     bool ProbeHardwareRayTracingAvailable() const override { return m_probeGI.HardwareRayTracingAvailable(); }
 
-    // --- Standard Fidelity diagnostics and comparison switches (RendererDiagnostics, SetOptimizations) ---
+    // --- Standard diagnostics and comparison switches (RendererDiagnostics, SetOptimizations) ---
+    /// The optional render targets that exist now; 0 or false: not allocated.
+    struct RenderTargets {
+        uint32_t sunAtlas = 0;  ///< side in texels
+        uint32_t localTile = 0; ///< one tile of the 8x4 spot and point shadow atlas
+        bool probeSun = false;
+        bool bloom = false;
+        bool operator==(const RenderTargets&) const = default;
+    };
+    const RenderTargets& AllocatedTargets() const { return m_targets; }
+    VkExtent2D SceneExtent() const;
     /// Pipeline preparation totals since the renderer started, for diagnostics.
     struct PipelinePreparationInfo {
         bool enabled = true;
@@ -214,6 +242,20 @@ public:
     VulkanPipeline* GetPipeline() const { return m_pipeline.get(); }
     bool HasHUIOverlay() const;
 private:
+    // Shadow resources
+    struct ShadowMap {
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView imageView = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        VkRenderPass renderPass = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        uint32_t resolution = 4096;
+        bool IsValid() const { return image != VK_NULL_HANDLE; }
+    };
+
     // Initialization helpers
     bool createPipeline();
     bool createSyncObjects();
@@ -221,6 +263,16 @@ private:
     bool createUniformBuffers();
     bool createDescriptorSets();
     bool createShadowResources();
+    RenderTargets neededTargets(const RenderScene* scene) const;
+    /// Creates what the scene needs (waiting for the GPU when something changes); exact also releases what it does not.
+    void updateRenderTargets(const RenderScene* scene, bool exact);
+    bool createShadowTarget(ShadowMap& map, uint32_t width, uint32_t height);
+    void destroyShadowTarget(ShadowMap& map);
+    void destroyShadowResources();
+    void writeShadowDescriptors(size_t imageIndex);
+    void writeBloomDescriptor();
+    /// LightingUBO::lightTiles: which lights can reach each tile of the view.
+    void assignLightTiles(struct LightingUBO& lighting) const;
     bool createBillboardResources();
     bool createSkinnedBoneLayout();
     bool createSkinnedMainPipelines();
@@ -298,6 +350,13 @@ private:
     void destroyAllResources();
 
 private:
+    const StandardFeatures& m_features;
+    RendererQualitySettings m_quality;
+    RenderTargets m_targets;
+    bool m_targetsStale = false;       // a quality change: bring the targets in line before the next frame
+    bool m_rayTracingStarted = false;  // the shaders and device structures were chosen with ray tracing
+    int cascadeCount() const { return std::clamp(static_cast<int>(m_quality.sunShadowCascades), 1, CSM_CASCADE_COUNT); }
+
     bool m_initialized = false;
     bool m_swapchainDirty = false;
     bool m_deviceLost = false;
@@ -634,28 +693,12 @@ private:
     bool m_materialDebugLogged = false;
     int m_materialDebugDrawCount = 0;
 
-    // Shadow resources
-    struct ShadowMap {
-        VkImage image = VK_NULL_HANDLE;
-        VkImageView imageView = VK_NULL_HANDLE;
-        VkSampler sampler = VK_NULL_HANDLE;
-        VkFramebuffer framebuffer = VK_NULL_HANDLE;
-        VkRenderPass renderPass = VK_NULL_HANDLE;
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-        VmaAllocation allocation = VK_NULL_HANDLE;
-        uint32_t resolution = 4096;
-        bool IsValid() const { return image != VK_NULL_HANDLE; }
-        void Destroy();
-    };
     ShadowMap m_directionalShadow;
 
-    // Point and spot light shadows share one depth atlas of 512x512 tiles (shaders/triangle.frag:localShadow).
-    static constexpr uint32_t kLocalShadowTile = 512;
+    // Point (six tiles each) and spot light shadows share one depth atlas of 8x4 square tiles, m_targets.localTile
+    // texels wide (shaders/triangle.frag:localShadow): room for the most RendererQualitySettings allows, 4 and 8.
     static constexpr uint32_t kLocalShadowColumns = 8;
     static constexpr uint32_t kLocalShadowRows = 4;
-    static constexpr int kMaxShadowedPointLights = 4;  // six tiles each
-    static constexpr int kMaxShadowedSpotLights = 8;
     ShadowMap m_localShadow;  // shares m_directionalShadow's render pass, pipelines and sampler
     struct LocalShadowJob {
         Mat4 viewProj;
@@ -667,7 +710,6 @@ private:
     std::vector<LocalShadowJob> m_localShadowJobs;  // filled by updateLightingUBO, drawn by recordLocalShadowPass
     bool m_traceShadows = false;    // some light asked for ray-traced shadows this frame (set by updateLightingUBO)
     bool m_sunRayTraced = false;    // the sun's shadow is ray traced, so the cascade pass is skipped
-    bool createLocalShadowResources();
     void transitionShadowMapForSampling(VkImage image);
     void recordLocalShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene, const FrameRenderConfig& config);
     // The ray-query build of triangle.frag reads the scene acceleration structure in ProbeGI's set.
@@ -907,6 +949,7 @@ private:
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE; // linear, clamped: bloom and scene reads
         uint32_t frame = 0;
         bool bloomThisFrame = false;
     };

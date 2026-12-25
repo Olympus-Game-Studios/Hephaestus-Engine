@@ -4,6 +4,8 @@ Use statically selectable official modules behind an internal registry. Keep the
 
 **A5.3:** the internal registry exists: `RegisteredRenderers()` and `CreateRenderer(id)` in `engine/Render/Renderer.h`, with Standard Fidelity as the default and only entry ([design](RENDERER_INTERFACE_ARCHITECTURE.md)). It is a static list compiled into the engine. There is no plugin-loaded renderer and no descriptor beyond the A4.6 `RendererProfile`.
 
+**Multi-Renderer 1.0:** the list has two entries, `standard.fidelity` (default) and `standard.performance`, chosen at startup ([architecture](MULTI_RENDERER_ARCHITECTURE.md)). It is still internal, with no public ABI.
+
 ## Integrating Plugin System 1.0
 
 Reuse plugin IDs, manifests, enablement, content mounts, settings, importer, validation, automation and material-node registrations from PluginAPI/PluginAPI.h and existing host services. Reuse Build/PackageStager.cpp runtime entries and content staging. The script-language packaging hook is a precedent for specialized tooling. It cannot initialize a graphics device. Keep HP_GetPluginExports and API 1 compatible. Do not make the game instantiate EditorPluginHost or load Qt.

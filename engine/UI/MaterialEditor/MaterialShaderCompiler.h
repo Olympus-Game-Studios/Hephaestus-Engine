@@ -38,10 +38,12 @@ std::filesystem::path FindMaterialShaderSourceDirectory();
 /// without compiling.
 MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::filesystem::path& shaderSourceDirectory,
                                                  const Hephaestus::CompiledMaterialShader* reusable = nullptr);
-/// The same from already generated Standard GLSL (GenerateMaterialShader).
+/// The same from already generated Standard GLSL (GenerateMaterialShader). Without rayTraced only the raster build is
+/// made; a reused program may still have both.
 MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGenerationResult& generated,
                                                   const std::filesystem::path& shaderSourceDirectory,
-                                                  const Hephaestus::CompiledMaterialShader* reusable = nullptr);
+                                                  const Hephaestus::CompiledMaterialShader* reusable = nullptr,
+                                                  bool rayTraced = true);
 
 /// Programs compiled with glslang, and programs reused instead, since the process started.
 struct MaterialShaderCompileStats {

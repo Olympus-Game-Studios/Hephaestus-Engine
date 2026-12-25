@@ -561,10 +561,78 @@ void QtEditorEngine::applyPresentationTarget()
     emit presentationTargetChanged(target);
 }
 
+GraphicsSelection QtEditorEngine::resolveProjectGraphics()
+{
+    m_graphics = {};
+    m_graphics.device = DescribeDevice(*m_device);
+    GraphicsRequest& request = m_graphics.request;
+    request.device = &m_graphics.device;
+    // Preview windows start before anyone gives them the project root.
+    const std::string root = m_projectRoot.empty() ? AssetManager::GetInstance().GetProjectRoot() : m_projectRoot;
+    std::string damage;
+    LoadGraphicsConfig(root, request.config, damage);
+    AddEnvironmentOverrides(request);
+    GraphicsSelection selection = ResolveGraphics(request);
+    if (!selection.renderer) {
+        const std::string error = selection.error;
+        selection = {};
+        selection.renderer = &StandardRendererProfile();
+        selection.requested = request.config.defaultRenderer;
+        selection.fallback = true;
+        selection.profile = request.config.defaultProfile;
+        selection.messages.push_back(error + " The editor uses " + selection.renderer->name +
+                                     " so that the project can be opened.");
+        selection.settings = ResolveQuality(request.config, *selection.renderer, selection.profile,
+                                            nlohmann::json::object(), selection.messages);
+    }
+    if (!damage.empty()) selection.messages.insert(selection.messages.begin(), damage);
+    m_graphics.profile = selection.profile;
+    return selection;
+}
+
+std::vector<std::string> QtEditorEngine::ReloadGraphicsSettings()
+{
+    if (!m_device || !m_frameRenderer) return {}; // createSwapchain reads them
+    GraphicsSelection selection = resolveProjectGraphics();
+    const RendererProfile& running = m_frameRenderer->Profile();
+    std::vector<std::string> notes;
+    if (selection.renderer->id != running.id) {
+        notes.push_back("This project uses " + selection.renderer->name + ", and the editor is running " + running.name +
+                        ". Restart the editor with the project to switch.");
+        std::vector<std::string> ignored;
+        selection.settings = ResolveQuality(m_graphics.request.config, running, selection.profile,
+                                            nlohmann::json::object(), ignored);
+    }
+    m_editorQuality = selection.settings;
+    if (m_playModeManager.IsEditor()) m_frameRenderer->SetQuality(m_editorQuality);
+    for (const std::string& key : QualityChangesNeedingRestart(m_frameRenderer->GetQuality(), selection.settings)) {
+        notes.push_back("\"" + std::string(FindQualitySetting(key)->label) + "\" takes effect when the editor restarts.");
+    }
+    selection.messages.insert(selection.messages.end(), notes.begin(), notes.end());
+    for (const std::string& message : selection.messages) EngineLog::Warn(message);
+    return selection.messages;
+}
+
 bool QtEditorEngine::createSwapchain()
 {
     try {
+        GraphicsSelection selection = resolveProjectGraphics();
+        // Every viewport of a session draws with the renderer the first one started with, whatever the project settings
+        // say since, so previews match the level.
+        static const RendererProfile* sessionRenderer = nullptr;
+        if (sessionRenderer && sessionRenderer != selection.renderer) {
+            selection.settings = ResolveQuality(m_graphics.request.config, *sessionRenderer, selection.profile,
+                                                nlohmann::json::object(), selection.messages);
+            selection.renderer = sessionRenderer;
+        }
+        if (!sessionRenderer) {
+            sessionRenderer = selection.renderer;
+            for (const std::string& message : selection.messages) EngineLog::Warn(message);
+        }
+        EngineLog::Info("Renderer: " + selection.renderer->name + ", quality " + selection.profile);
+        m_editorQuality = selection.settings;
         m_swapchain = std::make_unique<VulkanSwapchain>();
+        PrepareRendererTarget(selection.renderer->id, *m_device, *m_swapchain);
         m_swapchain->InitFromNativeSurface(
             m_device->physicalDevice,
             m_device->device,
@@ -575,8 +643,9 @@ bool QtEditorEngine::createSwapchain()
         );
         
         // Initialize the frame renderer
-        m_frameRenderer = Hephaestus::CreateRenderer();
-        if (!m_frameRenderer->Init({m_device.get(), m_swapchain.get(), /*editorOverlays=*/true})) {
+        m_frameRenderer = Hephaestus::CreateRenderer(selection.renderer->id);
+        if (!m_frameRenderer->Init({m_device.get(), m_swapchain.get(), /*editorOverlays=*/true,
+                                    /*assetChangeChecks=*/true, selection.settings})) {
             throw std::runtime_error("Failed to initialize frame renderer");
         }
         if (auto* features = m_frameRenderer->EditorFeatures()) features->GetGizmo()->SetSizeMultiplier(m_gizmoSize);
@@ -3446,6 +3515,9 @@ void QtEditorEngine::StartPlayMode()
     m_luaScriptEngine->SetConfigRoot(projectRootPath.empty() ? std::filesystem::path{}
                                                              : projectRootPath / "Saved" / "Config",
                                      "Editor");
+    m_playGraphics = m_graphics; // options changed during Play end with it
+    m_playGraphics.request.device = &m_playGraphics.device;
+    m_luaScriptEngine->SetGraphicsSession(&m_playGraphics);
     m_luaScriptEngine->SetInputSystem(&m_gameplayInput);
     if (!m_pluginScriptHost) {
         m_pluginScriptHost = std::make_unique<PluginScriptHost>();
@@ -3607,8 +3679,9 @@ void QtEditorEngine::StopPlayMode()
     m_renderScene.Reset();
     LuaDebugger::Instance().StopFinished();
     if (m_frameRenderer) {
-        // Play's texture quality setting and scope are the game's; the editor shows textures at full size.
-        m_frameRenderer->SetMaxMaterialTextureSize(0);
+        // Play's graphics options and scope are the game's; the editor returns to the project's settings.
+        m_frameRenderer->SetQuality(m_editorQuality);
+        m_frameRenderer->SetMaxMaterialTextureSize(m_editorQuality.maxTextureSize);
         m_frameRenderer->SetScopeLens({});
     }
     m_editorContext.SyncSelectionFromScene();

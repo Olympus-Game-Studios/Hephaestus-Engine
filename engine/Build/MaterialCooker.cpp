@@ -103,6 +103,7 @@ MaterialCookResult CookMaterials(const MaterialCookRequest& request) {
     const fs::path programDirectory = request.content / kCookedMaterialProgramDirectory;
     const std::uint64_t surfaceHash = MaterialEditor::StandardMaterialSurfaceHash(request.shaderSourceDirectory);
     const bool canCompile = MaterialEditor::MaterialShaderCompilerAvailable() && surfaceHash != 0;
+    const bool rayTraced = (request.programs & uint32_t(MaterialProgramKind::RayTraced)) != 0;
     std::unordered_map<std::string, std::uint64_t> programs; // file name -> SPIR-V hash
     std::set<fs::path> keptShaders;
 
@@ -182,7 +183,8 @@ MaterialCookResult CookMaterials(const MaterialCookRequest& request) {
             if (programs.count(name) && ReadCompiledMaterialProgram(programDirectory / name, candidate, ignored)) {
                 reusable = &candidate;
             } else if (hasEditor && editor.interfaceVersion == kMaterialShaderInterfaceVersion &&
-                       editor.sourceHash == sourceHash && editor.surfaceHash == surfaceHash) {
+                       editor.sourceHash == sourceHash && editor.surfaceHash == surfaceHash &&
+                       (!rayTraced || !editor.spirvRayTraced.empty())) {
                 reusable = &editor;
             } else if (!request.previousContent.empty() &&
                        ReadCompiledMaterialProgram(request.previousContent / kCookedMaterialProgramDirectory / name,
@@ -192,7 +194,7 @@ MaterialCookResult CookMaterials(const MaterialCookRequest& request) {
             }
             const MaterialEditor::MaterialShaderCompileStats before = MaterialEditor::GetMaterialShaderCompileStats();
             MaterialEditor::MaterialShaderCompileResult compiled =
-                MaterialEditor::CompileMaterialShader(generated, request.shaderSourceDirectory, reusable);
+                MaterialEditor::CompileMaterialShader(generated, request.shaderSourceDirectory, reusable, rayTraced);
             const MaterialEditor::MaterialShaderCompileStats after = MaterialEditor::GetMaterialShaderCompileStats();
             if (!compiled.ok) {
                 problem(failure, "MATERIAL_COOK_FAILED", "Material graph program failed to compile",
@@ -204,7 +206,7 @@ MaterialCookResult CookMaterials(const MaterialCookRequest& request) {
                 stats.compileMs += after.compileMs - before.compileMs;
             } else {
                 ++stats.reused;
-                if (fromPrevious) ++stats.reusedPrevious;
+                if (fromPrevious && (!rayTraced || !candidate.spirvRayTraced.empty())) ++stats.reusedPrevious;
             }
             // Listed per material up to a limit: an engine shader change makes every editor program stale at once.
             if ((!hasEditor || editor.sourceHash != sourceHash || editor.surfaceHash != surfaceHash) &&
@@ -220,6 +222,8 @@ MaterialCookResult CookMaterials(const MaterialCookRequest& request) {
             }
             shader = std::move(compiled.shader);
         }
+
+        if (!rayTraced) shader.spirvRayTraced.clear(); // no renderer of this package draws it
 
         // The program once per package; the material keeps its bindings, naming the program by its hashes.
         const std::string name = CompiledMaterialProgramFileName(shader);
@@ -274,6 +278,7 @@ MaterialCookResult CookMaterials(const MaterialCookRequest& request) {
     });
     std::ostringstream summary;
     summary << "Cooked " << stats.needPrograms << " of " << stats.materials << " materials for Standard ("
+            << (rayTraced ? "raster and ray-traced; " : "raster only; ")
             << MaterialEditor::StandardMaterialCompilerIdentity() << "): " << stats.programs << " programs, "
             << stats.compiled << " compiled, " << stats.reused << " reused";
     if (stats.staleEditorFiles) summary << ", " << stats.staleEditorFiles << " editor programs out of date";

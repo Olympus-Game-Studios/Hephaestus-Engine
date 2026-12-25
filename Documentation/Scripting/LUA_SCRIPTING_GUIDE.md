@@ -365,6 +365,9 @@ Camera.setRotation(math.rad(0.0), math.rad(180.0), 0.0)
 ### Graphics
 
 - `Graphics.setMaxTextureSize(pixels)` / `Graphics.getMaxTextureSize()` → largest material texture side in pixels (0 = full size); loaded textures reload at the new size
+- `Graphics.getRenderer()`, `Graphics.getRenderers()`, `Graphics.setRenderer(id)` → renderer in use, renderers this game supports (`id`, `name`, `available`, `reason`), and the player's choice for the next start
+- `Graphics.getQualityProfile()` / `Graphics.setQualityProfile(name)` → `"low"`, `"medium"`, `"high"`, `"ultra"` or `"custom"`; returns a list of what waits for a restart
+- `Graphics.getQualitySettings()` / `Graphics.setQualitySetting(name, value)` → every quality setting, and one changed in the custom profile (names in `docs/user-guide/graphics-settings.md`)
 - `Graphics.setScopeLens({ radius, distortion, aberration, edgeDarkening, ringWidth, opacity, reticle })` → full-screen scope lens drawn over the view; `Graphics.setScopeLens(nil)` removes it
 
 ### Audio

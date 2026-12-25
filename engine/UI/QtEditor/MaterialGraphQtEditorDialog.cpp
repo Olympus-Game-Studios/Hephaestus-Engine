@@ -3057,7 +3057,7 @@ private:
         showNodeSearchPopup(m_addNodeButton->mapToGlobal(QPoint(0, m_addNodeButton->height())), graphViewCenter());
     }
 
-    /// Compatibility of the graph being edited with Standard (A4.6), attributed to nodes. Graph errors are reported by
+    /// Compatibility of the graph being edited with the running renderer (A4.6), attributed to nodes. Graph errors are reported by
     /// validation and compilation, and missing plugins by validation, so neither is repeated here. Returns whether
     /// the material is portable.
     bool appendCompatibilityIssues(std::vector<GraphIssue>& issues) const {
@@ -3069,7 +3069,8 @@ private:
         MaterialCompatibilityRequest request;
         request.material = &universal;
         request.graph = &ir;
-        request.renderer = &StandardRendererProfile();
+        const Renderer* renderer = m_previewEngine ? m_previewEngine->GetFrameRenderer() : nullptr;
+        request.renderer = renderer ? &renderer->Profile() : &StandardRendererProfile();
         request.graphNeedsProgram = GraphNeedsCompiledShader(m_graph);
         request.programAvailable = true; // compiled for the preview and on save
         const MaterialCompatibility result = EvaluateMaterialCompatibility(request);

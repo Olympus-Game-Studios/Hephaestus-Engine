@@ -363,6 +363,7 @@ add_library(HephaestusMaterialCore STATIC
     engine/Material/MaterialGraphIR.cpp
     engine/Material/MaterialNodeDefinitions.cpp
     engine/Material/UniversalMaterial.cpp
+    engine/Render/GraphicsSettings.cpp
 )
 target_include_directories(HephaestusMaterialCore PUBLIC engine extern extern/entt/single_include)
 target_link_libraries(HephaestusMaterialCore PUBLIC HephaestusPluginCore)
@@ -835,6 +836,8 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/Shared/SettingsWindow.h
             engine/UI/Shared/InputMapEditorWidget.cpp
             engine/UI/Shared/InputMapEditorWidget.h
+            engine/UI/Shared/GraphicsSettingsWidget.cpp
+            engine/UI/Shared/GraphicsSettingsWidget.h
             engine/UI/Shared/PhysicsLayerEditorWidget.cpp
             engine/UI/Shared/PhysicsLayerEditorWidget.h
         )
@@ -1794,6 +1797,13 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         extern/entt/single_include
     )
     add_test(NAME RendererCompatibility COMMAND RendererCompatibilityTests)
+
+    add_executable(GraphicsSettingsTests
+        engine/Tests/GraphicsSettingsTests.cpp
+    )
+    target_link_libraries(GraphicsSettingsTests PRIVATE HephaestusMaterialCore)
+    target_include_directories(GraphicsSettingsTests PRIVATE engine extern)
+    add_test(NAME GraphicsSettings COMMAND GraphicsSettingsTests)
 
     add_executable(StandardMaterialCompilerTests
         engine/Tests/StandardMaterialCompilerTests.cpp

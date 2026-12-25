@@ -2,6 +2,7 @@
 
 #include "Build/BuildTypes.h"
 #include "Build/EditorProblem.h"
+#include "Material/MaterialCompatibility.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -11,13 +12,11 @@
 
 namespace Hephaestus::Build {
 
-/// The renderer a material is cooked for. Only Standard has a cooked representation; Standard Performance, Spectra
-/// and Canvas get one when they are implemented, and nothing is cooked or packaged for them until then
-/// (docs/universal-rendering/MATERIAL_COOKING_ARCHITECTURE.md).
-enum class MaterialCookTarget { Standard };
-
 struct MaterialCookRequest {
-    MaterialCookTarget target = MaterialCookTarget::Standard;
+    /// The program kinds (MaterialProgramKind bits) the package's renderers draw with (MaterialProgramsFor). Renderers
+    /// share them: Standard Performance draws Standard Fidelity's raster programs, so a package for both is no larger
+    /// than one for Fidelity (docs/universal-rendering/MATERIAL_COOKING_ARCHITECTURE.md).
+    uint32_t programs = uint32_t(MaterialProgramKind::Raster) | uint32_t(MaterialProgramKind::RayTraced);
     /// The staged package content: every .hematerial under it is cooked in place. Its `.hemshader` files (copied from
     /// the project and plugins) are the editor's programs; each is replaced by the material's bindings, with its
     /// program written once to kCookedMaterialProgramDirectory.
@@ -59,7 +58,7 @@ struct MaterialCookResult {
     std::string summary; ///< one line for build logs
 };
 
-/// Cooks every material under request.content for request.target. Deterministic: the same materials, shader sources
+/// Cooks every material under request.content. Deterministic: the same materials, shader sources
 /// and compiler give the same bytes. A program is compiled only when no equal one is known (this cook, the editor's
 /// file when its hashes match, the previous package); parameter values and texture paths are bindings, never a reason
 /// to compile.

@@ -395,7 +395,7 @@ void RegisterMaterialAutomation(AutomationService& service)
         "Report whether material assets can be evaluated correctly by a renderer: the compatibility level, "
         "portability, and each property, graph node, extension or shader responsible for a limitation, with the "
         "fallback drawn and a suggested fix. Without a path, every material under assets/. renderer: a renderer id "
-        "(default \"standard\") or \"all\"; renderers that are not implemented report \"unverified\".",
+        "(default \"standard.fidelity\") or \"all\"; renderers that are not implemented report \"unverified\".",
         ObjectSchema({{"path", {{"type", "string"}}},
                       {"renderer", {{"type", "string"}}},
                       {"strict", {{"type", "boolean"}}}},
@@ -404,7 +404,7 @@ void RegisterMaterialAutomation(AutomationService& service)
             ToolResult failure;
             Hephaestus::AssetManager* assets = RequireAssets(context, failure);
             if (!assets) return failure;
-            const std::string rendererId = arguments.value("renderer", std::string("standard"));
+            const std::string rendererId = arguments.value("renderer", std::string("standard.fidelity"));
             std::vector<const RendererProfile*> renderers;
             if (rendererId == "all") {
                 for (const RendererProfile& profile : KnownRendererProfiles()) renderers.push_back(&profile);

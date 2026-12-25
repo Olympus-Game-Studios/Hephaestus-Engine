@@ -1,5 +1,6 @@
 #include "Build/PackageStager.h"
 #include "Build/MaterialCooker.h"
+#include "Render/GraphicsSettings.h"
 #include "../PluginAPI/ScriptLanguageAPI.h"
 #include "../Plugins/PluginContent.h"
 
@@ -10,6 +11,7 @@
 #include <ctime>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <set>
 #include <sstream>
@@ -94,13 +96,18 @@ bool IsShaderCompilerSource(const std::filesystem::path& relative) {
     return !relative.empty() && *relative.begin() == "source";
 }
 
+// Shaders only a renderer with hardware ray tracing loads.
+bool IsRayTracedShader(const std::filesystem::path& relative) {
+    return relative == "triangle_rt.frag.spv" || relative == "probe_trace.comp.spv";
+}
+
 bool CopyTree(const std::filesystem::path& source,
               const std::filesystem::path& destination,
               const std::filesystem::path& previous,
               const std::string& stageName,
               const BuildRequest& request,
               PackageStageResult& result,
-              bool (*skip)(const std::filesystem::path& relative) = nullptr) {
+              const std::function<bool(const std::filesystem::path& relative)>& skip = {}) {
     std::error_code ec;
     if (!std::filesystem::exists(source, ec)) {
         return true;
@@ -507,6 +514,24 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         result.cancelled = true;
         return fail();
     }
+    // The project's renderers decide which shaders and material programs ship.
+    Hephaestus::GraphicsConfig graphics;
+    std::string graphicsError;
+    std::vector<std::string> graphicsProblems;
+    if (!Hephaestus::LoadGraphicsConfig(request.projectRoot.string(), graphics, graphicsError)) {
+        graphicsProblems.push_back(graphicsError);
+    } else {
+        graphicsProblems = Hephaestus::ValidateGraphicsConfig(graphics);
+    }
+    for (const std::string& detail : graphicsProblems) {
+        Problem(result, ProblemSeverity::Error, "PACKAGE_GRAPHICS_INVALID",
+                "The project's graphics settings cannot be packaged", detail);
+    }
+    if (!graphicsProblems.empty()) {
+        return fail();
+    }
+    const std::uint32_t materialPrograms = Hephaestus::MaterialProgramsFor(graphics);
+    const bool rayTraced = (materialPrograms & std::uint32_t(Hephaestus::MaterialProgramKind::RayTraced)) != 0;
     if (!CopyTree(request.projectRoot / "assets", content / "assets", previousContent / "assets",
                   "Copying assets", request, result) ||
         !CopyTree(request.projectRoot / "scripts", content / "scripts", previousContent / "scripts",
@@ -520,7 +545,9 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         !CopyTree(request.projectRoot / ".engine", content / ".engine",
                   previousContent / ".engine", "Copying project runtime content", request, result) ||
         !CopyTree(runtime.shadersDirectory, content / "shaders", previousContent / "shaders",
-                  "Copying shaders", request, result, IsShaderCompilerSource)) {
+                  "Copying shaders", request, result, [&](const std::filesystem::path& relative) {
+                      return IsShaderCompilerSource(relative) || (!rayTraced && IsRayTracedShader(relative));
+                  })) {
         return fail();
     }
 
@@ -561,14 +588,14 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         return fail();
     }
 #endif
-    const auto layerSource = request.projectRoot / ".hephaestus" / "physics_layers.json";
-    if (std::filesystem::exists(layerSource)) {
+    for (const char* name : {"physics_layers.json", "graphics.json"}) {
+        const auto source = request.projectRoot / ".hephaestus" / name;
+        if (!std::filesystem::exists(source)) continue;
         std::filesystem::create_directories(content / ".hephaestus", ec);
-        if (!CopyOne(layerSource, content / ".hephaestus" / "physics_layers.json",
-                     previousContent / ".hephaestus" / "physics_layers.json",
+        if (!CopyOne(source, content / ".hephaestus" / name, previousContent / ".hephaestus" / name,
                      request.incremental && !request.clean, copyError)) {
-            Problem(result, ProblemSeverity::Error, "PACKAGE_LAYER_COPY_FAILED",
-                    "Could not copy physics_layers.json", copyError);
+            Problem(result, ProblemSeverity::Error, "PACKAGE_SETTINGS_COPY_FAILED",
+                    std::string("Could not copy ") + name, copyError);
             return fail();
         }
     }
@@ -656,9 +683,10 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
             return fail();
         }
     }
-    // Every staged material (project, project .engine and plugin content) is cooked for the Standard renderer.
+    // Every staged material (project, project .engine and plugin content) is cooked for the project's allowed renderers.
     {
         MaterialCookRequest cook;
+        cook.programs = materialPrograms;
         cook.content = content;
         cook.sources = cookSources;
         if (request.incremental && !request.clean) cook.previousContent = previousContent;

@@ -39,7 +39,7 @@ The rule that held throughout: anything a future renderer needs is in the top fo
 
 ## 4. What stayed out, deliberately
 
-- **Spectra, Standard Performance, Canvas compilers.** Only targets and keys are prepared (`MaterialCookTarget`, compatibility profiles).
+- **Spectra and Canvas compilers.** Only compatibility profiles are prepared. Standard Performance needed no compiler of its own: since Multi-Renderer 1.0 it draws the same cooked programs as Standard Fidelity.
 - **Pipeline preparation before first draw.** Measured in A4.8 (packaged: 30 program pipeline sets in 23–24 ms on frame 1 with a warm driver cache; editor cold driver compile 465 ms per new program in A4.7). Needs a scene-level inventory of (program, render state); separate milestone.
 - **Mesh attribute verification.** Mesh compatibility stays Unverified until mesh cooking records attribute presence.
 - **Reachability-based asset packaging.** Rejected for A4: dynamic references (scripts, plugins) make startup-scene reachability unsafe.

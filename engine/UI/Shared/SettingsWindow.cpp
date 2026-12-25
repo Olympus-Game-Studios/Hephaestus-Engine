@@ -1,4 +1,5 @@
 #include "SettingsWindow.h"
+#include "GraphicsSettingsWidget.h"
 #include "InputMapEditorWidget.h"
 #include "PhysicsLayerEditorWidget.h"
 
@@ -160,6 +161,7 @@ void SettingsWindow::RebuildTabs()
     m_tabs->clear();
     m_inputMapEditor = nullptr;
     m_physicsLayerEditor = nullptr;
+    m_graphicsEditor = nullptr;
     m_inputProfileEdit = nullptr;
     m_engineTab = TabUi();
     m_projectTab = TabUi();
@@ -182,6 +184,7 @@ void SettingsWindow::RebuildTabs()
                  m_projectManager->Definitions(),
                  m_projectPending);
         AttachPhysicsLayerPage();
+        AttachGraphicsPage();
     }
 
     int targetIndex = 0;
@@ -729,6 +732,9 @@ void SettingsWindow::UpdateDirtyState()
         if (m_physicsLayerEditor && m_physicsLayerEditor->IsDirty()) {
             m_projectDirty = true;
         }
+        if (m_graphicsEditor && m_graphicsEditor->IsDirty()) {
+            m_projectDirty = true;
+        }
     }
 
     m_applyButton->setEnabled(m_engineDirty || m_projectDirty);
@@ -799,6 +805,13 @@ bool SettingsWindow::ApplyChanges()
                 return false;
             }
         }
+        if (m_graphicsEditor && m_graphicsEditor->IsDirty()) {
+            QString error;
+            if (!m_graphicsEditor->Save(&error)) {
+                QMessageBox::critical(this, QStringLiteral("Save Failed"), error);
+                return false;
+            }
+        }
         m_projectManager->SetValues(m_projectPending);
         if (!m_projectManager->Save()) {
             QMessageBox::critical(this,
@@ -833,25 +846,41 @@ QHash<QString, QVariant> SettingsWindow::CurrentValuesForTab(const QString& tabK
     return m_engineManager.Values();
 }
 
-void SettingsWindow::AttachPhysicsLayerPage()
+void SettingsWindow::AttachProjectPage(const QString& id, const QString& title, QWidget* editor)
 {
-    auto* item = new QListWidgetItem(QStringLiteral("Physics"), m_projectTab.categories);
-    item->setData(Qt::UserRole, QStringLiteral("physics.layers"));
-    m_projectTab.categoryItems.insert(QStringLiteral("physics.layers"), item);
+    auto* item = new QListWidgetItem(title, m_projectTab.categories);
+    item->setData(Qt::UserRole, id);
+    m_projectTab.categoryItems.insert(id, item);
 
     auto* page = new QWidget(m_projectTab.categoryPages);
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(4, 4, 4, 4);
-    m_physicsLayerEditor = new PhysicsLayerEditorWidget(page);
-    layout->addWidget(m_physicsLayerEditor);
+    layout->addWidget(editor);
+    m_projectTab.categoryPages->addWidget(page);
+    m_projectTab.categoryPagesById.insert(id, page);
+}
+
+void SettingsWindow::AttachGraphicsPage()
+{
+    m_graphicsEditor = new GraphicsSettingsWidget;
+    QString error;
+    if (!m_graphicsEditor->Load(m_projectRoot, m_runningRenderer, m_graphicsDevice, &error)) {
+        QMessageBox::warning(this, QStringLiteral("Graphics"), error);
+    }
+    m_graphicsEditor->SetChangedCallback([this]() { UpdateDirtyState(); });
+    AttachProjectPage(QStringLiteral("graphics.renderer"), QStringLiteral("Graphics"), m_graphicsEditor);
+}
+
+void SettingsWindow::AttachPhysicsLayerPage()
+{
+    m_physicsLayerEditor = new PhysicsLayerEditorWidget;
     QString error;
     if (!m_physicsLayerEditor->Load(std::filesystem::path(m_projectRoot.toStdWString()), &error)) {
         QMessageBox::warning(this, QStringLiteral("Physics Layers"),
                              error.isEmpty() ? QStringLiteral("Could not load physics layers.") : error);
     }
     m_physicsLayerEditor->SetChangedCallback([this]() { UpdateDirtyState(); });
-    m_projectTab.categoryPages->addWidget(page);
-    m_projectTab.categoryPagesById.insert(QStringLiteral("physics.layers"), page);
+    AttachProjectPage(QStringLiteral("physics.layers"), QStringLiteral("Physics"), m_physicsLayerEditor);
 }
 
 void SettingsWindow::SaveWindowState() const

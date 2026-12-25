@@ -919,20 +919,29 @@ void PreparationTracking()
 
 // The renderer interface without a device: registration, identity, the scene inputs it hands hosts, comparison
 // switches, and that a failed Init leaves nothing behind.
+void CheckRendererWithoutDevice(const Hephaestus::RendererProfile& profile);
 void RendererInterfaceContract()
 {
     using namespace Hephaestus;
     const std::vector<RendererRegistration>& registrations = RegisteredRenderers();
-    CHECK(registrations.size() == 1);
+    CHECK(registrations.size() == 2);
     CHECK(!registrations.empty() && registrations.front().profile().id == StandardRendererProfile().id);
     CHECK(!registrations.empty() && registrations.front().profile().implemented);
     CHECK(CreateRenderer("no-such-renderer") == nullptr);
-    CHECK(CreateRenderer(StandardRendererProfile().id) != nullptr);
+    CHECK(CreateRenderer("spectra.reference") == nullptr); // planned, not available
+    CHECK(CreateRenderer("standard") != nullptr);          // the id before Standard Performance existed
+    CHECK(&CreateRenderer()->Profile() == &StandardRendererProfile());
+    // Every registration can be made by its id and keeps the contract without a device.
+    for (const RendererRegistration& registration : registrations) CheckRendererWithoutDevice(registration.profile());
+}
 
-    std::unique_ptr<Renderer> renderer = CreateRenderer();
+void CheckRendererWithoutDevice(const Hephaestus::RendererProfile& profile)
+{
+    using namespace Hephaestus;
+    std::unique_ptr<Renderer> renderer = CreateRenderer(profile.id);
     CHECK(renderer != nullptr);
     if (!renderer) return;
-    CHECK(&renderer->Profile() == &StandardRendererProfile());
+    CHECK(profile.implemented && &renderer->Profile() == &profile);
     CHECK(!renderer->IsInitialized());
     CHECK(!renderer->Init({}));
     CHECK(!renderer->IsInitialized());

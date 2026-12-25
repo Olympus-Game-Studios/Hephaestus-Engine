@@ -32,6 +32,7 @@ class Scene;
 namespace Hephaestus {
 class InputSystem;
 class Renderer;
+struct GraphicsSession;
 }
 namespace Hephaestus::Navigation {
 class NavMesh;
@@ -265,6 +266,8 @@ public:
      * Renderer used to upload Character visuals when Scene.instantiate spawns a prefab.
      */
     void SetFrameRenderer(Hephaestus::Renderer* renderer);
+    /// Graphics options for the player; borrowed, null: the Graphics quality functions have nothing to change.
+    void SetGraphicsSession(Hephaestus::GraphicsSession* session) { m_Graphics = session; }
 
     /**
      * Shutdown and cleanup
@@ -419,6 +422,7 @@ private:
     GLFWwindow* m_Window = nullptr;
     std::filesystem::path m_ProjectRoot;
     Hephaestus::Renderer* m_FrameRenderer = nullptr;
+    Hephaestus::GraphicsSession* m_Graphics = nullptr;
     CameraBinding m_CameraBinding{};
     PhysicsBinding m_PhysicsBinding{};
     CharacterBinding m_CharacterBinding{};
@@ -653,6 +657,15 @@ private:
     static int Lua_Graphics_setMaxTextureSize(lua_State* L);
     static int Lua_Graphics_getMaxTextureSize(lua_State* L);
     static int Lua_Graphics_setScopeLens(lua_State* L);
+    static int Lua_Graphics_getRenderer(lua_State* L);
+    static int Lua_Graphics_getRenderers(lua_State* L);
+    static int Lua_Graphics_setRenderer(lua_State* L);
+    static int Lua_Graphics_getQualityProfile(lua_State* L);
+    static int Lua_Graphics_setQualityProfile(lua_State* L);
+    static int Lua_Graphics_getQualitySettings(lua_State* L);
+    static int Lua_Graphics_setQualitySetting(lua_State* L);
+    /// Applies the session's profile live, saves the player's choices and pushes what waits for a restart.
+    int applyGraphicsChoice(lua_State* L);
 
     static int Lua_Physics_isAvailable(lua_State* L);
     static int Lua_Physics_hasBody(lua_State* L);

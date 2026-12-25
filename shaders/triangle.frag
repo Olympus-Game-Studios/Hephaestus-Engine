@@ -77,12 +77,16 @@ layout(set = 0, binding = 5) uniform sampler2D environmentMap;
 #include "material_common.glsl"
 
 layout(set = 0, binding = 4) uniform sampler2D shadowMap;
-layout(set = 0, binding = 6) uniform sampler2D localShadowAtlas;  // 8 x 4 tiles of 512 (EngineFrameRenderer::kLocalShadowTile)
+layout(set = 0, binding = 6) uniform sampler2D localShadowAtlas;  // 8 x 4 square tiles
 #ifdef RAY_TRACED_SHADOWS
 layout(set = GI_SET, binding = 11) uniform accelerationStructureEXT sceneStructure;  // engine/Gfx/ProbeGI.cpp kScene
 #endif
 
 const float PI = 3.14159265359;
+
+// Standard Performance: shadow maps filtered with four gathers instead of blocker search and rotated taps. One compiled
+// program serves both Standard renderers; the pipeline sets this (VulkanPipeline::fastShadows).
+layout(constant_id = 0) const bool FAST_SHADOWS = false;
 
 // ═══════════════════════════════════════════════════════════════
 // PBR FUNCTIONS
@@ -138,9 +142,28 @@ vec3 sampleEnvironmentReflection(vec3 direction, float roughness) {
     return textureLod(environmentMap, uv, lod).rgb;
 }
 
+// Lit fraction around `texel` from a 4x4 block of depths with tent weights, in four fetches that stay inside
+// [low, high] (texels).
+float gatheredShadow(sampler2D map, vec2 texel, vec2 low, vec2 high, float receiver) {
+    texel = clamp(texel, low + 2.0, high - 2.0);
+    vec2 base = floor(texel - 0.5) + 0.5;
+    vec2 f = texel - base;
+    vec2 size = vec2(textureSize(map, 0));
+    vec4 r = vec4(receiver);
+    // Gather order: (0,1) (1,1) (1,0) (0,0). Column and row weights over the block: 1-f, 1, 1, f.
+    vec4 a = vec4(lessThanEqual(r, textureGather(map, (base + vec2(-0.5, -0.5)) / size)));
+    vec4 b = vec4(lessThanEqual(r, textureGather(map, (base + vec2(1.5, -0.5)) / size)));
+    vec4 c = vec4(lessThanEqual(r, textureGather(map, (base + vec2(-0.5, 1.5)) / size)));
+    vec4 d = vec4(lessThanEqual(r, textureGather(map, (base + vec2(1.5, 1.5)) / size)));
+    vec2 g = 1.0 - f;
+    float lit = dot(a, vec4(g.x, 1.0, g.y, g.x * g.y)) + dot(b, vec4(1.0, f.x, f.x * g.y, g.y)) +
+                dot(c, vec4(g.x * f.y, f.y, 1.0, g.x)) + dot(d, vec4(f.y, f.x * f.y, f.x, 1.0));
+    return lit / 9.0;
+}
+
 // Point/spot shadow from one perspective tile, compared in linear depth so the bias is in metres.
 float localShadow(int tile, vec3 lightPos, vec4 params) {
-    const float TILE = 512.0;
+    float TILE = float(textureSize(localShadowAtlas, 0).x) / 8.0;
     const float nearPlane = 0.05;  // kLocalShadowNear in engine/Gfx/EngineFrameRenderer.cpp
     float farPlane = params.z;
     vec3 geometricNormal = normalize(fragNormal);
@@ -159,6 +182,12 @@ float localShadow(int tile, vec3 lightPos, vec4 params) {
     }
     vec2 tileOrigin = vec2(float(tile % 8), float(tile / 8));
     float receiver = clip.w - texelWorld * 1.5;
+    if (FAST_SHADOWS) {
+        // The receiver as a stored depth, so the gathered depths are compared as they are.
+        float depth = farPlane * (receiver - nearPlane) / (receiver * (farPlane - nearPlane));
+        vec2 low = tileOrigin * TILE;
+        return mix(1.0, gatheredShadow(localShadowAtlas, low + uv * TILE, low, low + TILE, depth), params.y);
+    }
     float lit = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
@@ -269,6 +298,11 @@ float cascadeOcclusion(int cascade, vec3 lightDir) {
     vec2 quadrantMin = atlasOffset + vec2(0.5 * texelSize);
     vec2 quadrantMax = atlasOffset + vec2(0.5 - 0.5 * texelSize);
 
+    if (FAST_SHADOWS) {
+        return 1.0 - gatheredShadow(shadowMap, atlasUV / texelSize, atlasOffset / texelSize,
+                                    (atlasOffset + 0.5) / texelSize, projCoords.z - bias);
+    }
+
     const vec2 poissonDisk[16] = vec2[](
         vec2(-0.9420, -0.3990), vec2( 0.9456, -0.7689),
         vec2(-0.0942, -0.9293), vec2( 0.3448,  0.2930),
@@ -342,8 +376,11 @@ float sampleDirectionalShadow(vec4 lightSpacePos, vec3 normal, vec3 lightDir) {
     float t = clamp((viewDepth - (splits[cascade] - band)) / max(band, 1e-4), 0.0, 1.0);
     float occlusion = cascadeOcclusion(cascade, lightDir);
     if (t > 0.0) {
-        occlusion = cascade < 3 ? mix(occlusion, cascadeOcclusion(cascade + 1, lightDir), t)
-                                : occlusion * (1.0 - t);
+        if (cascade == lighting.cascadeCount - 1) {
+            occlusion *= 1.0 - t;
+        } else if (!FAST_SHADOWS) {
+            occlusion = mix(occlusion, cascadeOcclusion(cascade + 1, lightDir), t);
+        }
     }
 
     return 1.0 - occlusion * lighting.dirShadowParams.y;
@@ -423,7 +460,8 @@ void main() {
     vec3 Lo = vec3(0.0);
     
     // ── Directional Light ────────────────────────────────────
-    if (lighting.dirLightDirIntensity.w > 0.0) {
+    // Surfaces facing away from a light get nothing from it, so its shadow is not looked up either.
+    if (lighting.dirLightDirIntensity.w > 0.0 && dot(N, normalize(-lighting.dirLightDirIntensity.xyz)) > 0.0) {
         vec3 L = normalize(-lighting.dirLightDirIntensity.xyz);
         vec3 H = normalize(V + L);
         vec3 radiance = lighting.dirLightColor.rgb * lighting.dirLightDirIntensity.w;
@@ -447,8 +485,14 @@ void main() {
         Lo += (kD * albedo / PI + specular) * radiance * NdotL * shadowFactor;
     }
     
+    // Only the lights whose range reaches this tile of the view.
+    uvec2 lightTile = min(uvec2(gl_FragCoord.xy * lighting.lightTileScale.xy), uvec2(LIGHT_TILES_X - 1, LIGHT_TILES_Y - 1));
+    uint tileIndex = lightTile.y * LIGHT_TILES_X + lightTile.x;
+    uint tileLights = lighting.lightTiles[tileIndex / 4u][tileIndex % 4u];
+
     // ── Point Lights ─────────────────────────────────────────
-    for (int i = 0; i < lighting.pointLightCount && i < 16; ++i) {
+    for (uint lights = tileLights & 0xFFFFu; lights != 0u; lights &= lights - 1u) {
+        int i = findLSB(lights);
         vec3 lightPos = lighting.pointLightPositions[i].xyz;
         float range = lighting.pointLightPositions[i].w;
         vec3 lightColor = lighting.pointLightColors[i].rgb;
@@ -462,6 +506,7 @@ void main() {
         if (distance > range) continue;
         
         L = L / distance; // Normalize
+        if (dot(N, L) <= 0.0) continue;
         vec3 H = normalize(V + L);
         
         float atten = calculateAttenuation(distance, attenuation);
@@ -485,7 +530,8 @@ void main() {
     }
     
     // ── Spot Lights ──────────────────────────────────────────
-    for (int i = 0; i < lighting.spotLightCount && i < 16; ++i) {
+    for (uint lights = tileLights >> 16; lights != 0u; lights &= lights - 1u) {
+        int i = findLSB(lights);
         vec3 lightPos = lighting.spotLightPositions[i].xyz;
         float range = lighting.spotLightPositions[i].w;
         vec3 lightDir = lighting.spotLightDirections[i].xyz;
@@ -502,6 +548,7 @@ void main() {
         if (distance > range) continue;
         
         L = L / distance; // Normalize (points from fragment to light)
+        if (dot(N, L) <= 0.0) continue;
         
         // Calculate spotlight cone falloff (need direction from light to fragment)
         vec3 lightToFrag = -L; // Invert to get direction from light to fragment

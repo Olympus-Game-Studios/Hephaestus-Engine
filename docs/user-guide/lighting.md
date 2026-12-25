@@ -80,6 +80,6 @@ Outside any Probe Volume, surfaces fall back to the sky's ambient light. Animate
 
 Tick **Hardware ray tracing** on a Probe Volume and, on a GPU that supports it, the probes trace the scene every frame instead of using the bake. Moving objects then block, bounce and shadow light too, and you don't need to bake at all. On other GPUs the volume quietly uses its bake, so bake anyway if you want the scene to look right for everyone.
 
-## Coming soon: quality tiers and GI without volumes
+## Quality profiles and renderers
 
-Work is well under way on **visual quality tiers** (Low, Medium, High and Ultra) that pick the lighting path for you. On High and Ultra with a ray tracing GPU you'd get fully dynamic GI that follows the camera, with no Probe Volumes to place, plus ray traced reflections. Medium and Low would use baked Probe Volumes as they work today. This isn't in the Steam build yet, so for now place Probe Volumes where you want bounce light.
+Shadow resolution, how many lights cast shadows, probe lighting, reflections and ray tracing can all be set per quality profile, and the Standard Performance renderer trades soft shadows and ray tracing for speed. See [Renderers and graphics quality](graphics-settings.md). Global illumination still needs Probe Volumes, so place them where you want bounce light.

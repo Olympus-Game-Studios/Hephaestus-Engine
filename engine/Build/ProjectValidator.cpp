@@ -5,6 +5,7 @@
 #include "Assets/CompiledMaterialShader.h"
 #include "Material/MaterialAsset.h"
 #include "Material/MaterialCompatibility.h"
+#include "Render/GraphicsSettings.h"
 #include "UI/MaterialEditor/MaterialShaderCompiler.h"
 
 #include <algorithm>
@@ -153,9 +154,11 @@ Hephaestus::MaterialCompatibilityPolicy MaterialPolicy(const std::vector<std::fi
     return policy;
 }
 
-/// Every material against the Standard renderer: one problem per material that is not drawn as authored, with each
-/// responsible property, node, extension or shader in the detail and its suggestion as an action.
+/// Every material against each renderer the project's packages support: one problem per material and way it is not
+/// drawn as authored, naming the renderers, with each responsible property, node, extension or shader in the detail
+/// and its suggestion as an action.
 void ValidateMaterials(const std::filesystem::path& projectRoot, const std::vector<std::filesystem::path>& documents,
+                       const std::vector<const Hephaestus::RendererProfile*>& renderers,
                        const Hephaestus::MaterialCompatibilityPolicy& policy, std::vector<EditorProblem>& problems) {
     using namespace Hephaestus;
     for (const auto& document : documents) {
@@ -168,47 +171,69 @@ void ValidateMaterials(const std::filesystem::path& projectRoot, const std::vect
         MaterialCompatibilityRequest request;
         request.material = &universal;
         request.graph = graph.ir.get();
-        request.renderer = &StandardRendererProfile();
         request.policy = policy;
         request.graphNeedsProgram = graph.needsProgram;
         std::error_code ec;
         // Packaging cooks the program (MaterialCooker) when this tool can compile; a cook failure is reported then.
         request.programAvailable = std::filesystem::exists(CompiledMaterialShaderPath(document), ec) ||
                                    MaterialEditor::MaterialShaderCompilerAvailable();
-        const MaterialCompatibility result = EvaluateMaterialCompatibility(request);
-        if (result.level == CompatibilityLevel::Compatible || result.level == CompatibilityLevel::RendererSpecific) {
-            continue;
-        }
-        EditorProblem problem;
-        problem.severity = result.Blocking(policy) ? ProblemSeverity::Error : ProblemSeverity::Warning;
-        switch (result.level) {
-        case CompatibilityLevel::OptionalDisabled:
-            problem.code = "MATERIAL_FEATURE_DISABLED";
-            problem.message = "Material is drawn without an optional feature";
-            break;
-        case CompatibilityLevel::Fallback:
-            problem.code = "MATERIAL_FALLBACK";
-            problem.message = "Material is drawn with a fallback, not as authored";
-            break;
-        case CompatibilityLevel::Invalid:
-            problem.code = "MATERIAL_INVALID";
-            problem.message = "Material graph is invalid";
-            break;
-        default:
-            problem.code = "MATERIAL_UNSUPPORTED";
-            problem.message = "Material uses a feature the Standard renderer cannot draw";
-            break;
-        }
-        problem.detail = DescribeCompatibility(result);
-        if (!problem.detail.empty() && problem.detail.back() == '\n') problem.detail.pop_back();
-        problem.assetPath = KeyFor(projectRoot, document);
-        for (const CompatibilityIssue& issue : result.issues) {
-            if (!issue.suggestion.empty() &&
-                std::find(problem.actions.begin(), problem.actions.end(), issue.suggestion) == problem.actions.end()) {
-                problem.actions.push_back(issue.suggestion);
+        // Renderers limited in the same way share one problem.
+        struct Limitation {
+            MaterialCompatibility result;
+            std::string renderers;
+        };
+        std::vector<Limitation> limitations;
+        const auto same = [](const MaterialCompatibility& a, const MaterialCompatibility& b) {
+            return a.level == b.level &&
+                   std::equal(a.issues.begin(), a.issues.end(), b.issues.begin(), b.issues.end(),
+                              [](const CompatibilityIssue& x, const CompatibilityIssue& y) {
+                                  return x.level == y.level && x.subject == y.subject && x.name == y.name && x.node == y.node;
+                              });
+        };
+        for (const RendererProfile* renderer : renderers) {
+            request.renderer = renderer;
+            MaterialCompatibility result = EvaluateMaterialCompatibility(request);
+            if (result.level == CompatibilityLevel::Compatible || result.level == CompatibilityLevel::RendererSpecific) {
+                continue;
             }
+            const auto known = std::find_if(limitations.begin(), limitations.end(),
+                                            [&](const Limitation& l) { return same(l.result, result); });
+            if (known != limitations.end()) known->renderers += ", " + renderer->name;
+            else limitations.push_back({std::move(result), renderer->name});
         }
-        problems.push_back(std::move(problem));
+        for (const auto& [result, names] : limitations) {
+            EditorProblem problem;
+            problem.severity = result.Blocking(policy) ? ProblemSeverity::Error : ProblemSeverity::Warning;
+            switch (result.level) {
+            case CompatibilityLevel::OptionalDisabled:
+                problem.code = "MATERIAL_FEATURE_DISABLED";
+                problem.message = "Material is drawn without an optional feature";
+                break;
+            case CompatibilityLevel::Fallback:
+                problem.code = "MATERIAL_FALLBACK";
+                problem.message = "Material is drawn with a fallback, not as authored";
+                break;
+            case CompatibilityLevel::Invalid:
+                problem.code = "MATERIAL_INVALID";
+                problem.message = "Material graph is invalid";
+                break;
+            default:
+                problem.code = "MATERIAL_UNSUPPORTED";
+                problem.message = "Material uses a feature the project's renderer cannot draw";
+                break;
+            }
+            problem.message += " (" + names + ")";
+            problem.detail = DescribeCompatibility(result);
+            if (!problem.detail.empty() && problem.detail.back() == '\n') problem.detail.pop_back();
+            problem.assetPath = KeyFor(projectRoot, document);
+            for (const CompatibilityIssue& issue : result.issues) {
+                if (!issue.suggestion.empty() &&
+                    std::find(problem.actions.begin(), problem.actions.end(), issue.suggestion) == problem.actions.end()) {
+                    problem.actions.push_back(issue.suggestion);
+                }
+            }
+            problems.push_back(std::move(problem));
+        }
     }
 }
 
@@ -337,7 +362,22 @@ std::vector<EditorProblem> ProjectValidator::validate(
 
     Hephaestus::MaterialCompatibilityPolicy materialPolicy = MaterialPolicy(documents);
     if (options.strictMaterialCompatibility) materialPolicy.strict = *options.strictMaterialCompatibility;
-    ValidateMaterials(projectRoot, documents, materialPolicy, problems);
+    Hephaestus::GraphicsConfig graphics;
+    std::string graphicsError;
+    if (!Hephaestus::LoadGraphicsConfig(projectRoot.string(), graphics, graphicsError)) {
+        Add(problems, ProblemSeverity::Error, "GRAPHICS_SETTINGS_INVALID", "The project's graphics settings cannot be read",
+            graphicsError, Hephaestus::kGraphicsConfigFile);
+    }
+    for (const std::string& detail : Hephaestus::ValidateGraphicsConfig(graphics)) {
+        Add(problems, ProblemSeverity::Error, "GRAPHICS_SETTINGS_INVALID", "The project's graphics settings are not valid",
+            detail, Hephaestus::kGraphicsConfigFile);
+    }
+    std::vector<const Hephaestus::RendererProfile*> renderers;
+    for (const std::string& id : graphics.allowedRenderers) {
+        const Hephaestus::RendererProfile* profile = Hephaestus::FindRendererProfile(id);
+        if (profile && profile->implemented) renderers.push_back(profile);
+    }
+    ValidateMaterials(projectRoot, documents, renderers, materialPolicy, problems);
 
     const std::string startup = options.startupScene.empty()
         ? determineStartupScene(projectRoot, &problems) : options.startupScene;

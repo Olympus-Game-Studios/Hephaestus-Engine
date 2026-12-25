@@ -250,11 +250,11 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
                   depthImage, depthAllocation);
     depthImageView = createImageView(device, depthImage, depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT);
 
-    createImage2D(device, allocator, extent.width, extent.height, kHdrFormat,
+    createImage2D(device, allocator, extent.width, extent.height, hdrFormat,
                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
                       VK_IMAGE_USAGE_SAMPLED_BIT,
                   hdrImage, hdrAllocation);
-    hdrImageView = createImageView(device, hdrImage, kHdrFormat, VK_IMAGE_ASPECT_COLOR_BIT);
+    hdrImageView = createImageView(device, hdrImage, hdrFormat, VK_IMAGE_ASPECT_COLOR_BIT);
 
     // ── Create render pass: scene → HDR, then tone map + overlays → swapchain ──
     VkAttachmentDescription colorAttachment{};
@@ -278,7 +278,7 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     VkAttachmentDescription hdrAttachment{};
-    hdrAttachment.format = kHdrFormat;
+    hdrAttachment.format = hdrFormat;
     hdrAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
     hdrAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     hdrAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;

@@ -23,6 +23,7 @@ layout(push_constant) uniform ToneMapPush {
     float lensRing;       // width of the dark tube around the lens, as a fraction of the lens radius
     float lensOpacity;    // fades the whole scope in and out
     float lensReticle;    // 1 draws the reticle
+    vec2 sceneScale;      // the part of the scene image that was drawn; below 1 it is upsampled
 } pc;
 
 layout(location = 0) out vec4 outColor;
@@ -33,6 +34,12 @@ vec3 srgbToLinear(vec3 c) {
 
 float hash(vec2 p) {
     return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+}
+
+// The scene at a position of the view, filtered; never reads outside what was drawn.
+vec3 sampleScene(vec2 uv) {
+    vec2 edge = pc.sceneScale - 0.5 / vec2(textureSize(sceneTexture, 0));
+    return texture(sceneTexture, min(uv * pc.sceneScale, edge)).rgb;
 }
 
 // Tone maps and grades one HDR colour (display-referred result, before the screen effects).
@@ -70,8 +77,7 @@ vec3 scope(vec3 plain, vec2 uv, vec2 p) {
         vec2 sampleR = (centre + p * scale + shift) * toUv;
         vec2 sampleG = (centre + p * scale) * toUv;
         vec2 sampleB = (centre + p * scale - shift) * toUv;
-        vec3 hdr = vec3(texture(sceneTexture, sampleR).r, texture(sceneTexture, sampleG).g,
-                        texture(sceneTexture, sampleB).b);
+        vec3 hdr = vec3(sampleScene(sampleR).r, sampleScene(sampleG).g, sampleScene(sampleB).b);
         color = grade(hdr, sampleG);
         color *= 1.0 - pc.lensEdge * smoothstep(0.55, 1.0, r);
         if (pc.lensReticle > 0.5) {
@@ -112,7 +118,7 @@ vec3 scope(vec3 plain, vec2 uv, vec2 p) {
 
 void main() {
     vec2 uv = gl_FragCoord.xy / max(pc.viewportSize, vec2(1.0));
-    vec3 color = grade(subpassLoad(sceneColor).rgb, uv);
+    vec3 color = grade(pc.sceneScale.x < 1.0 ? sampleScene(uv) : subpassLoad(sceneColor).rgb, uv);
 
     if (pc.lensRadius > 0.0 && pc.lensOpacity > 0.0) {
         color = scope(color, uv, gl_FragCoord.xy - pc.viewportSize * 0.5);

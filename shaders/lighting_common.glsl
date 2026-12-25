@@ -1,6 +1,9 @@
 // Lighting UBO and light helpers shared by triangle.frag and probe_update.comp.
 // Define LIGHTING_SET and LIGHTING_BINDING before including; layout must match EngineFrameRenderer.cpp:LightingUBO.
 
+#define LIGHT_TILES_X 32
+#define LIGHT_TILES_Y 18
+
 layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingUBO {
     mat4 dirLightViewProj;
     vec4 dirShadowParams;          // x = bias, y = strength, z = texel size, w = enabled
@@ -28,6 +31,9 @@ layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingU
     mat4 localShadowViewProj[32];  // point/spot shadow atlas tiles
     vec4 pointShadowParams[16];    // x = first of six tiles (+X,-X,+Y,-Y,+Z,-Z), -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
     vec4 spotShadowParams[16];     // x = tile, -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
+    // Lights that can reach each tile of the view: bit i point light i, bit 16 + i spot light i (EngineFrameRenderer).
+    vec4 lightTileScale;           // xy = tiles per pixel
+    uvec4 lightTiles[LIGHT_TILES_X * LIGHT_TILES_Y / 4];
 } lighting;
 
 // Calculate light attenuation for point lights

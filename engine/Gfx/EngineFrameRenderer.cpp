@@ -111,8 +111,9 @@ struct ToneMapPush {
     float lensRing;
     float lensOpacity;
     float lensReticle;
+    float sceneScale[2];
 };
-static_assert(sizeof(ToneMapPush) == 88, "ToneMapPush must match tonemap.frag");
+static_assert(sizeof(ToneMapPush) == 96, "ToneMapPush must match tonemap.frag");
 
 struct BloomPush {
     float sourceTexel[2];
@@ -120,8 +121,9 @@ struct BloomPush {
     float knee;
     float radius;
     uint32_t mode;
+    float sourceScale[2];
 };
-static_assert(sizeof(BloomPush) == 24, "BloomPush must match bloom.comp");
+static_assert(sizeof(BloomPush) == 32, "BloomPush must match bloom.comp");
 constexpr uint32_t kBloomMaxMips = 6;
 
 // Inverse of tonemap.frag, so the display-referred clear color shows unchanged after tone mapping.
@@ -143,6 +145,9 @@ static void DestroyPipelineLayout(VkDevice device, VkPipelineLayout& layout) {
         layout = VK_NULL_HANDLE;
     }
 }
+
+constexpr int kLightTilesX = 32; // lighting_common.glsl LIGHT_TILES_X, LIGHT_TILES_Y
+constexpr int kLightTilesY = 18;
 
 struct LightingUBO {
     Mat4 dirLightViewProj;
@@ -172,9 +177,11 @@ struct LightingUBO {
     Vec4 cascadeTexelWorld;  // world-space size of one shadow texel per cascade
     Vec4 cascadeDepthRange;  // light-space depth range per cascade, to turn world biases into depth
     Vec4 shadowBiasWorld;    // x = extra depth bias, y = extra normal offset (metres), z = tan(sun half angle), w = 1 when ray traced
-    Mat4 localShadowViewProj[32];  // atlas tiles, see EngineFrameRenderer::kLocalShadowTile
+    Mat4 localShadowViewProj[32];  // atlas tiles, see createShadowTarget
     Vec4 pointShadowParams[16];    // x = first of six tiles (+X,-X,+Y,-Y,+Z,-Z), -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
     Vec4 spotShadowParams[16];     // x = tile, -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
+    Vec4 lightTileScale;           // xy = tiles per pixel
+    uint32_t lightTiles[kLightTilesX * kLightTilesY]; // bit i: point light i, bit 16 + i: spot light i
 };
 
 static bool MeshAllowsHiddenEditorOutline(const RenderObject& object,
@@ -273,7 +280,19 @@ bool EngineFrameRenderer::SupportsWireframe() const
 // EngineFrameRenderer Implementation
 // ============================================================================
 
-EngineFrameRenderer::EngineFrameRenderer() = default;
+const StandardFeatures& StandardFidelityFeatures()
+{
+    static constexpr StandardFeatures features{&StandardRendererProfile, true, false, false, false};
+    return features;
+}
+
+const StandardFeatures& StandardPerformanceFeatures()
+{
+    static constexpr StandardFeatures features{&StandardPerformanceRendererProfile, false, true, true, true};
+    return features;
+}
+
+EngineFrameRenderer::EngineFrameRenderer(const StandardFeatures& features) : m_features(features) {}
 
 EngineFrameRenderer::~EngineFrameRenderer()
 {
@@ -282,15 +301,21 @@ EngineFrameRenderer::~EngineFrameRenderer()
 
 static bool FindShadowCastingSun(const RenderScene* scene, Vec3& outDirection);
 
-const RendererProfile& EngineFrameRenderer::Profile() const
-{
-    return Hephaestus::StandardRendererProfile();
-}
-
 nlohmann::json EngineFrameRenderer::DescribeState(bool detailed) const
 {
     nlohmann::json state = DescribeRendererState(*this, detailed);
     state["renderer"] = {{"id", Profile().id}, {"name", Profile().name}};
+    state["quality"] = QualityToJson(m_quality);
+    if (m_swapchain) {
+        const VkExtent2D scene = SceneExtent();
+        state["renderTargets"] = {{"sunShadowAtlas", m_targets.sunAtlas},
+                                  {"localShadowTile", m_targets.localTile},
+                                  {"probeSunMap", m_targets.probeSun},
+                                  {"bloom", m_targets.bloom},
+                                  {"sceneColorBytesPerPixel", m_swapchain->hdrFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4},
+                                  {"sceneWidth", scene.width},
+                                  {"sceneHeight", scene.height}};
+    }
     return state;
 }
 
@@ -305,6 +330,97 @@ void EngineFrameRenderer::SetOptimizations(const RendererOptimizations& optimiza
     m_shadowCullingMode = optimizations.shadowCulling;
     m_instancingEnabled = optimizations.instancing;
     m_materialCacheEnabled = optimizations.materialCache;
+}
+
+VkExtent2D EngineFrameRenderer::SceneExtent() const
+{
+    // Editor overlays test against the scene's depth, so the editor always draws at full size.
+    const double scale = m_editorOverlays ? 1.0 : m_quality.renderScale;
+    if (scale >= 1.0) return m_swapchain->extent;
+    return {std::max(1u, static_cast<uint32_t>(m_swapchain->extent.width * scale)),
+            std::max(1u, static_cast<uint32_t>(m_swapchain->extent.height * scale))};
+}
+
+void EngineFrameRenderer::SetQuality(const RendererQualitySettings& quality)
+{
+    const uint32_t previousTextureSize = m_quality.maxTextureSize;
+    m_quality = quality;
+    m_quality.rayTracing = quality.rayTracing && m_rayTracingStarted;
+    if (m_editorOverlays) m_quality.renderScale = 1.0;
+    m_probeGI.SetQuality(m_quality.globalIllumination, m_quality.rayTracing);
+    // Scripts can cap textures on their own (Graphics.setMaxTextureSize): only a change of this setting replaces that.
+    if (m_quality.maxTextureSize != previousTextureSize) SetMaxMaterialTextureSize(m_quality.maxTextureSize);
+    m_targetsStale = true;
+}
+
+EngineFrameRenderer::RenderTargets EngineFrameRenderer::neededTargets(const RenderScene* scene) const
+{
+    bool sun = !m_features.onDemandTargets, local = sun, probeSun = sun, bloom = sun;
+    if (m_features.onDemandTargets && scene) {
+        for (const RenderLight& light : scene->Lights()) {
+            if (!light.light.enabled || !light.light.castShadows) continue;
+            if (light.light.type == LightType::Directional) sun = true;
+            if (light.light.type == LightType::Point && m_quality.shadowedPointLights > 0) local = true;
+            if (light.light.type == LightType::Spot && m_quality.shadowedSpotLights > 0) local = true;
+        }
+        for (const RenderProbeVolume& volume : scene->ProbeVolumes()) {
+            probeSun |= sun && volume.volume.enabled && !volume.volume.bakePath.empty();
+        }
+        const EnvironmentComponent* environment = scene->Environment();
+        bloom = environment && environment->post.bloomIntensity > 0.0f;
+    }
+    RenderTargets needed;
+    if (sun && m_quality.sunShadowCascades > 0) needed.sunAtlas = m_quality.sunShadowResolution;
+    if (local && m_quality.shadowedPointLights + m_quality.shadowedSpotLights > 0) {
+        needed.localTile = m_quality.localShadowResolution;
+    }
+    needed.probeSun = probeSun && m_quality.globalIllumination;
+    needed.bloom = bloom && m_quality.bloom;
+    return needed;
+}
+
+void EngineFrameRenderer::updateRenderTargets(const RenderScene* scene, bool exact)
+{
+    RenderTargets needed = neededTargets(scene);
+    if (!exact) {
+        if (!needed.sunAtlas) needed.sunAtlas = m_targets.sunAtlas;
+        if (!needed.localTile) needed.localTile = m_targets.localTile;
+        needed.probeSun |= m_targets.probeSun;
+        needed.bloom |= m_targets.bloom;
+    }
+    if (needed == m_targets) return;
+    vkDeviceWaitIdle(m_device->device);
+    const bool shadowPass = m_directionalShadow.pipeline != VK_NULL_HANDLE; // without it nothing could fill them
+    if (needed.sunAtlas != m_targets.sunAtlas) {
+        destroyShadowTarget(m_directionalShadow);
+        if (shadowPass && needed.sunAtlas && !createShadowTarget(m_directionalShadow, needed.sunAtlas, needed.sunAtlas)) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to create the sun shadow map (the sun casts no shadows)\n";
+        }
+    }
+    if (needed.localTile != m_targets.localTile) {
+        destroyShadowTarget(m_localShadow);
+        if (shadowPass && needed.localTile &&
+            !createShadowTarget(m_localShadow, needed.localTile * kLocalShadowColumns, needed.localTile * kLocalShadowRows)) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to create point/spot shadow atlas (those lights will be unshadowed)\n";
+        }
+        m_localShadow.resolution = needed.localTile;
+    }
+    if (needed.probeSun != m_targets.probeSun) {
+        m_probeGI.ReleaseSunMap();
+        if (shadowPass && needed.probeSun && !m_probeGI.InitSunMap(m_directionalShadow.renderPass)) {
+            m_probeGI.ReleaseSunMap();
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to create the probe sun map (probes see the sun unoccluded)\n";
+        }
+    }
+    for (size_t i = 0; i < m_descriptorSets.size(); ++i) writeShadowDescriptors(i);
+    if (needed.bloom != m_targets.bloom && m_toneMap.descriptorSet) {
+        cleanupBloomResources();
+        if (needed.bloom && !createBloomResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to create bloom resources\n";
+        }
+        writeBloomDescriptor();
+    }
+    m_targets = needed; // also after a failure: the feature stays off instead of being retried every frame
 }
 
 bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
@@ -324,6 +440,13 @@ bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
     m_device = info.device;
     m_swapchain = info.target;
     m_deviceLost = false;
+    m_rayTracingStarted = m_features.rayTracing && info.quality.rayTracing;
+    m_quality = info.quality;
+    m_quality.rayTracing = m_rayTracingStarted;
+    if (m_editorOverlays) m_quality.renderScale = 1.0;
+    m_maxMaterialTextureSize = m_quality.maxTextureSize;
+    m_targets = {};
+    m_targetsStale = false;
     m_meshes.Init(m_device, m_editorOverlays,
                   {[this](MeshGPU& mesh) { allocateSkinnedBoneDescriptor(mesh); },
                    [this](MeshGPU& mesh) {
@@ -337,23 +460,18 @@ bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
         m_pipelinePrepareThreads = std::max(0, std::atoi(prepare)); // 0: build at first draw, as before A5.1
     }
 
-    if (!m_probeGI.Init(m_device)) {
+    m_probeGI.SetQuality(m_quality.globalIllumination, m_quality.rayTracing);
+    if (!m_probeGI.Init(m_device, m_rayTracingStarted)) {
         std::cerr << "[EngineFrameRenderer] Failed to create probe GI layouts\n";
         return false;
     }
     {
-        // Materials are evaluated against what this device gives Standard (anisotropy and dynamic indexing are
-        // required by VulkanDevice, so a created device has them).
-        Hephaestus::DeviceProfile deviceProfile;
-        VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(m_device->physicalDevice, &properties);
-        deviceProfile.name = properties.deviceName;
-        deviceProfile.capabilities = uint32_t(Hephaestus::DeviceCapability::SamplerAnisotropy) |
-                                     uint32_t(Hephaestus::DeviceCapability::SampledImageArrayDynamicIndexing);
-        if (m_probeGI.HardwareRayTracingAvailable()) {
-            deviceProfile.capabilities |= uint32_t(Hephaestus::DeviceCapability::RayQuery);
+        // Materials are evaluated against what this renderer uses of the device.
+        Hephaestus::DeviceProfile deviceProfile = DescribeDevice(*m_device);
+        if (!m_probeGI.HardwareRayTracingAvailable()) {
+            deviceProfile.capabilities &= ~uint32_t(Hephaestus::DeviceCapability::RayQuery);
         }
-        m_materialAssets.SetCompatibilityTarget(Hephaestus::StandardRendererProfile(), deviceProfile, {});
+        m_materialAssets.SetCompatibilityTarget(Profile(), deviceProfile, {});
     }
     
     // Create render resources
@@ -402,48 +520,14 @@ bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
     }
     resetMaterialRegistry();
     
-    // Create shadow map resources (before descriptor sets so binding 4 gets the real shadow map)
     if (!createShadowResources()) {
         std::cerr << "[EngineFrameRenderer] Warning: Failed to create shadow resources (shadows will be disabled)\n";
-        // Clean up any partially-created shadow resources so IsValid() returns false
-        // and the shadow pass is correctly skipped at runtime.
-        if (m_directionalShadow.pipeline != VK_NULL_HANDLE) {
-            vkDestroyPipeline(m_device->device, m_directionalShadow.pipeline, nullptr);
-            m_directionalShadow.pipeline = VK_NULL_HANDLE;
-        }
-        if (m_directionalShadow.pipelineLayout != VK_NULL_HANDLE) {
-            vkDestroyPipelineLayout(m_device->device, m_directionalShadow.pipelineLayout, nullptr);
-            m_directionalShadow.pipelineLayout = VK_NULL_HANDLE;
-        }
-        if (m_directionalShadow.framebuffer != VK_NULL_HANDLE) {
-            vkDestroyFramebuffer(m_device->device, m_directionalShadow.framebuffer, nullptr);
-            m_directionalShadow.framebuffer = VK_NULL_HANDLE;
-        }
-        if (m_directionalShadow.renderPass != VK_NULL_HANDLE) {
-            vkDestroyRenderPass(m_device->device, m_directionalShadow.renderPass, nullptr);
-            m_directionalShadow.renderPass = VK_NULL_HANDLE;
-        }
-        if (m_directionalShadow.sampler != VK_NULL_HANDLE) {
-            vkDestroySampler(m_device->device, m_directionalShadow.sampler, nullptr);
-            m_directionalShadow.sampler = VK_NULL_HANDLE;
-        }
-        if (m_directionalShadow.imageView != VK_NULL_HANDLE) {
-            vkDestroyImageView(m_device->device, m_directionalShadow.imageView, nullptr);
-            m_directionalShadow.imageView = VK_NULL_HANDLE;
-        }
-        if (m_directionalShadow.image != VK_NULL_HANDLE) {
-            vmaDestroyImage(m_device->allocator, m_directionalShadow.image, m_directionalShadow.allocation);
-            m_directionalShadow.image = VK_NULL_HANDLE;
-            m_directionalShadow.allocation = VK_NULL_HANDLE;
-        }
-    }
-    if (m_directionalShadow.IsValid() && !createSkinnedShadowPipeline()) {
+        destroyShadowResources();
+    } else if (!createSkinnedShadowPipeline()) {
         std::cerr << "[EngineFrameRenderer] Warning: Failed to create skinned shadow pipeline\n";
     }
-    if (m_directionalShadow.IsValid() && !createLocalShadowResources()) {
-        std::cerr << "[EngineFrameRenderer] Warning: Failed to create point/spot shadow atlas (those lights will be unshadowed)\n";
-    }
-    
+    updateRenderTargets(nullptr, true); // before the descriptor sets that name them
+
     if (!createDescriptorSets()) {
         std::cerr << "[EngineFrameRenderer] Failed to create descriptor sets\n";
         return false;
@@ -451,15 +535,12 @@ bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
     if (!createSkinnedMainPipelines()) {
         std::cerr << "[EngineFrameRenderer] Warning: Failed to create skinned mesh pipelines\n";
     }
-    if (m_directionalShadow.IsValid() && !createMaskedShadowPipeline()) {
+    if (m_directionalShadow.pipeline && !createMaskedShadowPipeline()) {
         std::cerr << "[EngineFrameRenderer] Warning: Failed to create masked shadow pipeline (cutouts cast solid shadows)\n";
     }
     if (!createToneMapResources()) {
         std::cerr << "[EngineFrameRenderer] Failed to create tone map resources\n";
         return false;
-    }
-    if (m_directionalShadow.IsValid() && !m_probeGI.InitSunMap(m_directionalShadow.renderPass)) {
-        std::cerr << "[EngineFrameRenderer] Warning: Failed to create the probe sun map (probes see the sun unoccluded)\n";
     }
     if (!m_probeGI.CreateSwapchainResources(m_swapchain->renderPass, VulkanSwapchain::kSceneSubpass,
                                             m_pipeline->descriptorSetLayout,
@@ -797,7 +878,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         if (!createSkinnedMainPipelines()) {
             std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate skinned mesh pipelines\n";
         }
-        if (m_directionalShadow.IsValid() && !createMaskedShadowPipeline()) {
+        if (m_directionalShadow.pipeline && !createMaskedShadowPipeline()) {
             std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate masked shadow pipeline\n";
         }
         for (auto& pending : m_pendingTextureSlotUpdates) {
@@ -850,7 +931,10 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         m_currentFrame = 0;
         m_swapchainDirty = false;
     }
-    
+    // The editor opens scenes without PrepareScene; the synchronization that rebuilt every record marks them.
+    const bool newScene = scene && scene->Stats().fullRebuild;
+    updateRenderTargets(scene, std::exchange(m_targetsStale, false) || newScene);
+
     // Wait for previous frame
     auto waitStart = ProfileClock::now();
     vkWaitForFences(m_device->device, 1, &m_inFlightFences[m_currentFrame], VK_TRUE, UINT64_MAX);
@@ -1405,6 +1489,7 @@ bool EngineFrameRenderer::createPipeline()
 {
     try {
         m_pipeline = std::make_unique<VulkanPipeline>();
+        m_pipeline->fastShadows = m_features.fastShadows ? VK_TRUE : VK_FALSE;
         const bool enableWireframe = m_device && m_device->SupportsFillModeNonSolid();
         m_pipeline->Init(m_device->device, m_swapchain->renderPass, m_swapchain->extent, enableWireframe,
                          {m_probeGI.EmptySetLayout(), m_probeGI.SetLayout()}, surfaceFragmentShader());
@@ -1624,6 +1709,7 @@ bool EngineFrameRenderer::createSkinnedMainPipelines()
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = frag;
     stages[1].pName = "main";
+    stages[1].pSpecializationInfo = m_pipeline->SurfaceSpecialization();
 
     auto binding = SkinnedVertex::getBindingDescription();
     auto attribs = SkinnedVertex::getAttributeDescriptions();
@@ -1720,7 +1806,7 @@ bool EngineFrameRenderer::createSkinnedMainPipelines()
 
 bool EngineFrameRenderer::createSkinnedShadowPipeline()
 {
-    if (!m_device || !m_directionalShadow.IsValid() || !m_skinned.layoutReady) {
+    if (!m_device || !m_directionalShadow.renderPass || !m_skinned.layoutReady) {
         return false;
     }
     DestroyPipeline(m_device->device, m_skinned.shadowPipeline);
@@ -1844,7 +1930,7 @@ bool EngineFrameRenderer::createSkinnedShadowPipeline()
 
 bool EngineFrameRenderer::createMaskedShadowPipeline()
 {
-    if (!m_device || !m_pipeline || !m_directionalShadow.IsValid()) {
+    if (!m_device || !m_pipeline || !m_directionalShadow.renderPass) {
         return false;
     }
     destroyMaskedShadowPipeline();
@@ -2560,28 +2646,12 @@ bool EngineFrameRenderer::createDescriptorSets()
             textureArrayInfos[t].sampler = m_dummyTexture.sampler;
         }
         
-        // Shadow map - use actual shadow map if valid, otherwise dummy texture
-        VkDescriptorImageInfo shadowMapInfo{};
-        shadowMapInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        if (m_directionalShadow.IsValid()) {
-            shadowMapInfo.imageView = m_directionalShadow.imageView;
-            shadowMapInfo.sampler = m_directionalShadow.sampler;
-        } else {
-            shadowMapInfo.imageView = m_dummyTexture.imageView;
-            shadowMapInfo.sampler = m_dummyTexture.sampler;
-        }
-        
         VkDescriptorImageInfo environmentMapInfo{};
         environmentMapInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         environmentMapInfo.imageView = m_dummyTexture.imageView;
         environmentMapInfo.sampler = m_dummyTexture.sampler;
 
-        VkDescriptorImageInfo localShadowInfo{};
-        localShadowInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        localShadowInfo.imageView = m_localShadow.IsValid() ? m_localShadow.imageView : m_dummyTexture.imageView;
-        localShadowInfo.sampler = m_localShadow.IsValid() ? m_directionalShadow.sampler : m_dummyTexture.sampler;
-
-        VkWriteDescriptorSet descriptorWrites[7] = {};
+        VkWriteDescriptorSet descriptorWrites[5] = {};
         
         descriptorWrites[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[0].dstSet = m_descriptorSets[i];
@@ -2616,36 +2686,39 @@ bool EngineFrameRenderer::createDescriptorSets()
         descriptorWrites[3].descriptorCount = kTextureArraySize;
         descriptorWrites[3].pImageInfo = textureArrayInfos.data();
         
-        // Binding 4: Shadow map
+        // Binding 5: Environment reflection map
         descriptorWrites[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         descriptorWrites[4].dstSet = m_descriptorSets[i];
-        descriptorWrites[4].dstBinding = 4;
+        descriptorWrites[4].dstBinding = 5;
         descriptorWrites[4].dstArrayElement = 0;
         descriptorWrites[4].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         descriptorWrites[4].descriptorCount = 1;
-        descriptorWrites[4].pImageInfo = &shadowMapInfo;
-
-        // Binding 5: Environment reflection map
-        descriptorWrites[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        descriptorWrites[5].dstSet = m_descriptorSets[i];
-        descriptorWrites[5].dstBinding = 5;
-        descriptorWrites[5].dstArrayElement = 0;
-        descriptorWrites[5].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        descriptorWrites[5].descriptorCount = 1;
-        descriptorWrites[5].pImageInfo = &environmentMapInfo;
+        descriptorWrites[4].pImageInfo = &environmentMapInfo;
         
-        descriptorWrites[6].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        descriptorWrites[6].dstSet = m_descriptorSets[i];
-        descriptorWrites[6].dstBinding = 6;
-        descriptorWrites[6].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        descriptorWrites[6].descriptorCount = 1;
-        descriptorWrites[6].pImageInfo = &localShadowInfo;
-
-        vkUpdateDescriptorSets(m_device->device, 7, descriptorWrites, 0, nullptr);
+        vkUpdateDescriptorSets(m_device->device, 5, descriptorWrites, 0, nullptr);
+        writeShadowDescriptors(i);
         writeInstanceDescriptors(static_cast<uint32_t>(i));
     }
     
     return true;
+}
+
+void EngineFrameRenderer::writeShadowDescriptors(size_t imageIndex)
+{
+    // The dummy texture stands in for a map that is not allocated; the lighting uniforms then sample neither.
+    const std::pair<uint32_t, const ShadowMap*> maps[] = {{4, &m_directionalShadow}, {6, &m_localShadow}};
+    for (const auto& [binding, map] : maps) {
+        const VkDescriptorImageInfo info{map->IsValid() ? m_directionalShadow.sampler : m_dummyTexture.sampler,
+                                         map->IsValid() ? map->imageView : m_dummyTexture.imageView,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = m_descriptorSets[imageIndex];
+        write.dstBinding = binding;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &info;
+        vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
+    }
 }
 
 bool EngineFrameRenderer::createShadowResources()
@@ -2653,49 +2726,6 @@ bool EngineFrameRenderer::createShadowResources()
     if (!m_device || !m_swapchain || !m_pipeline) return false;
     
     VkDevice device = m_device->device;
-    VmaAllocator allocator = m_device->allocator;
-    uint32_t resolution = m_directionalShadow.resolution;
-    
-    // Create depth image for shadow map
-    VkImageCreateInfo imageInfo{};
-    imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    imageInfo.imageType = VK_IMAGE_TYPE_2D;
-    imageInfo.format = VK_FORMAT_D32_SFLOAT;
-    imageInfo.extent = {resolution, resolution, 1};
-    imageInfo.mipLevels = 1;
-    imageInfo.arrayLayers = 1;
-    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-    imageInfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    
-    VmaAllocationCreateInfo allocInfo{};
-    allocInfo.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    
-    if (vmaCreateImage(allocator, &imageInfo, &allocInfo, &m_directionalShadow.image,
-                       &m_directionalShadow.allocation, nullptr) != VK_SUCCESS) {
-        std::cerr << "[ShadowMap] Failed to create depth image\n";
-        return false;
-    }
-    
-    // Create image view
-    VkImageViewCreateInfo viewInfo{};
-    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    viewInfo.image = m_directionalShadow.image;
-    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = VK_FORMAT_D32_SFLOAT;
-    viewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    viewInfo.subresourceRange.baseMipLevel = 0;
-    viewInfo.subresourceRange.levelCount = 1;
-    viewInfo.subresourceRange.baseArrayLayer = 0;
-    viewInfo.subresourceRange.layerCount = 1;
-    
-    if (vkCreateImageView(device, &viewInfo, nullptr, &m_directionalShadow.imageView) != VK_SUCCESS) {
-        std::cerr << "[ShadowMap] Failed to create image view\n";
-        return false;
-    }
-    
     // Create sampler with comparison function for PCF
     VkSamplerCreateInfo samplerInfo{};
     samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -2767,23 +2797,6 @@ bool EngineFrameRenderer::createShadowResources()
         std::cerr << "[ShadowMap] Failed to create render pass\n";
         return false;
     }
-    
-    // Create framebuffer
-    VkFramebufferCreateInfo fbInfo{};
-    fbInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fbInfo.renderPass = m_directionalShadow.renderPass;
-    fbInfo.attachmentCount = 1;
-    fbInfo.pAttachments = &m_directionalShadow.imageView;
-    fbInfo.width = resolution;
-    fbInfo.height = resolution;
-    fbInfo.layers = 1;
-    
-    if (vkCreateFramebuffer(device, &fbInfo, nullptr, &m_directionalShadow.framebuffer) != VK_SUCCESS) {
-        std::cerr << "[ShadowMap] Failed to create framebuffer\n";
-        return false;
-    }
-    // Frames that skip the shadow pass (no scene, shadows off, ray-traced sun) still bind the map.
-    transitionShadowMapForSampling(m_directionalShadow.image);
     
     // Set 0 is the main set (instance rows, shaders/shadowmap.vert); the push constant is the light view-projection.
     VkPushConstantRange pushRange{};
@@ -2878,24 +2891,10 @@ bool EngineFrameRenderer::createShadowResources()
     inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     inputAssembly.primitiveRestartEnable = VK_FALSE;
     
-    VkViewport viewport{};
-    viewport.x = 0.0f;
-    viewport.y = 0.0f;
-    viewport.width = static_cast<float>(resolution);
-    viewport.height = static_cast<float>(resolution);
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    
-    VkRect2D scissor{};
-    scissor.offset = {0, 0};
-    scissor.extent = {resolution, resolution};
-    
     VkPipelineViewportStateCreateInfo viewportState{};
     viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     viewportState.viewportCount = 1;
-    viewportState.pViewports = &viewport;
     viewportState.scissorCount = 1;
-    viewportState.pScissors = &scissor;
     
     VkPipelineRasterizationStateCreateInfo rasterizer{};
     rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
@@ -2962,7 +2961,6 @@ bool EngineFrameRenderer::createShadowResources()
     vkDestroyShaderModule(device, vertShader, nullptr);
     vkDestroyShaderModule(device, fragShader, nullptr);
     
-    std::cout << "[ShadowMap] Created directional shadow map (" << resolution << "x" << resolution << ")\n";
     return true;
 }
 
@@ -3319,10 +3317,43 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
     m_sampledCascadesValid = false;
     m_traceShadows = false;
     m_sunRayTraced = false;
-    const bool canTrace = m_probeGI.HardwareRayTracingAvailable();
+    const bool canTrace = m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing;
     uint32_t nextShadowTile = 0;
-    int shadowedPoints = 0;
-    int shadowedSpots = 0;
+    uint32_t shadowedPoints = 0;
+    uint32_t shadowedSpots = 0;
+    // A scene with more lights than a setting allows keeps the nearest ones. Standard Fidelity at the full limits
+    // keeps the first in scene order instead, as it always has.
+    std::vector<const RenderLight*> chosen[2][2]; // [spot][casters]; empty: no selection needed
+    bool limited[2][2] = {};
+    if (scene) {
+        const auto choose = [&](LightType type, bool casters, uint32_t limit, uint32_t full) {
+            auto& list = chosen[type == LightType::Spot][casters];
+            for (const RenderLight& light : scene->Lights()) {
+                if (light.light.type != type || !light.light.enabled || (casters && !light.light.castShadows)) continue;
+                if (casters && canTrace && light.light.rayTracedShadows) continue;
+                list.push_back(&light);
+            }
+            if (list.size() <= limit || (limit == full && !m_features.nearestLights)) return;
+            const Vec3 eye{camera.positionX, camera.positionY, camera.positionZ};
+            const auto distance = [&](const RenderLight* light) {
+                const Vec3 d = vsub(light->position, eye);
+                return vdot(d, d);
+            };
+            std::stable_sort(list.begin(), list.end(),
+                             [&](const RenderLight* a, const RenderLight* b) { return distance(a) < distance(b); });
+            list.resize(limit);
+            limited[type == LightType::Spot][casters] = true;
+        };
+        choose(LightType::Point, false, m_quality.localLights, 16);
+        choose(LightType::Spot, false, m_quality.localLights, 16);
+        choose(LightType::Point, true, m_quality.shadowedPointLights, 4);
+        choose(LightType::Spot, true, m_quality.shadowedSpotLights, 8);
+    }
+    const auto keeps = [&](const RenderLight& light, bool casters) {
+        const bool spot = light.light.type == LightType::Spot;
+        const auto& list = chosen[spot][casters];
+        return !limited[spot][casters] || std::find(list.begin(), list.end(), &light) != list.end();
+    };
     constexpr float kLocalShadowNear = 0.05f;
     auto addShadowTile = [&](const Vec3& pos, const Vec3& forward, const Vec3& up, float fovY, float range, int face) {
         const Mat4 view = Mat4::LookAt(pos, vadd(pos, forward), up);
@@ -3342,7 +3373,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                 !env.hdriPath.empty() &&
                 m_skybox.hasHDRI;
             if (enableReflections) {
-                lightUBO.environmentReflectionParams = Vec4(std::max(0.0f, env.reflectionIntensity), 1.0f,
+                lightUBO.environmentReflectionParams = Vec4(std::max(0.0f, env.reflectionIntensity),
+                                                            m_quality.reflections ? 1.0f : 0.0f,
                                                             1.0f, std::max(0.0f, env.hdriIntensity));
                 for (int i = 0; i < 9; ++i) {
                     const auto& c = m_skybox.irradianceSH[i];
@@ -3382,7 +3414,10 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                 }
                 
                 // Set up shadow matrix - CSM cascades
-                if (m_directionalShadow.IsValid() && light.castShadows) {
+                m_sunRayTraced = light.castShadows && canTrace && light.rayTracedShadows;
+                if (m_sunRayTraced ||
+                    (light.castShadows && m_directionalShadow.IsValid() && m_quality.sunShadowCascades > 0)) {
+                    const int cascades = cascadeCount();
                     constexpr float D2R = 3.1415926535f / 180.0f;
                     uint32_t sw = std::max(m_swapchain->extent.width, 1u);
                     uint32_t sh = std::max(m_swapchain->extent.height, 1u);
@@ -3396,12 +3431,18 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                     
                     // Compute cascade splits
                     float splits[CSM_CASCADE_COUNT + 1];
-                    ComputeCascadeSplits(camera.nearPlane, maxRange, splits);
+                    ComputeCascadeSplits(camera.nearPlane, maxRange, splits, cascades);
                     
                     // Compute VP matrix for each cascade
                     float radii[CSM_CASCADE_COUNT] = {};
                     float depthRanges[CSM_CASCADE_COUNT] = {};
                     for (int c = 0; c < CSM_CASCADE_COUNT; c++) {
+                        if (c >= cascades) { // unused: the same as the last
+                            lightUBO.cascadeViewProj[c] = lightUBO.cascadeViewProj[c - 1];
+                            radii[c] = radii[c - 1];
+                            depthRanges[c] = depthRanges[c - 1];
+                            continue;
+                        }
                         lightUBO.cascadeViewProj[c] = ComputeCascadeShadowVP(
                             camera.positionX, camera.positionY, camera.positionZ,
                             camera.yawDeg, camera.pitchDeg,
@@ -3413,13 +3454,12 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                                                       2.0f * radii[2] / tileResolution, 2.0f * radii[3] / tileResolution);
                     lightUBO.cascadeDepthRange = Vec4(depthRanges[0], depthRanges[1], depthRanges[2], depthRanges[3]);
                     const float sunHalfAngle = std::clamp(light.sunAngularDiameter, 0.0f, 10.0f) * 0.5f * 0.01745329252f;
-                    m_sunRayTraced = canTrace && light.rayTracedShadows;
                     m_traceShadows |= m_sunRayTraced;
                     lightUBO.shadowBiasWorld = Vec4(std::max(0.0f, light.shadowBias),
                                                     std::max(0.0f, light.shadowNormalBias), std::tan(sunHalfAngle),
                                                     m_sunRayTraced ? 1.0f : 0.0f);
                     lightUBO.cascadeSplits = Vec4(splits[1], splits[2], splits[3], splits[4]);
-                    lightUBO.cascadeCount = CSM_CASCADE_COUNT;
+                    lightUBO.cascadeCount = cascades;
                     for (int c = 0; c < CSM_CASCADE_COUNT; ++c) {
                         m_sampledCascadeVP[c] = lightUBO.cascadeViewProj[c];
                         m_sampledCascadeSplits[c] = splits[c + 1];
@@ -3434,7 +3474,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                     lightUBO.dirShadowParams = Vec4(light.shadowBias, light.shadowStrength,
                                                     cascadeTexelSize, 1.0f);
                 }
-            } else if (light.type == LightType::Point && pointLightIndex < 16) {
+            } else if (light.type == LightType::Point && pointLightIndex < 16 && keeps(renderLight, false)) {
                 lightUBO.pointLightPositions[pointLightIndex] = {lightPos.x, lightPos.y, lightPos.z, light.range};
                 lightUBO.pointLightColors[pointLightIndex] = {light.color.x, light.color.y, light.color.z, light.intensity};
                 lightUBO.pointLightAttenuation[pointLightIndex] = {
@@ -3442,7 +3482,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                 if (light.castShadows && canTrace && light.rayTracedShadows) {
                     lightUBO.pointShadowParams[pointLightIndex] = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
                     m_traceShadows = true;
-                } else if (light.castShadows && m_localShadow.IsValid() && shadowedPoints < kMaxShadowedPointLights) {
+                } else if (light.castShadows && m_localShadow.IsValid() && shadowedPoints < m_quality.shadowedPointLights &&
+                           keeps(renderLight, true)) {
                     const float base = static_cast<float>(nextShadowTile);
                     const Vec3 faces[6] = {Vec3(1, 0, 0), Vec3(-1, 0, 0), Vec3(0, 1, 0),
                                            Vec3(0, -1, 0), Vec3(0, 0, 1), Vec3(0, 0, -1)};
@@ -3454,7 +3495,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                     ++shadowedPoints;
                 }
                 ++pointLightIndex;
-            } else if (light.type == LightType::Spot && spotLightIndex < 16) {
+            } else if (light.type == LightType::Spot && spotLightIndex < 16 && keeps(renderLight, false)) {
                 lightUBO.spotLightPositions[spotLightIndex] = {lightPos.x, lightPos.y, lightPos.z, light.range};
                 lightUBO.spotLightDirections[spotLightIndex] = {
                     lightDir.x, lightDir.y, lightDir.z, light.innerConeAngle};
@@ -3464,7 +3505,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                 if (light.castShadows && canTrace && light.rayTracedShadows) {
                     lightUBO.spotShadowParams[spotLightIndex] = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
                     m_traceShadows = true;
-                } else if (light.castShadows && m_localShadow.IsValid() && shadowedSpots < kMaxShadowedSpotLights) {
+                } else if (light.castShadows && m_localShadow.IsValid() && shadowedSpots < m_quality.shadowedSpotLights &&
+                           keeps(renderLight, true)) {
                     // outerConeAngle is the full aperture; pad it so filtering at the cone edge stays in the tile.
                     const float fovY = std::min(light.outerConeAngle + 0.1f, 2.8f);
                     const Vec3 up = std::fabs(lightDir.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
@@ -3481,6 +3523,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
         lightUBO.pointLightCount = pointLightIndex;
         lightUBO.spotLightCount = spotLightIndex;
     }
+    assignLightTiles(lightUBO);
     
     void* mapped = nullptr;
     vmaMapMemory(m_device->allocator, m_lightingBuffers[imageIndex].allocation, &mapped);
@@ -3490,8 +3533,68 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
     vmaUnmapMemory(m_device->allocator, m_lightingBuffers[imageIndex].allocation);
 }
 
+void EngineFrameRenderer::assignLightTiles(LightingUBO& lighting) const
+{
+    const VkExtent2D extent = SceneExtent();
+    lighting.lightTileScale = Vec4(static_cast<float>(kLightTilesX) / static_cast<float>(std::max(extent.width, 1u)),
+                                   static_cast<float>(kLightTilesY) / static_cast<float>(std::max(extent.height, 1u)), 0.0f, 0.0f);
+    const Mat4& view = m_frameViewMatrix;
+    const Mat4& proj = m_frameProjectionMatrix;
+    const bool perspective = proj.m[15] == 0.0f;
+    // A tile's edges are planes through the eye; a light reaches the tile when its bounding sphere is not outside them.
+    const auto assign = [&](const Vec3& center, float radius, uint32_t bit) {
+        if (!perspective) {
+            for (uint32_t& tile : lighting.lightTiles) tile |= bit;
+            return;
+        }
+        radius = radius * 1.001f + 0.01f; // rounding must never drop a light the shader's range test would keep
+        const auto axis = [&](int row) {
+            return view.m[row] * center.x + view.m[4 + row] * center.y + view.m[8 + row] * center.z + view.m[12 + row];
+        };
+        const float x = axis(0), y = axis(1), z = axis(2);
+        if (z < -radius) return;
+        const auto span = [&](float position, float scale, int tiles, int& first, int& last) {
+            first = tiles;
+            last = -1;
+            const auto side = [&](int edge) { // signed distance to the tile edge's plane, growing with the tile index
+                const float ndc = -1.0f + 2.0f * static_cast<float>(edge) / static_cast<float>(tiles);
+                return (scale * position - ndc * z) / std::sqrt(scale * scale + ndc * ndc);
+            };
+            for (int i = 0; i < tiles; ++i) {
+                if (side(i) < -radius || side(i + 1) > radius) continue;
+                first = std::min(first, i);
+                last = i;
+            }
+        };
+        int x0, x1, y0, y1;
+        span(x, proj.m[0], kLightTilesX, x0, x1);
+        span(y, proj.m[5], kLightTilesY, y0, y1);
+        for (int ty = y0; ty <= y1; ++ty) {
+            for (int tx = x0; tx <= x1; ++tx) lighting.lightTiles[ty * kLightTilesX + tx] |= bit;
+        }
+    };
+    for (int i = 0; i < lighting.pointLightCount; ++i) {
+        const auto& p = lighting.pointLightPositions[i];
+        assign({p.x, p.y, p.z}, p.range, 1u << i);
+    }
+    for (int i = 0; i < lighting.spotLightCount; ++i) {
+        const auto& p = lighting.spotLightPositions[i];
+        const auto& d = lighting.spotLightDirections[i];
+        Vec3 center{p.x, p.y, p.z};
+        float radius = p.range;
+        // A narrow cone fits a smaller sphere: through its apex and rim.
+        const float halfAngle = lighting.spotLightAttenuation[i].outerAngle * 0.5f;
+        if (halfAngle < 0.785f) {
+            radius = p.range / (2.0f * std::cos(std::max(halfAngle, 0.0f)));
+            center = vadd(center, vscale(vnorm({d.x, d.y, d.z}), radius));
+        }
+        assign(center, radius, 1u << (16 + i));
+    }
+}
+
 bool EngineFrameRenderer::computeShadowCascades(const RenderScene& scene, const RenderCamera& camera)
 {
+    if (m_quality.sunShadowCascades == 0) return false;
     for (const RenderLight& renderLight : scene.Lights()) {
         const LightComponent& light = renderLight.light;
         if (renderLight.hasTransform && light.type == LightType::Directional && light.castShadows && light.enabled) {
@@ -3508,9 +3611,9 @@ bool EngineFrameRenderer::computeShadowCascades(const RenderScene& scene, const 
                 : light.shadowDistance;
             
             float* splits = m_shadowCascadeSplits;
-            ComputeCascadeSplits(camera.nearPlane, maxRange, splits);
+            ComputeCascadeSplits(camera.nearPlane, maxRange, splits, cascadeCount());
             
-            for (int c = 0; c < CSM_CASCADE_COUNT; c++) {
+            for (int c = 0; c < cascadeCount(); c++) {
                 m_shadowCascadeVP[c] = ComputeCascadeShadowVP(
                     camera.positionX, camera.positionY, camera.positionZ,
                     camera.yawDeg, camera.pitchDeg,
@@ -3540,7 +3643,7 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
     
     if (!m_hasShadowCascades) return;
     
-    // Begin shadow render pass (clears entire 4096x4096 atlas)
+    // Begin shadow render pass (clears the entire atlas)
     VkClearValue clearValue{};
     clearValue.depthStencil = {1.0f, 0};
     
@@ -3561,7 +3664,7 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
     int atlasOffsetY[4] = { 0, 0, 1, 1 };
     
     // Render each cascade into its atlas quadrant
-    for (int cascade = 0; cascade < CSM_CASCADE_COUNT; cascade++) {
+    for (int cascade = 0; cascade < cascadeCount(); cascade++) {
         // Set viewport and scissor to this cascade's quadrant
         VkViewport vp{};
         vp.x = static_cast<float>(atlasOffsetX[cascade] * halfRes);
@@ -3584,7 +3687,7 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
 
     static bool shadowPassDebugPrinted = false;
     if (!shadowPassDebugPrinted) {
-        std::cout << "[ShadowPass] CSM: Rendered " << CSM_CASCADE_COUNT << " cascades\n";
+        std::cout << "[ShadowPass] CSM: Rendered " << cascadeCount() << " cascades\n";
         shadowPassDebugPrinted = true;
     }
 
@@ -3734,12 +3837,13 @@ void EngineFrameRenderer::drawShadowBatches(VkCommandBuffer cmd, uint32_t imageI
     }
 }
 
-bool EngineFrameRenderer::createLocalShadowResources()
+bool EngineFrameRenderer::createShadowTarget(ShadowMap& map, uint32_t width, uint32_t height)
 {
+    map.resolution = width;
     VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     image.imageType = VK_IMAGE_TYPE_2D;
     image.format = VK_FORMAT_D32_SFLOAT;
-    image.extent = {kLocalShadowTile * kLocalShadowColumns, kLocalShadowTile * kLocalShadowRows, 1};
+    image.extent = {width, height, 1};
     image.mipLevels = 1;
     image.arrayLayers = 1;
     image.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -3747,33 +3851,52 @@ bool EngineFrameRenderer::createLocalShadowResources()
     image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     VmaAllocationCreateInfo alloc{};
     alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
-    if (vmaCreateImage(m_device->allocator, &image, &alloc, &m_localShadow.image, &m_localShadow.allocation,
-                       nullptr) != VK_SUCCESS) {
-        m_localShadow = ShadowMap{};
+    if (vmaCreateImage(m_device->allocator, &image, &alloc, &map.image, &map.allocation, nullptr) != VK_SUCCESS) {
+        destroyShadowTarget(map);
         return false;
     }
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    view.image = m_localShadow.image;
+    view.image = map.image;
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
     view.format = VK_FORMAT_D32_SFLOAT;
     view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
     VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
     fb.renderPass = m_directionalShadow.renderPass;
     fb.attachmentCount = 1;
-    fb.width = image.extent.width;
-    fb.height = image.extent.height;
+    fb.pAttachments = &map.imageView;
+    fb.width = width;
+    fb.height = height;
     fb.layers = 1;
-    if (vkCreateImageView(m_device->device, &view, nullptr, &m_localShadow.imageView) != VK_SUCCESS ||
-        (fb.pAttachments = &m_localShadow.imageView,
-         vkCreateFramebuffer(m_device->device, &fb, nullptr, &m_localShadow.framebuffer) != VK_SUCCESS)) {
-        if (m_localShadow.imageView) vkDestroyImageView(m_device->device, m_localShadow.imageView, nullptr);
-        vmaDestroyImage(m_device->allocator, m_localShadow.image, m_localShadow.allocation);
-        m_localShadow = ShadowMap{};
+    if (vkCreateImageView(m_device->device, &view, nullptr, &map.imageView) != VK_SUCCESS ||
+        vkCreateFramebuffer(m_device->device, &fb, nullptr, &map.framebuffer) != VK_SUCCESS) {
+        destroyShadowTarget(map);
         return false;
     }
-    // Frames without shadowed point/spot lights never render the atlas but still bind it.
-    transitionShadowMapForSampling(m_localShadow.image);
+    // Frames that draw no shadows into it (no light, shadows off, ray-traced sun) still bind the map.
+    transitionShadowMapForSampling(map.image);
     return true;
+}
+
+void EngineFrameRenderer::destroyShadowTarget(ShadowMap& map)
+{
+    if (map.framebuffer) vkDestroyFramebuffer(m_device->device, map.framebuffer, nullptr);
+    if (map.imageView) vkDestroyImageView(m_device->device, map.imageView, nullptr);
+    if (map.image) vmaDestroyImage(m_device->allocator, map.image, map.allocation);
+    map.framebuffer = VK_NULL_HANDLE;
+    map.imageView = VK_NULL_HANDLE;
+    map.image = VK_NULL_HANDLE;
+    map.allocation = VK_NULL_HANDLE;
+}
+
+void EngineFrameRenderer::destroyShadowResources()
+{
+    destroyShadowTarget(m_localShadow);
+    destroyShadowTarget(m_directionalShadow);
+    DestroyPipeline(m_device->device, m_directionalShadow.pipeline);
+    DestroyPipelineLayout(m_device->device, m_directionalShadow.pipelineLayout);
+    if (m_directionalShadow.renderPass) vkDestroyRenderPass(m_device->device, m_directionalShadow.renderPass, nullptr);
+    if (m_directionalShadow.sampler) vkDestroySampler(m_device->device, m_directionalShadow.sampler, nullptr);
+    m_directionalShadow = ShadowMap{};
 }
 
 void EngineFrameRenderer::transitionShadowMapForSampling(VkImage image)
@@ -3809,22 +3932,23 @@ void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t im
                                                 const FrameRenderConfig& config)
 {
     if (!scene) return;
+    const uint32_t tile = m_localShadow.resolution;
     VkClearValue clear{};
     clear.depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     begin.renderPass = m_directionalShadow.renderPass;
     begin.framebuffer = m_localShadow.framebuffer;
-    begin.renderArea.extent = {kLocalShadowTile * kLocalShadowColumns, kLocalShadowTile * kLocalShadowRows};
+    begin.renderArea.extent = {tile * kLocalShadowColumns, tile * kLocalShadowRows};
     begin.clearValueCount = 1;
     begin.pClearValues = &clear;
     vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
     for (size_t jobIndex = 0; jobIndex < m_localShadowJobs.size(); ++jobIndex) {
         const LocalShadowJob& job = m_localShadowJobs[jobIndex];
-        const uint32_t x = (job.tile % kLocalShadowColumns) * kLocalShadowTile;
-        const uint32_t y = (job.tile / kLocalShadowColumns) * kLocalShadowTile;
-        const VkViewport viewport{static_cast<float>(x), static_cast<float>(y), static_cast<float>(kLocalShadowTile),
-                                  static_cast<float>(kLocalShadowTile), 0.0f, 1.0f};
-        const VkRect2D scissor{{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {kLocalShadowTile, kLocalShadowTile}};
+        const uint32_t x = (job.tile % kLocalShadowColumns) * tile;
+        const uint32_t y = (job.tile / kLocalShadowColumns) * tile;
+        const VkViewport viewport{static_cast<float>(x), static_cast<float>(y), static_cast<float>(tile),
+                                  static_cast<float>(tile), 0.0f, 1.0f};
+        const VkRect2D scissor{{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {tile, tile}};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
         if (jobIndex < m_drawLists.localShadows.size()) {
@@ -4021,6 +4145,7 @@ std::string EngineFrameRenderer::programMaterialName(const GraphProgram* program
 
 double EngineFrameRenderer::PrepareScene(const RenderScene& scene, bool playing)
 {
+    if (m_initialized) updateRenderTargets(&scene, true); // releases what only the previous scene used
     return preparePipelines(&scene, true, playing);
 }
 
@@ -5155,23 +5280,27 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 // shaders sample with the matrices drawn here (one shadowed sun; several would disagree already).
                 bool receiverCulling = m_sampledCascadesValid && m_frameProjectionMatrix.m[15] == 0.0f &&
                                        lists.shadowMode != Hephaestus::VisibilityMode::Off;
-                for (int c = 0; c < CSM_CASCADE_COUNT && receiverCulling; ++c) {
+                const uint32_t cascades = static_cast<uint32_t>(cascadeCount());
+                for (uint32_t c = 0; c < cascades && receiverCulling; ++c) {
                     receiverCulling = SameMatrix(m_sampledCascadeVP[c], m_shadowCascadeVP[c]) &&
                                       m_sampledCascadeSplits[c] == m_shadowCascadeSplits[c + 1];
                 }
                 const float tileTexels = static_cast<float>(m_directionalShadow.resolution / 2);
-                for (uint32_t c = 0; c < CSM_CASCADE_COUNT; ++c) {
+                for (uint32_t c = 0; c < cascades; ++c) {
                     auto& query = lists.shadowQueries.emplace_back();
                     query.frustum = Frustum::FromViewProjection(Mat4::Identity(), m_shadowCascadeVP[c]);
                     query.out = &lists.cascades[c];
                     if (receiverCulling) {
                         const float* splits = m_shadowCascadeSplits;
                         const float previousStart = c <= 1 ? 0.0f : splits[c - 1];
-                        const float nearDepth = c == 0 ? 0.0f : splits[c] - 0.1f * (splits[c] - previousStart);
+                        // Fast shadows have no cross-fade band.
+                        const float band = m_features.fastShadows ? 0.0f : 0.1f * (splits[c] - previousStart);
+                        const float nearDepth = c == 0 ? 0.0f : splits[c] - band;
                         // Filter taps reach 24 Poisson-scaled texels (under 30); the receiver's normal offset is at
-                        // most two texels plus the light's normal bias. 32 texels covers both with room for rounding.
+                        // most two texels plus the light's normal bias. 32 texels covers both with room for rounding;
+                        // the fast filter's gathers stay within 2.
                         const float texelWorld = 2.0f * m_shadowCascadeRadius[c] / tileTexels;
-                        const float margin = 34.0f * texelWorld + m_shadowNormalBias;
+                        const float margin = (m_features.fastShadows ? 6.0f : 34.0f) * texelWorld + m_shadowNormalBias;
                         Hephaestus::AddCascadeReceiverPlanes(query.frustum, m_frameViewMatrix, m_frameProjectionMatrix,
                                                              nearDepth, splits[c + 1], m_shadowLightDirection, margin);
                     }
@@ -5493,7 +5622,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     VkRenderPassBeginInfo renderPassInfo{};
     renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     m_toneMap.bloomThisFrame = bloomEnabled(scene);
-    // The tone map always samples the bloom image, so it must leave UNDEFINED even in scenes without bloom.
+    // The tone map samples the bloom image when there is one, so it must leave UNDEFINED even in scenes without bloom.
     if (m_bloom.image && !m_bloom.layoutReady) {
         VkImageMemoryBarrier toGeneral{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         toGeneral.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -5521,11 +5650,12 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     VkViewport viewport{};
     viewport.x = 0.0f;
     viewport.y = 0.0f;
-    viewport.width = static_cast<float>(m_swapchain->extent.width);
-    viewport.height = static_cast<float>(m_swapchain->extent.height);
+    const VkExtent2D sceneExtent = SceneExtent(); // the top left of the targets when the render scale is below 1
+    viewport.width = static_cast<float>(sceneExtent.width);
+    viewport.height = static_cast<float>(sceneExtent.height);
     viewport.minDepth = 0.0f;
     viewport.maxDepth = 1.0f;
-    VkRect2D scissor{{0, 0}, m_swapchain->extent};
+    VkRect2D scissor{{0, 0}, sceneExtent};
     vkCmdSetScissor(cmd, 0, 1, &scissor);
 
     // In play, view models own the nearest slice of the depth range and draw-over-world meshes the next one, so
@@ -5720,7 +5850,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         m_probeGI.RecordDebug(cmd, imageIndex, m_descriptorSets[imageIndex]);
     }
     m_gpuTimer.Mark(cmd, GpuPass::MainScene);
-    recordToneMap(cmd, scene, imageIndex);
+    recordToneMap(cmd, scene, imageIndex); // sets the full viewport for itself and the overlays
 
     // Render editor grid (after opaque meshes, before transparent) — not in play/pause or shipped game
     if (config.isEditorMode && config.renderGrid && !config.isPlaying) {
@@ -6262,42 +6392,9 @@ void EngineFrameRenderer::destroyAllResources()
 
     cleanupToneMapResources();
 
-    if (m_localShadow.framebuffer) vkDestroyFramebuffer(m_device->device, m_localShadow.framebuffer, nullptr);
-    if (m_localShadow.imageView) vkDestroyImageView(m_device->device, m_localShadow.imageView, nullptr);
-    if (m_localShadow.image) vmaDestroyImage(m_device->allocator, m_localShadow.image, m_localShadow.allocation);
-    m_localShadow = ShadowMap{};
-
-    // Cleanup shadow map resources
     destroyMaskedShadowPipeline();
-    if (m_directionalShadow.pipeline != VK_NULL_HANDLE) {
-        vkDestroyPipeline(m_device->device, m_directionalShadow.pipeline, nullptr);
-        m_directionalShadow.pipeline = VK_NULL_HANDLE;
-    }
-    if (m_directionalShadow.pipelineLayout != VK_NULL_HANDLE) {
-        vkDestroyPipelineLayout(m_device->device, m_directionalShadow.pipelineLayout, nullptr);
-        m_directionalShadow.pipelineLayout = VK_NULL_HANDLE;
-    }
-    if (m_directionalShadow.framebuffer != VK_NULL_HANDLE) {
-        vkDestroyFramebuffer(m_device->device, m_directionalShadow.framebuffer, nullptr);
-        m_directionalShadow.framebuffer = VK_NULL_HANDLE;
-    }
-    if (m_directionalShadow.renderPass != VK_NULL_HANDLE) {
-        vkDestroyRenderPass(m_device->device, m_directionalShadow.renderPass, nullptr);
-        m_directionalShadow.renderPass = VK_NULL_HANDLE;
-    }
-    if (m_directionalShadow.sampler != VK_NULL_HANDLE) {
-        vkDestroySampler(m_device->device, m_directionalShadow.sampler, nullptr);
-        m_directionalShadow.sampler = VK_NULL_HANDLE;
-    }
-    if (m_directionalShadow.imageView != VK_NULL_HANDLE) {
-        vkDestroyImageView(m_device->device, m_directionalShadow.imageView, nullptr);
-        m_directionalShadow.imageView = VK_NULL_HANDLE;
-    }
-    if (m_directionalShadow.image != VK_NULL_HANDLE) {
-        vmaDestroyImage(m_device->allocator, m_directionalShadow.image, m_directionalShadow.allocation);
-        m_directionalShadow.image = VK_NULL_HANDLE;
-        m_directionalShadow.allocation = VK_NULL_HANDLE;
-    }
+    destroyShadowResources();
+    m_targets = {};
 
     // Cleanup pipeline
     destroyMaterialShaderPipelines();
@@ -6315,12 +6412,6 @@ void EngineFrameRenderer::destroyAllResources()
 // ============================================================================
 // Nested struct cleanup
 // ============================================================================
-
-void EngineFrameRenderer::ShadowMap::Destroy()
-{
-    // Note: This needs device/allocator passed - called from destroyAllResources
-    // which handles the cleanup directly
-}
 
 void EngineFrameRenderer::BillboardPipeline::Cleanup()
 {
@@ -7048,7 +7139,18 @@ bool EngineFrameRenderer::createToneMapResources()
 {
     VkDevice device = m_device->device;
 
-    if (!createBloomResources()) {
+    VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sampler.magFilter = VK_FILTER_LINEAR;
+    sampler.minFilter = VK_FILTER_LINEAR;
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if (vkCreateSampler(device, &sampler, nullptr, &m_toneMap.sampler) != VK_SUCCESS) {
+        return false;
+    }
+    if (m_targets.bloom && !createBloomResources()) {
+        cleanupToneMapResources();
         return false;
     }
 
@@ -7100,17 +7202,14 @@ bool EngineFrameRenderer::createToneMapResources()
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
     write.pImageInfo = &hdrInfo;
-    VkDescriptorImageInfo bloomInfo{m_bloom.sampler, m_bloom.mipViews[0], VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet bloomWrite = write;
-    bloomWrite.dstBinding = 1;
-    bloomWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    bloomWrite.pImageInfo = &bloomInfo;
-    VkDescriptorImageInfo sceneInfo{m_bloom.sampler, m_swapchain->hdrImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet sceneWrite = bloomWrite;
+    VkDescriptorImageInfo sceneInfo{m_toneMap.sampler, m_swapchain->hdrImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet sceneWrite = write;
     sceneWrite.dstBinding = 2;
+    sceneWrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     sceneWrite.pImageInfo = &sceneInfo;
-    const VkWriteDescriptorSet writes[3] = {write, bloomWrite, sceneWrite};
-    vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+    const VkWriteDescriptorSet writes[2] = {write, sceneWrite};
+    vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
+    writeBloomDescriptor();
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ToneMapPush)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -7212,7 +7311,25 @@ void EngineFrameRenderer::cleanupToneMapResources()
         vkDestroyDescriptorSetLayout(device, m_toneMap.setLayout, nullptr);
         m_toneMap.setLayout = VK_NULL_HANDLE;
     }
+    if (m_toneMap.sampler) {
+        vkDestroySampler(device, m_toneMap.sampler, nullptr);
+        m_toneMap.sampler = VK_NULL_HANDLE;
+    }
     cleanupBloomResources();
+}
+
+void EngineFrameRenderer::writeBloomDescriptor()
+{
+    const bool bloom = m_bloom.image != VK_NULL_HANDLE;
+    const VkDescriptorImageInfo info{m_toneMap.sampler, bloom ? m_bloom.mipViews[0] : m_dummyTexture.imageView,
+                                     bloom ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = m_toneMap.descriptorSet;
+    write.dstBinding = 1;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
 }
 
 bool EngineFrameRenderer::createBloomResources()
@@ -7387,7 +7504,7 @@ void EngineFrameRenderer::cleanupBloomResources()
 
 bool EngineFrameRenderer::bloomEnabled(const RenderScene* scene)
 {
-    if (!m_bloom.pipeline || !m_swapchain->sceneOnlyRenderPass || !scene) {
+    if (!m_quality.bloom || !m_bloom.pipeline || !m_swapchain->sceneOnlyRenderPass || !scene) {
         return false;
     }
     const EnvironmentComponent* env = scene->Environment();
@@ -7417,6 +7534,9 @@ void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComp
 
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bloom.pipeline);
     const float threshold = std::max(post.bloomThreshold, 0.0f);
+    const VkExtent2D sceneExtent = SceneExtent();
+    const float sceneScaleX = static_cast<float>(sceneExtent.width) / static_cast<float>(m_swapchain->extent.width);
+    const float sceneScaleY = static_cast<float>(sceneExtent.height) / static_cast<float>(m_swapchain->extent.height);
     auto dispatch = [&](uint32_t step, VkExtent2D source, uint32_t targetMip, uint32_t mode) {
         BloomPush push{};
         push.sourceTexel[0] = 1.0f / static_cast<float>(source.width);
@@ -7425,6 +7545,8 @@ void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComp
         push.knee = std::max(threshold * 0.5f, 1.0e-3f);
         push.radius = post.bloomRadius;
         push.mode = mode;
+        push.sourceScale[0] = mode == 0 ? sceneScaleX : 1.0f;
+        push.sourceScale[1] = mode == 0 ? sceneScaleY : 1.0f;
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_bloom.pipelineLayout, 0, 1,
                                 &m_bloom.sets[step], 0, nullptr);
         vkCmdPushConstants(cmd, m_bloom.pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
@@ -7467,6 +7589,11 @@ void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, const RenderScene* 
         vkCmdBeginRenderPass(cmd, &resume, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     }
+    const VkViewport full{0.0f, 0.0f, static_cast<float>(m_swapchain->extent.width),
+                          static_cast<float>(m_swapchain->extent.height), 0.0f, 1.0f};
+    const VkRect2D fullScissor{{0, 0}, m_swapchain->extent};
+    vkCmdSetViewport(cmd, 0, 1, &full);
+    vkCmdSetScissor(cmd, 0, 1, &fullScissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_toneMap.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_toneMap.pipelineLayout,
                             0, 1, &m_toneMap.descriptorSet, 0, nullptr);
@@ -7480,9 +7607,11 @@ void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, const RenderScene* 
     push.colorFilter[2] = post.colorFilter.z;
     push.viewportSize[0] = static_cast<float>(m_swapchain->extent.width);
     push.viewportSize[1] = static_cast<float>(m_swapchain->extent.height);
-    push.vignette = post.vignette;
-    push.grain = post.grain;
-    push.scanlines = post.scanlines;
+    if (m_quality.filmEffects) {
+        push.vignette = post.vignette;
+        push.grain = post.grain;
+        push.scanlines = post.scanlines;
+    }
     push.time = static_cast<float>(m_toneMap.frame++ % 997u) / 997.0f;
     push.bloomIntensity = m_toneMap.bloomThisFrame ? post.bloomIntensity : 0.0f;
     push.lensRadius = std::max(m_scopeLens.radius, 0.0f);
@@ -7492,6 +7621,9 @@ void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, const RenderScene* 
     push.lensRing = m_scopeLens.ringWidth;
     push.lensOpacity = m_scopeLens.opacity;
     push.lensReticle = m_scopeLens.reticle ? 1.0f : 0.0f;
+    const VkExtent2D sceneExtent = SceneExtent();
+    push.sceneScale[0] = static_cast<float>(sceneExtent.width) / full.width;
+    push.sceneScale[1] = static_cast<float>(sceneExtent.height) / full.height;
     vkCmdPushConstants(cmd, m_toneMap.pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(push), &push);
     Hephaestus::CountDraw();

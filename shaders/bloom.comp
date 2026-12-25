@@ -11,6 +11,7 @@ layout(push_constant) uniform BloomPush {
     float knee;
     float radius;
     uint mode;        // 0 bright pass + downsample, 1 downsample, 2 upsample and add
+    vec2 sourceScale; // the part of the source that was drawn (mode 0; 1 otherwise)
 } pc;
 
 vec3 downsample(vec2 uv) {
@@ -40,6 +41,10 @@ void main() {
         vec3 current = imageLoad(target, pixel).rgb;
         imageStore(target, pixel, vec4(current + upsample(uv) * pc.radius, 1.0));
         return;
+    }
+    uv *= pc.sourceScale;
+    if (pc.sourceScale.x < 1.0) {
+        uv = min(uv, pc.sourceScale - 1.5 * pc.sourceTexel);
     }
     vec3 color = downsample(uv);
     if (pc.mode == 0u) {

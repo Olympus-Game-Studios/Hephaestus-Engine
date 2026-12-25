@@ -1,5 +1,7 @@
 # Profiles, switching and artist workflow
 
+**Status:** this is the original proposal. What exists is described in [MULTI_RENDERER_ARCHITECTURE.md](MULTI_RENDERER_ARCHITECTURE.md): project configuration, quality profiles, startup selection and explicit fallback. Runtime renderer switching, budgets, reconstruction and frame generation below are not implemented.
+
 A profile is project-owned data. Persist stable IDs and schema versions. Ship an allowlist, a default, explicit fallback edges, required features, allowed approximations and independent controls for renderer/mode, quality knobs, display extent, internal scale or dynamic range, AA, reconstruction, frame generation, HDR, latency, CPU/GPU budgets and memory ceiling. Only bind features that have a producer. A temporal upscaler may own AA. Reject accidental double jitter or double tone mapping. Report real and generated frame rates separately.
 
 |Illustrative project choice|Renderer|Lighting policy|Fallback|

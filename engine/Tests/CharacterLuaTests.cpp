@@ -14,6 +14,7 @@
 #include "Scene/PrefabAsset.h"
 #include "Scene/PrefabOverrideSystem.h"
 #include "Scene/PrefabSerializer.h"
+#include "Render/Renderer.h"
 #include "Scene/Scene.h"
 #include "Scripting/LuaScriptComponent.h"
 #include "Scripting/LuaScriptEngine.h"
@@ -26,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -434,6 +436,42 @@ assert(Storage.save("bad", { f = print }) == false)
 )lua") && std::filesystem::exists(storage / "settings.json") && !std::filesystem::exists(storage.parent_path() / "escape.json"),
                     "Storage saves and loads tables per name and refuses unsafe names and values");
         std::filesystem::remove_all(storage, ec);
+    }
+
+    {
+        // Graphics options: applied to the running renderer, saved for the next start, restart-only changes named.
+        const std::filesystem::path saved = std::filesystem::temp_directory_path() / "hephaestus_lua_graphics_tests";
+        std::error_code ec;
+        std::filesystem::remove_all(saved, ec);
+        const std::unique_ptr<Hephaestus::Renderer> renderer = Hephaestus::CreateRenderer("standard.performance");
+        Hephaestus::GraphicsSession session;
+        session.request.config.defaultRenderer = "standard.performance";
+        session.request.config.allowedRenderers = {"standard.fidelity", "standard.performance"};
+        session.profile = "high";
+        session.userPath = (saved / "graphics.json").string();
+        engine.SetFrameRenderer(renderer.get());
+        engine.SetGraphicsSession(&session);
+        ok &= Check(engine.ExecuteString(R"lua(
+assert(Graphics.getRenderer() == "standard.performance" and #Graphics.getRenderers() == 2)
+assert(#Graphics.setQualityProfile("low") == 0 and Graphics.getQualityProfile() == "low")
+assert(Graphics.getQualitySettings().bloom == false)
+assert(#Graphics.setQualitySetting("renderScale", 0.75) == 0 and Graphics.getQualityProfile() == "custom")
+local q = Graphics.getQualitySettings()
+assert(q.renderScale == 0.75 and q.bloom == false and q.localLights == 8)
+local wait = Graphics.setRenderer("standard")
+assert(#wait == 1 and wait[1] == "renderer" and Graphics.getRenderer() == "standard.performance")
+assert(not pcall(Graphics.setRenderer, "spectra.realtime"))
+assert(not pcall(Graphics.setQualityProfile, "epic"))
+assert(not pcall(Graphics.setQualitySetting, "bloom", 1))
+)lua"), "Graphics quality options work from scripts");
+        std::string error;
+        const Hephaestus::UserGraphicsSettings read = Hephaestus::LoadUserGraphicsSettings(session.userPath, error);
+        ok &= Check(read.renderer == "standard.fidelity" && read.profile == "custom" && read.custom["renderScale"] == 0.75,
+                    "the player's graphics choices are saved");
+        ok &= Check(!read.custom.contains("rayTracing"), "a setting this renderer lacks is not saved as the player's choice");
+        engine.SetGraphicsSession(nullptr);
+        engine.SetFrameRenderer(nullptr);
+        std::filesystem::remove_all(saved, ec);
     }
 
     engine.OnSimulationStopped();

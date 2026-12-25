@@ -81,10 +81,17 @@ struct RendererExtensionSupport {
     uint32_t maxVersion = 1;
 };
 
+/// The material shader programs a renderer draws with. Cooking ships the union of what a package's renderers use, so
+/// renderers sharing a kind share its files.
+enum class MaterialProgramKind : uint32_t {
+    Raster = 1u << 0,    ///< the Standard surface shader
+    RayTraced = 1u << 1, ///< the same with hardware ray queries (sun and probe visibility)
+};
+
 /// A versioned description of what a renderer implements. Only implemented renderers make compatibility claims; a
 /// planned renderer's profile has implemented false, and results against it are Unverified.
 struct RendererProfile {
-    std::string id;   ///< stable, e.g. "standard"
+    std::string id;   ///< stable, e.g. "standard.fidelity"
     std::string name; ///< for people
     uint32_t contractVersion = kRendererCapabilityContractVersion;
     bool implemented = false;
@@ -96,6 +103,11 @@ struct RendererProfile {
     std::vector<std::pair<uint32_t, uint32_t>> deviceDependent;
     uint32_t maxGraphTextures = 0;      ///< distinct textures one graph may sample; 0: no limit
     bool compiledGraphPrograms = false; ///< graphs draw through programs compiled when authored (.hemshader)
+    std::vector<std::string> aliases;   ///< older ids that still name this renderer
+    uint32_t materialPrograms = 0;      ///< MaterialProgramKind bits it draws with (its cooking target)
+    bool editorFeatures = false;        ///< provides picking, gizmos, outlines and the other editor composition
+    /// RendererQualitySettings it does not implement (their keys, see GraphicsSettings.h).
+    std::vector<std::string> unsupportedSettings;
 };
 
 /// The project's material configuration: never changes the active renderer.
@@ -130,17 +142,22 @@ bool RegisterMaterialExtension(MaterialExtensionDescriptor descriptor);
 /// Null for an id no one registered: such extensions are kept in the material and reported, never dropped.
 const MaterialExtensionDescriptor* FindMaterialExtension(const std::string& id);
 
-/// The current Standard renderer: exactly what it draws today.
+/// Standard Fidelity ("standard.fidelity", also "standard"): the default renderer.
 const RendererProfile& StandardRendererProfile();
-/// Every renderer this build knows: Standard (implemented) and the planned families (not implemented, no capabilities
-/// declared: Standard Performance, Spectra Reference, Spectra Real-Time, Canvas).
+/// Standard Performance ("standard.performance"): the same materials, without hardware ray tracing.
+const RendererProfile& StandardPerformanceRendererProfile();
+/// Every renderer this build knows: the two Standard variants (implemented) and the planned families (not implemented,
+/// no capabilities declared: Spectra Reference, Spectra Real-Time, Canvas).
 const std::vector<RendererProfile>& KnownRendererProfiles();
+/// By id or alias; null for an id nothing has.
 const RendererProfile* FindRendererProfile(const std::string& id);
+/// DeviceCapability bits as text, e.g. "hardware ray queries".
+std::string DeviceCapabilityNames(uint32_t capabilities);
 
 /// Ordered by severity: the overall level is the most severe issue's.
 enum class CompatibilityLevel : uint8_t {
     Compatible,       ///< evaluated as authored
-    RendererSpecific, ///< evaluated as authored through a capability only this renderer provides (not portable)
+    RendererSpecific, ///< evaluated as authored through a capability only this renderer family provides (not portable)
     OptionalDisabled, ///< drawn without an optional feature or extension
     Fallback,         ///< drawn with a documented substitute (an approved fallback or kept legacy behaviour)
     Unsupported,      ///< a required feature cannot be evaluated and no fallback applies

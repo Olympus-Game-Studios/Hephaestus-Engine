@@ -175,8 +175,9 @@ int main()
     auto everyRenderer = Call(service, "material.compatibility",
                               {{"path", "assets/materials/AutomationMat.hematerial"}, {"renderer", "all"}});
     bool plannedUnverified = everyRenderer.Ok() && everyRenderer.value["materials"][0]["results"].size() == 5 &&
-                             everyRenderer.value["materials"][0]["results"][0]["level"] == "compatible";
-    for (size_t i = 1; plannedUnverified && i < 5; ++i) {
+                             everyRenderer.value["materials"][0]["results"][0]["level"] == "compatible" &&
+                             everyRenderer.value["materials"][0]["results"][1]["level"] == "compatible";
+    for (size_t i = 2; plannedUnverified && i < 5; ++i) {
         plannedUnverified = everyRenderer.value["materials"][0]["results"][i]["level"] == "unverified";
     }
     ok &= Check(plannedUnverified, "renderers that are not implemented report unverified, never compatible");

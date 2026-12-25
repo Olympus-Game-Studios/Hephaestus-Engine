@@ -122,7 +122,7 @@ std::filesystem::file_time_type WriteTime(const std::filesystem::path& file) {
 
 } // namespace
 
-bool ProbeGI::Init(VulkanDevice* device) {
+bool ProbeGI::Init(VulkanDevice* device, bool rayTracing) {
     m_device = device;
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(device->physicalDevice, &props);
@@ -145,8 +145,8 @@ bool ProbeGI::Init(VulkanDevice* device) {
     sampler.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
     if (vkCreateSampler(device->device, &sampler, nullptr, &m_depthSampler) != VK_SUCCESS) return false;
 
-    m_tracerReady = m_tracer.Init(device);
-    if (device->SupportsRayQuery() && !m_tracerReady) {
+    m_tracerReady = rayTracing && m_tracer.Init(device);
+    if (rayTracing && device->SupportsRayQuery() && !m_tracerReady) {
         std::cerr << "[ProbeGI] Hardware ray tracing unavailable; probe volumes use their bakes\n";
     }
     if (!createLayouts() || !createPlaceholders()) return false;
@@ -434,9 +434,7 @@ void ProbeGI::Shutdown() {
     DestroySwapchainResources();
     destroyBake();
     m_tracer.Shutdown();
-    if (m_sunFramebuffer) vkDestroyFramebuffer(device, m_sunFramebuffer, nullptr);
-    if (m_sunView) vkDestroyImageView(device, m_sunView, nullptr);
-    if (m_sunImage) vmaDestroyImage(m_device->allocator, m_sunImage, m_sunAllocation);
+    ReleaseSunMap();
     if (m_computePipeline) vkDestroyPipeline(device, m_computePipeline, nullptr);
     if (m_computeLayout) vkDestroyPipelineLayout(device, m_computeLayout, nullptr);
     if (m_setLayout) vkDestroyDescriptorSetLayout(device, m_setLayout, nullptr);
@@ -448,15 +446,21 @@ void ProbeGI::Shutdown() {
     m_emptySetLayout = VK_NULL_HANDLE;
     if (m_atlasSampler) vkDestroySampler(device, m_atlasSampler, nullptr);
     if (m_depthSampler) vkDestroySampler(device, m_depthSampler, nullptr);
-    m_sunFramebuffer = VK_NULL_HANDLE;
-    m_sunView = VK_NULL_HANDLE;
-    m_sunImage = VK_NULL_HANDLE;
     m_computePipeline = VK_NULL_HANDLE;
     m_computeLayout = VK_NULL_HANDLE;
     m_setLayout = VK_NULL_HANDLE;
     m_atlasSampler = VK_NULL_HANDLE;
     m_depthSampler = VK_NULL_HANDLE;
     m_device = nullptr;
+}
+
+void ProbeGI::ReleaseSunMap() {
+    if (m_sunFramebuffer) vkDestroyFramebuffer(m_device->device, m_sunFramebuffer, nullptr);
+    if (m_sunView) vkDestroyImageView(m_device->device, m_sunView, nullptr);
+    if (m_sunImage) vmaDestroyImage(m_device->allocator, m_sunImage, m_sunAllocation);
+    m_sunFramebuffer = VK_NULL_HANDLE;
+    m_sunView = VK_NULL_HANDLE;
+    m_sunImage = VK_NULL_HANDLE;
 }
 
 void ProbeGI::destroyBake() {
@@ -678,14 +682,21 @@ void ProbeGI::prepareVolume(const RenderScene* scene, const std::string& project
         m_queryWritten[imageIndex] = false;
     }
 
+    const bool tracing = m_tracerReady && m_tracingEnabled;
     const ProbeVolumeComponent* volume = nullptr;
     const RenderProbeVolume* volumeRecord = nullptr;
     for (const RenderProbeVolume& candidateRecord : scene->ProbeVolumes()) {
         const ProbeVolumeComponent& candidate = candidateRecord.volume;
-        if (candidate.enabled && ((candidate.hardwareRayTracing && m_tracerReady) || !candidate.bakePath.empty())) {
+        if (m_volumesEnabled && candidate.enabled &&
+            ((candidate.hardwareRayTracing && tracing) || !candidate.bakePath.empty())) {
             volume = &candidate;
             volumeRecord = &candidateRecord;
             break;
+        }
+        if (m_volumesEnabled && candidate.enabled && candidate.hardwareRayTracing && !m_reportedUnbaked) {
+            m_reportedUnbaked = true;
+            std::cerr << "[ProbeGI] Warning: a probe volume uses hardware ray tracing, which is not in use here, and has no "
+                         "bake, so it gives no light. Bake the volume to light the scene without ray tracing.\n";
         }
     }
     if (!volume) {
@@ -697,7 +708,7 @@ void ProbeGI::prepareVolume(const RenderScene* scene, const std::string& project
         return;
     }
 
-    const bool hardware = volume->hardwareRayTracing && m_tracerReady;
+    const bool hardware = volume->hardwareRayTracing && tracing;
     const int counts[3] = {std::max(1, volume->probeCountX), std::max(1, volume->probeCountY),
                            std::max(1, volume->probeCountZ)};
     std::filesystem::path file = std::filesystem::path(projectRoot) / volume->bakePath;

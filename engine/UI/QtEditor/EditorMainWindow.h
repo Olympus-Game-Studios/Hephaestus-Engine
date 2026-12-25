@@ -337,6 +337,7 @@ private:
     void writeRecoverySnapshot();
     int autosaveIntervalSeconds() const;
     void applyPlayPhysicsSetting();
+    void applyGraphicsSettings();
     void loadEditorViewState();
     void saveEditorViewState();
     void hideSelectedInEditor();

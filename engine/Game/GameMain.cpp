@@ -166,6 +166,8 @@ struct GameConfig {
     std::string projectName;
     std::string inputProfile = "assets/input/Default.hpinput";
     bool physicsEnabled = true;
+    std::string renderer; // --renderer and --quality: this run only
+    std::string quality;
 #if HEPHAESTUS_RUNTIME_AUTOMATION
     bool automationEnabled = false;
     int automationPort = 0;
@@ -285,6 +287,45 @@ static std::string DiscoverDefaultScene() {
     return "";
 }
 
+static fs::path GameUserData() {
+    return Hephaestus::UserDataFor(g_Config.projectName.empty() ? std::string("HephaestusGame") : g_Config.projectName);
+}
+
+// Which renderer and quality this run uses (GraphicsSettings.h has the precedence). `session` outlives the selection
+// and serves scripts. No renderer: selection.error is for the player.
+static Hephaestus::GraphicsSelection SelectGraphics(const VulkanDevice& device, Hephaestus::GraphicsSession& session) {
+    std::error_code ec;
+    Hephaestus::GraphicsRequest& request = session.request;
+    request.packaged = fs::exists(g_RuntimeRoot / "export_manifest.txt", ec) || fs::exists(g_RuntimeRoot / "game.ini", ec);
+    const fs::path scenePath = g_RuntimeRoot / g_Config.scenePath; // an absolute scene path replaces the root
+    const fs::path projectRoot = DetectProjectRoot(scenePath);
+    Hephaestus::GraphicsSelection selection;
+    if (!Hephaestus::LoadGraphicsConfig((projectRoot.empty() ? g_RuntimeRoot : projectRoot).string(), request.config,
+                                        selection.error)) {
+        return selection;
+    }
+    if (const fs::path userData = GameUserData(); !userData.empty()) {
+        session.userPath = (userData / "Saved" / "Config" / "graphics.json").string();
+        std::string damage;
+        request.user = Hephaestus::LoadUserGraphicsSettings(session.userPath, damage);
+        if (!damage.empty()) HP_LOG(Warning, damage);
+    }
+    request.rendererOverride = g_Config.renderer;
+    request.profileOverride = g_Config.quality;
+    Hephaestus::AddEnvironmentOverrides(request);
+    session.device = Hephaestus::DescribeDevice(device);
+    request.device = &session.device;
+    selection = Hephaestus::ResolveGraphics(request);
+    session.profile = selection.profile;
+    for (const std::string& message : selection.messages) HP_LOG(Warning, message);
+    if (selection.renderer) {
+        HP_LOG(Info, "Renderer: " + selection.renderer->name + " (" + selection.renderer->id + ", " +
+                         Hephaestus::RendererChoiceName(selection.choice) + "), quality " + selection.profile + " on " +
+                         session.device.name);
+    }
+    return selection;
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Vulkan Debug Callback
 // ──────────────────────────────────────────────────────────────────────────────
@@ -331,6 +372,14 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             if (i + 1 < argc) {
                 config.windowTitle = argv[++i];
             }
+        } else if (arg == "--renderer") {
+            if (i + 1 < argc) {
+                config.renderer = argv[++i];
+            }
+        } else if (arg == "--quality") {
+            if (i + 1 < argc) {
+                config.quality = argv[++i];
+            }
         } else if (arg == "--help") {
             std::cout << "Hephaestus Game Runtime\n";
             std::cout << "Usage: " << argv[0] << " [options]\n";
@@ -341,6 +390,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             std::cout << "  --fullscreen, -f       Start in fullscreen mode\n";
             std::cout << "  --windowed             Start in windowed mode\n";
             std::cout << "  --title, -t <title>    Window title\n";
+            std::cout << "  --renderer <id>        Renderer for this run (standard.fidelity, standard.performance)\n";
+            std::cout << "  --quality <profile>    Quality profile for this run (low, medium, high, ultra, custom)\n";
             std::cout << "  --help                 Show this help message\n";
             return false;
         }
@@ -606,8 +657,22 @@ int main(int argc, char* argv[]) {
         return -1;
     }
 
+    // Renderer selection: before the swapchain, whose scene colour format the renderer chooses.
+    Hephaestus::GraphicsSession graphics;
+    const Hephaestus::GraphicsSelection selection = SelectGraphics(vkdev, graphics);
+    if (!selection.renderer) {
+        Bootstrap::ShowFatalError("Graphics Error", selection.error);
+        vkdev.Cleanup();
+        vkDestroyInstance(instance, nullptr);
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        Bootstrap::Shutdown();
+        return -1;
+    }
+
     // Swapchain
     VulkanSwapchain swap;
+    Hephaestus::PrepareRendererTarget(selection.renderer->id, vkdev, swap);
     try {
         swap.Init(vkdev.physicalDevice, vkdev.device, vkdev.surface, window, vkdev.allocator,
                   g_Config.vsync);
@@ -623,9 +688,9 @@ int main(int argc, char* argv[]) {
     }
 
     // The renderer outlives nothing it borrows: it is shut down before the swapchain and the device below.
-    const std::unique_ptr<Hephaestus::Renderer> rendererInstance = Hephaestus::CreateRenderer();
+    const std::unique_ptr<Hephaestus::Renderer> rendererInstance = Hephaestus::CreateRenderer(selection.renderer->id);
     Hephaestus::Renderer& frameRenderer = *rendererInstance;
-    if (!frameRenderer.Init({&vkdev, &swap, /*editorOverlays=*/false, /*assetChangeChecks=*/false})) {
+    if (!frameRenderer.Init({&vkdev, &swap, /*editorOverlays=*/false, /*assetChangeChecks=*/false, selection.settings})) {
         Bootstrap::ShowFatalError("Renderer Error", "Failed to initialize the frame renderer.");
         frameRenderer.Shutdown();
         swap.Cleanup();
@@ -788,12 +853,12 @@ int main(int argc, char* argv[]) {
         // Set project root so script search paths resolve correctly on any device
         luaEngine.SetProjectRoot(!g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot);
         {
-            const fs::path userData =
-                Hephaestus::UserDataFor(g_Config.projectName.empty() ? std::string("HephaestusGame") : g_Config.projectName);
+            const fs::path userData = GameUserData();
             luaEngine.SetStorageRoot(userData.empty() ? fs::path{} : userData / "Saves");
             luaEngine.SetConfigRoot(userData.empty() ? fs::path{} : userData / "Saved" / "Config");
         }
         luaEngine.SetFrameRenderer(&frameRenderer);
+        luaEngine.SetGraphicsSession(&graphics);
         luaEngine.SetInputSystem(&inputSystem);
         luaEngine.SetAudioEngine(&audioEngine);
         luaEngine.SetUIBindings(&uiSystem, &uiContext, &uiRenderer);

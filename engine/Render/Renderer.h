@@ -6,12 +6,13 @@
  * the presentation target) and creates one Renderer per target through CreateRenderer. The renderer consumes the
  * Shared Render Scene (RenderScene) and the Universal Material Architecture (MaterialStore identities); it owns
  * everything it creates and releases it in Shutdown, before the host destroys the target and the device.
- * Standard Fidelity (EngineFrameRenderer) is the only implementation. See
- * docs/universal-rendering/RENDERER_INTERFACE_ARCHITECTURE.md.
+ * Standard Fidelity and Standard Performance are implemented; hosts pick one with ResolveGraphics (GraphicsSettings.h).
+ * See docs/universal-rendering/RENDERER_INTERFACE_ARCHITECTURE.md and MULTI_RENDERER_ARCHITECTURE.md.
  */
 
 #pragma once
 
+#include "GraphicsSettings.h"
 #include "RenderScene.h"
 #include "RenderVisibility.h"
 #include "../Core/EditorDebugDraw.h"
@@ -159,6 +160,7 @@ struct RendererCreateInfo {
     VulkanSwapchain* target = nullptr;   ///< initialized presentation target; recreated by the host, then OnResize
     bool editorOverlays = false;         ///< editor hosts: picking, outlines, gizmos, grid, billboards, CPU mesh copies
     bool assetChangeChecks = true;       ///< recheck material files on disk while rendering (off in packaged games)
+    RendererQualitySettings quality{};   ///< GraphicsSelection::settings
 };
 
 /// Shared optimizations a host can turn off for comparisons (automation renderer.set_*). Defaults come from the
@@ -245,6 +247,10 @@ public:
     /// Caps material textures to this many pixels on their longer side (0 = full size).
     virtual void SetMaxMaterialTextureSize(uint32_t pixels) = 0;
     virtual uint32_t GetMaxMaterialTextureSize() const = 0;
+    /// Live quality changes, applied before the next frame (allocations wait for the GPU). What this renderer could not
+    /// apply without restarting shows as a difference in GetQuality (QualityChangesNeedingRestart).
+    virtual void SetQuality(const RendererQualitySettings& quality) = 0;
+    virtual const RendererQualitySettings& GetQuality() const = 0;
 
     // --- Frames ---
     /// HUI draw commands for the next RenderFrame (the vector must stay alive until it returns).
@@ -280,15 +286,22 @@ public:
     virtual RendererEditorFeatures* EditorFeatures() { return nullptr; }
 };
 
-/// How a renderer is known before one exists: its profile (identity and capabilities) and its factory.
+/// How a renderer is known before one exists: its profile (identity, capabilities, requirements, cooking target) and its
+/// factory. Built in, not a plugin interface: no binary compatibility is promised.
 struct RendererRegistration {
     const RendererProfile& (*profile)();
     std::unique_ptr<Renderer> (*create)();
+    /// Adjusts the presentation target before the host creates it (scene colour format); null: the defaults.
+    void (*prepareTarget)(const VulkanDevice& device, VulkanSwapchain& target);
 };
 
-/// Renderers this build provides, the default first. Today: Standard Fidelity only.
+/// Renderers this build provides, the default (Standard Fidelity) first, then Standard Performance.
 const std::vector<RendererRegistration>& RegisteredRenderers();
-/// The default renderer when id is empty; null for an id no registration has.
+/// By id or alias, the default renderer when id is empty; null for an id no registration has.
 std::unique_ptr<Renderer> CreateRenderer(std::string_view id = {});
+/// Call before VulkanSwapchain::Init for the renderer that will draw into the target.
+void PrepareRendererTarget(std::string_view id, const VulkanDevice& device, VulkanSwapchain& target);
+/// The device as renderer selection sees it.
+DeviceProfile DescribeDevice(const VulkanDevice& device);
 
 } // namespace Hephaestus

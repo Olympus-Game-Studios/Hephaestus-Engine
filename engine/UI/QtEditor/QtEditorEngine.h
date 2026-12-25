@@ -208,6 +208,11 @@ public:
      * @brief Get the frame renderer (for direct mesh library access if needed).
      */
     Hephaestus::Renderer* GetFrameRenderer() { return m_frameRenderer.get(); }
+    /// Rereads the project's graphics settings and applies what can change while running. Returns what the user should
+    /// know: a fallback, a damaged file, or what waits for an editor restart (the renderer itself). Empty: all is applied.
+    std::vector<std::string> ReloadGraphicsSettings();
+    /// The device as renderer selection sees it; no name before the viewport exists.
+    const Hephaestus::DeviceProfile& GetGraphicsDevice() const { return m_graphics.device; }
     /// Editor composition of the renderer (picking, gizmo, wireframe, material preview), or null.
     Hephaestus::RendererEditorFeatures* GetRendererEditorFeatures()
     {
@@ -413,6 +418,9 @@ private:
     void applyPresentationTarget();
     void connectViewport(QtViewportWindow* window);
     bool createSwapchain();
+    /// The open project's configuration resolved for this device and the editor, which starts even when the project's
+    /// own choice cannot run, so that it can be corrected.
+    Hephaestus::GraphicsSelection resolveProjectGraphics();
     void renderFrame();
     /** Applies GPU viewport pick once readback completes (see RendererEditorFeatures::TakeViewportPickResult). */
     void tryApplyCompletedViewportPick();
@@ -443,6 +451,9 @@ private:
 
     // Project root directory for mesh path resolution (set by EditorMainWindow)
     std::string m_projectRoot;
+    Hephaestus::GraphicsSession m_graphics;              // the open project's
+    Hephaestus::GraphicsSession m_playGraphics;          // the same for the game running in Play
+    Hephaestus::RendererQualitySettings m_editorQuality; // restored when Play stops
     std::string m_assetRoot;
     // Resolves mesh asset keys to files; set by RebuildSceneMeshes for the loaded scene's project.
     std::function<std::filesystem::path(const std::string&)> m_meshFileResolver;

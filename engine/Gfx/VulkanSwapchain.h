@@ -11,7 +11,8 @@ bool IsSrgbFormat(VkFormat format);
 struct VulkanSwapchain {
     static constexpr uint32_t kSceneSubpass = 0;
     static constexpr uint32_t kOverlaySubpass = 1;
-    static constexpr VkFormat kHdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    /// The scene colour image's format, set before Init by a renderer that wants another (PrepareRendererTarget).
+    VkFormat hdrFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 
     VkDevice device{};
     VkPhysicalDevice physicalDevice{};

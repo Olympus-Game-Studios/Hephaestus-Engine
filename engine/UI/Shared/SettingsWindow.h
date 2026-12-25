@@ -4,10 +4,13 @@
 #include "../../ToolsCommon/EngineSettingsManager.h"
 #include "../../ToolsCommon/ProjectSettingsManager.h"
 
+#include "../../Material/MaterialCompatibility.h"
+
 #include <QDialog>
 #include <QHash>
 
 #include <memory>
+#include <string>
 
 class QListWidget;
 class QListWidgetItem;
@@ -19,6 +22,7 @@ class QWidget;
 
 namespace Hephaestus::UI {
 
+class GraphicsSettingsWidget;
 class InputMapEditorWidget;
 class PhysicsLayerEditorWidget;
 
@@ -31,6 +35,13 @@ public:
     void ConfigureContext(Hephaestus::EngineContext context,
                           bool hasOpenProject,
                           const QString& projectRoot = QString());
+
+    /// What the editor draws with now, for the Graphics page; call before ConfigureContext.
+    void SetGraphicsState(const std::string& runningRenderer, const Hephaestus::DeviceProfile& device)
+    {
+        m_runningRenderer = runningRenderer;
+        m_graphicsDevice = device;
+    }
 
 signals:
     void settingsApplied();
@@ -106,7 +117,14 @@ private:
     PhysicsLayerEditorWidget* m_physicsLayerEditor = nullptr;
     QLineEdit* m_inputProfileEdit = nullptr;
 
+    GraphicsSettingsWidget* m_graphicsEditor = nullptr;
+    std::string m_runningRenderer;
+    Hephaestus::DeviceProfile m_graphicsDevice;
+
+    /// A page of the project tab that edits its own file.
+    void AttachProjectPage(const QString& id, const QString& title, QWidget* editor);
     void AttachPhysicsLayerPage();
+    void AttachGraphicsPage();
 };
 
 } // namespace Hephaestus::UI

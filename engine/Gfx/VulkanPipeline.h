@@ -29,7 +29,12 @@ struct VulkanPipeline {
     VkPipeline pipelineAlphaBlend{};
     VkPipeline pipelineAdditive{};
     VkPipeline outlinePipeline{};
+    VulkanPipeline() = default;
+    VulkanPipeline(const VulkanPipeline&) = delete; // m_specialization points into this object
+    VulkanPipeline& operator=(const VulkanPipeline&) = delete;
     bool ownsDescriptorSetLayout = true;
+    /// Set before Init: every surface pipeline uses triangle.frag's FAST_SHADOWS (Standard Performance).
+    VkBool32 fastShadows = VK_FALSE;
 
     // extraSetLayouts follow the pipeline's own set 0 layout.
     void Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool enableWireframe = false,
@@ -51,7 +56,12 @@ struct VulkanPipeline {
         return pipelineWireframe != VK_NULL_HANDLE;
     }
 
+    /// The specialization every surface fragment stage uses; valid as long as this object.
+    const VkSpecializationInfo* SurfaceSpecialization() const { return &m_specialization; }
+
 private:
+    VkSpecializationMapEntry m_fastShadowsEntry{0, 0, sizeof(VkBool32)}; // triangle.frag constant_id 0
+    VkSpecializationInfo m_specialization{1, &m_fastShadowsEntry, sizeof(VkBool32), &fastShadows};
     bool buildSurfacePipelines(VkShaderModule fragShader, bool wireframe, SurfacePipelines& out);
     VkShaderModule createShaderModule(const std::vector<char>& code);
     std::vector<char> m_vertexCode;

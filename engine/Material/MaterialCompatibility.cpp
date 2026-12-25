@@ -57,22 +57,6 @@ std::string NamesOf(uint32_t capabilities)
     return out;
 }
 
-std::string DeviceNames(uint32_t capabilities)
-{
-    static const std::pair<DeviceCapability, const char*> names[] = {
-        {DeviceCapability::SamplerAnisotropy, "sampler anisotropy"},
-        {DeviceCapability::SampledImageArrayDynamicIndexing, "dynamic indexing of sampled image arrays"},
-        {DeviceCapability::RayQuery, "hardware ray queries"},
-    };
-    std::string out;
-    for (const auto& [capability, name] : names) {
-        if (!(capabilities & uint32_t(capability))) continue;
-        if (!out.empty()) out += ", ";
-        out += name;
-    }
-    return out;
-}
-
 /// Graph requirements and the renderer capability that provides each.
 constexpr std::pair<GraphRequirement, RendererCapability> kGraphRequirementCapabilities[] = {
     {GraphRequirement::MeshUv0, RendererCapability::MeshUv0},
@@ -127,8 +111,9 @@ bool NamespacedId(const std::string& id)
 RendererProfile MakeStandardProfile()
 {
     RendererProfile p;
-    p.id = "standard";
-    p.name = "Standard";
+    p.id = "standard.fidelity";
+    p.name = "Standard Fidelity";
+    p.aliases = {"standard"}; // its id before Standard Performance existed
     p.implemented = true;
     p.capabilities = Bits(RendererCapability::SurfacePbr, RendererCapability::TextureSampling,
                           RendererCapability::NormalMapping, RendererCapability::Emission, RendererCapability::AlphaMask,
@@ -147,6 +132,19 @@ RendererProfile MakeStandardProfile()
         uint32_t(DeviceCapability::SamplerAnisotropy) | uint32_t(DeviceCapability::SampledImageArrayDynamicIndexing);
     p.maxGraphTextures = 16; // MaterialUBO::graphTextureSlots
     p.compiledGraphPrograms = true;
+    p.materialPrograms = uint32_t(MaterialProgramKind::Raster) | uint32_t(MaterialProgramKind::RayTraced);
+    p.editorFeatures = true;
+    return p;
+}
+
+RendererProfile MakeStandardPerformanceProfile()
+{
+    RendererProfile p = MakeStandardProfile(); // one surface shader: the material contract is the same
+    p.id = "standard.performance";
+    p.name = "Standard Performance";
+    p.aliases.clear();
+    p.materialPrograms = uint32_t(MaterialProgramKind::Raster);
+    p.unsupportedSettings = {"rayTracing"};
     return p;
 }
 
@@ -229,9 +227,9 @@ struct Evaluation {
         const DeviceProfile* device = request.device;
         if (!device) return;
         if (const uint32_t missing = renderer.requiredDevice & ~device->capabilities) {
-            issue(CompatibilityLevel::Unsupported, CompatibilitySubject::Device, DeviceNames(missing), 0,
+            issue(CompatibilityLevel::Unsupported, CompatibilitySubject::Device, DeviceCapabilityNames(missing), 0,
                   renderer.name + " cannot run on " + (device->name.empty() ? "this device" : device->name) +
-                      ": it lacks " + DeviceNames(missing) + ".");
+                      ": it lacks " + DeviceCapabilityNames(missing) + ".");
         }
     }
 
@@ -345,12 +343,12 @@ struct Evaluation {
             if (request.device) {
                 if (const uint32_t missing = known->requiredDevice & ~request.device->capabilities) {
                     lacking(CompatibilitySubject::Device,
-                            "Extension " + id + " needs " + DeviceNames(missing) + ", which this device lacks.");
+                            "Extension " + id + " needs " + DeviceCapabilityNames(missing) + ", which this device lacks.");
                     continue;
                 }
                 if (const uint32_t missing = known->optionalDevice & ~request.device->capabilities) {
                     issue(CompatibilityLevel::OptionalDisabled, CompatibilitySubject::Device, id, 0,
-                          "Extension " + id + " is reduced on this device: it lacks " + DeviceNames(missing) + ".");
+                          "Extension " + id + " is reduced on this device: it lacks " + DeviceCapabilityNames(missing) + ".");
                 }
             }
             const uint32_t features = material.requirements.required | material.requirements.optional;
@@ -359,9 +357,11 @@ struct Evaluation {
                       "Extension " + id + " has no effect on this material: it lacks a feature the extension needs.");
                 continue;
             }
-            if (required && id.rfind(renderer.id + ".", 0) == 0) {
+            // "standard.fidelity" and "standard.performance" share the "standard." extensions.
+            const std::string family = renderer.id.substr(0, renderer.id.find('.')) + ".";
+            if (required && id.rfind(family, 0) == 0) {
                 issue(CompatibilityLevel::RendererSpecific, CompatibilitySubject::Extension, id, 0,
-                      "Extension " + id + " is required and only " + renderer.name + " interprets it.");
+                      "Extension " + id + " is required and only renderers like " + renderer.name + " interpret it.");
             }
         }
     }
@@ -446,8 +446,8 @@ struct Evaluation {
             if (use.type == NodeType::Custom) {
                 if (available & Bits(RendererCapability::CustomShaderGlsl)) {
                     issue(CompatibilityLevel::RendererSpecific, CompatibilitySubject::Shader, use.typeName, use.node,
-                          use.typeName + " is Standard GLSL: only " + renderer.name +
-                              " evaluates it, and it is never translated for another renderer.",
+                          use.typeName + " is Standard GLSL: only the Standard renderers evaluate it, and it is never "
+                                         "translated for another renderer.",
                           {}, "Build it from core nodes to make the material portable.");
                 } else if (once(use.node)) {
                     cannotEvaluate(CompatibilitySubject::Shader, use.typeName, use.node,
@@ -517,16 +517,37 @@ const MaterialExtensionDescriptor* FindMaterialExtension(const std::string& id)
     return it != registry.end() ? &*it : nullptr;
 }
 
+std::string DeviceCapabilityNames(uint32_t capabilities)
+{
+    static const std::pair<DeviceCapability, const char*> names[] = {
+        {DeviceCapability::SamplerAnisotropy, "sampler anisotropy"},
+        {DeviceCapability::SampledImageArrayDynamicIndexing, "dynamic indexing of sampled image arrays"},
+        {DeviceCapability::RayQuery, "hardware ray queries"},
+    };
+    std::string out;
+    for (const auto& [capability, name] : names) {
+        if (!(capabilities & uint32_t(capability))) continue;
+        if (!out.empty()) out += ", ";
+        out += name;
+    }
+    return out;
+}
+
 const RendererProfile& StandardRendererProfile()
 {
     return KnownRendererProfiles().front();
+}
+
+const RendererProfile& StandardPerformanceRendererProfile()
+{
+    return KnownRendererProfiles()[1];
 }
 
 const std::vector<RendererProfile>& KnownRendererProfiles()
 {
     static const std::vector<RendererProfile> profiles = {
         MakeStandardProfile(),
-        Planned("standard.performance", "Standard Performance"),
+        MakeStandardPerformanceProfile(),
         Planned("spectra.reference", "Spectra Reference"),
         Planned("spectra.realtime", "Spectra Real-Time"),
         Planned("canvas", "Canvas"),
@@ -537,7 +558,9 @@ const std::vector<RendererProfile>& KnownRendererProfiles()
 const RendererProfile* FindRendererProfile(const std::string& id)
 {
     const auto& profiles = KnownRendererProfiles();
-    const auto it = std::find_if(profiles.begin(), profiles.end(), [&](const RendererProfile& p) { return p.id == id; });
+    const auto it = std::find_if(profiles.begin(), profiles.end(), [&](const RendererProfile& p) {
+        return p.id == id || std::find(p.aliases.begin(), p.aliases.end(), id) != p.aliases.end();
+    });
     return it != profiles.end() ? &*it : nullptr;
 }
 

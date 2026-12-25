@@ -194,6 +194,22 @@ int main() {
     ok &= Check(cooked.stats.removedFiles == 1 && !fs::exists(first / "assets/materials/Orphan.hemshader") &&
                     !fs::exists(first / "assets/materials/Flat.hemshader"),
                 "a compiled program no material needs is not shipped");
+    // A package for Standard Performance alone carries no ray-traced programs; the material bindings are the same.
+    {
+        const fs::path rasterStage = Stage(source, root / "raster");
+        MaterialCookRequest request;
+        request.content = rasterStage;
+        request.shaderSourceDirectory = shaders;
+        request.programs = uint32_t(Hephaestus::MaterialProgramKind::Raster);
+        const MaterialCookResult raster = CookMaterials(request);
+        CompiledMaterialShader a;
+        ok &= Check(raster.success && raster.stats.programs == 2 && raster.stats.compiled == 0,
+                    "raster-only cook reuses the editor's programs: " + raster.summary);
+        ok &= Check(Hephaestus::ReadCompiledMaterialShader(rasterStage / "assets/materials/A.hemshader", a, error,
+                                                           rasterStage / Hephaestus::kCookedMaterialProgramDirectory) &&
+                        a.spirv == editorA.spirv && a.spirvRayTraced.empty(),
+                    "raster-only programs hold no ray-traced permutation: " + error);
+    }
     const fs::path programs = first / Hephaestus::kCookedMaterialProgramDirectory;
     {
         CompiledMaterialShader bindings;

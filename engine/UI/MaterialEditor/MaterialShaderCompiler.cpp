@@ -179,7 +179,7 @@ MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::
 
 MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGenerationResult& generated,
                                                   const std::filesystem::path& shaderSourceDirectory,
-                                                  const Hephaestus::CompiledMaterialShader* reusable) {
+                                                  const Hephaestus::CompiledMaterialShader* reusable, bool rayTraced) {
     MaterialShaderCompileResult result;
     if (!generated.ok) {
         result.diagnostics = generated.diagnostics;
@@ -203,7 +203,8 @@ MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGeneration
     shader.surfaceHash = SurfaceSourceHash(shaderSourceDirectory, surfaceSource);
     std::lock_guard lock(g_compileMutex);
     if (reusable && reusable->interfaceVersion == shader.interfaceVersion && reusable->sourceHash == shader.sourceHash &&
-        reusable->surfaceHash == shader.surfaceHash && !reusable->spirv.empty()) {
+        reusable->surfaceHash == shader.surfaceHash && !reusable->spirv.empty() &&
+        (!rayTraced || !reusable->spirvRayTraced.empty())) {
         shader.spirv = reusable->spirv;
         shader.spirvRayTraced = reusable->spirvRayTraced;
         ++g_stats.reused;
@@ -211,7 +212,8 @@ MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGeneration
         return result;
     }
     const auto cached = std::find_if(g_programs.begin(), g_programs.end(), [&](const CachedProgram& program) {
-        return program.sourceHash == shader.sourceHash && program.surfaceHash == shader.surfaceHash;
+        return program.sourceHash == shader.sourceHash && program.surfaceHash == shader.surfaceHash &&
+               (!rayTraced || !program.spirvRayTraced.empty());
     });
     if (cached != g_programs.end()) {
         shader.spirv = cached->spirv;
@@ -223,8 +225,8 @@ MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGeneration
     const auto start = std::chrono::steady_clock::now();
     result.ok = CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, false, shader.spirv,
                                result.diagnostics) &&
-                CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, true, shader.spirvRayTraced,
-                               result.diagnostics);
+                (!rayTraced || CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, true,
+                                              shader.spirvRayTraced, result.diagnostics));
     ++g_stats.compiled;
     g_stats.compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     if (result.ok) {

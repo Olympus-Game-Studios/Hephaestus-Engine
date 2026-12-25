@@ -36,7 +36,7 @@ A program is reused only when all of these match; each is folded into the two ha
 | Shader source dependencies (`triangle.frag` and every include) | `surfaceHash` |
 | Compiler version (`kStandardMaterialCompilerVersion`) and glslang version | prefixed into `surfaceHash` (`StandardMaterialCompilerIdentity()`) |
 | Binding format | `interfaceVersion` (header) and program file version |
-| Renderer target | only Standard exists: `MaterialCookTarget::Standard`; another target cooks into its own key space |
+| Renderer target | `MaterialProgramsFor(renderers)` turns the package's renderers into the program kinds to cook. Both Standard renderers share one key space and one file per program; a renderer with other programs would need its own |
 | Project configuration and capabilities | none affect Standard's program today; the material's compatibility evaluation (capabilities, policy) still runs in the game and reports |
 
 Runtime parameter values, texture choices and render state are bindings and never enter the key, so editing them never compiles (test: parameter edit).
@@ -123,4 +123,4 @@ Build time and runtime differ in what they can know: packaging knows every mater
 
 ## 9. Future renderers
 
-`MaterialCookTarget` has only `Standard`. Standard Performance, Spectra and Canvas get their own target, key space and program directory when they exist; nothing is generated for them now. A material whose graph a future renderer cannot draw stays `Unverified` for it in compatibility, and its authored graph is still packaged, so a later cook can target it without re-authoring.
+Since Multi-Renderer 1.0 the targets are the renderers the project allows ([cooking and packages](MULTI_RENDERER_ARCHITECTURE.md#cooking-and-packages)). Standard Fidelity and Standard Performance read the same `.hemprogram` files; a package for Performance alone leaves out the ray traced programs. Spectra and Canvas get their own key space and program directory when they exist; nothing is generated for them now. A material whose graph a future renderer cannot draw stays `Unverified` for it in compatibility, and its authored graph is still packaged, so a later cook can target it without re-authoring.

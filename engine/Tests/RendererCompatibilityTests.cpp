@@ -99,7 +99,7 @@ void Link(Graph& graph, NodeID from, int output, NodeID to, int input)
 void CapabilityDeclarations()
 {
     const RendererProfile& standard = StandardRendererProfile();
-    CHECK(standard.id == "standard" && standard.implemented && standard.contractVersion == kRendererCapabilityContractVersion);
+    CHECK(standard.id == "standard.fidelity" && standard.implemented && standard.contractVersion == kRendererCapabilityContractVersion);
     // What Standard implements, and what it does not.
     for (RendererCapability c : {RendererCapability::SurfacePbr, RendererCapability::TextureSampling,
                                  RendererCapability::NormalMapping, RendererCapability::Emission,
@@ -116,7 +116,7 @@ void CapabilityDeclarations()
 
     // Planned renderers are listed but declare nothing, and are never reported compatible.
     CHECK(KnownRendererProfiles().size() == 5);
-    for (const char* id : {"standard.performance", "spectra.reference", "spectra.realtime", "canvas"}) {
+    for (const char* id : {"spectra.reference", "spectra.realtime", "canvas"}) {
         const RendererProfile* p = FindRendererProfile(id);
         CHECK(p && !p->implemented && p->capabilities == 0 && p->graphOps == 0);
         const MaterialCompatibility c = Evaluate(LowerMaterial(MaterialComponent{}), *p);
@@ -229,28 +229,28 @@ void Extensions()
     CHECK(FindMaterialExtension(kStandardEnvironmentReflection) && FindMaterialExtension("hephaestus.refraction"));
     CHECK(!RegisterMaterialExtension({"nonamespace"}));                  // ids are namespaced
     CHECK(!RegisterMaterialExtension({kStandardEnvironmentReflection})); // and unique
-    MaterialExtensionDescriptor bad{"test.bad"};
+    MaterialExtensionDescriptor bad{"fake.bad"};
     bad.minVersion = 3;
     bad.maxVersion = 2;
     CHECK(!RegisterMaterialExtension(bad));
 
-    MaterialExtensionDescriptor sheen{"test.sheen"};
+    MaterialExtensionDescriptor sheen{"fake.sheen"};
     sheen.minVersion = 1;
     sheen.maxVersion = 2;
     sheen.requiredRendererCapabilities = Cap(RendererCapability::SurfacePbr);
     sheen.optionalDevice = uint32_t(DeviceCapability::RayQuery);
     CHECK(RegisterMaterialExtension(sheen));
-    MaterialExtensionDescriptor strict{"test.strict"};
+    MaterialExtensionDescriptor strict{"fake.strict"};
     strict.fallback = ExtensionFallback::Reject;
     CHECK(RegisterMaterialExtension(strict));
-    MaterialExtensionDescriptor needsRt{"test.rt"};
+    MaterialExtensionDescriptor needsRt{"fake.rt"};
     needsRt.requiredDevice = uint32_t(DeviceCapability::RayQuery);
     CHECK(RegisterMaterialExtension(needsRt));
 
     RendererProfile r = Without(0);
-    r.extensions.push_back({"test.sheen", 1, 1});
-    r.extensions.push_back({"test.strict", 1, 1});
-    r.extensions.push_back({"test.rt", 1, 1});
+    r.extensions.push_back({"fake.sheen", 1, 1});
+    r.extensions.push_back({"fake.strict", 1, 1});
+    r.extensions.push_back({"fake.rt", 1, 1});
 
     const auto with = [&](MaterialExtension e) {
         UniversalMaterial copy = m;
@@ -263,23 +263,25 @@ void Extensions()
     CHECK(unknownRequired.level == CompatibilityLevel::Unsupported && unknownRequired.issues.front().name == "vendor.unknown" &&
           unknownRequired.issues.front().subject == CompatibilitySubject::Extension);
     // Versions: newer than this build reads, and newer than the renderer interprets.
-    CHECK(Evaluate(with({"test.sheen", 3, true}), r).level == CompatibilityLevel::Unsupported);
-    CHECK(Evaluate(with({"test.sheen", 2, true}), r).level == CompatibilityLevel::Unsupported);
-    CHECK(Evaluate(with({"test.sheen", 2, false}), r).level == CompatibilityLevel::OptionalDisabled);
-    CHECK(Evaluate(with({"test.sheen", 1, true}), r).level == CompatibilityLevel::Compatible);
+    CHECK(Evaluate(with({"fake.sheen", 3, true}), r).level == CompatibilityLevel::Unsupported);
+    CHECK(Evaluate(with({"fake.sheen", 2, true}), r).level == CompatibilityLevel::Unsupported);
+    CHECK(Evaluate(with({"fake.sheen", 2, false}), r).level == CompatibilityLevel::OptionalDisabled);
+    CHECK(Evaluate(with({"fake.sheen", 1, true}), r).level == CompatibilityLevel::Compatible);
     // Not implemented by the renderer.
-    CHECK(Evaluate(with({"test.sheen", 1, true}), Without(0)).level == CompatibilityLevel::Unsupported);
+    CHECK(Evaluate(with({"fake.sheen", 1, true}), Without(0)).level == CompatibilityLevel::Unsupported);
     // Reject fallback: unsupported where not implemented even when marked optional.
-    CHECK(Evaluate(with({"test.strict", 1, false}), Without(0)).level == CompatibilityLevel::Unsupported);
+    CHECK(Evaluate(with({"fake.strict", 1, false}), Without(0)).level == CompatibilityLevel::Unsupported);
     // Hardware: optional device features reduce, required ones withhold.
     DeviceProfile noRt{"No RT", StandardRendererProfile().requiredDevice};
-    const MaterialCompatibility reduced = Evaluate(with({"test.sheen", 1, true}), r, nullptr, &noRt);
-    CHECK(reduced.level == CompatibilityLevel::OptionalDisabled && FindIssue(reduced, "test.sheen")->subject == CompatibilitySubject::Device);
-    CHECK(Evaluate(with({"test.rt", 1, true}), r, nullptr, &noRt).level == CompatibilityLevel::Unsupported);
-    CHECK(Evaluate(with({"test.rt", 1, false}), r, nullptr, &noRt).level == CompatibilityLevel::OptionalDisabled);
+    const MaterialCompatibility reduced = Evaluate(with({"fake.sheen", 1, true}), r, nullptr, &noRt);
+    CHECK(reduced.level == CompatibilityLevel::OptionalDisabled && FindIssue(reduced, "fake.sheen")->subject == CompatibilitySubject::Device);
+    CHECK(Evaluate(with({"fake.rt", 1, true}), r, nullptr, &noRt).level == CompatibilityLevel::Unsupported);
+    CHECK(Evaluate(with({"fake.rt", 1, false}), r, nullptr, &noRt).level == CompatibilityLevel::OptionalDisabled);
     // Standard's own extension, required: interpreted, but only by Standard.
     const MaterialCompatibility reflection = Evaluate(with({kStandardEnvironmentReflection, 1, true}), StandardRendererProfile());
     CHECK(reflection.level == CompatibilityLevel::RendererSpecific && !reflection.Blocking({true}));
+    CHECK(Evaluate(with({kStandardEnvironmentReflection, 1, true}), StandardPerformanceRendererProfile()).level ==
+          CompatibilityLevel::RendererSpecific);
     // Refraction is reserved: no renderer implements it.
     CHECK(Evaluate(with({"hephaestus.refraction", 1, true}), StandardRendererProfile()).level == CompatibilityLevel::Unsupported);
 }
@@ -542,7 +544,7 @@ void Reporting()
     m.extensions = {{"vendor.unknown", 1, true}};
     const MaterialCompatibility c = Evaluate(m, StandardRendererProfile());
     const json j = CompatibilityToJson(c);
-    CHECK(j["level"] == "unsupported" && j["renderer"] == "standard" && j["issues"].size() == 1 &&
+    CHECK(j["level"] == "unsupported" && j["renderer"] == "standard.fidelity" && j["issues"].size() == 1 &&
           j["issues"][0]["name"] == "vendor.unknown" && j["issues"][0]["subject"] == "extension");
     const std::string text = DescribeCompatibility(c);
     CHECK(text.find("vendor.unknown") != std::string::npos);

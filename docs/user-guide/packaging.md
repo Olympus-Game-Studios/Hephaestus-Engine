@@ -1,7 +1,7 @@
 ---
 title: Packaging and shipping
 description: Turning your project into a game other people can play, what goes in the package and the licence basics.
-order: 19
+order: 20
 ---
 
 # Packaging and shipping
@@ -29,6 +29,8 @@ Then click **Package**, or **Package & Run** to launch the game as soon as it's 
 **Build > Run Last Package** launches the most recent package again, and **Build > Clean Package** deletes it (after asking). The arrow on the **Build & Run** button in the tool row has the same options.
 
 For a quick test, **Play > Build and Run** (`Ctrl+B`, or a click on the **Build & Run** button) skips this window: it packages the scene you have open with your project's settings into `Saved/BuildAndRun/Development` (or `Release`, whichever is ticked in the Play menu) and starts the game. It doesn't change the settings above or your usual output folder. If the scene has unsaved changes, you choose between saving first and building the last saved version.
+
+Packages carry only what the renderers ticked in **Project Settings > Graphics** need. A game that supports Standard Performance alone has no ray tracing shaders, for example. See [Renderers and graphics quality](graphics-settings.md).
 
 **Report possibly unused assets** lists files nothing seems to reference. It's only advice: Hephaestus packages everything in your `assets` folder anyway, because scripts can load files by name and there's no way to know for sure what they'll ask for.
 

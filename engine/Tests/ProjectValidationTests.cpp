@@ -87,6 +87,16 @@ int main() {
     ok &= Check(Has(problems, "MATERIAL_FEATURE_DISABLED", ProblemSeverity::Error),
                 "the project's strict policy is read from .heproject");
 
+    ok &= Check(!Has(problems, "GRAPHICS_SETTINGS_INVALID", ProblemSeverity::Error),
+                "a project without graphics settings is valid");
+    Write(root / ".hephaestus" / "graphics.json", R"({"defaultRenderer":"spectra.reference"})");
+    ok &= Check(Has(validator.validate(root), "GRAPHICS_SETTINGS_INVALID", ProblemSeverity::Error),
+                "a renderer that is not available is an error");
+    Write(root / ".hephaestus" / "graphics.json", R"({"defaultRenderer":"standard.performance"})");
+    ok &= Check(!Has(validator.validate(root), "GRAPHICS_SETTINGS_INVALID", ProblemSeverity::Error) &&
+                    Has(validator.validate(root), "MATERIAL_UNSUPPORTED", ProblemSeverity::Error),
+                "materials are validated against the renderers the project allows");
+
     Write(root / ".hephaestus" / "project_settings.json",
           R"({"projectInfo":{"defaultScene":"assets/scenes/Absent.hpscene"}})");
     problems = validator.validate(root);

@@ -6502,6 +6502,7 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
         // scene file path.  This is critical when opening projects that
         // were created on another device.
         m_engine->SetProjectRoot(m_projectContext->GetProjectRootDir());
+        applyGraphicsSettings();
 
         auto* ctx = m_engine->GetEditorContext();
         if (ctx) {
@@ -7133,6 +7134,21 @@ void EditorMainWindow::onDuplicateEntity()
     }
 }
 
+void EditorMainWindow::applyGraphicsSettings()
+{
+    if (!m_engine) return;
+    const std::vector<std::string> notes = m_engine->ReloadGraphicsSettings();
+    if (notes.empty()) return;
+    QStringList lines;
+    for (const std::string& note : notes) lines.push_back(QString::fromStdString(note));
+    // Not modal: opening a project continues behind it.
+    auto* box = new QMessageBox(QMessageBox::Information, tr("Graphics Settings"), lines.join(QStringLiteral("\n\n")),
+                                QMessageBox::Ok, this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setModal(false);
+    box->show();
+}
+
 void EditorMainWindow::onOpenSettings()
 {
     const bool hasProject = m_projectContext && m_projectContext->HasProject();
@@ -7156,9 +7172,13 @@ void EditorMainWindow::onOpenSettings()
                 m_projectSettingsManager->Load();
             }
             applyPlayPhysicsSetting();
+            applyGraphicsSettings();
         });
     }
 
+    m_settingsWindow->SetGraphicsState(
+        m_engine && m_engine->GetFrameRenderer() ? m_engine->GetFrameRenderer()->Profile().id : std::string(),
+        m_engine ? m_engine->GetGraphicsDevice() : Hephaestus::DeviceProfile{});
     m_settingsWindow->ConfigureContext(Hephaestus::EngineContext::Editor, hasProject, projectRoot);
     m_settingsWindow->show();
     m_settingsWindow->raise();

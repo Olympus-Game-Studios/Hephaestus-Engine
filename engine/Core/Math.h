@@ -502,11 +502,13 @@ inline Mat4 ComputeCascadeShadowVP(
 }
 
 // Compute cascade split distances using practical split scheme (log/linear blend)
-inline void ComputeCascadeSplits(float nearPlane, float farPlane, float splits[CSM_CASCADE_COUNT + 1], float lambda = 0.75f)
+// over `count` cascades; the splits after them repeat the last one.
+inline void ComputeCascadeSplits(float nearPlane, float farPlane, float splits[CSM_CASCADE_COUNT + 1],
+                                 int count = CSM_CASCADE_COUNT, float lambda = 0.75f)
 {
     splits[0] = nearPlane;
     for (int i = 1; i <= CSM_CASCADE_COUNT; i++) {
-        float p = static_cast<float>(i) / static_cast<float>(CSM_CASCADE_COUNT);
+        float p = static_cast<float>(i < count ? i : count) / static_cast<float>(count);
         float logSplit = nearPlane * std::pow(farPlane / nearPlane, p);
         float linSplit = nearPlane + (farPlane - nearPlane) * p;
         splits[i] = lambda * logSplit + (1.0f - lambda) * linSplit;
