@@ -7162,6 +7162,9 @@ void LuaScriptEngine::RegisterUIBindings() {
     lua_pushcfunction(m_State, Lua_UI_setPathContours);
     lua_setfield(m_State, -2, "setPathContours");
 
+    lua_pushcfunction(m_State, Lua_UI_setPathFillRule);
+    lua_setfield(m_State, -2, "setPathFillRule");
+
     lua_pushcfunction(m_State, Lua_UI_setScreenRenderTarget);
     lua_setfield(m_State, -2, "setScreenRenderTarget");
 
@@ -8017,6 +8020,19 @@ uint32_t LuaScriptEngine::UIGetRoot(uint32_t screenHandle) {
     return RegisterUIElementHandle(screen->GetRootCanvas());
 }
 
+bool LuaScriptEngine::UISetPathFillRule(uint32_t handle, const std::string& rule) {
+    using namespace Hephaestus::HephaestusUI;
+    auto* path = dynamic_cast<UIPath*>(ResolveUIElement(handle));
+    if (!path) {
+        return false;
+    }
+    if (rule == "union") path->SetFillRule(UIFillRule::Union);
+    else if (rule == "nonzero") path->SetFillRule(UIFillRule::NonZero);
+    else if (rule == "evenodd") path->SetFillRule(UIFillRule::EvenOdd);
+    else return false;
+    return true;
+}
+
 bool LuaScriptEngine::UISetPathContours(uint32_t handle, std::vector<std::vector<Vec2>> contours) {
     using namespace Hephaestus::HephaestusUI;
     auto* path = dynamic_cast<UIPath*>(ResolveUIElement(handle));
@@ -8709,6 +8725,20 @@ int LuaScriptEngine::Lua_UI_createPath(lua_State* L) {
 }
 
 // UI.setPathContours(widget, {{x1, y1, x2, y2, ...}, ...}), or one contour as a flat {x1, y1, ...}.
+// UI.setPathFillRule(path, "union" | "nonzero" | "evenodd")
+int LuaScriptEngine::Lua_UI_setPathFillRule(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const char* rule = luaL_checkstring(L, 2);
+    lua_pushboolean(L, engine && engine->UISetPathFillRule(handle, rule));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
 int LuaScriptEngine::Lua_UI_setPathContours(lua_State* L) {
 #if LUA_AVAILABLE
     LuaScriptEngine* engine = GetInstance();

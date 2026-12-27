@@ -79,6 +79,22 @@ typedef struct HPRaycastHit {
     HPEntityId entity; /* 0 when the hit has no entity. */
 } HPRaycastHit;
 
+/* Result of HPScriptHostAPI.meshRaycast: where a ray met a mesh made by
+   meshCreate. `section` is the mesh section hit and `triangle` the triangle
+   within it (its indices are 3 * triangle .. 3 * triangle + 2 of that
+   section's indices); `barycentric` are the weights of its second and third
+   corners and `uv` its texture coordinate there. `normal` is the triangle's
+   world facing (counter-clockwise front), unit length. */
+typedef struct HPMeshHit {
+    HPVec3 point;
+    HPVec3 normal;
+    float distance;
+    uint32_t section;
+    uint32_t triangle;
+    float barycentric[2];
+    float uv[2];
+} HPMeshHit;
+
 /* Lens of a Camera component. Field of view in degrees. */
 typedef struct HPCameraLens {
     float fieldOfView;
@@ -589,9 +605,9 @@ typedef struct HPScriptHostAPI {
                            char* error, size_t errorSize);
     /* Appended; check structSize. Replaces the outlines of an HP_UI_PATH widget and triangulates them once: contour
        i is contourSizes[i] points, read in order from `points` as x, y pairs in the widget's local layout units (0, 0
-       is its top-left corner). Each contour is a simple polygon (concave allowed, either winding, no holes) filled
-       with the widget's background colour and antialiased; contours do not cut holes in each other. Returns 1, or 0
-       with nothing changed when `widget` is not a path. */
+       is its top-left corner). Each contour is a simple polygon (concave allowed, either winding) filled with the
+       widget's background colour and antialiased; contours do not cut holes in each other unless uiSetPathFillRule
+       says so. Returns 1, or 0 with nothing changed when `widget` is not a path. */
     int32_t (*uiSetPathContours)(void* host, uint32_t widget, const float* points, const uint32_t* contourSizes,
                                  uint32_t contourCount);
     /* Appended; check structSize. UI drawn into a render target. uiScreenSetRenderTarget draws `screen` off-screen
@@ -612,6 +628,25 @@ typedef struct HPScriptHostAPI {
     int32_t (*renderTargetSave)(void* host, const char* imageId, const char* path);
     int32_t (*renderTargetReadPixels)(void* host, const char* imageId, uint8_t* rgba, size_t rgbaSize,
                                       uint32_t* width, uint32_t* height);
+    /* Appended; check structSize. Picking. viewRay writes the world ray (engine units, unit-length direction,
+       starting on the near plane) through the point (x, y) of the view in layout units, as uiGetMousePosition
+       gives them, from the camera the view is drawn with this frame. Returns 1, or 0 with nothing written when there
+       is no view.
+       meshRaycast finds the closest hit along origin + t * direction (t in (0, maxDistance], direction normalised
+       first) on the triangles of a mesh made by meshCreate, at its entity's world transform, whether or not it is
+       visible, both sides of each triangle. The first call after meshCreate or meshUpdate builds a search structure
+       over the mesh's triangles; the engine keeps a copy of their positions and texture coordinates for this,
+       about 60 bytes a triangle. Returns 1 with `out` filled, or 0 for a miss, a zero direction or an entity
+       meshCreate did not make. */
+    int32_t (*viewRay)(void* host, float x, float y, HPVec3* origin, HPVec3* direction);
+    int32_t (*meshRaycast)(void* host, HPEntityId entity, HPVec3 origin, HPVec3 direction, float maxDistance,
+                           HPMeshHit* out);
+    /* Appended; check structSize. How an HP_UI_PATH widget's contours fill, as SVG's fill-rule: "nonzero" or
+       "evenodd" let a contour inside another cut a hole (a ring, a dial; one inside the hole fills again), with
+       contours that nest but don't cross; "union", the default, fills every contour on its own. The contours set
+       are triangulated again now. Returns 1, or 0 with nothing changed for another name or a widget that isn't a
+       path. */
+    int32_t (*uiSetPathFillRule)(void* host, uint32_t widget, const char* rule);
 } HPScriptHostAPI;
 
 typedef enum HPTimelineAction {

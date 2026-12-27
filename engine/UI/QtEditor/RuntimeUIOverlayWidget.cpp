@@ -273,7 +273,11 @@ void RuntimeUIOverlayWidget::paintEvent(QPaintEvent* event)
             if (!geometry) continue;
             QColor fill = toQColor(drawPath->color);
             fill.setAlphaF(clamp01(fill.alphaF() * drawPath->opacity));
-            // Each contour is its own filled shape, as the game renderer draws it (overlaps never cut holes).
+            // Under the union rule each contour is its own filled shape (overlaps never cut holes); otherwise the kept
+            // contours are the fill's edges, holes included, which fill even-odd to the same area.
+            const bool holes = geometry->fillRule != Hephaestus::HephaestusUI::UIFillRule::Union;
+            QPainterPath all;
+            all.setFillRule(Qt::OddEvenFill);
             for (std::size_t c = 0; c < geometry->contourStarts.size(); ++c) {
                 QPolygonF polygon;
                 for (uint32_t k = 0; k < geometry->contourSizes[c]; ++k) {
@@ -283,8 +287,10 @@ void RuntimeUIOverlayWidget::paintEvent(QPaintEvent* event)
                 QPainterPath path;
                 path.addPolygon(polygon);
                 path.closeSubpath();
-                painter.fillPath(path, fill);
+                if (holes) all.addPath(path);
+                else painter.fillPath(path, fill);
             }
+            if (holes) painter.fillPath(all, fill);
             continue;
         }
 

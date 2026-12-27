@@ -1188,6 +1188,13 @@ int main(int argc, char* argv[]) {
         if (g_GameCameraPtr) g_GameCameraPtr->fovDeg = degrees;
     };
     cameraBinding.getFieldOfView = []() { return g_GameCameraPtr ? g_GameCameraPtr->fovDeg : 0.0f; };
+    cameraBinding.viewRay = [window](float u, float v, Ray& out) {
+        int width = 0, height = 0;
+        glfwGetFramebufferSize(window, &width, &height);
+        if (!g_GameCameraPtr || width <= 0 || height <= 0) return false;
+        out = g_GameCameraPtr->ToRenderCamera().ViewRay(static_cast<float>(width) / static_cast<float>(height), u, v);
+        return true;
+    };
     luaEngine.SetCameraBinding(std::move(cameraBinding));
     
     // Hydrate script components

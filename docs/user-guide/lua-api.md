@@ -254,7 +254,7 @@ Showing and removing `.hui` layouts:
 
 Changing widgets (each takes the widget first):
 
-- **Content:** `setText`, `setImage`, `setImageTint`, `setImageScaleMode`, `setPathContours(path, {{x1, y1, x2, y2, ...}, ...})` (a path's outlines in its own units, or one outline as a flat list; returns false for another widget). A path's colour is `setBackgroundColor`.
+- **Content:** `setText`, `setImage`, `setImageTint`, `setImageScaleMode`, `setPathContours(path, {{x1, y1, x2, y2, ...}, ...})` (a path's outlines in its own units, or one outline as a flat list; returns false for another widget), `setPathFillRule(path, "union" | "nonzero" | "evenodd")` (holes as SVG's fill-rule; union, the default, fills each outline on its own). A path's colour is `setBackgroundColor`.
 - **Visibility and order:** `setVisible`, `setOpacity`, `setZOrder`, `setEnabled`, `setFocused`
 - **Placement:** `setPosition`, `setSize`, `setMinSize`, `setMaxSize`, `setAnchor`, `setAlignment`, `setPadding`, `setMargin`, `setSpacing`, `setChildAlignment`, `setGridColumns`, `setGridSpacing`
 - **Look:** `setBackgroundColor`, `setBorderColor`, `setBorderWidth`, `setCornerRadius`, `setTextColor`, `setFontSize`, `setFontBold`, `setFontItalic`, `setFontFamily`, `setLetterSpacing`, `setTextAlignment`, `setTextShadow`, `setWordWrap`, `setStyle`, `setButtonStyle`, `registerThemeStyle`, `applyThemeStyle`

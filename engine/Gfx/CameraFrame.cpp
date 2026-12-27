@@ -1,5 +1,6 @@
 #include "CameraFrame.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace Hephaestus {
@@ -28,6 +29,33 @@ Mat4 MakeCameraViewFrame(const Vec3& position, float yawRadians, float pitchRadi
     frame.m[8] = right.x;   frame.m[9] = right.y;   frame.m[10] = right.z;
     frame.m[12] = position.x; frame.m[13] = position.y; frame.m[14] = position.z;
     return frame;
+}
+
+void MakeCameraViewProjection(const Vec3& position, float yawRadians, float pitchRadians, float rollRadians,
+                              bool orthographic, float fovDegrees, float orthoHalfExtent, float aspect, float nearPlane,
+                              float farPlane, Mat4& view, Mat4& projection)
+{
+    constexpr float kDegToRad = 3.1415926535f / 180.0f;
+    const Vec3 forward = vnorm(CameraViewForward(yawRadians, pitchRadians));
+    const Mat4 frame = MakeCameraViewFrame(position, yawRadians, pitchRadians, rollRadians);
+    const Vec3 up = rollRadians == 0.0f ? Vec3(0.0f, 1.0f, 0.0f) : Vec3(frame.m[4], frame.m[5], frame.m[6]);
+    view = Mat4::LookAt(position, vadd(position, forward), up);
+    if (orthographic) {
+        const float halfH = std::max(orthoHalfExtent, 0.01f);
+        const float halfW = halfH * aspect;
+        projection = Mat4::Orthographic(-halfW, halfW, -halfH, halfH, nearPlane, farPlane);
+    } else {
+        projection = Mat4::Perspective((fovDegrees > 0.1f ? fovDegrees : 60.0f) * kDegToRad, aspect, nearPlane, farPlane);
+    }
+}
+
+Ray CameraViewRay(const Mat4& view, const Mat4& projection, float u, float v)
+{
+    // Clip space y grows downwards (Vulkan), as the view's v does.
+    const Mat4 inverse = Mat4::Invert(Mat4::Multiply(projection, view));
+    const Vec3 nearPoint = Mat4::TransformPoint(inverse, Vec3(2.0f * u - 1.0f, 2.0f * v - 1.0f, 0.0f));
+    const Vec3 farPoint = Mat4::TransformPoint(inverse, Vec3(2.0f * u - 1.0f, 2.0f * v - 1.0f, 1.0f));
+    return Ray(nearPoint, vsub(farPoint, nearPoint));
 }
 
 Mat4 MakeViewModelFovAdjust(const Mat4& view, float worldFovDegrees, float viewModelFovDegrees)

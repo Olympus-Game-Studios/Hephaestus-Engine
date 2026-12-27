@@ -80,6 +80,7 @@ public:
 
 private:
     struct HostApi;
+    struct PickMesh; // a runtime mesh's triangles, kept for meshRaycast
 
     struct Runtime {
         const HPScriptLanguage* language = nullptr;
@@ -151,6 +152,7 @@ private:
     bool m_GameModulesStarted = false;
     MeshSink m_MeshSink;
     std::vector<size_t> m_SessionMeshes;
+    std::unordered_map<size_t, std::unique_ptr<PickMesh>> m_PickMeshes; // by mesh handle, one per session mesh
     std::set<std::string> m_SessionRenderTargets; // renderTargetSet's, dropped when the modules stop
     std::vector<std::pair<std::string, std::string>> m_SessionAnimProperties; // animationRegisterProperty's
     std::unordered_map<uint32_t, std::vector<uint32_t>> m_SessionColliders; // owner entity -> its hull colliders

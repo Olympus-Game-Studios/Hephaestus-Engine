@@ -932,6 +932,86 @@ bool TestPathTriangulation() {
     return local;
 }
 
+std::vector<HUI::UIVec2> Circle(float cx, float cy, float r, int segments) {
+    std::vector<HUI::UIVec2> points;
+    for (int i = 0; i < segments; ++i) {
+        const float a = 6.28318531f * static_cast<float>(i) / static_cast<float>(segments);
+        points.push_back({cx + r * std::cos(a), cy + r * std::sin(a)});
+    }
+    return points;
+}
+
+// The fill's triangles cover `area`, none flipped, and every kept contour's outward miters point away from the fill.
+bool CheckFilled(const HUI::UIPathGeometry& g, float area, std::size_t contours, const std::string& name) {
+    bool ok = Check(g.contourSizes.size() == contours, name + ": " + std::to_string(contours) + " edge contours");
+    ok &= Check(Near(TrianglesArea(g.points, g.indices), area, area * 1e-3f),
+                name + ": triangles cover " + std::to_string(area) + " (got " + std::to_string(TrianglesArea(g.points, g.indices)) + ")");
+    ok &= Check(SameWinding(g.points, g.indices, 1.0f), name + ": no flipped or flat triangles");
+    // A point a little outward of each edge point is not inside any triangle; a little inward is.
+    const auto inFill = [&](const HUI::UIVec2& p) {
+        for (std::size_t i = 0; i + 2 < g.indices.size(); i += 3) {
+            const HUI::UIVec2 &a = g.points[g.indices[i]], &b = g.points[g.indices[i + 1]], &c = g.points[g.indices[i + 2]];
+            const auto cross = [](const HUI::UIVec2& o, const HUI::UIVec2& u, const HUI::UIVec2& v) {
+                return (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
+            };
+            if (cross(a, b, p) >= 0 && cross(b, c, p) >= 0 && cross(c, a, p) >= 0) return true;
+        }
+        return false;
+    };
+    bool outward = true;
+    for (std::size_t i = 0; i < g.points.size(); ++i) {
+        const HUI::UIVec2& p = g.points[i];
+        const HUI::UIVec2& n = g.outward[i];
+        outward &= !inFill({p.x + n.x * 0.5f, p.y + n.y * 0.5f}) && inFill({p.x - n.x * 0.5f, p.y - n.y * 0.5f});
+    }
+    ok &= Check(outward, name + ": every edge's fringe points away from the fill");
+    return ok;
+}
+
+bool TestPathHoles() {
+    bool local = true;
+    const std::vector<HUI::UIVec2> outer = {{0, 0}, {100, 0}, {100, 100}, {0, 100}};
+    const std::vector<HUI::UIVec2> inner = {{30, 30}, {70, 30}, {70, 70}, {30, 70}};
+    const std::vector<HUI::UIVec2> island = {{45, 45}, {55, 45}, {55, 55}, {45, 55}};
+
+    // Even-odd: a square hole whatever the windings, and a square island inside the hole fills again.
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, inner}, HUI::UIFillRule::EvenOdd), 10000 - 1600, 2, "even-odd hole");
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, Reversed(inner)}, HUI::UIFillRule::EvenOdd), 10000 - 1600, 2,
+                         "even-odd hole, other winding");
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, inner, island}, HUI::UIFillRule::EvenOdd), 10000 - 1600 + 100, 3,
+                         "even-odd island in a hole");
+    // Non-zero: the opposite winding cuts a hole; the same winding fills, and the inner square is no edge.
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, Reversed(inner)}, HUI::UIFillRule::NonZero), 10000 - 1600, 2,
+                         "non-zero opposite winding");
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, inner}, HUI::UIFillRule::NonZero), 10000, 1, "non-zero same winding");
+    // Union, the default, keeps the old behaviour: both squares fill.
+    const HUI::UIPathGeometry both = HUI::BuildPathGeometry({outer, inner});
+    local &= Check(Near(TrianglesArea(both.points, both.indices), 10000 + 1600), "union fills both squares");
+
+    // A dial: a ring of two circles with four round holes in the band, and two separate rings side by side.
+    const float pi = 3.14159265f;
+    std::vector<std::vector<HUI::UIVec2>> dial = {Circle(200, 200, 100, 96), Circle(200, 200, 60, 96)};
+    float area = std::abs(HUI::PolygonSignedArea(dial[0])) - std::abs(HUI::PolygonSignedArea(dial[1]));
+    for (int k = 0; k < 4; ++k) {
+        dial.push_back(Circle(200 + 80 * std::cos(pi * 0.5f * k + 0.3f), 200 + 80 * std::sin(pi * 0.5f * k + 0.3f), 8, 24));
+        area -= std::abs(HUI::PolygonSignedArea(dial.back()));
+    }
+    local &= CheckFilled(HUI::BuildPathGeometry(dial, HUI::UIFillRule::EvenOdd), area, 6, "dial with holes in its band");
+    std::vector<std::vector<HUI::UIVec2>> rings = {Circle(100, 100, 50, 48), Circle(100, 100, 30, 48), Circle(300, 100, 50, 48),
+                                                   Circle(300, 100, 30, 48)};
+    const float ring = std::abs(HUI::PolygonSignedArea(rings[0])) - std::abs(HUI::PolygonSignedArea(rings[1]));
+    local &= CheckFilled(HUI::BuildPathGeometry(rings, HUI::UIFillRule::EvenOdd), 2 * ring, 4, "two rings, each its own hole");
+
+    // SetFillRule re-triangulates the contours already set.
+    HUI::UIPath path;
+    path.SetContours({outer, inner});
+    path.SetFillRule(HUI::UIFillRule::EvenOdd);
+    local &= Check(path.GetGeometry() && path.GetGeometry()->fillRule == HUI::UIFillRule::EvenOdd &&
+                       Near(TrianglesArea(path.GetGeometry()->points, path.GetGeometry()->indices), 8400),
+                   "SetFillRule re-triangulates with holes");
+    return local;
+}
+
 bool TestPathGeometry() {
     bool local = true;
     auto screen = MakeScreen(400, 300);
@@ -1026,6 +1106,7 @@ int main(int argc, char* argv[]) {
     TestDynamicImages();
     TestPathTriangulation();
     TestPathGeometry();
+    TestPathHoles();
 
     if (g_Ok) {
         std::printf("HUIRendererTests: ALL PASSED\n");

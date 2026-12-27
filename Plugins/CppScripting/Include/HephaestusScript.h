@@ -740,6 +740,18 @@ public:
                                       static_cast<uint32_t>(sizes.size())) != 0;
     }
 
+    /// "nonzero" or "evenodd" fill as SVG does, so a contour inside another cuts a hole; "union", the default, fills
+    /// each contour on its own. False for another name, a widget that isn't a path, or an engine older than this.
+    bool SetPathFillRule(std::string_view rule) const {
+        const HPScriptHostAPI& host = detail::Host();
+        if (host.structSize < offsetof(HPScriptHostAPI, uiSetPathFillRule) + sizeof(host.uiSetPathFillRule) ||
+            !host.uiSetPathFillRule) {
+            return false;
+        }
+        const std::string text(rule);
+        return host.uiSetPathFillRule(host.host, m_Handle, text.c_str()) != 0;
+    }
+
 private:
     bool Set(uint32_t property, const Value& value) const {
         const HPValue raw = value.Raw();

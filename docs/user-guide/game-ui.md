@@ -69,7 +69,7 @@ There's a whole set of `UI.set...` functions for visibility, colours, fonts, siz
 
 ### Shapes
 
-A **Path** widget fills any outline with a colour: elbows, bars with rounded or angled ends, brackets and other shapes a rounded rectangle can't make. Give it one or more closed outlines as lists of points in the widget's own units (0, 0 is its top-left corner); each can be concave and wound either way, but shouldn't cross itself or have holes. Curves are drawn as many short straight sides, so flatten arcs into points first. Edges are smoothed like panel corners.
+A **Path** widget fills any outline with a colour: elbows, bars with rounded or angled ends, brackets and other shapes a rounded rectangle can't make. Give it one or more closed outlines as lists of points in the widget's own units (0, 0 is its top-left corner); each can be concave and wound either way, but shouldn't cross itself. Curves are drawn as many short straight sides, so flatten arcs into points first. Edges are smoothed like panel corners.
 
 ```lua
 local shape = UI.createPath(UI.getRoot(screen))
@@ -80,7 +80,7 @@ UI.setBackgroundColor(shape, 1.0, 0.6, 0.2)
 UI.setPathContours(shape, {{0, 0, 100, 0, 100, 30, 30, 30, 30, 100, 0, 100}})
 ```
 
-Several outlines in one path are separate filled shapes; where they overlap they don't cut holes in each other. The outlines are triangulated once when you set them, so changing colour, opacity or position every frame costs nothing extra. Paths are made from scripts; the UI Editor doesn't have them yet.
+Several outlines in one path are separate filled shapes; where they overlap they don't cut holes in each other. For holes (a ring, a dial, a letter O), set the fill rule as SVG does: `UI.setPathFillRule(shape, "evenodd")` makes an outline inside another a hole and one inside that hole filled again; `"nonzero"` cuts a hole only where the inner outline winds the other way. With either rule outlines may nest but shouldn't cross; `"union"` puts the default back. The outlines are triangulated once when you set them, so changing colour, opacity or position every frame costs nothing extra. Paths are made from scripts; the UI Editor doesn't have them yet.
 
 ### Fonts
 

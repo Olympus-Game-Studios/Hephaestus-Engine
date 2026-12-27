@@ -337,6 +337,17 @@ void RenderCamera::GetForwardDirection(float& outX, float& outY, float& outZ) co
     outZ = std::sin(yawR) * std::cos(pitchR);
 }
 
+Ray RenderCamera::ViewRay(float aspect, float u, float v) const
+{
+    constexpr float DEG_TO_RAD = 3.1415926535f / 180.0f;
+    Mat4 view, projection;
+    Hephaestus::MakeCameraViewProjection(Vec3(positionX, positionY, positionZ), yawDeg * DEG_TO_RAD,
+                                         pitchDeg * DEG_TO_RAD, rollDeg * DEG_TO_RAD,
+                                         projectionMode == ProjectionMode::Orthographic, fovDeg, orthoHalfExtent, aspect,
+                                         nearPlane, farPlane, view, projection);
+    return Hephaestus::CameraViewRay(view, projection, u, v);
+}
+
 bool EngineFrameRenderer::SupportsWireframe() const
 {
     return m_pipeline && m_pipeline->HasWireframePipeline();
@@ -4419,31 +4430,17 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderCamer
     float pitchR = camera.pitchDeg * DEG_TO_RAD;
     
     Vec3 position{camera.positionX, camera.positionY, camera.positionZ};
-    Vec3 front{
-        std::cos(yawR) * std::cos(pitchR),
-        std::sin(pitchR),
-        std::sin(yawR) * std::cos(pitchR)
-    };
-    front = vnorm(front);
     const float rollR = camera.rollDeg * DEG_TO_RAD;
     const Mat4 viewFrame = Hephaestus::MakeCameraViewFrame(position, yawR, pitchR, rollR);
-    const Vec3 up = rollR == 0.0f ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{viewFrame.m[4], viewFrame.m[5], viewFrame.m[6]};
     
     UniformBufferObject ubo{};
-    ubo.view = Mat4::LookAt(position, vadd(position, front), up);
-    
     uint32_t safeWidth = std::max(m_swapchain->extent.width, 1u);
     uint32_t safeHeight = std::max(m_swapchain->extent.height, 1u);
     float aspect = static_cast<float>(safeWidth) / static_cast<float>(safeHeight);
-    
-    if (camera.projectionMode == ProjectionMode::Orthographic) {
-        const float halfH = std::max(camera.orthoHalfExtent, 0.01f);
-        const float halfW = halfH * aspect;
-        ubo.proj = Mat4::Orthographic(-halfW, halfW, -halfH, halfH, camera.nearPlane, camera.farPlane);
-    } else {
-        const float fovDeg = (camera.fovDeg > 0.1f) ? camera.fovDeg : 60.0f;
-        ubo.proj = Mat4::Perspective(fovDeg * DEG_TO_RAD, aspect, camera.nearPlane, camera.farPlane);
-    }
+    Hephaestus::MakeCameraViewProjection(position, yawR, pitchR, rollR,
+                                         camera.projectionMode == ProjectionMode::Orthographic, camera.fovDeg,
+                                         camera.orthoHalfExtent, aspect, camera.nearPlane, camera.farPlane, ubo.view,
+                                         ubo.proj);
     ubo.viewPos = position;
     m_frameViewMatrix = ubo.view;
     m_frameProjectionMatrix = ubo.proj;
