@@ -1069,8 +1069,13 @@ if(HEPHAESTUS_USE_QT)
                 COMMAND "${_store_qt_bin}/windeployqt.exe" $<IF:$<CONFIG:Debug>,--debug,--release>
                     --dir "$<TARGET_FILE_DIR:HephaestusStoreBrowser>" --no-compiler-runtime --no-opengl-sw
                     --no-system-d3d-compiler --no-system-dxc-compiler --no-quick-import --no-translations
-                    --skip-plugin-types generic,networkinformation,platforminputcontexts,qmltooling,position,tls
+                    --skip-plugin-types generic,networkinformation,platforminputcontexts,qmltooling,position,tls,vectorimageformats
                     "$<TARGET_FILE:HephaestusStoreBrowser>"
+                # Qt Lottie is GPLv3 or commercial only; also clears copies an earlier deploy left behind.
+                COMMAND ${CMAKE_COMMAND} -E rm -rf
+                    "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/vectorimageformats"
+                    "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/Qt6Lottie.dll"
+                    "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/Qt6LottieVectorImageGenerator.dll"
                 # Chromium falls back to English; the other 50 MB of locales are left out.
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${_store_qt_bin}/../translations/qtwebengine_locales/en-US.pak"
