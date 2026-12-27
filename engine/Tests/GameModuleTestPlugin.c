@@ -1,0 +1,157 @@
+#include "../PluginAPI/GameModuleAPI.h"
+#include "GameModuleTestPlugin.h"
+
+#include <stdio.h>
+#include <string.h>
+
+static GameModuleTestStats g_Stats;
+
+GameModuleTestStats* TestGameModule_Stats(void) {
+    return &g_Stats;
+}
+
+typedef struct Session {
+    const HPScriptHostAPI* host;
+} Session;
+
+static Session g_Session;
+
+static void CountBytes(void* user, const void* data, size_t size) {
+    (void)data;
+    *(size_t*)user = size;
+}
+
+static void* BeginPlay(const HPScriptHostAPI* host) {
+    char root[1024];
+    char path[1200];
+    char error[256] = "";
+    size_t size = 0;
+    g_Stats.begins++;
+    g_Session.host = host;
+    if (host->structSize < sizeof(HPScriptHostAPI) || !host->getProjectRoot ||
+        host->getProjectRoot(host->host, root, sizeof root) > sizeof root) {
+        return &g_Session;
+    }
+    snprintf(path, sizeof path, "%s/base.pk3", root);
+    g_Stats.mounted = host->archiveMount(host->host, path, error, sizeof error);
+    g_Stats.files = (int)host->archiveFileCount(host->host);
+    if (host->archiveReadFile(host->host, "SCRIPTS/test.txt", CountBytes, &size, error, sizeof error)) {
+        g_Stats.scriptBytes = (int)size;
+    }
+    {
+        static const HPMeshVertex vertices[3] = {
+            {{0, 0, 0}, {0, 1, 0}, {1, 1, 1}, {0, 0}},
+            {{1, 0, 0}, {0, 1, 0}, {1, 1, 1}, {1, 0}},
+            {{0, 0, -1}, {0, 1, 0}, {1, 1, 1}, {0, 1}}};
+        static const uint32_t indices[3] = {0, 1, 2};
+        static const uint32_t badIndices[3] = {0, 1, 3};
+        HPMeshSection section = {sizeof(HPMeshSection), vertices, 3, indices, 3, "materials/floor.hematerial"};
+        g_Stats.meshEntity = host->meshCreate(host->host, "Floor", &section, 1, error, sizeof error);
+        section.indices = badIndices;
+        g_Stats.badMeshRejected = host->meshCreate(host->host, "Bad", &section, 1, error, sizeof error) == 0 &&
+                                  strstr(error, "index") != NULL;
+        {
+            HPMeshSection gun = {sizeof(HPMeshSection), vertices, 3, indices, 3, NULL};
+            const HPEntityId cleared = host->meshCreate(host->host, "Holstered", &gun, 1, error, sizeof error);
+            g_Stats.gunEntity = host->meshCreate(host->host, "Gun", &gun, 1, error, sizeof error);
+            g_Stats.viewModelOfNonMeshRejected = host->meshSetViewModel(host->host, 12345, 1, error, sizeof error) == 0;
+            g_Stats.viewModelCleared = host->meshSetViewModel(host->host, cleared, 1, error, sizeof error) &&
+                                       host->meshSetViewModel(host->host, cleared, 0, error, sizeof error);
+            g_Stats.clearedEntity = cleared;
+            g_Stats.viewModelSet = host->meshSetViewModel(host->host, g_Stats.gunEntity, 1, error, sizeof error);
+        }
+        {
+            static const HPMeshVertex moved[3] = {
+                {{0, 0, 0}, {0, 1, 0}, {1, 1, 1}, {0, 0}},
+                {{2, 0, 0}, {0, 1, 0}, {1, 1, 1}, {1, 0}},
+                {{0, 0, -1}, {0, 1, 0}, {1, 1, 1}, {0, 1}}};
+            HPMeshSection frame = {sizeof(HPMeshSection), moved, 3, indices, 3, NULL};
+            HPMeshSection two[2] = {frame, frame};
+            HPMeshSection walled = frame;
+            walled.material = "materials/wall.hematerial";
+            g_Stats.meshRematerialed = host->meshUpdate(host->host, g_Stats.meshEntity, &walled, 1, error, sizeof error);
+            g_Stats.meshUpdated = host->meshUpdate(host->host, g_Stats.meshEntity, &frame, 1, error, sizeof error);
+            g_Stats.meshUpdateCountRejected = host->meshUpdate(host->host, g_Stats.meshEntity, two, 2, error, sizeof error) == 0 &&
+                                              strstr(error, "sections") != NULL;
+        }
+    }
+    {
+        static const float cube[] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1,
+                                     0, 0, 0, 1, 0, 0, 0, 1, 0};
+        const uint32_t good[] = {8};
+        const uint32_t bad[] = {8, 3};
+        g_Stats.hullsAdded = host->colliderAddConvexHulls(host->host, g_Stats.meshEntity, cube, good, 1, error, sizeof error);
+        g_Stats.badHullRejected = host->colliderAddConvexHulls(host->host, g_Stats.meshEntity, cube, bad, 2, error,
+                                                               sizeof error) == 0 && strstr(error, "fewer than 4") != NULL;
+        const uint32_t triangles[] = {0, 1, 2, 1, 3, 2};
+        const uint32_t past[] = {0, 1, 9};
+        g_Stats.meshColliderAdded = host->colliderAddMesh(host->host, g_Stats.meshEntity, cube, 4, triangles, 6, error, sizeof error);
+        g_Stats.badMeshColliderRejected = host->colliderAddMesh(host->host, g_Stats.meshEntity, cube, 4, past, 3, error,
+                                                                sizeof error) == 0 && strstr(error, "past the last") != NULL;
+        {
+            const HPVec3 at = {0, 5, 0}, moving = {2, 0, 0};
+            g_Stats.sphereBody = host->bodyCreateSphere(host->host, "Grenade", at, moving, 0.1f, 0.5f, 0.6f, 0.4f, error, sizeof error);
+            g_Stats.badSphereRejected = host->bodyCreateSphere(host->host, "Bad", at, moving, 0.0f, 1.0f, 0.5f, 0.5f, error,
+                                                               sizeof error) == 0 && strstr(error, "radius") != NULL;
+        }
+    }
+    return &g_Session;
+}
+
+static void Update(void* session, float deltaTime) {
+    (void)session;
+    g_Stats.updates++;
+    g_Stats.lastDelta = deltaTime;
+    if (g_Session.host && (g_Stats.updates == 1 || g_Stats.updates == 2)) { /* hidden after the first update, back after the second */
+        g_Session.host->setMeshVisible(g_Session.host->host, g_Stats.meshEntity, g_Stats.updates == 2);
+    }
+    if (g_Stats.updates == 3 && g_Session.host) {
+        g_Stats.meshDestroyed = g_Session.host->destroyEntity(g_Session.host->host, g_Stats.meshEntity);
+    }
+}
+
+static void EndPlay(void* session) {
+    (void)session;
+    g_Stats.ends++;
+}
+
+static void* RefuseToStart(const HPScriptHostAPI* host) {
+    (void)host;
+    g_Stats.refusals++;
+    return NULL;
+}
+
+static void RefusedUpdate(void* session, float deltaTime) {
+    (void)session;
+    (void)deltaTime;
+    g_Stats.refusedCalls++;
+}
+
+static void RefusedEnd(void* session) {
+    (void)session;
+    g_Stats.refusedCalls++;
+}
+
+static const HPGameModule g_Module = {
+    sizeof(HPGameModule), HP_GAME_MODULE_API_VERSION, "com.test.gamemodule", "Test Game Module",
+    BeginPlay, Update, EndPlay};
+
+static const HPGameModule g_Refuser = {
+    sizeof(HPGameModule), HP_GAME_MODULE_API_VERSION, "com.test.refuser", "Refusing Game Module",
+    RefuseToStart, RefusedUpdate, RefusedEnd};
+
+static const HPGameModule* const g_Modules[] = {&g_Module, &g_Refuser};
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+const HPGameModule* const* HP_GetGameModules(uint32_t hostApiVersion, uint32_t* count) {
+    if (hostApiVersion != HP_GAME_MODULE_API_VERSION) {
+        *count = 0;
+        return NULL;
+    }
+    *count = 2;
+    return g_Modules;
+}

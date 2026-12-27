@@ -1,6 +1,7 @@
 #include "VulkanTexture.h"
 #include "RenderProfiling.h"
 #include "../Gfx/VulkanBuffer.h"
+#include "HdrImage.h"
 
 // STB Image for texture loading
 #define STB_IMAGE_IMPLEMENTATION
@@ -216,15 +217,13 @@ bool VulkanTexture::LoadHDRFromFile(
     bool generateMipmaps)
 {
     Hephaestus::ScopedRenderCost cost(Hephaestus::Costs().textureLoads);
-    // Load HDR image using stbi_loadf (returns float data)
-    int texWidth, texHeight, texChannels;
-    stbi_set_flip_vertically_on_load(true);
-    float* pixels = stbi_loadf(filepath.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
-    
-    if (!pixels) {
-        stbi_set_flip_vertically_on_load(false);
+    // Radiance .hdr through stbi_loadf, OpenEXR through tinyexr (LoadExrRgba); both as RGBA floats, bottom row first.
+    int texWidth = 0, texHeight = 0;
+    std::vector<float> source;
+    if (!Hephaestus::LoadHdrImageRgba(filepath, source, texWidth, texHeight)) {
         return false;
     }
+    const float* pixels = source.data();
 
     width = static_cast<uint32_t>(texWidth);
     height = static_cast<uint32_t>(texHeight);
@@ -293,8 +292,6 @@ bool VulkanTexture::LoadHDRFromFile(
     if (outPixels) {
         outPixels->assign(pixels, pixels + static_cast<size_t>(width) * height * 4);
     }
-    stbi_image_free(pixels);
-    stbi_set_flip_vertically_on_load(false);
 
     // Create image with float format
     VkImageCreateInfo imageInfo{};
@@ -506,9 +503,9 @@ bool VulkanTexture::CreateSampler(VkDevice device, VkPhysicalDevice physicalDevi
     samplerInfo.minFilter = VK_FILTER_LINEAR;
     // Use REPEAT mode to enable UV tiling - textures will repeat instead of stretching
     // when UV coordinates go beyond the 0-1 range
-    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeU = addressMode;
+    samplerInfo.addressModeV = addressMode;
+    samplerInfo.addressModeW = addressMode;
     samplerInfo.anisotropyEnable = VK_TRUE;
     samplerInfo.maxAnisotropy = properties.limits.maxSamplerAnisotropy;
     samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;

@@ -13,7 +13,7 @@ A compiled graph is now two parts:
 | **Program** | raster and ray-traced SPIR-V | `sourceHash` (generated graph code, which has no runtime values) + `surfaceHash` (`triangle.frag` and its includes) + `interfaceVersion` |
 | **Bindings** | texture paths and runtime parameter values | none: they never change the program |
 
-The `.hemshader` file is interface version 2: the version 1 fields, then `surfaceHash`, then the parameters (node id, component count, four floats each). Version 1 files still load; their values are baked into the program and they have no parameters.
+The `.hemshader` file is interface version 3 (the version 2 layout; version 3 adds lightmaps, layers, multiply blending and 512 texture slots to what programs read): the version 1 fields, then `surfaceHash`, then the parameters (node id, component count, four floats each). Version 1 and 2 files still load for materials that use none of the version 3 features. In version 1 files the values are baked into the program and they have no parameters.
 
 ## 2. Universal declarations
 

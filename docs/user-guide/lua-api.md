@@ -75,6 +75,18 @@ For the script's own Particle Emitter.
 | `Particles.setRate(perSecond)` | Change how many particles a second it emits while playing. |
 | `Particles.isPlaying()` / `Particles.count()` | Whether it is emitting, and how many particles are alive. |
 
+## Timeline
+
+Plays an entity's Timeline component (made in the Timeline panel). Each call acts on the calling entity's timeline, or on the timeline of the entity named by a leading string, such as `Timeline.play("Intro Cutscene")`.
+
+| Call | What it does |
+| --- | --- |
+| `Timeline.play([name], [fromSeconds])` | Play from the start, or from `fromSeconds`. Keys at that time fire too. Returns false when there is no such timeline. |
+| `Timeline.stop([name])` | Stop where it is; transforms keep their last pose. |
+| `Timeline.isPlaying([name])` / `Timeline.time([name])` | Whether it is playing, and its time in seconds (nil without a timeline). |
+
+Event keys call a function, with no arguments, on the script of the track's target entity (Lua, or a game module's script).
+
 ## Time and application
 
 | Function | Does |

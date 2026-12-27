@@ -17,6 +17,7 @@
 
 #include "../../Core/EditorContext.h"
 #include "../../Scene/Scene.h"
+#include "../InspectorSelectionModel.h"
 
 #include <QGroupBox>
 #include <QMenu>
@@ -77,6 +78,18 @@ public:
 
     void EndEdit() { m_editActive = false; }
 
+    // After a component edit that names the entity (light type, script), rename default-named targets.
+    void RenameDefaultTargets(const std::string& componentType)
+    {
+        if (!m_ctx || !m_ctx->HasActiveScene()) return;
+        auto& reg = m_ctx->GetActiveScene()->GetRegistry();
+        bool renamed = false;
+        for (entt::entity entity : m_targets) {
+            renamed |= RenameDefaultNamedEntity(reg, entity, ComponentEntityName(reg, entity, componentType));
+        }
+        if (renamed) emit entitiesRenamed();
+    }
+
     template<typename T, typename Fn>
     void VisitTargets(Fn&& fn)
     {
@@ -101,6 +114,7 @@ signals:
     void copyComponentRequested(const QString& typeName);
     void pasteValuesRequested(const QString& typeName);
     void resetComponentRequested(const QString& typeName);
+    void entitiesRenamed();
 
 protected:
     EditorContext* m_ctx    = nullptr;

@@ -15,6 +15,7 @@
 #include "CharacterComponent.h"
 #include "CharacterControllerComponent.h"
 #include "../Core/PropertyValue.h"
+#include "MaterialLayers.h"
 
 // ═══════════════════════════════════════════════════════════════
 // CORE COMPONENTS
@@ -138,18 +139,21 @@ struct MeshRendererComponent {
     bool showHiddenOutline = false;
     bool backfaceCulling = false;
     bool previewGhost = false;  // drawn as a plain see-through tint, for editor previews (never saved)
+    bool meshImported = false;
+    /// Stamped only by CharacterRuntime bind. Never authored or serialized.
+    bool runtimeGenerated = false;
+    int submeshCount = 0; // Number of submeshes (material slots) in the imported mesh
     static constexpr size_t InvalidMesh = std::numeric_limits<size_t>::max();
     size_t meshHandle = InvalidMesh;
     std::string meshAssetPath;
-    bool meshImported = false;
     std::vector<int> materialIndices;
     std::vector<std::string> appliedMaterialPaths; // Tracks which material file is applied to each slot
-    int submeshCount = 0; // Number of submeshes (material slots) in the imported mesh
     /// Runtime-only GPU handles for extra skinned mesh parts (part 0 is meshHandle).
     /// Never authored or serialized.
     std::vector<size_t> meshPartHandles;
-    /// Stamped only by CharacterRuntime bind. Never authored or serialized.
-    bool runtimeGenerated = false;
+    /// A render target's UI image id (engine/Gfx/RenderTargets.h): the mesh is drawn only into that off-screen image,
+    /// unlit, and not in the view, its shadows or editor picking. Empty: drawn as usual.
+    std::string renderTarget;
 
     MeshRendererComponent() 
         : localBounds(Vec3(-0.5f, -0.5f, -0.5f), Vec3(0.5f, 0.5f, 0.5f)) {}
@@ -618,6 +622,8 @@ enum class MaterialBlendMode : uint32_t {
     AlphaBlend = 1, ///< lit, blended by opacity times the albedo texture's alpha, drawn after opaque surfaces
     Additive = 2,   ///< unlit, (albedo + emissive) times opacity added to the image; for flashes and glows
     Masked = 3,     ///< opaque pass and shadows; opacity times the albedo texture's alpha below opacityMask is cut out
+    Multiply = 4,   ///< unlit, the image behind times the colour (white leaves it); opacity fades toward white. Stains, shadows
+    Multiply2x = 5, ///< unlit, the image behind times twice the colour (mid grey leaves it), so it can lighten and darken. Decals
 };
 
 /// File-format name of a blend mode, as written to "blendMode" in .hematerial files.
@@ -626,6 +632,8 @@ inline const char* MaterialBlendModeName(MaterialBlendMode mode) {
     case MaterialBlendMode::AlphaBlend: return "alphaBlend";
     case MaterialBlendMode::Additive: return "additive";
     case MaterialBlendMode::Masked: return "masked";
+    case MaterialBlendMode::Multiply: return "multiply";
+    case MaterialBlendMode::Multiply2x: return "multiply2x";
     default: return "opaque";
     }
 }
@@ -635,12 +643,15 @@ inline MaterialBlendMode MaterialBlendModeFromName(std::string_view name) {
     if (name == "alphaBlend") return MaterialBlendMode::AlphaBlend;
     if (name == "additive") return MaterialBlendMode::Additive;
     if (name == "masked") return MaterialBlendMode::Masked;
+    if (name == "multiply") return MaterialBlendMode::Multiply;
+    if (name == "multiply2x") return MaterialBlendMode::Multiply2x;
     return MaterialBlendMode::Opaque;
 }
 
-/// AlphaBlend and Additive surfaces are sorted and drawn after opaque ones and cast no shadows.
+/// AlphaBlend, Additive and the multiply modes are sorted and drawn after opaque surfaces and cast no shadows.
 inline bool IsTranslucentBlendMode(MaterialBlendMode mode) {
-    return mode == MaterialBlendMode::AlphaBlend || mode == MaterialBlendMode::Additive;
+    return mode == MaterialBlendMode::AlphaBlend || mode == MaterialBlendMode::Additive ||
+           mode == MaterialBlendMode::Multiply || mode == MaterialBlendMode::Multiply2x;
 }
 
 /**
@@ -662,35 +673,32 @@ struct MaterialComponent {
     float refraction;   // Reserved for future translucent/refraction shaders
     MaterialBlendMode blendMode = MaterialBlendMode::Opaque;
     
-    // Albedo (diffuse) texture
-    std::string albedoTexturePath;
-    bool useAlbedoTexture = false;
-    
-    // Normal map texture
-    std::string normalTexturePath;
-    bool useNormalTexture = false;
-    
-    // Roughness texture (can be packed in G channel or standalone)
-    std::string roughnessTexturePath;
-    bool useRoughnessTexture = false;
-    
-    // Metallic texture (typically B channel of ORM map or standalone)
-    std::string metallicTexturePath;
-    bool useMetallicTexture = false;
-    
-    // Ambient occlusion texture
-    std::string aoTexturePath;
-    bool useAoTexture = false;
-
     // Channel (0 R, 1 G, 2 B, 3 A) each scalar map is read from, so one packed ORM-style texture can feed all three
     uint32_t roughnessChannel = 0;
     uint32_t metallicChannel = 0;
     uint32_t aoChannel = 0;
 
-    // World-aligned texture settings
-    // When enabled, textures use world position instead of UV coordinates
-    bool useWorldAlignedTexture = false;
     float worldTextureScale = 1.0f;  // Scale factor for world-space UV (1.0 = 1 meter per texture repeat)
+
+    // The flags sit together: scenes hold two of these per object and compare them every frame, so padding costs time.
+    bool useAlbedoTexture = false;
+    bool useNormalTexture = false;
+    bool useRoughnessTexture = false;
+    bool useMetallicTexture = false;
+    bool useAoTexture = false;
+    bool useLightmap = false;
+    bool useWorldAlignedTexture = false; // Textures use world position instead of UV coordinates
+
+    std::string albedoTexturePath;
+    std::string normalTexturePath;
+    std::string roughnessTexturePath; // can be packed in G channel or standalone
+    std::string metallicTexturePath;  // typically B channel of ORM map or standalone
+    std::string aoTexturePath;
+    /// Baked lighting sampled at the mesh's second UV set; replaces dynamic lighting when used
+    std::string lightmapTexturePath;
+
+    /// Texture layers drawn over each other in order (see MaterialLayers.h); when present they make the whole colour
+    std::vector<MaterialLayer> layers;
 
     /// Every member, so a new field can never be missed by the renderer's change detection (RenderScene).
     bool operator==(const MaterialComponent&) const = default;
@@ -936,6 +944,14 @@ using BlueprintComponentOverride = PrefabComponentOverride;
 using BlueprintNodeOverride = PrefabNodeOverride;
 using BlueprintInstanceComponent = PrefabInstanceComponent;
 using BlueprintNodeComponent = PrefabNodeComponent;
+
+/**
+ * Key values component - free-form string pairs that a game module reads, in order, such as an imported level
+ * entity's keys ("classname", "targetname", "spawnflags"). The engine itself gives them no meaning.
+ */
+struct KeyValuesComponent {
+    std::vector<std::pair<std::string, std::string>> values;
+};
 
 // Editor-only marker to hide helper entities from hierarchy/selection.
 struct EditorOnlyComponent {

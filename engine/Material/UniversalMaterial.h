@@ -3,8 +3,8 @@
 // Renderer-independent material semantics (A4.3). A UniversalMaterial says what a material means: reflectance,
 // coverage, textures and how they are read, emission, extensions, and what evaluating it requires. It holds no
 // pipelines, descriptors, shader programs, GPU layouts or Vulkan resources; each renderer compiles it into its own
-// data (the Standard renderer's MaterialUBO from A4.4). Version 1 describes exactly what the Standard renderer draws
-// today, with its conventions made explicit; docs/universal-rendering/UNIVERSAL_MATERIALS_A4.md lists them.
+// data (the Standard renderer's MaterialUBO from A4.4). Version 1 described what the Standard renderer drew when it was
+// introduced, with its conventions made explicit; version 2 adds baked lightmaps, texture layers and multiply coverage; docs/universal-rendering/UNIVERSAL_MATERIALS_A4.md lists them.
 //
 // Separate from the authored data (MaterialComponent, the .hematerial document), from identity and revision
 // (MaterialStore) and from GPU storage (RenderMaterialRegistry). LowerMaterial turns authored data into it: pure,
@@ -28,7 +28,7 @@ namespace Hephaestus {
 
 /// Schema version of UniversalMaterial. Raised when a field's meaning changes or a field is added that older
 /// consumers cannot ignore; lowering always produces the current version.
-inline constexpr uint32_t kUniversalMaterialVersion = 1;
+inline constexpr uint32_t kUniversalMaterialVersion = 2;
 
 enum class MaterialColorSpace : uint8_t {
     Srgb,   ///< colour data, sRGB-encoded: decoded to linear when sampled
@@ -77,6 +77,8 @@ enum class MaterialCoverage : uint8_t {
     Masked,   ///< binary: drawn where clamp(opacity) * baseColor alpha >= clamp(alphaCutoff), then fully opaque
     Blended,  ///< alpha blending with clamp(opacity) * baseColor alpha, lit
     Additive, ///< added to what is behind, (baseColor + emission) * coverage, unlit
+    Multiply,   ///< what is behind x baseColor, faded by coverage toward white, unlit
+    Multiply2x, ///< what is behind x 2 x baseColor, faded by coverage toward mid grey, unlit
 };
 
 /// A linear RGB triple.
@@ -104,6 +106,11 @@ struct UniversalSurface {
     float opacity = 1.0f;
     float alphaCutoff = 1.0f;                  ///< Opaque and Masked threshold (authored "opacityMask")
     MaterialUv uv;
+    /// Baked lighting at the mesh's second UV set, sRGB: replaces every dynamic light, ambient and probe term.
+    std::optional<MaterialTexture> lightmap;
+    /// Texture layers (at most kMaxMaterialLayers) drawn over each other in order; when present they make the whole
+    /// colour, lighting included. Their frames are sRGB. A layer reading a missing lightmap is white.
+    std::vector<MaterialLayer> layers;
     bool operator==(const UniversalSurface&) const = default;
 };
 
@@ -144,6 +151,9 @@ enum class MaterialFeature : uint32_t {
     Masked = 1u << 5,
     Blended = 1u << 6,
     Additive = 1u << 7,
+    MultiplyBlend = 1u << 8, ///< Multiply or Multiply2x coverage
+    Lightmap = 1u << 9,
+    Layers = 1u << 10,
     MaterialGraph = 1u << 16, ///< the surface comes from an authored node graph (see rendererSpecific)
 };
 constexpr uint32_t operator|(MaterialFeature a, MaterialFeature b) { return uint32_t(a) | uint32_t(b); }
@@ -183,7 +193,7 @@ struct UniversalMaterial {
     /// records' own copies are lowered whenever their cache slot is rebuilt).
     nlohmann::json preserved;
 
-    /// Every renderer that implements version 1 semantics (and, for a graph, the graph operations) can draw it
+    /// Every renderer that implements this version's semantics (and, for a graph, the graph operations) can draw it
     /// faithfully: no renderer-specific capability, no unsupported feature and no required extension. Portability says
     /// nothing about which renderers exist or what a device supports (MaterialCompatibility.h).
     bool Portable() const;

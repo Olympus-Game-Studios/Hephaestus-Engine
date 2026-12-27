@@ -344,6 +344,25 @@ void WriterRoundTrip()
     MaterialAssetDocument back;
     CHECK(ParseMaterialAsset(root, back, error));
     CHECK(Differences(back.material, edited).empty() && back.name == "Edited" && back.Graph());
+    // Lightmaps and layers: written only when used, read back as written, removed again; malformed ones are reported.
+    MaterialComponent layered = edited;
+    layered.useLightmap = true;
+    layered.lightmapTexturePath = "textures/lightmap.png";
+    layered.layers.resize(2);
+    layered.layers[0].frames = {"textures/a.png", "textures/b.png"};
+    layered.layers[0].frameRate = 4.0f;
+    layered.layers[1].source = MaterialLayer::Source::Lightmap;
+    CHECK(!root.contains("useLightmap") && !root.contains("layers"));
+    json layeredRoot = root;
+    StoreMaterialAssetValues(layered, "Edited", layeredRoot);
+    CHECK(ParseMaterialAsset(layeredRoot, back, error) && back.warnings.empty());
+    CHECK(back.material.useLightmap && back.material.lightmapTexturePath == "textures/lightmap.png" &&
+          back.material.layers == layered.layers);
+    CHECK(LowerMaterialAsset(back).preserved == LowerMaterialAsset(everything).preserved); // known keys, not unknown data
+    StoreMaterialAssetValues(edited, "Edited", layeredRoot);
+    CHECK(!layeredRoot.contains("useLightmap") && !layeredRoot.contains("lightmapTexturePath") && !layeredRoot.contains("layers"));
+    layeredRoot["layers"] = json::array({json{{"src", "nonsense"}}});
+    CHECK(ParseMaterialAsset(layeredRoot, back, error) && back.material.layers.empty() && back.warnings.size() == 1);
     // reflectionStrength is written only when set or already present.
     json fresh = json::object();
     StoreMaterialAssetValues(MaterialComponent(), "Plain", fresh);
@@ -572,16 +591,29 @@ void LoweringCanonicalValues()
     const std::pair<const char*, MaterialCoverage> modes[] = {{"opaque", MaterialCoverage::Opaque},
                                                               {"masked", MaterialCoverage::Masked},
                                                               {"alphaBlend", MaterialCoverage::Blended},
-                                                              {"additive", MaterialCoverage::Additive}};
+                                                              {"additive", MaterialCoverage::Additive},
+                                                              {"multiply", MaterialCoverage::Multiply},
+                                                              {"multiply2x", MaterialCoverage::Multiply2x}};
     for (const auto& [name, coverage] : modes) {
         const UniversalMaterial m = LowerMaterialAsset(Parse(json{{"blendMode", name}}));
         CHECK(m.surface.coverage == coverage);
         const uint32_t bit = coverage == MaterialCoverage::Masked     ? uint32_t(MaterialFeature::Masked)
                              : coverage == MaterialCoverage::Blended  ? uint32_t(MaterialFeature::Blended)
                              : coverage == MaterialCoverage::Additive ? uint32_t(MaterialFeature::Additive)
+                             : coverage != MaterialCoverage::Opaque   ? uint32_t(MaterialFeature::MultiplyBlend)
                                                                       : 0u;
         CHECK(m.requirements.required == bit);
     }
+
+    // Lightmaps and layers are part of the surface; layers past the limit are dropped with a note.
+    notes.clear();
+    MaterialComponent baked;
+    baked.useLightmap = true;
+    baked.lightmapTexturePath = "textures/lightmap.png";
+    baked.layers.resize(kMaxMaterialLayers + 1);
+    const UniversalMaterial bakedLowered = LowerMaterial(baked, &notes);
+    CHECK(bakedLowered.surface.lightmap && bakedLowered.surface.layers.size() == kMaxMaterialLayers && notes.size() == 1);
+    CHECK(bakedLowered.requirements.Has(MaterialFeature::Lightmap) && bakedLowered.requirements.Has(MaterialFeature::Layers));
 
     // A texture enabled without a path is drawn without it, and says so; a disabled one is not read at all.
     notes.clear();

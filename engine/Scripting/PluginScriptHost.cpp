@@ -4,17 +4,24 @@
 #include "LuaScriptEngine.h"
 #include "ScriptLanguageRegistry.h"
 #include "../Animation/CharacterPlayback.h"
+#include "../Animation/Timeline.h"
+#include "../Assets/MeshAsset.h"
 #include "../Audio/AudioEngine.h"
 #include "../Core/EngineLog.h"
+#include "../Gfx/RenderTargets.h"
+#include "../Gfx/Screenshots.h"
 #include "../Input/InputMap.h"
 #include "../Input/InputSystem.h"
 #include "../Physics/PhysicsContactEvents.h"
 #include "../Scene/CharacterComponent.h"
+#include "../Scene/ActiveCameraSync.h"
 #include "../Scene/CharacterControllerComponent.h"
 #include "../Scene/Components.h"
 #include "../Scene/Entity.h"
 #include "../Scene/Scene.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -247,6 +254,14 @@ struct PluginScriptHost::HostApi {
         if (!lua || !Valid(host, entity)) {
             return 0;
         }
+        // Hull colliders belong to the entity colliderAddConvexHulls gave them to: they go with it rather than
+        // being left in the world as orphans.
+        PluginScriptHost& self = Host(host);
+        if (const auto colliders = self.m_SessionColliders.find(ToEntityId(entity));
+            colliders != self.m_SessionColliders.end()) {
+            for (const uint32_t collider : colliders->second) lua->DestroyEntity(collider);
+            self.m_SessionColliders.erase(colliders);
+        }
         lua->DestroyEntity(ToEntityId(entity));
         return 1;
     }
@@ -258,7 +273,28 @@ struct PluginScriptHost::HostApi {
 
     static int32_t SetMeshVisible(void* host, HPEntityId entity, int32_t visible) {
         LuaScriptEngine* lua = Lua(host);
-        return lua && Valid(host, entity) && lua->SetMeshVisible(ToEntityId(entity), visible != 0);
+        if (!lua || !Valid(host, entity) || !lua->SetMeshVisible(ToEntityId(entity), visible != 0)) return 0;
+        // The colliders colliderAddConvexHulls and colliderAddMesh gave it go and come back with it (a door a game
+        // module removes, a breakable that broke): a hidden one keeps its shape but loses its body.
+        PluginScriptHost& self = Host(host);
+        if (const auto colliders = self.m_SessionColliders.find(ToEntityId(entity)); colliders != self.m_SessionColliders.end()) {
+            auto& registry = self.m_Scene->GetRegistry();
+            for (const uint32_t id : colliders->second) {
+                const auto collider = static_cast<entt::entity>(id);
+                if (!registry.valid(collider)) continue;
+                if (!visible) {
+                    registry.remove<RigidBodyComponent>(collider);
+                } else if (!registry.all_of<RigidBodyComponent>(collider)) {
+                    auto& body = registry.emplace<RigidBodyComponent>(collider);
+                    body.isStatic = true;
+                    body.motion = RigidBodyMotion::Static;
+                    body.mass = 0.0f;
+                    body.useGravity = false;
+                    body.layer = 1;
+                }
+            }
+        }
+        return 1;
     }
 
     static int32_t IsMeshVisible(void* host, HPEntityId entity) {
@@ -283,6 +319,11 @@ struct PluginScriptHost::HostApi {
         const auto* input = Host(host).m_Input;
         return input ? HPVec2{static_cast<float>(input->GetMouseX()), static_cast<float>(input->GetMouseY())}
                      : HPVec2{0.0f, 0.0f};
+    }
+
+    static size_t GetTypedText(void* host, char* buffer, size_t bufferSize) {
+        const auto* input = Host(host).m_Input;
+        return CopyOut(input ? input->GetTypedText() : std::string(), buffer, bufferSize);
     }
 
     static HPVec2 GetMouseDelta(void* host) {
@@ -679,6 +720,23 @@ struct PluginScriptHost::HostApi {
         return audio && audio->SetVolume(sound, volume);
     }
 
+    static int32_t AudioSetPosition(void* host, uint32_t sound, HPVec3 position, float minDistance, float maxDistance) {
+        AudioEngine* audio = Audio(host);
+        return audio && audio->SetPosition(sound, Vec3(position.x, position.y, position.z), minDistance, maxDistance);
+    }
+
+    static int32_t AudioSetListener(void* host, HPVec3 position, HPVec3 forward, HPVec3 up) {
+        AudioEngine* audio = Audio(host);
+        if (!audio) return 0;
+        audio->SetListener(Vec3(position.x, position.y, position.z), Vec3(forward.x, forward.y, forward.z), Vec3(up.x, up.y, up.z));
+        return 1;
+    }
+
+    static float AudioGetLevel(void* host, uint32_t sound) {
+        AudioEngine* audio = Audio(host);
+        return audio ? audio->GetLevel(sound) : 0.0f;
+    }
+
     static int32_t AudioIsPlaying(void* host, uint32_t sound) {
         AudioEngine* audio = Audio(host);
         return audio && audio->IsPlaying(sound);
@@ -918,6 +976,525 @@ struct PluginScriptHost::HostApi {
         api.audioSetVolume = &AudioSetVolume;
         api.audioIsPlaying = &AudioIsPlaying;
         api.audioStopAll = &AudioStopAll;
+        api.archiveMount = &ArchiveMount;
+        api.archiveFileCount = &ArchiveFileCount;
+        api.archiveFileName = &ArchiveFileName;
+        api.archiveReadFile = &ArchiveReadFile;
+        api.meshCreate = &MeshCreate;
+        api.colliderAddConvexHulls = &ColliderAddConvexHulls;
+        api.meshUpdate = &MeshUpdate;
+        api.meshSetViewModel = &MeshSetViewModel;
+        api.getTypedText = &GetTypedText;
+        api.videoPlay = &VideoPlay;
+        api.videoUpdate = &VideoUpdate;
+        api.videoStop = &VideoStop;
+        api.getKeyValues = &GetKeyValues;
+        api.audioGetLevel = &AudioGetLevel;
+        api.uiGetLayoutSize = [](void* host, float* width, float* height) -> int32_t {
+            float w = 0.0f, h = 0.0f;
+            if (!width || !height || !Lua(host) || !Lua(host)->UIGetLayoutSize(w, h) || h <= 0.0f) return 0;
+            *width = w;
+            *height = h;
+            return 1;
+        };
+        api.viewCameraSetFieldOfView = [](void* host, float degrees) {
+            const CameraBinding* camera = ViewCamera(host);
+            if (camera && camera->setFieldOfView && degrees > 1.0f && degrees < 179.0f) camera->setFieldOfView(degrees);
+        };
+        api.viewCameraGetFieldOfView = [](void* host) -> float {
+            const CameraBinding* camera = ViewCamera(host);
+            return camera && camera->getFieldOfView ? camera->getFieldOfView() : 0.0f;
+        };
+        api.renderTargetSet = &RenderTargetSet;
+        api.meshSetRenderTarget = &MeshSetRenderTarget;
+        api.meshSetBackfaceCulling = &MeshSetBackfaceCulling;
+        api.audioSetPosition = &AudioSetPosition;
+        api.audioSetListener = &AudioSetListener;
+        api.colliderAddMesh = &ColliderAddMesh;
+        api.bodyCreateSphere = &BodyCreateSphere;
+        api.screenshotSave = [](void*, const char* path, uint32_t maxWidth) -> int32_t {
+            if (!path || !*path) return 0;
+            Hephaestus::ScreenshotRequests::Instance().Request({path, maxWidth});
+            return 1;
+        };
+        api.timelinePlay = [](void* host, HPEntityId entity, float fromSeconds) -> int32_t {
+            Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            if (!timeline) return 0;
+            Hephaestus::Timeline::Play(*timeline, fromSeconds);
+            return 1;
+        };
+        api.timelineStop = [](void* host, HPEntityId entity) -> int32_t {
+            Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            if (!timeline) return 0;
+            Hephaestus::Timeline::Stop(*timeline);
+            return 1;
+        };
+        api.timelineGetTime = [](void* host, HPEntityId entity) -> float {
+            const Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            return timeline ? timeline->time : -1.0f;
+        };
+        api.timelineIsPlaying = [](void* host, HPEntityId entity) -> int32_t {
+            const Hephaestus::TimelineComponent* timeline = FindTimeline(host, entity);
+            return timeline && timeline->playing ? 1 : 0;
+        };
+        api.uiGetMousePosition = [](void* host, float* x, float* y) -> int32_t {
+            const float scale = Lua(host) ? Lua(host)->UIGetScale() : 0.0f;
+            if (!x || !y || scale <= 0.0f) return 0;
+            const HPVec2 mouse = GetMousePosition(host);
+            *x = mouse.x / scale;
+            *y = mouse.y / scale;
+            return 1;
+        };
+    }
+
+    static Hephaestus::TimelineComponent* FindTimeline(void* host, HPEntityId entity) {
+        if (!Valid(host, entity)) return nullptr;
+        return Host(host).m_Scene->GetRegistry().try_get<Hephaestus::TimelineComponent>(
+            static_cast<entt::entity>(ToEntityId(entity)));
+    }
+
+    static size_t GetKeyValues(void* host, HPEntityId entity, char* buffer, size_t bufferSize) {
+        if (!Valid(host, entity)) return 0;
+        const auto* keyValues =
+            Host(host).m_Scene->GetRegistry().try_get<KeyValuesComponent>(static_cast<entt::entity>(ToEntityId(entity)));
+        if (!keyValues) return 0;
+        std::string packed;
+        for (const auto& [key, value] : keyValues->values) {
+            packed.append(key).push_back('\0');
+            packed.append(value).push_back('\0');
+        }
+        packed.push_back('\0');
+        if (buffer && bufferSize >= packed.size()) std::memcpy(buffer, packed.data(), packed.size());
+        return packed.size();
+    }
+
+    // Video
+
+    static uint32_t VideoPlay(void* host, const char* path, const char* imageId, float volume, char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        const auto fail = [&](const std::string& message) -> uint32_t {
+            if (error && errorSize) {
+                const size_t n = std::min(message.size(), errorSize - 1);
+                std::memcpy(error, message.data(), n);
+                error[n] = '\0';
+            }
+            return 0;
+        };
+        if (!path || !*path || !imageId || !*imageId) return fail("a video needs a path and an image id");
+        std::filesystem::path file = std::filesystem::u8path(path);
+        if (file.is_relative() && self.m_Lua && !self.m_Lua->GetProjectRoot().empty()) file = self.m_Lua->GetProjectRoot() / file;
+        const std::u8string u8 = file.u8string();
+        const std::string utf8(reinterpret_cast<const char*>(u8.c_str()), u8.size());
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(file, ec)) return fail("no video at " + utf8);
+        auto player = std::make_unique<Hephaestus::VideoPlayer>();
+        std::string message;
+        if (!player->Open(utf8, imageId, volume, message)) return fail(message);
+        const uint32_t handle = self.m_NextVideo++;
+        self.m_Videos.emplace(handle, std::move(player));
+        return handle;
+    }
+
+    static int32_t VideoUpdate(void* host, uint32_t video) {
+        PluginScriptHost& self = Host(host);
+        const auto it = self.m_Videos.find(video);
+        return it != self.m_Videos.end() && it->second->Update() ? 1 : 0;
+    }
+
+    static void VideoStop(void* host, uint32_t video) {
+        Host(host).m_Videos.erase(video); // the player stops and removes its image as it goes
+    }
+
+    // Archives
+
+    static void WriteError(const std::string& message, char* error, size_t errorSize) {
+        if (error && errorSize > 0) {
+            std::snprintf(error, errorSize, "%s", message.c_str());
+        }
+    }
+
+    static int32_t ArchiveMount(void* host, const char* path, char* error, size_t errorSize) {
+        std::string message;
+        if (!path || !*path) {
+            WriteError("no archive path given", error, errorSize);
+            return 0;
+        }
+        if (!Host(host).m_Archives.Mount(std::filesystem::u8path(path), message)) {
+            WriteError(message, error, errorSize);
+            return 0;
+        }
+        return 1;
+    }
+
+    static uint32_t ArchiveFileCount(void* host) {
+        return static_cast<uint32_t>(Host(host).m_Archives.Files().size());
+    }
+
+    static size_t ArchiveFileName(void* host, uint32_t index, char* buffer, size_t bufferSize) {
+        const auto& files = Host(host).m_Archives.Files();
+        return index < files.size() ? CopyOut(files[index], buffer, bufferSize) : 0;
+    }
+
+    static int32_t ArchiveReadFile(void* host, const char* virtualPath,
+                                   void (*sink)(void* user, const void* data, size_t size), void* user,
+                                   char* error, size_t errorSize) {
+        if (!virtualPath || !sink) {
+            WriteError("archiveReadFile needs a path and a sink", error, errorSize);
+            return 0;
+        }
+        std::vector<uint8_t> bytes;
+        std::string message;
+        if (!Host(host).m_Archives.Read(virtualPath, bytes, message)) {
+            WriteError(message, error, errorSize);
+            return 0;
+        }
+        sink(user, bytes.data(), bytes.size());
+        return 1;
+    }
+
+    // Runtime meshes
+
+    static void Grow(AABB& box, bool& empty, const Vec3& p) {
+        if (empty) {
+            box = AABB(p, p);
+            empty = false;
+            return;
+        }
+        box.min = Vec3(std::min(box.min.x, p.x), std::min(box.min.y, p.y), std::min(box.min.z, p.z));
+        box.max = Vec3(std::max(box.max.x, p.x), std::max(box.max.y, p.y), std::max(box.max.z, p.z));
+    }
+
+    // The sections as one mesh with a submesh each; false with a message when one is malformed.
+    static bool BuildMesh(const HPMeshSection* sections, uint32_t sectionCount, MeshData& mesh,
+                          std::vector<std::string>& materials, char* error, size_t errorSize) {
+        bool meshEmpty = true;
+        for (uint32_t s = 0; s < sectionCount; ++s) {
+            const HPMeshSection& section = sections[s];
+            if (section.structSize < sizeof(HPMeshSection) || (!section.vertices && section.vertexCount > 0) ||
+                (!section.indices && section.indexCount > 0) || section.indexCount % 3 != 0) {
+                WriteError("section " + std::to_string(s) + " is malformed", error, errorSize);
+                return 0;
+            }
+            const uint32_t base = static_cast<uint32_t>(mesh.vertices.size());
+            if (section.vertexCount > std::numeric_limits<uint32_t>::max() - base) {
+                WriteError("the mesh has too many vertices", error, errorSize);
+                return 0;
+            }
+            for (uint32_t i = 0; i < section.indexCount; ++i) {
+                if (section.indices[i] >= section.vertexCount) {
+                    WriteError("section " + std::to_string(s) + " has an index past its vertices", error, errorSize);
+                    return 0;
+                }
+            }
+            MeshData::Submesh submesh;
+            submesh.indexOffset = static_cast<uint32_t>(mesh.indices.size());
+            submesh.indexCount = section.indexCount;
+            submesh.materialSlot = static_cast<int>(s);
+            bool sectionEmpty = true;
+            for (uint32_t v = 0; v < section.vertexCount; ++v) {
+                const HPMeshVertex& in = section.vertices[v];
+                Vertex out{};
+                std::memcpy(out.pos, in.position, sizeof out.pos);
+                std::memcpy(out.normal, in.normal, sizeof out.normal);
+                std::memcpy(out.color, in.color, sizeof out.color);
+                std::memcpy(out.texCoord, in.uv, sizeof out.texCoord);
+                if (section.lightmapUvs) {
+                    std::memcpy(out.lightmapUV, section.lightmapUvs + 2 * static_cast<size_t>(v), sizeof out.lightmapUV);
+                }
+                mesh.vertices.push_back(out);
+                const Vec3 p(in.position[0], in.position[1], in.position[2]);
+                Grow(submesh.bounds, sectionEmpty, p);
+                Grow(mesh.bounds, meshEmpty, p);
+            }
+            for (uint32_t i = 0; i < section.indexCount; ++i) {
+                mesh.indices.push_back(base + section.indices[i]);
+            }
+            mesh.submeshes.push_back(std::move(submesh));
+            materials.emplace_back(section.material ? section.material : "");
+        }
+        if (mesh.indices.empty()) {
+            WriteError("the mesh has no triangles", error, errorSize);
+            return false;
+        }
+        return true;
+    }
+
+    static HPEntityId MeshCreate(void* host, const char* name, const HPMeshSection* sections, uint32_t sectionCount,
+                                 char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        if (!self.m_Scene || !self.m_MeshSink.upload) {
+            WriteError("runtime meshes are not available here", error, errorSize);
+            return 0;
+        }
+        if (!sections || sectionCount == 0) {
+            WriteError("meshCreate needs at least one section", error, errorSize);
+            return 0;
+        }
+        MeshData mesh;
+        std::vector<std::string> materials;
+        if (!BuildMesh(sections, sectionCount, mesh, materials, error, errorSize)) {
+            return 0;
+        }
+        const std::string entityName = name && *name ? name : "Runtime Mesh";
+        const size_t handle = self.m_MeshSink.upload(MeshRendererComponent::InvalidMesh, entityName, mesh);
+        if (handle == MeshRendererComponent::InvalidMesh) {
+            WriteError("the mesh could not be uploaded", error, errorSize);
+            return 0;
+        }
+        self.m_SessionMeshes.push_back(handle);
+        Entity entity = self.m_Scene->CreateEntity(entityName);
+        auto& renderer = entity.AddComponent<MeshRendererComponent>();
+        renderer.SetMesh(handle, mesh.bounds, {}, false, static_cast<int>(sectionCount));
+        renderer.appliedMaterialPaths = std::move(materials);
+        renderer.materialIndices.assign(sectionCount, -1);
+        return ToHandle(static_cast<uint32_t>(static_cast<entt::entity>(entity)));
+    }
+
+    static int32_t RenderTargetSet(void* host, const char* imageId, uint32_t width, uint32_t height, HPVec3 eye,
+                                   HPVec3 target, float fovDegrees) {
+        if (!imageId || !*imageId) return 0;
+        PluginScriptHost& self = Host(host);
+        if (width == 0 || height == 0) {
+            Hephaestus::RenderTargetRequests::Instance().Remove(imageId);
+            self.m_SessionRenderTargets.erase(imageId);
+            return 1;
+        }
+        if (width > 4096 || height > 4096 || !(fovDegrees > 1.0f && fovDegrees < 179.0f)) return 0;
+        Hephaestus::RenderTargetRequest request;
+        request.width = width;
+        request.height = height;
+        request.eye = Vec3(eye.x, eye.y, eye.z);
+        request.target = Vec3(target.x, target.y, target.z);
+        request.fovDegrees = fovDegrees;
+        Hephaestus::RenderTargetRequests::Instance().Set(imageId, request);
+        self.m_SessionRenderTargets.insert(imageId);
+        return 1;
+    }
+
+    static int32_t MeshSetRenderTarget(void* host, HPEntityId entity, const char* imageId) {
+        PluginScriptHost& self = Host(host);
+        const auto handleEntity = static_cast<entt::entity>(ToEntityId(entity));
+        auto* renderer = self.m_Scene && Valid(host, entity)
+                             ? self.m_Scene->GetRegistry().try_get<MeshRendererComponent>(handleEntity)
+                             : nullptr;
+        if (!renderer || std::find(self.m_SessionMeshes.begin(), self.m_SessionMeshes.end(), renderer->meshHandle) ==
+                             self.m_SessionMeshes.end()) {
+            return 0;
+        }
+        renderer->renderTarget = imageId ? imageId : "";
+        return 1;
+    }
+
+    static int32_t MeshSetBackfaceCulling(void* host, HPEntityId entity, int32_t cull) {
+        PluginScriptHost& self = Host(host);
+        const auto handleEntity = static_cast<entt::entity>(ToEntityId(entity));
+        auto* renderer = self.m_Scene && Valid(host, entity)
+                             ? self.m_Scene->GetRegistry().try_get<MeshRendererComponent>(handleEntity)
+                             : nullptr;
+        if (!renderer || std::find(self.m_SessionMeshes.begin(), self.m_SessionMeshes.end(), renderer->meshHandle) ==
+                             self.m_SessionMeshes.end()) {
+            return 0;
+        }
+        renderer->backfaceCulling = cull != 0;
+        return 1;
+    }
+
+    static int32_t MeshSetViewModel(void* host, HPEntityId entity, int32_t viewModel, char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        const auto handleEntity = static_cast<entt::entity>(ToEntityId(entity));
+        auto* renderer = self.m_Scene && Valid(host, entity)
+                             ? self.m_Scene->GetRegistry().try_get<MeshRendererComponent>(handleEntity)
+                             : nullptr;
+        if (!renderer || std::find(self.m_SessionMeshes.begin(), self.m_SessionMeshes.end(), renderer->meshHandle) ==
+                             self.m_SessionMeshes.end()) {
+            WriteError("meshSetViewModel needs a mesh made by meshCreate", error, errorSize);
+            return 0;
+        }
+        Entity mesh(handleEntity, self.m_Scene);
+        const auto camera = viewModel ? Hephaestus::TryReadActiveCameraView(*self.m_Scene) : std::nullopt;
+        if (camera) {
+            self.m_Scene->SetParent(mesh, Entity(camera->entity, self.m_Scene));
+        } else if (self.m_Scene->GetParent(mesh)) {
+            self.m_Scene->RemoveParent(mesh);
+        }
+        renderer->viewModel = viewModel != 0;
+        return 1;
+    }
+
+    static int32_t MeshUpdate(void* host, HPEntityId entity, const HPMeshSection* sections, uint32_t sectionCount,
+                              char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        if (!self.m_Scene || !self.m_MeshSink.upload || !Valid(host, entity)) {
+            WriteError("meshUpdate needs a mesh made by meshCreate", error, errorSize);
+            return 0;
+        }
+        const auto handleEntity = static_cast<entt::entity>(ToEntityId(entity));
+        auto* renderer = self.m_Scene->GetRegistry().try_get<MeshRendererComponent>(handleEntity);
+        if (!renderer || std::find(self.m_SessionMeshes.begin(), self.m_SessionMeshes.end(), renderer->meshHandle) ==
+                             self.m_SessionMeshes.end()) {
+            WriteError("meshUpdate needs a mesh made by meshCreate", error, errorSize);
+            return 0;
+        }
+        if (!sections || sectionCount != static_cast<uint32_t>(renderer->submeshCount)) {
+            WriteError("meshUpdate must keep the mesh's " + std::to_string(renderer->submeshCount) + " sections", error,
+                       errorSize);
+            return 0;
+        }
+        MeshData mesh;
+        std::vector<std::string> materials;
+        if (!BuildMesh(sections, sectionCount, mesh, materials, error, errorSize)) {
+            return 0;
+        }
+        const auto* tag = self.m_Scene->GetRegistry().try_get<TagComponent>(handleEntity);
+        const size_t handle = self.m_MeshSink.upload(renderer->meshHandle, tag ? tag->tag : std::string("Runtime Mesh"), mesh);
+        if (handle != renderer->meshHandle) {
+            WriteError("the mesh could not be uploaded", error, errorSize);
+            return 0;
+        }
+        renderer->localBounds = mesh.bounds;
+        renderer->appliedMaterialPaths.resize(sectionCount);
+        for (uint32_t s = 0; s < sectionCount; ++s) {
+            if (sections[s].material) renderer->appliedMaterialPaths[s] = materials[s];
+        }
+        return 1;
+    }
+
+    // Static collision
+
+    static int32_t ColliderAddConvexHulls(void* host, HPEntityId owner, const float* points, const uint32_t* hullSizes,
+                                          uint32_t hullCount, char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        if (!Valid(host, owner)) {
+            WriteError("colliderAddConvexHulls needs an existing entity", error, errorSize);
+            return 0;
+        }
+        if (hullCount > 0 && (!points || !hullSizes)) {
+            WriteError("colliderAddConvexHulls needs points and hull sizes", error, errorSize);
+            return 0;
+        }
+        // Check every hull before creating anything, so a bad one adds nothing.
+        size_t total = 0;
+        for (uint32_t h = 0; h < hullCount; ++h) {
+            if (hullSizes[h] < 4) {
+                WriteError("hull " + std::to_string(h) + " has fewer than 4 points", error, errorSize);
+                return 0;
+            }
+            total += hullSizes[h];
+        }
+        for (size_t i = 0; i < total * 3; ++i) {
+            if (!std::isfinite(points[i])) {
+                WriteError("a hull point is not finite", error, errorSize);
+                return 0;
+            }
+        }
+        Scene& scene = *self.m_Scene;
+        Entity ownerEntity(static_cast<entt::entity>(ToEntityId(owner)), &scene);
+        const float* p = points;
+        for (uint32_t h = 0; h < hullCount; ++h) {
+            float sum[3] = {0.0f, 0.0f, 0.0f};
+            for (uint32_t k = 0; k < hullSizes[h]; ++k) {
+                for (int c = 0; c < 3; ++c) sum[c] += p[3 * k + c];
+            }
+            const float inverse = 1.0f / static_cast<float>(hullSizes[h]);
+            const Vec3 center(sum[0] * inverse, sum[1] * inverse, sum[2] * inverse);
+            Entity collider = scene.CreateEntity("Collision");
+            collider.GetComponent<TransformComponent>().position = center;
+            PhysicsShapeComponent shape;
+            shape.type = PhysicsShapeType::ConvexHull;
+            for (uint32_t k = 0; k < hullSizes[h]; ++k) {
+                shape.points.push_back(Vec3(p[3 * k] - center.x, p[3 * k + 1] - center.y, p[3 * k + 2] - center.z));
+            }
+            collider.AddComponent<PhysicsShapeComponent>(shape);
+            auto& body = collider.AddComponent<RigidBodyComponent>();
+            body.isStatic = true;
+            body.motion = RigidBodyMotion::Static;
+            body.mass = 0.0f;
+            body.useGravity = false;
+            body.layer = 1;
+            scene.SetParent(collider, ownerEntity, false);
+            self.m_SessionColliders[ToEntityId(owner)].push_back(
+                static_cast<uint32_t>(static_cast<entt::entity>(collider)));
+            p += 3 * static_cast<size_t>(hullSizes[h]);
+        }
+        return 1;
+    }
+
+    static int32_t ColliderAddMesh(void* host, HPEntityId owner, const float* positions, uint32_t vertexCount,
+                                   const uint32_t* indices, uint32_t indexCount, char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        if (!Valid(host, owner)) {
+            WriteError("colliderAddMesh needs an existing entity", error, errorSize);
+            return 0;
+        }
+        if (!positions || !indices || vertexCount < 3 || indexCount < 3 || indexCount % 3 != 0) {
+            WriteError("colliderAddMesh needs points and three indices per triangle", error, errorSize);
+            return 0;
+        }
+        auto mesh = std::make_shared<MeshData>();
+        mesh->vertices.resize(vertexCount);
+        for (uint32_t i = 0; i < vertexCount; ++i) {
+            for (int c = 0; c < 3; ++c) {
+                if (!std::isfinite(positions[3 * i + c])) {
+                    WriteError("a mesh point is not finite", error, errorSize);
+                    return 0;
+                }
+                mesh->vertices[i].pos[c] = positions[3 * i + c];
+            }
+        }
+        for (uint32_t i = 0; i < indexCount; ++i) {
+            if (indices[i] >= vertexCount) {
+                WriteError("index " + std::to_string(i) + " is past the last point", error, errorSize);
+                return 0;
+            }
+        }
+        mesh->indices.assign(indices, indices + indexCount);
+        Scene& scene = *self.m_Scene;
+        Entity ownerEntity(static_cast<entt::entity>(ToEntityId(owner)), &scene);
+        Entity collider = scene.CreateEntity("Collision");
+        PhysicsShapeComponent shape;
+        shape.type = PhysicsShapeType::Mesh;
+        shape.triangles = std::move(mesh);
+        collider.AddComponent<PhysicsShapeComponent>(shape);
+        auto& body = collider.AddComponent<RigidBodyComponent>();
+        body.isStatic = true;
+        body.motion = RigidBodyMotion::Static;
+        body.mass = 0.0f;
+        body.useGravity = false;
+        body.layer = 1;
+        scene.SetParent(collider, ownerEntity, false);
+        self.m_SessionColliders[ToEntityId(owner)].push_back(static_cast<uint32_t>(static_cast<entt::entity>(collider)));
+        return 1;
+    }
+
+    static HPEntityId BodyCreateSphere(void* host, const char* name, HPVec3 position, HPVec3 velocity, float radius,
+                                       float mass, float restitution, float friction, char* error, size_t errorSize) {
+        PluginScriptHost& self = Host(host);
+        if (!self.m_Scene) {
+            WriteError("bodyCreateSphere needs a scene", error, errorSize);
+            return 0;
+        }
+        const float values[] = {position.x, position.y, position.z, velocity.x, velocity.y, velocity.z, radius, mass,
+                                restitution, friction};
+        for (const float v : values) {
+            if (!std::isfinite(v)) {
+                WriteError("bodyCreateSphere's values must be finite", error, errorSize);
+                return 0;
+            }
+        }
+        if (radius <= 0.0f || mass <= 0.0f) {
+            WriteError("bodyCreateSphere needs a radius and a mass above 0", error, errorSize);
+            return 0;
+        }
+        Entity entity = self.m_Scene->CreateEntity(name && *name ? name : "Physics Sphere");
+        entity.GetComponent<TransformComponent>().position = Vec3(position.x, position.y, position.z);
+        entity.AddComponent<PhysicsShapeComponent>(PhysicsShapeComponent::CreateSphere(radius));
+        auto& body = entity.AddComponent<RigidBodyComponent>();
+        body.SetMotion(RigidBodyMotion::Dynamic);
+        body.mass = mass;
+        body.restitution = std::clamp(restitution, 0.0f, 1.0f);
+        body.friction = std::max(friction, 0.0f);
+        body.linearVelocity = Vec3(velocity.x, velocity.y, velocity.z);
+        return ToHandle(static_cast<uint32_t>(static_cast<entt::entity>(entity)));
     }
 };
 
@@ -1027,6 +1604,7 @@ void PluginScriptHost::Update(Scene& scene, float deltaTime) {
     if (m_Lua) {
         m_Lua->BeginScriptPass();
     }
+    UpdateGameModules(deltaTime);
     std::vector<uint64_t> stale;
     for (const auto& [key, instance] : m_Instances) {
         const ScriptSource source = SourceFor(registry, static_cast<entt::entity>(EntityOf(key)), SlotOf(key));
@@ -1234,7 +1812,49 @@ void PluginScriptHost::DispatchAnimationFinished(Scene& scene) {
     }
 }
 
+void PluginScriptHost::UpdateGameModules(float deltaTime) {
+    if (!m_GameModulesStarted) {
+        m_GameModulesStarted = true;
+        for (const HPGameModule* module : ScriptLanguageRegistry::Instance().GameModules()) {
+            void* handle = module->beginPlay(&m_Api);
+            if (handle) {
+                m_GameSessions.push_back({module, handle});
+            } else {
+                Log(HP_LOG_ERROR, std::string("Game module '") + module->displayName + "' failed to start");
+            }
+        }
+    }
+    for (const GameSession& session : m_GameSessions) {
+        if (ReloadPending()) {
+            return;
+        }
+        session.module->update(session.handle, deltaTime);
+    }
+}
+
+void PluginScriptHost::StopGameModules() {
+    // Reverse start order, so a module started later never outlives one it may depend on.
+    while (!m_GameSessions.empty()) {
+        const GameSession session = m_GameSessions.back();
+        m_GameSessions.pop_back();
+        session.module->endPlay(session.handle);
+    }
+    m_GameModulesStarted = false;
+    m_Archives.Clear();
+    for (size_t handle : m_SessionMeshes) {
+        if (m_MeshSink.release) {
+            m_MeshSink.release(handle);
+        }
+    }
+    m_SessionMeshes.clear();
+    m_SessionColliders.clear();
+    for (const std::string& imageId : m_SessionRenderTargets) Hephaestus::RenderTargetRequests::Instance().Remove(imageId);
+    m_SessionRenderTargets.clear();
+}
+
 void PluginScriptHost::OnSimulationStopped() {
+    StopGameModules();
+    m_Videos.clear();
     while (!m_Instances.empty()) {
         DestroyInstance(m_Instances.begin()->first);
     }

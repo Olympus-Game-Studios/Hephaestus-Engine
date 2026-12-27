@@ -483,6 +483,32 @@ void TestRandomized()
 
 /// Graph parameter blocks (A4.7): value deduplication, reference counts, reuse of freed space by size, the change log
 /// a GPU copy follows, and a randomized sequence checked against a model of what every live block must hold.
+/// Entries own the parameter block they name (a material's texture layers), and shared materials no record uses any
+/// more give theirs back on request.
+void TestEntryBlocks()
+{
+    struct Entry {
+        uint32_t value = 0, base = 0;
+    };
+    RenderParameterBlocks blocks;
+    RenderMaterialRegistry registry;
+    registry.SetBlocks(&blocks, offsetof(Entry, base));
+    const Entry none;
+    registry.Reset(sizeof(Entry), &none);
+    const RenderParameterBlocks::Value layer{1, 2, 3, 4};
+    const uint32_t base = blocks.Acquire(&layer, 1);
+    const Entry x{1, base}, y{2, base};
+    const uint32_t first = registry.Acquire(&x), second = registry.Acquire(&y);
+    CHECK(registry.Acquire(&x) == first && blocks.RefCount(base) == 3); // one per live entry, not per use
+    blocks.Release(base);                                                 // what compiled the data lets go
+    registry.Release(first);
+    CHECK(blocks.RefCount(base) == 2);
+    registry.Release(first);
+    CHECK(blocks.RefCount(base) == 1 && blocks.BlockSize(base) == 1);
+    registry.Release(second);
+    CHECK(blocks.LiveBlocks() == 0);
+}
+
 void TestParameterBlocks()
 {
     using Value = RenderParameterBlocks::Value;
@@ -1024,6 +1050,11 @@ void TestStandardCompilation()
         CHECK(std::memcmp(&Compiled(registry, slot.entry), &expected, sizeof(MaterialUBO)) == 0);
     }
 
+    // Entries of shared materials nothing uses can be given back; used ones stay, and an unused one is built again.
+    const uint32_t used = slotOf(users[0]).entry;
+    cache.ReleaseUnused();
+    CHECK(slotOf(users[0]).entry == used && registry.IsLive(used));
+
     // Scene switch: every record's entry is released. The asset's shared entry stays for reuse (the bounded
     // retention of shared entries, I1), so the default and that one remain.
     Scene other("Other");
@@ -1031,6 +1062,13 @@ void TestStandardCompilation()
     otherRender.Synchronize(other, sync);
     cache.BeginFrame(&otherRender);
     CHECK(registry.LiveCount() == 2);
+    cache.ReleaseUnused();
+    CHECK(registry.LiveCount() == 1);
+    cache.ReleaseUnused(); // nothing left to give back
+    CHECK(registry.LiveCount() == 1);
+    cache.BeginFrame(&render);
+    CHECK(slotOf(users[0]).entry != RenderMaterialRegistry::kDefault &&
+          Compiled(registry, slotOf(users[0]).entry).albedo.z == 0.7f);
 }
 
 void Bench()
@@ -1089,6 +1127,7 @@ int main()
     TestRecordCaches();
     TestRandomized();
     TestParameterBlocks();
+    TestEntryBlocks();
     TestSelectiveInvalidation();
     TestMaterialIdentities();
     TestStandardCompilation();

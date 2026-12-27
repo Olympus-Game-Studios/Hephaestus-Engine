@@ -34,6 +34,19 @@ uint64_t HashBytes(const void* data, size_t size)
 
 uint64_t RenderMaterialRegistry::Hash(const void* data, size_t size) { return HashBytes(data, size); }
 
+void RenderMaterialRegistry::SetBlocks(RenderParameterBlocks* blocks, size_t offset)
+{
+    m_blocks = blocks;
+    m_blockOffset = offset;
+}
+
+uint32_t RenderMaterialRegistry::blockOf(uint32_t id) const
+{
+    uint32_t base = 0;
+    if (m_blocks) std::memcpy(&base, Data(id) + m_blockOffset, sizeof(base));
+    return base;
+}
+
 void RenderMaterialRegistry::Reset(size_t entrySize, const void* defaultData)
 {
     m_entrySize = entrySize;
@@ -72,6 +85,7 @@ uint32_t RenderMaterialRegistry::Acquire(const void* data)
         m_data.resize(m_data.size() + m_entrySize);
     }
     std::memcpy(m_data.data() + size_t(id) * m_entrySize, data, m_entrySize);
+    if (const uint32_t block = blockOf(id)) m_blocks->AddRef(block);
     m_refs[id] = 1;
     m_hashes[id] = hash;
     m_lookup.emplace(hash, id);
@@ -101,6 +115,7 @@ void RenderMaterialRegistry::Release(uint32_t id)
             break;
         }
     }
+    if (const uint32_t block = blockOf(id)) m_blocks->Release(block);
     m_free.push_back(id);
     --m_live;
     ++m_stats.freed;
@@ -178,6 +193,13 @@ uint32_t RenderParameterBlocks::Acquire(const Value* values, uint32_t count)
     ++m_stats.created;
     m_log.push_back(base);
     return base;
+}
+
+void RenderParameterBlocks::AddRef(uint32_t base)
+{
+    const auto it = m_blocks.find(base);
+    assert((base == 0 || it != m_blocks.end()) && "AddRef of a parameter block that is not live");
+    if (it != m_blocks.end()) ++it->second.refs;
 }
 
 void RenderParameterBlocks::Release(uint32_t base)
@@ -328,6 +350,16 @@ void RenderMaterialCache::InvalidateRecord(uint32_t index)
     if (index >= m_records.size() || m_records[index].generation == 0) return;
     m_records[index].epoch = 0;
     ++m_totals.recordsInvalidated;
+}
+
+void RenderMaterialCache::ReleaseUnused()
+{
+    for (auto& [id, shared] : m_shared) {
+        if (shared.epoch == 0 || compact(shared, id, false) > 0) continue;
+        m_registry.Release(shared.entry);
+        shared.entry = RenderMaterialRegistry::kDefault;
+        shared.epoch = 0; // never equals m_epoch: rebuilt when next acquired
+    }
 }
 
 size_t RenderMaterialCache::DependentCount(MaterialId id) const

@@ -33,6 +33,9 @@
 #include "PhysicsInspectors.h"
 #include "CameraInspector.h"
 #include "AudioSourceInspector.h"
+#include "KeyValuesInspector.h"
+#include "TimelineInspector.h"
+#include "TimelinePanel.h"
 #include "ParticleEmitterInspector.h"
 #include "CharacterInspector.h"
 #include "CharacterControllerInspector.h"
@@ -80,6 +83,7 @@
 #include "../../Assets/MeshAsset.h"
 #include "../../Scene/Scene.h"
 #include "../../Scene/Components.h"
+#include "../../Animation/Timeline.h"
 #include "../../Scene/Entity.h"
 #include "../../Scene/SceneAuthoring.h"
 #include "../../Gfx/VulkanSwapchain.h"
@@ -360,9 +364,9 @@ public:
 
 // Bump when the default dock layout changes so older saved layouts are not restored over it.
 constexpr int kDockLayoutVersion = 6;
-constexpr int kEditorModeCount = 3;
+constexpr int kEditorModeCount = 4;
 // Also the project file's "editorMode" values, which the launcher writes for new projects.
-constexpr const char* kEditorModeNames[kEditorModeCount] = { "default", "artist", "programmer" };
+constexpr const char* kEditorModeNames[kEditorModeCount] = { "default", "artist", "programmer", "animation" };
 
 QString ModeStateKey(EditorMainWindow::EditorMode mode)
 {
@@ -1913,6 +1917,7 @@ void EditorMainWindow::setupTopToolbar()
             { EditorMode::Default, "layout", QT_TR_NOOP("Default"), QT_TR_NOOP("Hierarchy, viewport, Inspector, Content Browser and Console") },
             { EditorMode::Artist, "paint", QT_TR_NOOP("Artist"), QT_TR_NOOP("Viewport first, tools on a rail, large thumbnails") },
             { EditorMode::Programmer, "code", QT_TR_NOOP("Programmer"), QT_TR_NOOP("Project files, viewport, Inspector, Console and build output") },
+            { EditorMode::Animation, "keyframe", QT_TR_NOOP("Animation"), QT_TR_NOOP("Viewport, Hierarchy and Inspector over a full-width Timeline") },
         };
         for (const auto& entry : modes) {
             auto* button = new QToolButton(modeSwitch);
@@ -3212,6 +3217,24 @@ void EditorMainWindow::setupDockWidgets()
         m_searchPanel->FocusSearch();
     });
 
+    m_timelineDock = new QDockWidget(tr("Timeline"), this);
+    m_timelineDock->setObjectName("TimelineDock");
+    m_timelinePanel = new TimelinePanel(
+        [this]() { return m_engine ? m_engine->GetEditorContext() : nullptr; },
+        [this]() { return m_engine && (m_engine->IsPlaying() || m_engine->IsPaused()); },
+        m_timelineDock);
+    m_timelinePanel->onComponentsChanged = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            refreshDetailsPanel();
+            rebuildOutliner();
+        }, Qt::QueuedConnection);
+    };
+    m_timelineDock->setWidget(m_timelinePanel);
+    InstallDockTitleBar(m_timelineDock);
+    addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
+    tabifyDockWidget(m_assetBrowserDock, m_timelineDock);
+    m_assetBrowserDock->raise();
+
     m_debuggerDock = new QDockWidget(tr("Debugger"), this);
     m_debuggerDock->setObjectName("DebuggerDock");
     m_debuggerPanel = new DebuggerPanel(m_debuggerDock);
@@ -3271,6 +3294,7 @@ void EditorMainWindow::setupDockWidgets()
         viewMenu->addAction(m_codeEditorDock->toggleViewAction());
         viewMenu->addAction(m_searchDock->toggleViewAction());
         viewMenu->addAction(m_debuggerDock->toggleViewAction());
+        viewMenu->addAction(m_timelineDock->toggleViewAction());
         
         // Viewport rendering toggles are added after engine initialization
         // (see setupViewportRenderingToggles called from initializeEngine)
@@ -3729,6 +3753,9 @@ bool EditorMainWindow::initializeEngine()
 {
     EngineLog::Info("initializeEngine: creating QtEditorEngine");
     m_engine = std::make_unique<QtEditorEngine>(this);
+    m_engine->SetBeforePlayCallback([this]() {
+        if (m_timelinePanel) m_timelinePanel->EndPreview();
+    });
     if (auto* context = m_engine->GetEditorContext()) {
         const bool snapDefault = m_engineSettingsManager.Value(
             QStringLiteral("engine.editor.gridSnappingDefault")).toBool();
@@ -4829,7 +4856,7 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
 {
     const QList<QDockWidget*> editorDocks = { m_outlinerDock, m_detailsDock, m_assetBrowserDock,
                                               m_consoleDock, m_buildOutputDock, m_addActorsDock,
-                                              m_codeEditorDock, m_searchDock, m_debuggerDock };
+                                              m_codeEditorDock, m_searchDock, m_debuggerDock, m_timelineDock };
     for (QDockWidget* dock : editorDocks) {
         dock->setFloating(false);
         removeDockWidget(dock);
@@ -4838,12 +4865,13 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         addDockWidget(area, dock);
         dock->show();
     };
-    // Default and Artist: Content Browser, Console, Output, Search, Debugger as one tab group.
+    // Default, Artist and Animation: Content Browser, Timeline, Console, Output, Search, Debugger as one tab group.
     auto placeBottomTabs = [this, &place]() {
-        for (QDockWidget* dock : { m_assetBrowserDock, m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
+        for (QDockWidget* dock : { m_assetBrowserDock, m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock,
+                                   m_debuggerDock }) {
             place(dock, Qt::BottomDockWidgetArea);
         }
-        for (QDockWidget* dock : { m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
+        for (QDockWidget* dock : { m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
             tabifyDockWidget(m_assetBrowserDock, dock);
         }
         m_assetBrowserDock->raise();
@@ -4869,6 +4897,10 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         case EditorMode::Programmer:
             resizeDocks({ m_assetBrowserDock, m_codeEditorDock, m_detailsDock }, { 280, 760, 340 }, Qt::Horizontal);
             resizeDocks({ m_consoleDock }, { 300 }, Qt::Vertical);
+            break;
+        case EditorMode::Animation:
+            resizeDocks({ m_outlinerDock, m_detailsDock }, { 260, 340 }, Qt::Horizontal);
+            resizeDocks({ m_timelineDock }, { 340 }, Qt::Vertical);
             break;
         }
     });
@@ -4904,6 +4936,17 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         tabifyDockWidget(m_consoleDock, m_searchDock);
         tabifyDockWidget(m_consoleDock, m_debuggerDock);
         m_consoleDock->raise();
+        addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
+        tabifyDockWidget(m_consoleDock, m_timelineDock);
+        m_timelineDock->hide();
+        break;
+    case EditorMode::Animation:
+        // The Timeline spans the bottom under the viewport, with the other bottom panels a tab away.
+        place(m_outlinerDock, Qt::LeftDockWidgetArea);
+        place(m_detailsDock, Qt::RightDockWidgetArea);
+        placeBottomTabs();
+        m_timelineDock->raise();
+        placeHiddenCodeDock(Qt::LeftDockWidgetArea);
         break;
     }
 }
@@ -5229,6 +5272,9 @@ void EditorMainWindow::refreshDetailsPanel()
     Scene* scene = ctx->GetActiveScene();
     auto& registry = scene->GetRegistry();
     InspectorSelectionModel model = resolveInspectorSelection();
+    if (m_timelinePanel) {
+        m_timelinePanel->SetSelection(model.Empty() ? entt::null : model.primary);
+    }
 
     if (model.pinnedMissing) {
         m_updatingDetails = true;
@@ -8051,6 +8097,14 @@ void EditorMainWindow::registerComponentInspectors()
             return new AudioSourceInspector(ctx, e, parent);
         });
 
+    reg.Register("KeyValues", 43,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<KeyValuesComponent>(e);
+        },
+        [](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            return new KeyValuesInspector(ctx, e, parent);
+        });
+
     reg.Register("ParticleEmitter", 44,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<ParticleEmitterComponent>(e);
@@ -8060,6 +8114,14 @@ void EditorMainWindow::registerComponentInspectors()
         });
 
     // ── Camera (order 50) ───────────────────────────────────────────────
+    reg.Register("Timeline", 45,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<Hephaestus::TimelineComponent>(e);
+        },
+        [](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            return new TimelineInspector(ctx, e, parent);
+        });
+
     reg.Register("Camera", 50,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<CameraComponent>(e);
@@ -8131,8 +8193,30 @@ void EditorMainWindow::rebuildComponentInspectors()
                 [this](const QString& typeName) { copyInspectorComponent(typeName.toStdString()); });
         connect(insp, &ComponentInspector::pasteValuesRequested, this,
                 [this](const QString& typeName) { pasteInspectorComponentValues(typeName.toStdString()); });
+        connect(insp, &ComponentInspector::entitiesRenamed, this, [this, targets]() {
+            auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr;
+            if (!ctx || !ctx->HasActiveScene()) return;
+            auto& reg = ctx->GetActiveScene()->GetRegistry();
+            for (entt::entity entity : targets) {
+                if (!reg.valid(entity) || !reg.all_of<TagComponent>(entity)) continue;
+                if (QTreeWidgetItem* row = findOutlinerItemForEntity(entity)) {
+                    row->setText(0, QString::fromStdString(reg.get<TagComponent>(entity).tag));
+                }
+            }
+            if (targets.size() == 1 && reg.valid(targets.front()) && reg.all_of<TagComponent>(targets.front())) {
+                QSignalBlocker block(m_nameEdit);
+                m_nameEdit->setText(QString::fromStdString(reg.get<TagComponent>(targets.front()).tag));
+            }
+        });
         connect(insp, &ComponentInspector::resetComponentRequested, this,
                 [this](const QString& typeName) { resetInspectorComponent(typeName.toStdString()); });
+        if (auto* timeline = qobject_cast<TimelineInspector*>(insp)) {
+            connect(timeline, &TimelineInspector::openTimelineRequested, this, [this, entity = model.primary]() {
+                m_timelineDock->show();
+                m_timelineDock->raise();
+                m_timelinePanel->SetSelection(entity);
+            });
+        }
         if (auto* probeVolume = qobject_cast<ProbeVolumeInspector*>(insp)) {
             connect(probeVolume, &ProbeVolumeInspector::bakeRequested, this, &EditorMainWindow::bakeSelectedProbeVolumes);
             if (m_engine && m_engine->GetRendererEditorFeatures()) {
@@ -8226,7 +8310,8 @@ void EditorMainWindow::showAddComponentMenu()
     auto* popup = new AddComponentPopup(this);
     popup->setAttribute(Qt::WA_DeleteOnClose);
     connect(popup, &AddComponentPopup::componentChosen, this, &EditorMainWindow::applyBatchAddComponent);
-    popup->Present(m_addComponentBtn->mapToGlobal(QPoint(0, m_addComponentBtn->height())), items);
+    popup->Present(m_addComponentBtn->mapToGlobal(QPoint(0, m_addComponentBtn->height())), items,
+                   m_addComponentBtn->mapToGlobal(QPoint(0, 0)).y());
 }
 
 InspectorSelectionModel EditorMainWindow::resolveInspectorSelection()
@@ -8340,6 +8425,9 @@ void EditorMainWindow::resetInspectorComponent(const std::string& type)
         PrefabComponentIO::RemoveComponent(entity, type);
         if (type == "AudioSource" && entity.HasComponent<AudioSourceComponent>()) {
             entity.RemoveComponent<AudioSourceComponent>();
+        }
+        if (type == "KeyValues" && entity.HasComponent<KeyValuesComponent>()) {
+            entity.RemoveComponent<KeyValuesComponent>();
         }
         if (type == "Environment" && entity.HasComponent<EnvironmentComponent>()) {
             entity.RemoveComponent<EnvironmentComponent>();
@@ -8511,6 +8599,9 @@ void EditorMainWindow::handleDragDrop(const QString& assetPath, const QString& t
             reg.emplace<LuaScriptComponent>(entity, assetPath.toStdString());
         } else {
             reg.get<LuaScriptComponent>(entity).scriptPath = assetPath.toStdString();
+        }
+        if (RenameDefaultNamedEntity(reg, entity, ComponentEntityName(reg, entity, "LuaScript"))) {
+            rebuildOutliner();
         }
         ctx->MarkDirty();
         refreshDetailsPanel();

@@ -1,17 +1,23 @@
 #pragma once
 
+#include "../Assets/ArchiveFileSystem.h"
+#include "../Audio/VideoPlayer.h"
 #include "../Core/PropertyValue.h"
+#include "../PluginAPI/GameModuleAPI.h"
 #include "../PluginAPI/ScriptLanguageAPI.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 class LuaScriptEngine;
 class Scene;
+struct MeshData;
 enum class LuaScriptSlot : uint8_t;
 
 namespace Hephaestus {
@@ -23,11 +29,13 @@ struct PhysicsContactEvent;
 
 /**
  * Runs scripts written in plugin languages (see ScriptLanguageAPI.h) next to
- * the built-in Lua engine. A script component whose file extension a plugin
+ * the built-in Lua engine, and the play sessions of game modules (see
+ * GameModuleAPI.h). A script component whose file extension a plugin
  * language claims is run here; every other script stays with Lua.
  *
- * Scripts are created lazily on the first Update of a play session, reloaded
- * when their file changes, and torn down by OnSimulationStopped.
+ * Game modules and scripts start on the first Update of a play session,
+ * scripts reload when their file changes, and OnSimulationStopped tears both
+ * down along with the session's archive mounts.
  */
 class PluginScriptHost {
 public:
@@ -39,6 +47,14 @@ public:
     /// Lua resolves script paths and receives cross-language calls.
     void SetLuaEngine(LuaScriptEngine* lua) { m_Lua = lua; }
     void SetInputSystem(Hephaestus::InputSystem* input) { m_Input = input; }
+
+    /// GPU upload for meshes game modules create (the renderer's dynamic mesh slots).
+    struct MeshSink {
+        /// Uploads into `handle`'s slot, or a new slot for MeshRendererComponent::InvalidMesh.
+        std::function<size_t(size_t handle, const std::string& name, const MeshData& mesh)> upload;
+        std::function<void(size_t handle)> release;
+    };
+    void SetMeshSink(MeshSink sink) { m_MeshSink = std::move(sink); }
 
     void Update(Scene& scene, float deltaTime);
     void LateUpdate(Scene& scene, float deltaTime);
@@ -56,6 +72,9 @@ public:
                             const std::vector<PropertyValue>& args, LuaScriptSlot slot);
 
     std::size_t InstanceCount() const { return m_Instances.size(); }
+    /// Game modules whose beginPlay succeeded this session.
+    std::size_t GameSessionCount() const { return m_GameSessions.size(); }
+    const Hephaestus::ArchiveFileSystem& Archives() const { return m_Archives; }
 
 private:
     struct HostApi;
@@ -72,12 +91,18 @@ private:
         std::filesystem::file_time_type writeTime{};
         bool awake = false;
     };
+    struct GameSession {
+        const HPGameModule* module = nullptr;
+        void* handle = nullptr;
+    };
     struct FailedScript {
         std::string scriptPath;
         std::filesystem::file_time_type writeTime{};
     };
 
     void* RuntimeFor(const HPScriptLanguage* language);
+    void UpdateGameModules(float deltaTime);
+    void StopGameModules();
     static uint64_t Key(uint32_t entityId, LuaScriptSlot slot);
     static uint32_t EntityOf(uint64_t key);
     static LuaScriptSlot SlotOf(uint64_t key);
@@ -119,4 +144,13 @@ private:
     std::unordered_map<uint64_t, Instance> m_Instances;
     std::unordered_map<uint64_t, FailedScript> m_Failed;
     std::vector<uint64_t> m_UpdateOrder;
+    std::vector<GameSession> m_GameSessions;
+    bool m_GameModulesStarted = false;
+    MeshSink m_MeshSink;
+    std::vector<size_t> m_SessionMeshes;
+    std::set<std::string> m_SessionRenderTargets; // renderTargetSet's, dropped when the modules stop
+    std::unordered_map<uint32_t, std::vector<uint32_t>> m_SessionColliders; // owner entity -> its hull colliders
+    Hephaestus::ArchiveFileSystem m_Archives;
+    std::unordered_map<uint32_t, std::unique_ptr<Hephaestus::VideoPlayer>> m_Videos; // videoPlay handles
+    uint32_t m_NextVideo = 1;
 };

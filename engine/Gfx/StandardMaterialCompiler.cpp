@@ -2,7 +2,10 @@
 
 #include "../Assets/CompiledMaterialShader.h"
 #include "../Material/UniversalMaterial.h"
+#include "../Render/RenderMaterialRegistry.h"
 
+#include <algorithm>
+#include <bit>
 #include <cstring>
 #include <iterator>
 #include <optional>
@@ -33,7 +36,49 @@ uint32_t ChannelIndex(MaterialTextureRead read)
     }
 }
 
+using LayerValue = RenderParameterBlocks::Value;
+
+/// One layer as shaders/material_layers.glsl reads it. Integers are stored by their bits.
+void PackLayer(const MaterialLayer& layer, const uint32_t (&frames)[MaterialLayer::kMaxFrames], uint32_t frameCount,
+               bool hasLightmap, LayerValue* out)
+{
+    const auto bits = [](uint32_t value) { return std::bit_cast<float>(value); };
+    const auto wave = [](const MaterialWave& w) { return LayerValue{w.base, w.amplitude, w.phase, w.frequency}; };
+    const MaterialLayer::Source source = layer.source == MaterialLayer::Source::Lightmap && !hasLightmap
+                                             ? MaterialLayer::Source::White
+                                             : layer.source;
+    out[0] = {bits(uint32_t(source) | (layer.clamp ? 0x100u : 0u) | (layer.environment ? 0x200u : 0u)),
+              bits(uint32_t(layer.src) | uint32_t(layer.dst) << 8 | uint32_t(layer.alphaTest) << 16 |
+                   uint32_t(layer.color) << 24),
+              bits(frameCount),
+              bits(uint32_t(layer.colorWave.function) | uint32_t(layer.alphaWave.function) << 8)};
+    out[1] = {bits(frames[0]), bits(frames[1]), bits(frames[2]), bits(frames[3])};
+    out[2] = {bits(frames[4]), bits(frames[5]), bits(frames[6]), bits(frames[7])};
+    out[3] = wave(layer.colorWave);
+    out[4] = wave(layer.alphaWave);
+    out[5] = {layer.constantColor[0], layer.constantColor[1], layer.constantColor[2], layer.frameRate};
+    out[6] = {layer.scale[0], layer.scale[1], layer.scroll[0], layer.scroll[1]};
+    out[7] = {layer.rotation, layer.turbulenceAmplitude, layer.turbulenceFrequency, layer.turbulencePhase};
+}
+
 } // namespace
+
+void ForEachStandardLayerTexture(const std::array<float, 4>* vec4s, uint32_t layerCount,
+                                 const std::function<void(uint32_t slot)>& visit)
+{
+    for (uint32_t layer = 0; layer < layerCount; ++layer, vec4s += kStandardLayerVec4s) {
+        for (uint32_t i = 0; i < MaterialLayer::kMaxFrames; ++i) {
+            visit(std::bit_cast<uint32_t>(vec4s[1 + i / 4][i % 4]));
+        }
+    }
+}
+
+bool StandardProgramOutdated(const UniversalMaterial& material, const CompiledMaterialShader& program)
+{
+    return program.interfaceVersion < kLayeredMaterialShaderInterfaceVersion &&
+           (material.requirements.required &
+            (MaterialFeature::Lightmap | MaterialFeature::Layers | MaterialFeature::MultiplyBlend)) != 0;
+}
 
 uint32_t StandardBlendMode(MaterialCoverage coverage)
 {
@@ -41,13 +86,16 @@ uint32_t StandardBlendMode(MaterialCoverage coverage)
     case MaterialCoverage::Blended: return 1;
     case MaterialCoverage::Additive: return 2;
     case MaterialCoverage::Masked: return 3;
+    case MaterialCoverage::Multiply: return 4;
+    case MaterialCoverage::Multiply2x: return 5;
     case MaterialCoverage::Opaque: break;
     }
     return 0;
 }
 
 bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMaterialShader* program,
-                             StandardTextureSlots& textures, MaterialUBO& out, uint32_t graphParameterBase)
+                             StandardTextureSlots& textures, MaterialUBO& out, uint32_t graphParameterBase,
+                             RenderParameterBlocks* blocks)
 {
     std::memset(&out, 0, sizeof(out));
     const uint32_t fallback = textures.DefaultSlot();
@@ -57,6 +105,13 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
     const UniversalMaterial& m = material ? *material : defaults;
     const UniversalSurface& s = m.surface;
     bool complete = true;
+    const bool oldProgram = program && program->interfaceVersion < kLayeredMaterialShaderInterfaceVersion;
+    // The slot of a texture the shader can address, and whether the texture itself is there.
+    auto slotOf = [&](const std::string& path, bool linear) {
+        const uint32_t slot = textures.Slot(path, linear);
+        complete &= path.empty() || slot != fallback;
+        return oldProgram && slot >= kOldMaterialTextureSlots ? fallback : slot;
+    };
 
     out.albedo = Vec3(s.baseColor.x, s.baseColor.y, s.baseColor.z);
     out.metallic = s.metallic;
@@ -66,9 +121,8 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
     out.emissiveStrength = s.emissionIntensity;
     auto texture = [&](const std::optional<MaterialTexture>& map, uint32_t& use, uint32_t& slot) {
         if (!map) return;
-        slot = textures.Slot(map->path, map->colorSpace == MaterialColorSpace::Linear);
+        slot = slotOf(map->path, map->colorSpace == MaterialColorSpace::Linear);
         use = slot != fallback ? 1u : 0u;
-        complete &= use != 0;
     };
     texture(s.baseColorTexture, out.useAlbedoTexture, out.albedoTextureIndex);
     texture(s.normalTexture, out.useNormalTexture, out.normalTextureIndex);
@@ -91,10 +145,26 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
         out.graphParameterBase = program->parameters.empty() ? 0u : graphParameterBase;
         const auto& graphTextures = program->textures;
         for (size_t i = 0; i < graphTextures.size() && i < std::size(out.graphTextureSlots); ++i) {
-            out.graphTextureSlots[i] = textures.Slot(graphTextures[i].path, graphTextures[i].linear);
-            complete &= graphTextures[i].path.empty() || out.graphTextureSlots[i] != fallback;
+            out.graphTextureSlots[i] = slotOf(graphTextures[i].path, graphTextures[i].linear);
         }
     }
+    uint32_t useLightmap = 0, lightmapSlot = fallback;
+    texture(s.lightmap, useLightmap, lightmapSlot);
+    out.lightmapTextureIndex = useLightmap ? lightmapSlot : 0u;
+    if (blocks && !s.layers.empty()) {
+        std::array<LayerValue, kMaxMaterialLayers * kStandardLayerVec4s> packed{};
+        out.layerCount = static_cast<uint32_t>(std::min(s.layers.size(), kMaxMaterialLayers));
+        for (uint32_t i = 0; i < out.layerCount; ++i) {
+            const MaterialLayer& layer = s.layers[i];
+            const size_t frameCount = std::min(layer.frames.size(), MaterialLayer::kMaxFrames);
+            uint32_t frames[MaterialLayer::kMaxFrames];
+            std::fill(std::begin(frames), std::end(frames), fallback);
+            for (size_t f = 0; f < frameCount; ++f) frames[f] = slotOf(layer.frames[f], false);
+            PackLayer(layer, frames, static_cast<uint32_t>(frameCount), useLightmap != 0, &packed[i * kStandardLayerVec4s]);
+        }
+        out.layerBase = blocks->Acquire(packed.data(), out.layerCount * kStandardLayerVec4s);
+    }
+    if (out.layerCount || useLightmap || out.blendMode == 2 || out.blendMode >= 4) out.textureChannels |= kStandardUnlit;
     return complete;
 }
 

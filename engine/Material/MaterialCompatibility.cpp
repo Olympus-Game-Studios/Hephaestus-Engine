@@ -44,6 +44,9 @@ constexpr CapabilityName kCapabilityNames[] = {
     {RendererCapability::CustomShaderGlsl, "custom GLSL"},
     {RendererCapability::EnvironmentReflection, "environment reflection"},
     {RendererCapability::Refraction, "refraction"},
+    {RendererCapability::MultiplyBlend, "multiply blending"},
+    {RendererCapability::BakedLightmap, "baked lightmaps"},
+    {RendererCapability::TextureLayers, "texture layers"},
 };
 
 std::string NamesOf(uint32_t capabilities)
@@ -124,7 +127,9 @@ RendererProfile MakeStandardProfile()
                           RendererCapability::ScreenSpaceInputs, RendererCapability::WorldPosition,
                           RendererCapability::GeometricNormal, RendererCapability::ViewVector, RendererCapability::Time,
                           RendererCapability::ObjectPosition, RendererCapability::MaterialGraph,
-                          RendererCapability::CustomShaderGlsl, RendererCapability::EnvironmentReflection);
+                          RendererCapability::CustomShaderGlsl, RendererCapability::EnvironmentReflection,
+                          RendererCapability::MultiplyBlend, RendererCapability::BakedLightmap,
+                          RendererCapability::TextureLayers);
     for (size_t op = 0; op <= size_t(GraphOp::Extension); ++op) p.graphOps |= uint64_t(1) << op;
     p.extensions = {{kStandardEnvironmentReflection, 1, 1}};
     // VulkanDevice refuses to create a device without these.
@@ -253,6 +258,10 @@ struct Evaluation {
             {MaterialFeature::Masked, Bits(RendererCapability::AlphaMask), "blendMode"},
             {MaterialFeature::Blended, Bits(RendererCapability::AlphaBlend), "blendMode"},
             {MaterialFeature::Additive, Bits(RendererCapability::AdditiveBlend), "blendMode"},
+            {MaterialFeature::MultiplyBlend, Bits(RendererCapability::MultiplyBlend), "blendMode"},
+            {MaterialFeature::Lightmap, Bits(RendererCapability::TextureSampling, RendererCapability::BakedLightmap),
+             "lightmapTexturePath"},
+            {MaterialFeature::Layers, Bits(RendererCapability::TextureSampling, RendererCapability::TextureLayers), "layers"},
         };
         if (const uint32_t missing = Bits(RendererCapability::SurfacePbr) & ~available) {
             cannotEvaluate(withheldBy(missing, CompatibilitySubject::Material), "surface", 0,

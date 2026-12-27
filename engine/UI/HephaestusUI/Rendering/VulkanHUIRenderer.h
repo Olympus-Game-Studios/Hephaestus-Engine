@@ -78,6 +78,15 @@ public:
      */
     void RecordDraw(VkCommandBuffer cmd, uint32_t imageIndex);
 
+    /**
+     * Show a GPU image the caller owns, such as a render target, wherever the UI asks for `imageId`. It must be in
+     * SHADER_READ_ONLY_OPTIMAL layout whenever the UI draws, and outlive its use here (RemoveExternalImage first).
+     * Setting it again replaces the image.
+     */
+    void SetExternalImage(const std::string& imageId, VkImage image, VkImageView view, VkSampler sampler,
+                          uint32_t width, uint32_t height);
+    void RemoveExternalImage(const std::string& imageId);
+
 private:
     struct UITextureEntry {
         VulkanTexture texture;
@@ -85,11 +94,13 @@ private:
         uint32_t width = 1;
         uint32_t height = 1;
         bool valid = false;
+        bool external = false; // the image belongs to the caller (SetExternalImage): never destroyed here
     };
 
     struct AtlasEntry {
         std::unique_ptr<UIFontAtlas> atlas;
         uint32_t slot = 0;
+        uint32_t lastUsedFrame = 0;
     };
 
     /** A GPU texture (and its descriptor set) that was replaced and must be
@@ -101,6 +112,10 @@ private:
     };
 
     static constexpr uint32_t kMaxFramesInFlight = 2;
+    /// Frames a font atlas may go unused before it is freed (text resized to a new size leaves the old one behind).
+    static constexpr uint32_t kAtlasIdleFrames = 600;
+    void RetireSlotTexture(uint32_t slot);
+    void EvictIdleAtlases();
 
     struct FrameBuffers {
         VulkanBuffer vertex;
@@ -137,6 +152,10 @@ private:
     void ReapRetiredTextures();
     bool UploadPixelsToTexture(VulkanTexture& texture, const uint8_t* pixels,
                                uint32_t width, uint32_t height);
+    /** Overwrites an existing texture's pixels (same size) with a staged copy. */
+    bool CopyPixelsToTexture(VulkanTexture& texture, const uint8_t* pixels, uint32_t width, uint32_t height);
+    /** A UIDynamicImages image: its slot, re-uploaded when the store's version moves on. */
+    UITextureInfo ResolveDynamicTexture(const std::string& imageId);
 
     // Recording helpers
     static VkShaderModule LoadShaderModule(VkDevice device, const std::string& name);
@@ -172,7 +191,13 @@ private:
 
     // Texture cache (slot 0 = solid white)
     std::vector<UITextureEntry> m_Textures;
+    struct DynamicTextureEntry {
+        uint32_t slot = 0;
+        uint64_t version = 0;
+    };
+    std::unordered_map<std::string, DynamicTextureEntry> m_DynamicTextures;
     std::unordered_map<std::string, uint32_t> m_TextureLookup;
+    std::unordered_map<std::string, uint32_t> m_ExternalImages; // imageId -> slot
     std::unordered_map<std::string, bool> m_MissingAssetsLogged;
 
     // Font atlas cache

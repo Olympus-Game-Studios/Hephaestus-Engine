@@ -228,6 +228,16 @@ These are the Standard renderer's actual behaviour (`material_surface.glsl`, `tr
 | UV source | `uv.source` `Mesh0`, `uv.worldScale` 1 | `Mesh0`: the mesh's first UV set. `WorldAligned`: world position projected onto the surface's plane, × `worldScale` repeats per metre. Faces with \|n.y\| > 0.7 use (x, z); others run U along the face's horizontal direction (sign chosen so opposite faces match) and V up its slope. Every map reads the same coordinates. Version 1 has no per-texture tiling, offset or rotation: Standard has none. | Metres, world Y up |
 | Surface orientation | Not a material property | Sidedness is per object: the record's back-face culling flag (`kRenderBackfaceCulling`, from the mesh renderer) selects a culling pipeline; front faces are clockwise in Vulkan framebuffer space. Back faces, when drawn, are shaded with the unflipped interpolated normal. | |
 
+**Version 2** (2026-12-27, renderer consolidation) adds:
+
+| Property | Representation and default | Range and evaluation | Colour space, units |
+|---|---|---|---|
+| Baked lightmap | `lightmap`: none | colour = base colour × lightmap.rgb + emission; replaces every light, ambient and probe term. Read at the mesh's second UV set. | sRGB-encoded, decoded on sampling |
+| Texture layers | `layers`: up to 4 `MaterialLayer` | Composited in order with their own factors, UV changes, waves and alpha tests; when present they make the whole colour, lighting included. A layer reading a missing lightmap is white. | sRGB-encoded, decoded on sampling |
+| Coverage | `Multiply`, `Multiply2x` | What is behind × base colour (× 2), faded by coverage toward white (mid grey), unlit | |
+
+A renderer declares these with `RendererCapability::BakedLightmap`, `TextureLayers` and `MultiplyBlend`; both Standard renderers have them.
+
 **Alpha and blending.**
 
 | Coverage | Visible where | Result | Lighting |

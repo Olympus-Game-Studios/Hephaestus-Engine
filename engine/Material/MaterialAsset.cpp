@@ -1,6 +1,7 @@
 #include "MaterialAsset.h"
 
 #include "../Assets/AssetPathPolicy.h"
+#include "../Scene/MaterialLayersJson.h"
 
 #include <algorithm>
 #include <fstream>
@@ -156,6 +157,15 @@ bool ParseMaterialAsset(json root, MaterialAssetDocument& out, std::string& erro
     read.Text("metallicTexturePath", m.metallicTexturePath);
     read.Flag("useAoTexture", m.useAoTexture);
     read.Text("aoTexturePath", m.aoTexturePath);
+    read.Flag("useLightmap", m.useLightmap);
+    read.Text("lightmapTexturePath", m.lightmapTexturePath);
+    if (const auto layers = root.find("layers"); layers != root.end()) {
+        std::string problem;
+        if (!ParseMaterialLayers(*layers, m.layers, problem)) {
+            m.layers.clear();
+            out.warnings.push_back("Ignored \"layers\": " + problem);
+        }
+    }
     read.Channel("roughnessChannel", m.roughnessChannel);
     read.Channel("metallicChannel", m.metallicChannel);
     read.Channel("aoChannel", m.aoChannel);
@@ -195,7 +205,7 @@ bool IsMaterialAssetKey(const std::string& key)
         "emissiveStrength", "reflectionStrength", "specular", "opacity", "opacityMask", "refraction", "blendMode",
         "useAlbedoTexture", "albedoTexturePath", "useNormalTexture", "normalTexturePath", "useRoughnessTexture",
         "roughnessTexturePath", "useMetallicTexture", "metallicTexturePath", "useAoTexture", "aoTexturePath",
-        "roughnessChannel", "metallicChannel", "aoChannel", "useWorldAlignedTexture", "worldTextureScale"};
+        "useLightmap", "lightmapTexturePath", "layers", "roughnessChannel", "metallicChannel", "aoChannel", "useWorldAlignedTexture", "worldTextureScale"};
     return std::any_of(std::begin(kKeys), std::end(kKeys), [&](const char* known) { return key == known; });
 }
 
@@ -232,6 +242,19 @@ void StoreMaterialAssetValues(const MaterialComponent& material, const std::stri
     root["metallicTexturePath"] = AssetPathPolicy::ToPortableKey({}, material.metallicTexturePath);
     root["useAoTexture"] = material.useAoTexture;
     root["aoTexturePath"] = AssetPathPolicy::ToPortableKey({}, material.aoTexturePath);
+    // Written only when used, like the channels below.
+    if (material.useLightmap || !material.lightmapTexturePath.empty()) {
+        root["useLightmap"] = material.useLightmap;
+        root["lightmapTexturePath"] = AssetPathPolicy::ToPortableKey({}, material.lightmapTexturePath);
+    } else {
+        root.erase("useLightmap");
+        root.erase("lightmapTexturePath");
+    }
+    if (!material.layers.empty()) {
+        root["layers"] = MaterialLayersToJson(material.layers);
+    } else {
+        root.erase("layers");
+    }
     for (const auto& [key, channel] : {std::pair{"roughnessChannel", material.roughnessChannel},
                                        std::pair{"metallicChannel", material.metallicChannel},
                                        std::pair{"aoChannel", material.aoChannel}}) {

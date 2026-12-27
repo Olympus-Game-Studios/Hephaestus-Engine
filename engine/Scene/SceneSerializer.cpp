@@ -9,6 +9,7 @@
 #include "PrefabOverrideSystem.h"
 #include "PrefabComponentIO.h"
 #include "../Assets/AssetPathPolicy.h"
+#include "../Animation/Timeline.h"
 #include "../Construction/ConstructionShape.h"
 #include "../Scripting/ScriptComponent.h"
 #include "../Scripting/ScriptRegistry.h"
@@ -258,6 +259,18 @@ bool ApplyCharacterControllerJson(CharacterControllerComponent& component, const
         }
     }
     return true;
+}
+
+std::string WriteKeyValuesJson(const KeyValuesComponent& keyValues)
+{
+    std::ostringstream oss;
+    oss << "        \"KeyValues\": {\n          \"values\": [";
+    for (size_t i = 0; i < keyValues.values.size(); ++i) {
+        oss << (i == 0 ? "\n" : ",\n") << "            [\"" << EscapeString(keyValues.values[i].first) << "\", \""
+            << EscapeString(keyValues.values[i].second) << "\"]";
+    }
+    oss << (keyValues.values.empty() ? "]\n" : "\n          ]\n") << "        }";
+    return oss.str();
 }
 
 std::string WriteCharacterComponentJson(const CharacterComponent& character)
@@ -635,6 +648,46 @@ std::string WritePostProcessJson(const EnvironmentComponent::PostProcess& post)
     oss << "            \"bloomThreshold\": " << FormatFloat(post.bloomThreshold) << ",\n";
     oss << "            \"bloomRadius\": " << FormatFloat(post.bloomRadius) << "\n";
     oss << "          }\n";
+    return oss.str();
+}
+
+std::string WriteTimelineJson(const Hephaestus::TimelineComponent& timeline)
+{
+    using namespace Hephaestus;
+    auto vec3 = [](const Vec3& v) {
+        return "[" + FormatFloat(v.x) + ", " + FormatFloat(v.y) + ", " + FormatFloat(v.z) + "]";
+    };
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << "        \"Timeline\": {\n";
+    oss << "          \"duration\": " << FormatFloat(timeline.duration) << ",\n";
+    oss << "          \"speed\": " << FormatFloat(timeline.speed) << ",\n";
+    oss << "          \"playOnStart\": " << (timeline.playOnStart ? "true" : "false") << ",\n";
+    oss << "          \"loop\": " << (timeline.loop ? "true" : "false") << ",\n";
+    oss << "          \"tracks\": [";
+    for (size_t t = 0; t < timeline.tracks.size(); ++t) {
+        const TimelineTrack& track = timeline.tracks[t];
+        oss << (t == 0 ? "\n" : ",\n") << "            {\"type\": \"" << TimelineTrackTypeName(track.type)
+            << "\", \"target\": \"" << EscapeString(track.target) << "\", \"muted\": "
+            << (track.muted ? "true" : "false") << ", \"keys\": [";
+        for (size_t k = 0; k < track.keys.size(); ++k) {
+            const TimelineKey& key = track.keys[k];
+            oss << (k == 0 ? "\n" : ",\n") << "              {\"time\": " << FormatFloat(key.time);
+            if (track.type == TimelineTrackType::Transform) {
+                oss << ", \"position\": " << vec3(key.position) << ", \"rotation\": " << vec3(key.rotation)
+                    << ", \"scale\": " << vec3(key.scale) << ", \"ease\": \"" << TimelineEaseName(key.ease) << "\"";
+            } else if (track.type == TimelineTrackType::Effect) {
+                oss << ", \"action\": \"" << TimelineEffectActionName(key.action) << "\", \"value\": "
+                    << FormatFloat(key.value);
+            } else {
+                oss << ", \"text\": \"" << EscapeString(key.text) << "\"";
+                if (track.type == TimelineTrackType::Animation) oss << ", \"value\": " << FormatFloat(key.value);
+            }
+            oss << "}";
+        }
+        oss << (track.keys.empty() ? "]}" : "\n            ]}");
+    }
+    oss << (timeline.tracks.empty() ? "]\n" : "\n          ]\n") << "        }";
     return oss.str();
 }
 
@@ -1620,6 +1673,22 @@ static bool DeserializeSceneText(Scene& scene, std::string_view contents, const 
             }
         }
 
+        if (const JsonValue* keyValuesObj = components->Find("KeyValues")) {
+            const JsonValue* values = keyValuesObj->IsObject() ? keyValuesObj->Find("values") : nullptr;
+            if (!values || !values->IsArray()) {
+                outError = "KeyValues component has no values array.";
+                return false;
+            }
+            auto& keyValues = entity.AddComponent<KeyValuesComponent>();
+            for (const JsonValue& pair : values->AsArray()) {
+                if (!pair.IsArray() || pair.AsArray().size() != 2 || !pair.AsArray()[0].IsString() || !pair.AsArray()[1].IsString()) {
+                    outError = "KeyValues values must be [key, value] string pairs.";
+                    return false;
+                }
+                keyValues.values.emplace_back(pair.AsArray()[0].AsString(), pair.AsArray()[1].AsString());
+            }
+        }
+
         if (const JsonValue* audioObj = components->Find("AudioSource")) {
             if (!audioObj->IsObject()) {
                 outError = "AudioSource component is not an object.";
@@ -1667,6 +1736,14 @@ static bool DeserializeSceneText(Scene& scene, std::string_view contents, const 
             audio.runtimeHandle = 0;
             audio.runtimeStarted = false;
             audio.runtimeLastClip.clear();
+        }
+
+        if (const JsonValue* timelineObj = components->Find("Timeline")) {
+            if (!timelineObj->IsObject()) {
+                outError = "Timeline component is not an object.";
+                return false;
+            }
+            PrefabComponentIO::ApplyComponentJson(entity, "Timeline", *timelineObj, true);
         }
 
         if (const JsonValue* particlesObj = components->Find("ParticleEmitter")) {
@@ -2227,6 +2304,8 @@ std::string SceneSerializer::SerializeToString() const
         const SelectionComponent* selection = registry.try_get<SelectionComponent>(handle);
         const FolderComponent* folder = registry.try_get<FolderComponent>(handle);
         const EnvironmentComponent* environment = registry.try_get<EnvironmentComponent>(handle);
+        const KeyValuesComponent* keyValues = registry.try_get<KeyValuesComponent>(handle);
+        const Hephaestus::TimelineComponent* timeline = registry.try_get<Hephaestus::TimelineComponent>(handle);
 
         stream << "    {\n";
         stream << "      \"id\": " << static_cast<uint32_t>(handle) << ",\n";
@@ -2498,6 +2577,14 @@ std::string SceneSerializer::SerializeToString() const
             oss << "          \"maxDistance\": " << FormatFloat(audio->maxDistance) << "\n";
             oss << "        }";
             componentBlocks.push_back(oss.str());
+        }
+
+        if (keyValues) {
+            componentBlocks.push_back(WriteKeyValuesJson(*keyValues));
+        }
+
+        if (timeline) {
+            componentBlocks.push_back(WriteTimelineJson(*timeline));
         }
 
         if (character) {

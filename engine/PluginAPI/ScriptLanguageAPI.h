@@ -148,6 +148,30 @@ typedef enum HPUIProperty {
     HP_UI_IMAGE_TINT = 34        /* VEC4 */
 } HPUIProperty;
 
+/* A vertex of a mesh made at runtime (HPScriptHostAPI.meshCreate). Positions
+   are in the entity's local space, metres; colour is linear RGB. */
+typedef struct HPMeshVertex {
+    float position[3];
+    float normal[3];
+    float color[3];
+    float uv[2];
+} HPMeshVertex;
+
+/* One material slot of a runtime mesh: triangles (three indices each,
+   counter-clockwise front faces) into `vertices`, drawn with the material
+   asset at `material` (a .hematerial path, absolute or project relative; NULL
+   or empty for the default material). `lightmapUvs` is NULL or two floats
+   per vertex, the UV set a material's lightmap is sampled at. */
+typedef struct HPMeshSection {
+    uint32_t structSize;
+    const HPMeshVertex* vertices;
+    uint32_t vertexCount;
+    const uint32_t* indices;
+    uint32_t indexCount;
+    const char* material;
+    const float* lightmapUvs;
+} HPMeshSection;
+
 typedef enum HPLogLevel {
     HP_LOG_INFO = 0,
     HP_LOG_WARNING = 1,
@@ -351,6 +375,151 @@ typedef struct HPScriptHostAPI {
        script (Lua's entity:CallController). */
     int32_t (*callControllerFunction)(void* host, HPEntityId entity, const char* function,
                                       const HPValue* args, uint32_t argCount);
+
+    /* Read only archives (ZIP and PK3), added with game modules: check
+       structSize. Mounted archives share one virtual namespace that ignores
+       case; when two hold the same path the later mount wins. Mounts last
+       until play stops. archiveMount and archiveReadFile return 1, or 0 with a
+       message in `error`. archiveFileName copies the index'th virtual path
+       (sorted) with the getEntityName convention. archiveReadFile hands the
+       whole file to `sink` once; the bytes are valid only during that call. */
+    int32_t (*archiveMount)(void* host, const char* path, char* error, size_t errorSize);
+    uint32_t (*archiveFileCount)(void* host);
+    size_t (*archiveFileName)(void* host, uint32_t index, char* buffer, size_t bufferSize);
+    int32_t (*archiveReadFile)(void* host, const char* virtualPath,
+                               void (*sink)(void* user, const void* data, size_t size), void* user,
+                               char* error, size_t errorSize);
+
+    /* Runtime meshes, added with game modules: check structSize. meshCreate
+       makes an entity named `name` at the origin that draws the sections, one
+       material slot each, and returns it, or 0 with a message in `error`. The
+       mesh's GPU buffers are freed when play stops. */
+    HPEntityId (*meshCreate)(void* host, const char* name, const HPMeshSection* sections, uint32_t sectionCount,
+                             char* error, size_t errorSize);
+
+    /* Static collision for an entity, added with game modules: check
+       structSize. Each convex hull is hullSizes[i] points (x, y, z in the
+       entity's local space, metres) taken in turn from `points`, and becomes a
+       static collider child of the entity on the World layer, so it moves
+       with the entity. Returns 1, or 0 with a message in `error` and nothing
+       added. */
+    int32_t (*colliderAddConvexHulls)(void* host, HPEntityId entity, const float* points, const uint32_t* hullSizes,
+                                      uint32_t hullCount, char* error, size_t errorSize);
+
+    /* Replaces the geometry of a mesh made by meshCreate, for vertex animation:
+       check structSize. The sections must keep the mesh's section count. A
+       section with a material replaces that slot's (a talking face's
+       texture); a NULL material keeps it. Returns 1, or 0 with a message in
+       `error` and the mesh unchanged. */
+    int32_t (*meshUpdate)(void* host, HPEntityId entity, const HPMeshSection* sections, uint32_t sectionCount,
+                          char* error, size_t errorSize);
+
+    /* Makes a mesh made by meshCreate a first-person view model, or an
+       ordinary mesh again: check structSize. A view model's position,
+       rotation and scale are in the view's frame (+X forward, +Y up, +Z
+       right, metres): it becomes a child of the active camera, or, when no
+       entity has a camera, sits in the frame of the view camera the module
+       drives. In play it draws in front of the world and casts no shadows.
+       Returns 1, or 0 with a message in `error` and the mesh unchanged when
+       meshCreate did not make it. */
+    int32_t (*meshSetViewModel)(void* host, HPEntityId entity, int32_t viewModel, char* error, size_t errorSize);
+
+    /* The text typed this frame, UTF-8 without control characters, for text
+       entry such as a console: check structSize. Copies with the
+       getEntityName convention; empty when nothing was typed. Keys such as
+       Backspace and Enter are read with isKeyDown. */
+    size_t (*getTypedText)(void* host, char* buffer, size_t bufferSize);
+
+    /* Video playback (cutscenes): check structSize. videoPlay starts a video
+       file (absolute, or relative to the project root) with its sound; each
+       new frame becomes the image `imageId`, which any UI image showing that
+       image id draws. Returns a handle, or 0 with a message in `error` when
+       it cannot play (no backend on this platform, a missing file). Call
+       videoUpdate every frame while it plays: it hands over new frames and
+       returns 0 once the video has ended or failed. videoStop stops it and
+       frees the handle and its image; call it for an ended video too. All
+       videos stop when the simulation stops. */
+    uint32_t (*videoPlay)(void* host, const char* path, const char* imageId, float volume, char* error, size_t errorSize);
+    int32_t (*videoUpdate)(void* host, uint32_t video);
+    void (*videoStop)(void* host, uint32_t video);
+
+    /* An entity's Key Values component: check structSize. Copies its pairs
+       in order as key, NUL, value, NUL, ..., then one more NUL, and returns
+       the size that takes, so a call with bufferSize 0 sizes the buffer.
+       Returns 0 when the entity has no Key Values component. */
+    size_t (*getKeyValues)(void* host, HPEntityId entity, char* buffer, size_t bufferSize);
+
+    /* How loud a sound from audioPlay is where it is playing now, 0 to 1 (the
+       peak of 20 ms of its file around the playback position), such as for a
+       talking character's lip flaps: check structSize. 0 when it is not
+       playing. */
+    float (*audioGetLevel)(void* host, uint32_t sound);
+
+    /* The game UI's size in layout units (1080 tall in games, as wide as the
+       window's shape makes it), for laying a UI out by aspect ratio: check
+       structSize. Returns 0 and leaves both alone when there is no UI. */
+    int32_t (*uiGetLayoutSize)(void* host, float* width, float* height);
+
+    /* The mouse in the game UI's layout units (the units uiSet positions
+       widgets in), for menus a module draws and hit tests itself: check
+       structSize. Returns 0 and leaves both alone when there is no UI. */
+    int32_t (*uiGetMousePosition)(void* host, float* x, float* y);
+
+    /* The view camera's vertical field of view in degrees, for a module
+       that drives the view camera with no Camera entity (where getCameraLens
+       has no lens to change): check structSize. Get returns 0 without one. */
+    void (*viewCameraSetFieldOfView)(void* host, float degrees);
+    float (*viewCameraGetFieldOfView)(void* host);
+
+    /* Render targets: check structSize. renderTargetSet asks for an
+       off-screen image of width x height, drawn every frame from a camera at
+       `eye` looking at `target` (engine units, +Y up) with a vertical field of
+       view in degrees, over a transparent background, with only the meshes
+       sent to it. The UI shows it wherever an Image widget's image id is
+       `imageId` (one frame behind the world). Width or height 0 removes it.
+       meshSetRenderTarget sends a mesh made by meshCreate to the target
+       `imageId` (drawn there unlit, and no longer in the view), or back to the
+       view with NULL or "". Both return 1, or 0 with nothing changed. */
+    int32_t (*renderTargetSet)(void* host, const char* imageId, uint32_t width, uint32_t height, HPVec3 eye,
+                               HPVec3 target, float fovDegrees);
+    int32_t (*meshSetRenderTarget)(void* host, HPEntityId entity, const char* imageId);
+    /* Appended; check structSize. meshSetBackfaceCulling: a mesh made by meshCreate drawn with its back faces culled
+       (1) or both sides (0, the default), as id Tech 3 culls every surface whose shader does not say "cull none".
+       Returns 1, or 0 with nothing changed. */
+    int32_t (*meshSetBackfaceCulling)(void* host, HPEntityId entity, int32_t cull);
+    /* Appended; check structSize. 3D sound for a module that keeps its own view. audioSetPosition makes a sound from
+       audioPlay 3D at `position` (metres): louder near it, panned to its side, duller far off, full volume inside
+       minDistance and silent at maxDistance (0 or less keeps the sound's own). Its volume still scales the result.
+       audioSetListener puts the ears at `position` facing `forward` with `up`; an active Camera entity moves them
+       back each frame. Both return 1, or 0 with nothing changed. */
+    int32_t (*audioSetPosition)(void* host, uint32_t sound, HPVec3 position, float minDistance, float maxDistance);
+    int32_t (*audioSetListener)(void* host, HPVec3 position, HPVec3 forward, HPVec3 up);
+    /* Appended; check structSize. Engine physics for a module that keeps its own collision. colliderAddMesh gives
+       `owner` one static triangle-mesh collider (vertexCount points, x, y, z in the owner's local space, metres;
+       three indices per triangle), a child on the World layer that goes with it, as colliderAddConvexHulls does:
+       one body for a whole level rather than one per hull. bodyCreateSphere makes an entity with a dynamic sphere
+       body at `position` moving at `velocity` (metres, m/s), with its mass (kg), bounce (restitution, 0 to 1) and
+       friction; it simulates from the next physics step and destroyEntity removes it. Read it back with getPosition,
+       getRotation and getLinearVelocity. colliderAddMesh returns 1 and bodyCreateSphere the entity, or 0 with a
+       message in `error` and nothing made. */
+    int32_t (*colliderAddMesh)(void* host, HPEntityId owner, const float* positions, uint32_t vertexCount,
+                               const uint32_t* indices, uint32_t indexCount, char* error, size_t errorSize);
+    HPEntityId (*bodyCreateSphere)(void* host, const char* name, HPVec3 position, HPVec3 velocity, float radius,
+                                   float mass, float restitution, float friction, char* error, size_t errorSize);
+    /* Appended; check structSize. Asks for a picture of the next finished frame (the view with its UI) as a PNG at
+       `path` (UTF-8; its folder is made), scaled down to at most maxWidth pixels across (0 keeps its size): a save
+       game's thumbnail. It is written a frame or two later; nothing is written without a window. Returns 1 when
+       asked, 0 for no path. */
+    int32_t (*screenshotSave)(void* host, const char* path, uint32_t maxWidth);
+    /* Appended; check structSize. An entity's Timeline component (keyed transforms, character clips, script events
+       and particle triggers, made in the editor's Timeline panel). timelinePlay plays it from `fromSeconds`, firing
+       the keys at that time too; timelineStop stops it where it is. Both return 1, or 0 without a timeline.
+       timelineGetTime returns its time in seconds, or -1 without a timeline; timelineIsPlaying 1 while it plays.
+       Event keys call the named function, with no arguments, on the target entity's script. */
+    int32_t (*timelinePlay)(void* host, HPEntityId entity, float fromSeconds);
+    int32_t (*timelineStop)(void* host, HPEntityId entity);
+    float (*timelineGetTime)(void* host, HPEntityId entity);
+    int32_t (*timelineIsPlaying)(void* host, HPEntityId entity);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

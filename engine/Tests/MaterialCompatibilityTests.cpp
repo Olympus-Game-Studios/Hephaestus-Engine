@@ -538,7 +538,7 @@ bool TestCompiledMaterialShaders(const fs::path& root, const fs::path& outDir) {
                 "the runtime parameter is a binding with its value, not baked into the program");
     ok &= Check(loaded.interfaceVersion == Hephaestus::kMaterialShaderInterfaceVersion &&
                     loaded.parameters == compiled.shader.parameters && loaded.surfaceHash == compiled.shader.surfaceHash,
-                ".hemshader v2 round trips parameters and the surface hash");
+                ".hemshader round trips parameters and the surface hash");
     {
         Hephaestus::CompiledMaterialShader v1 = compiled.shader;
         v1.interfaceVersion = 1;
@@ -548,6 +548,28 @@ bool TestCompiledMaterialShaders(const fs::path& root, const fs::path& outDir) {
                         Hephaestus::ReadCompiledMaterialShader(v1Path, v1Loaded, error) && v1Loaded.interfaceVersion == 1 &&
                         v1Loaded.spirv == v1.spirv && v1Loaded.textures == v1.textures && v1Loaded.parameters.empty(),
                     "a version 1 .hemshader (values baked) still loads: " + error);
+    }
+    {
+        Hephaestus::CompiledMaterialShader v2 = compiled.shader;
+        v2.interfaceVersion = 2;
+        const fs::path v2Path = outDir / "v2.hemshader";
+        Hephaestus::CompiledMaterialShader v2Loaded;
+        ok &= Check(Hephaestus::WriteCompiledMaterialShader(v2Path, v2, error) &&
+                        Hephaestus::ReadCompiledMaterialShader(v2Path, v2Loaded, error) && v2Loaded.interfaceVersion == 2 &&
+                        v2Loaded.spirv == v2.spirv && v2Loaded.parameters == v2.parameters,
+                    "a version 2 .hemshader still loads: " + error);
+        // The Foundations branch wrote the version 1 layout under the number 2, with another MaterialUBO.
+        v2.interfaceVersion = 1;
+        ok &= Check(Hephaestus::WriteCompiledMaterialShader(v2Path, v2, error), "write the v1 layout: " + error);
+        {
+            std::fstream file(v2Path, std::ios::in | std::ios::out | std::ios::binary);
+            const std::uint32_t two = 2;
+            file.seekp(4);
+            file.write(reinterpret_cast<const char*>(&two), sizeof(two));
+        }
+        ok &= Check(!Hephaestus::ReadCompiledMaterialShader(v2Path, v2Loaded, error) &&
+                        error.find("incompatible engine build") != std::string::npos,
+                    "the other branch's version 2 .hemshader is rejected with what to do: " + error);
     }
     {
         const MaterialShaderCompileStats before = GetMaterialShaderCompileStats();

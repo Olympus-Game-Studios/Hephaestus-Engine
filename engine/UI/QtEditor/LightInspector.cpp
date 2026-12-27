@@ -126,6 +126,7 @@ void LightInspector::connectSignals()
         BeginEdit("Edit light");
         const auto type = static_cast<LightType>(data);
         ForEachTarget<LightComponent>([&](LightComponent& lc, entt::entity) { lc.type = type; });
+        RenameDefaultTargets("Light");
         EndEdit();
         updateTypeVisibility();
     });

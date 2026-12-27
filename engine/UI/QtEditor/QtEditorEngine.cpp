@@ -151,6 +151,15 @@ static int QtKeyToGLFW(int qtKey) {
         { 0x5c,       GLFW_KEY_BACKSLASH },
         { 0x5d,       GLFW_KEY_RIGHT_BRACKET },
         { 0x60,       GLFW_KEY_GRAVE_ACCENT },
+        { 0x27,       GLFW_KEY_APOSTROPHE },
+        // Shift turns Qt's key into the symbol (Shift+` is Key_AsciiTilde) where GLFW reports the physical key; map
+        // them back so a key held with Shift is down, and released, as one key (US layout).
+        { 0x7e, GLFW_KEY_GRAVE_ACCENT }, { 0x21, GLFW_KEY_1 }, { 0x40, GLFW_KEY_2 }, { 0x23, GLFW_KEY_3 },
+        { 0x24, GLFW_KEY_4 }, { 0x25, GLFW_KEY_5 }, { 0x5e, GLFW_KEY_6 }, { 0x26, GLFW_KEY_7 }, { 0x2a, GLFW_KEY_8 },
+        { 0x28, GLFW_KEY_9 }, { 0x29, GLFW_KEY_0 }, { 0x5f, GLFW_KEY_MINUS }, { 0x2b, GLFW_KEY_EQUAL },
+        { 0x7b, GLFW_KEY_LEFT_BRACKET }, { 0x7d, GLFW_KEY_RIGHT_BRACKET }, { 0x7c, GLFW_KEY_BACKSLASH },
+        { 0x3a, GLFW_KEY_SEMICOLON }, { 0x22, GLFW_KEY_APOSTROPHE }, { 0x3c, GLFW_KEY_COMMA },
+        { 0x3e, GLFW_KEY_PERIOD }, { 0x3f, GLFW_KEY_SLASH },
     };
 
     auto it = kMap.find(qtKey);
@@ -1511,6 +1520,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
     case InputEvent::Type::KeyPress:
         // Update key states
         updateKeyState(event.key, true);
+        if (!m_playModeManager.IsEditor()) m_runtimeTypedText += event.text;
         
         // Update modifiers
         m_inputState.altDown = (event.modifiers & 0x08000000) != 0;
@@ -1571,8 +1581,10 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
             break;
         }
 
-        // Escape exits play mode in the editor (releases cursor clip so Stop is reachable).
-        if (event.key == 0x01000000 && !m_playModeManager.IsEditor()) { // Qt::Key_Escape
+        // Escape exits play mode in the editor (releases cursor clip so Stop is reachable). A Play window has its own
+        // close button, so there Escape is the game's (a pause menu) and Shift+Escape stops.
+        if (event.key == 0x01000000 && !m_playModeManager.IsEditor() &&
+            (!IsPresentingToPlayWindow() || m_inputState.shiftDown)) { // Qt::Key_Escape
             if (m_viewport && m_viewport->IsCursorCaptured()) {
                 m_viewport->ReleaseCursor();
             }
@@ -1857,6 +1869,7 @@ void QtEditorEngine::resetInputState()
     m_runtimeMouseDeltaX = 0.0;
     m_runtimeMouseDeltaY = 0.0;
     m_runtimeScrollDeltaY = 0.0;
+    m_runtimeTypedText.clear();
     m_gameplayInput.Reset();
 }
 
@@ -1884,9 +1897,12 @@ void QtEditorEngine::populateGameplayInput()
             m_runtimeMouseY = static_cast<double>(m_viewport->GetVirtualMouseY());
         }
     }
-    m_gameplayInput.SetMousePosition(m_runtimeMouseX, m_runtimeMouseY);
+    // In viewport pixels, as a packaged game reports it: Qt's positions are in device-independent units.
+    const double mouseScale = m_viewport ? static_cast<double>(m_viewport->devicePixelRatio()) : 1.0;
+    m_gameplayInput.SetMousePosition(m_runtimeMouseX * mouseScale, m_runtimeMouseY * mouseScale);
     m_gameplayInput.AddMouseDelta(m_runtimeMouseDeltaX, m_runtimeMouseDeltaY);
     m_gameplayInput.AddScrollDelta(0.0, m_runtimeScrollDeltaY);
+    m_gameplayInput.AddTypedText(m_runtimeTypedText);
 #ifdef _WIN32
     // GLFW's macOS init replaces the NSApp delegate Qt owns, so editor gamepads are Windows only.
     if (!m_gamepadBackendTried) {
@@ -1908,6 +1924,7 @@ void QtEditorEngine::populateGameplayInput()
     m_runtimeMouseDeltaX = 0.0;
     m_runtimeMouseDeltaY = 0.0;
     m_runtimeScrollDeltaY = 0.0;
+    m_runtimeTypedText.clear();
 
     syncViewportCursorCapture();
 }
@@ -3381,6 +3398,9 @@ void QtEditorEngine::StartPlayMode()
     if (m_playModeManager.IsPlaying() || m_playModeManager.IsPaused()) {
         return;  // already playing
     }
+    if (m_beforePlayCallback) {
+        m_beforePlayCallback();
+    }
 
     Scene* scene = m_editorContext.GetActiveScene();
     Hephaestus::SceneLifecycleTrace trace("playStart", scene->GetName());
@@ -3524,6 +3544,16 @@ void QtEditorEngine::StartPlayMode()
     }
     m_pluginScriptHost->SetLuaEngine(m_luaScriptEngine.get());
     m_pluginScriptHost->SetInputSystem(&m_gameplayInput);
+    m_pluginScriptHost->SetMeshSink(PluginScriptHost::MeshSink{
+        [this](size_t handle, const std::string& name, const MeshData& mesh) {
+            return m_frameRenderer ? m_frameRenderer->Meshes().UploadDynamicMesh(handle, name, mesh)
+                                   : MeshRendererComponent::InvalidMesh;
+        },
+        [this](size_t handle) {
+            if (m_frameRenderer) {
+                m_frameRenderer->Meshes().ReleaseDynamicMesh(handle);
+            }
+        }});
     m_luaScriptEngine->SetPluginScriptHost(m_pluginScriptHost.get());
     populateGameplayInput();
 
@@ -3577,6 +3607,8 @@ void QtEditorEngine::StartPlayMode()
         cam.posY += delta.y;
         cam.posZ += delta.z;
     };
+    camBinding.setFieldOfView = [this](float degrees) { m_playModeManager.GetRuntimeCamera().fov = degrees; };
+    camBinding.getFieldOfView = [this]() { return m_playModeManager.GetRuntimeCamera().fov; };
     m_luaScriptEngine->SetCameraBinding(std::move(camBinding));
     m_luaScriptEngine->SetUIBindings(runtimeUI.system.get(), runtimeUI.context.get(), runtimeUI.renderer.get());
 

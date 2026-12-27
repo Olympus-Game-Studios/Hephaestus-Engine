@@ -227,7 +227,9 @@ bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMater
     // No SPIR-V: a cooked package's bindings, whose program is stored once for every material using it.
     const bool separateProgram = ok && shader.spirv.empty() && shader.spirvRayTraced.empty();
     if (!ok || (shader.spirv.empty() && !separateProgram) || (separateProgram && shader.interfaceVersion < 2)) {
-        outError = path.string() + " is malformed";
+        // Another engine branch numbered its own, differently laid out format 2: its files end up here.
+        outError = path.string() + " is malformed or was compiled by an incompatible engine build; save its material "
+                                   "to compile it again";
         return false;
     }
     if (separateProgram) {

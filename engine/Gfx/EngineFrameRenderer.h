@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include "MaterialTextureSlots.h"
+
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
 #include <vector>
@@ -475,14 +477,27 @@ private:
         std::string key;
         std::string resolvedPath;
         bool linear = false;
+        uint64_t lastUsedFrame = 0; // the frame that last looked it up
     };
+    // A texture whose slot was given to another, destroyed once every swapchain image's descriptors were rewritten
+    // and no frame in flight can read it.
+    struct RetiredTexture {
+        VulkanTexture texture;
+        uint64_t lastUsedFrame = 0;
+    };
+    std::unordered_map<uint64_t, RetiredTexture> m_retiredTextures;
+    uint64_t m_nextRetiredTexture = 0;
     uint32_t m_maxMaterialTextureSize = 0;
     ScopeLens m_scopeLens;
     std::vector<MaterialTextureSlot> m_materialTextureSlots;
     std::unordered_map<std::string, uint32_t> m_materialTextureLookup;
     std::vector<std::vector<uint32_t>> m_pendingTextureSlotUpdates;
     uint32_t m_defaultMaterialTextureSlot = 0;
-    static constexpr uint32_t kMaxMaterialTextureSlots = 128;
+    // With the array full, slots of materials nothing draws any more are reused: every live entry's textures are
+    // marked used once a frame, when the first new texture needs a slot.
+    uint64_t m_textureUseMarkedFrame = 0;
+    bool m_textureSlotsShort = false; // a texture found no idle slot: unused materials are released next frame
+    void markTexturesInUse();
 
     // Material table: the registry's entries in a dynamic UBO per image, grown on demand
     VkDeviceSize m_materialStride = 0;           // Aligned stride for one material in the dynamic UBO
@@ -643,6 +658,8 @@ private:
     bool m_materialCacheEnabled = true;
     std::vector<uint32_t> m_transientMaterialEntries;  // this frame's per-draw materials (particles), one reference each
     std::vector<uint32_t> m_previousTransientEntries;
+    uint32_t m_pendingLayerBlock = 0; // the last built material's layers: kept until its registry entry holds them
+    uint32_t takeLayerBlock(uint32_t block); // the new pending block; gives back the one before
     struct MaterialFrameStats {
         float sourcesMs = 0.0f;   // material files and model defaults rechecked
         float syncMs = 0.0f;      // registry entries and parameter blocks written to this image's copies
@@ -817,6 +834,44 @@ private:
     VkPipeline m_maskedShadowPipeline = VK_NULL_HANDLE;
     bool createMaskedShadowPipeline();
     void destroyMaskedShadowPipeline();
+
+    // Render targets (RenderTargets.h): off-screen images the UI shows, drawn unlit after the main pass from their
+    // own cameras with only the meshes sent to them, so the UI shows the previous frame's picture.
+    struct RenderTargetGpu {
+        uint32_t width = 0, height = 0;
+        VkImage colour = VK_NULL_HANDLE;
+        VmaAllocation colourAllocation = VK_NULL_HANDLE;
+        VkImageView colourView = VK_NULL_HANDLE;
+        VkImage depth = VK_NULL_HANDLE;
+        VmaAllocation depthAllocation = VK_NULL_HANDLE;
+        VkImageView depthView = VK_NULL_HANDLE;
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    };
+    struct RenderTargetDraw {
+        std::string target;
+        const MeshGPU* mesh = nullptr;
+        Mat4 model;
+        uint32_t indexOffset = 0, indexCount = 0, materialEntry = 0;
+    };
+    std::unordered_map<std::string, RenderTargetGpu> m_renderTargets;
+    std::vector<RenderTargetDraw> m_renderTargetDraws; // gathered by prepareDrawLists, drawn by recordRenderTargets
+    VkRenderPass m_renderTargetPass = VK_NULL_HANDLE;
+    VkFormat m_renderTargetFormat = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineLayout m_renderTargetLayout = VK_NULL_HANDLE;
+    VkPipeline m_renderTargetPipeline = VK_NULL_HANDLE;
+    VkSampler m_renderTargetSampler = VK_NULL_HANDLE;
+    bool createRenderTargetPipeline();
+    void destroyRenderTargetPipeline(); // and every render target
+    bool createRenderTarget(const std::string& imageId, uint32_t width, uint32_t height);
+    void destroyRenderTarget(const std::string& imageId);
+    void syncRenderTargets();
+    void collectRenderTargetDraws(const RenderScene& scene, const RenderObject& object);
+    // ScreenshotRequests: one at a time through the frame capture, written when its pixels are back.
+    void serviceScreenshots();
+    bool m_screenshotCapturing = false;
+    std::string m_screenshotPath;
+    uint32_t m_screenshotMaxWidth = 0;
+    void recordRenderTargets(VkCommandBuffer cmd, uint32_t imageIndex);
 
     std::chrono::steady_clock::time_point m_startTime = std::chrono::steady_clock::now();  // material graph Time
     ProbeGI m_probeGI;  // set 2 of the main and skinned surface pipelines

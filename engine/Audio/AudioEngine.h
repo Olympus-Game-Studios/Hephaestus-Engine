@@ -63,8 +63,13 @@ public:
     bool Resume(SoundHandle handle);
     bool SetVolume(SoundHandle handle, float volume);
     bool SetPitch(SoundHandle handle, float pitch);
-    bool SetPosition(SoundHandle handle, const Vec3& position);
+    /// Makes the voice 3D at `position`; a minDistance or maxDistance of 0 or less keeps the voice's own.
+    bool SetPosition(SoundHandle handle, const Vec3& position, float minDistance = 0.0f, float maxDistance = 0.0f);
     bool IsPlaying(SoundHandle handle) const;
+    /// How loud the sound is where it is playing now, 0 to 1: the peak of the 20 ms of its file around the
+    /// playback position (for lip flaps). The file is decoded once for this the first time it is asked. 0 when the
+    /// sound is not playing.
+    float GetLevel(SoundHandle handle);
     void StopAll();
 
     void SetListener(const Vec3& position, const Vec3& forward, const Vec3& up);

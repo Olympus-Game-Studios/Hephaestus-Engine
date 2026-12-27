@@ -111,6 +111,7 @@ uint32_t ObjectFlags(const entt::registry& registry, entt::entity entity, const 
     set(mesh.previewGhost, kRenderPreviewGhost);
     set(mesh.runtimeGenerated, kRenderRuntimeGenerated);
     set(mesh.HasValidMesh(), kRenderHasMesh);
+    set(!mesh.renderTarget.empty(), kRenderToTarget);
     set(registry.all_of<CharacterComponent>(entity), kRenderCharacter);
     set(registry.all_of<CharacterControllerComponent>(entity), kRenderCharacterController);
     const auto* body = registry.try_get<RigidBodyComponent>(entity);
@@ -505,6 +506,7 @@ bool RenderScene::contentMatches(const entt::registry& registry, entt::entity en
     if (object.flags != flags || object.meshHandle != mesh.meshHandle || object.submeshCount != mesh.submeshCount ||
         !SameAabb(object.localBounds, mesh.localBounds) || !SameParts(object.meshParts, mesh) ||
         Path(object.meshAsset) != mesh.meshAssetPath ||
+        ((flags & kRenderToTarget) && Path(object.renderTarget) != mesh.renderTarget) ||
         object.materialPaths.size() != mesh.appliedMaterialPaths.size()) {
         return false;
     }
@@ -634,6 +636,7 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
         bool contentChanged = !contentSame && (created || object.flags != flags || object.meshHandle != mesh.meshHandle ||
                               object.submeshCount != mesh.submeshCount || !SameAabb(object.localBounds, mesh.localBounds) ||
                               !SameParts(object.meshParts, mesh) || Path(object.meshAsset) != mesh.meshAssetPath ||
+                              Path(object.renderTarget) != mesh.renderTarget ||
                               object.materialPaths.size() != mesh.appliedMaterialPaths.size() || object.name != name);
         if (!contentChanged && !contentSame) {
             for (size_t i = 0; i < object.materialPaths.size(); ++i) {
@@ -650,6 +653,7 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
             object.localBounds = mesh.localBounds;
             object.meshParts = RuntimeMeshPartHandles(mesh);
             object.meshAsset = intern(mesh.meshAssetPath);
+            object.renderTarget = intern(mesh.renderTarget);
             object.materialPaths.resize(mesh.appliedMaterialPaths.size());
             for (size_t i = 0; i < mesh.appliedMaterialPaths.size(); ++i) {
                 object.materialPaths[i] = intern(mesh.appliedMaterialPaths[i]);
@@ -889,7 +893,7 @@ std::string RenderScene::CompareWithFreshExtraction(Scene& scene, const RenderSc
             report("bounds", a.entityId);
         }
         if (a.meshHandle != b.meshHandle || a.meshParts != b.meshParts || a.submeshCount != b.submeshCount ||
-            Path(a.meshAsset) != fresh.Path(b.meshAsset)) {
+            Path(a.meshAsset) != fresh.Path(b.meshAsset) || Path(a.renderTarget) != fresh.Path(b.renderTarget)) {
             report("mesh", a.entityId);
         }
         bool materialsMatch = a.materialPaths.size() == b.materialPaths.size() &&

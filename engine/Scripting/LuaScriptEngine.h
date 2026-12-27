@@ -30,6 +30,7 @@ class Entity;
 class PluginScriptHost;
 class Scene;
 namespace Hephaestus {
+struct TimelineComponent;
 class InputSystem;
 class Renderer;
 struct GraphicsSession;
@@ -67,6 +68,9 @@ struct CameraBinding {
     std::function<void(const Vec3&)> setRotation;
     std::function<Vec3()> getRotation;
     std::function<void(const Vec3&)> translate;
+    /// The view camera's vertical field of view in degrees, when no Camera entity is active.
+    std::function<void(float)> setFieldOfView;
+    std::function<float()> getFieldOfView;
 };
 
 struct PhysicsRaycastHit {
@@ -389,6 +393,10 @@ public:
     bool UISetScreenVisible(const std::string& name, bool visible);
     bool UISetScreenActive(const std::string& name, bool active);
     bool UISetViewportSize(float width, float height);
+    /// The UI's size in layout units; false without a UI.
+    bool UIGetLayoutSize(float& width, float& height) const;
+    /// Viewport pixels per UI layout unit; 0 without a UI.
+    float UIGetScale() const;
     size_t UIGetDrawCommandCount() const;
     /// Positions and sizes are Vec2, colours Vec4 (r, g, b, a), padding and
     /// margin a number or Vec4 (top, right, bottom, left), enums strings.
@@ -511,6 +519,7 @@ private:
     void RegisterTransformBindings();
     void RegisterMeshBindings();
     void RegisterParticleBindings();
+    void RegisterTimelineBindings();
     void RegisterNavBindings();
     // Builds the navmesh from the current scene on first use after Play starts or Nav.rebuild().
     Hephaestus::Navigation::NavMesh* EnsureNavMesh();
@@ -613,6 +622,12 @@ private:
     static int Lua_Particles_setRate(lua_State* L);
     static int Lua_Particles_isPlaying(lua_State* L);
     static int Lua_Particles_count(lua_State* L);
+    /// The timeline named by a leading string argument (advancing `arg` past it), else the calling entity's.
+    static Hephaestus::TimelineComponent* LuaTimelineArg(lua_State* L, int& arg);
+    static int Lua_Timeline_play(lua_State* L);
+    static int Lua_Timeline_stop(lua_State* L);
+    static int Lua_Timeline_isPlaying(lua_State* L);
+    static int Lua_Timeline_time(lua_State* L);
 
     static int Lua_Entity_isValid(lua_State* L);
     static int Lua_Entity_getName(lua_State* L);

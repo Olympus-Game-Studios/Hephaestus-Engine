@@ -11,9 +11,15 @@ namespace Hephaestus {
 /// Bumped whenever the surface contract a compiled graph is built against changes (shaders/triangle.frag,
 /// material_common.glsl, MaterialUBO); a file outside the versions read below is ignored and the material draws with
 /// the standard surface until the editor compiles it again. Version 2 (A4.7) reads runtime parameters from the
-/// material's parameter block; version 1 programs bake them and still draw unchanged.
-inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 2;
+/// material's parameter block; version 1 programs bake them and still draw unchanged. Version 3 adds baked lightmaps,
+/// texture layers, multiply blending and a 512-entry texture array; older programs still draw materials that use none
+/// of them, and address only the first kOldMaterialTextureSlots textures.
+inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 3;
 inline constexpr std::uint32_t kOldestMaterialShaderInterfaceVersion = 1;
+/// The first version whose programs evaluate lightmaps, layers and multiply blending.
+inline constexpr std::uint32_t kLayeredMaterialShaderInterfaceVersion = 3;
+/// Texture array size programs before that version were compiled with.
+inline constexpr std::uint32_t kOldMaterialTextureSlots = 128;
 
 /// A material graph compiled into its own copy of the surface fragment shader, saved beside the material as
 /// `<name>.hemshader` so packaged games need no shader compiler. Two parts: the program (sourceHash and SPIR-V),
@@ -23,7 +29,7 @@ inline constexpr std::uint32_t kOldestMaterialShaderInterfaceVersion = 1;
 struct CompiledMaterialShader {
     std::uint32_t interfaceVersion = kMaterialShaderInterfaceVersion;
     std::uint64_t sourceHash = 0;           ///< hash of the generated graph source: the program's identity
-    /// Hash of the surface shader sources it was compiled against (version 2; 0 when unknown), so a program is reused
+    /// Hash of the surface shader sources it was compiled against (from version 2; 0 when unknown), so a program is reused
     /// only for the same graph code and the same engine shaders.
     std::uint64_t surfaceHash = 0;
     struct Texture {

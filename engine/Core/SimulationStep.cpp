@@ -1,6 +1,7 @@
 #include "SimulationStep.h"
 
 #include "../Animation/CharacterPlayback.h"
+#include "../Animation/Timeline.h"
 #include "../Audio/AudioEngine.h"
 #include "../Scene/ActiveCameraSync.h"
 #include "../Physics/JoltPhysicsSystem.h"
@@ -82,6 +83,15 @@ bool RunSimulationStep(const SimulationStepContext& context, float realDt)
     });
     if (ReloadAtSafePoint(context)) return false;
 
+    // Timelines after physics so their keyed transforms win this frame, and before animation so a clip key
+    // starts its clip this frame.
+    Timeline::Tick(scene, dt, [&](Entity target, const std::string& function) {
+        if (context.lua && context.lua->CallEntityFunction(function, target, {})) return;
+        if (context.pluginScripts) {
+            context.pluginScripts->CallEntityFunction(static_cast<uint32_t>(target), function, {},
+                                                      LuaScriptSlot::Gameplay);
+        }
+    });
     CharacterAnimationSystem::Tick(scene, dt);
     if (context.pluginScripts) {
         context.pluginScripts->DispatchAnimationFinished(scene);

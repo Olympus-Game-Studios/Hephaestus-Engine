@@ -51,6 +51,9 @@ enum class RendererCapability : uint32_t {
     CustomShaderGlsl = 1u << 21, ///< Standard GLSL bodies of plugin graph nodes (renderer-specific shader extension)
     EnvironmentReflection = 1u << 22, ///< scales reflected environment light (standard.environmentReflection)
     Refraction = 1u << 23,       ///< refraction (hephaestus.refraction; reserved, no renderer implements it)
+    MultiplyBlend = 1u << 24,    ///< Multiply and Multiply2x coverage
+    BakedLightmap = 1u << 25,    ///< baked lighting at the mesh's second UV set
+    TextureLayers = 1u << 26,    ///< UniversalSurface::layers
 };
 
 /// Hardware and device capabilities a renderer or an extension may need.

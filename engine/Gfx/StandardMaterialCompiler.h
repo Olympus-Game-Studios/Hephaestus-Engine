@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -18,11 +19,12 @@ namespace Hephaestus {
 
 struct UniversalMaterial;
 struct CompiledMaterialShader;
+class RenderParameterBlocks;
 enum class MaterialCoverage : uint8_t;
 
 /// Raised whenever the same UniversalMaterial would compile to different data. Compiled data is never stored
 /// outside the running renderer, so a new version only needs every entry rebuilt, which a renderer start does.
-inline constexpr uint32_t kStandardMaterialCompilerVersion = 1;
+inline constexpr uint32_t kStandardMaterialCompilerVersion = 2;
 
 /// One material as the Standard shaders read it (shaders/triangle.frag, material_common.glsl). The layout is part of
 /// kMaterialShaderInterfaceVersion: compiled Material Graph programs read it too.
@@ -56,17 +58,29 @@ struct alignas(16) MaterialUBO {
     float opacityMask;
     float refraction;
     uint32_t blendMode;       // StandardBlendMode
-    uint32_t textureChannels; // roughness, metallic, AO map channel, 2 bits each
+    uint32_t textureChannels; // roughness, metallic, AO map channel, 2 bits each; kStandardUnlit
     uint32_t graphParameterBase; // first vec4 of the material's graph parameter block (binding 9); 0: none
     uint32_t graphPadding;
     uint32_t graphTextureSlots[16]; // shaders/triangle.frag graphTextureSlots, read by compiled material graphs
+    uint32_t reserved;            // stays 0: programs of the Foundations branch read a layer count here
+    uint32_t lightmapTextureIndex; // 0 (the default texture's slot): no lightmap
+    uint32_t layerCount;
+    uint32_t layerBase;           // first vec4 of the layers (kStandardLayerVec4s each) in the parameter blocks
 };
 // Compiled Material Graph programs hold these offsets: moving a field needs a new kMaterialShaderInterfaceVersion.
 static_assert(offsetof(MaterialUBO, metallic) == 16 && offsetof(MaterialUBO, emissive) == 32);
 static_assert(offsetof(MaterialUBO, roughness) == 48 && offsetof(MaterialUBO, useAlbedoTexture) == 60);
 static_assert(offsetof(MaterialUBO, worldTextureScale) == 104 && offsetof(MaterialUBO, blendMode) == 128);
 static_assert(offsetof(MaterialUBO, graphParameterBase) == 136);
-static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144 && sizeof(MaterialUBO) == 208);
+static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144 && offsetof(MaterialUBO, lightmapTextureIndex) == 212);
+static_assert(offsetof(MaterialUBO, layerBase) == 220 && sizeof(MaterialUBO) == 224);
+
+/// Bit of MaterialUBO::textureChannels: no dynamic light reaches the surface (layers, a lightmap, additive or multiply
+/// blending), so triangle.frag draws it with unlitColor.
+inline constexpr uint32_t kStandardUnlit = 0x100;
+
+/// Vec4s a texture layer takes in the parameter blocks (shaders/material_layers.glsl).
+inline constexpr uint32_t kStandardLayerVec4s = 8;
 
 /// The renderer's texture table, as the compiler sees it.
 class StandardTextureSlots {
@@ -82,17 +96,27 @@ protected:
 };
 
 /// Standard's blend mode numbers (MaterialUBO::blendMode, translucent pipeline index): 0 opaque, 1 alpha blend,
-/// 2 additive, 3 masked.
+/// 2 additive, 3 masked, 4 multiply, 5 multiply 2x.
 uint32_t StandardBlendMode(MaterialCoverage coverage);
-inline bool IsStandardTranslucent(uint32_t blendMode) { return blendMode == 1 || blendMode == 2; }
+inline bool IsStandardTranslucent(uint32_t blendMode) { return blendMode != 0 && blendMode != 3; }
 
 /// Compiles material (null: the default material) for the Standard shaders. program: the Material Graph bindings the
 /// material is drawn with, whose textures fill graphTextureSlots; null when it draws with the surface shader.
 /// graphParameterBase: where the renderer placed the program's parameter values (CompiledMaterialShader::parameters)
 /// in its parameter block storage. Returns false when a texture is not available yet: the data is usable, and
-/// compiled again once it loads.
+/// compiled again once it loads. A program from before kLayeredMaterialShaderInterfaceVersion reaches only the first
+/// kOldMaterialTextureSlots textures; later ones draw as the default.
+/// blocks: where the material's layers go; the caller owns the reference to out.layerBase. Null: drawn without layers.
 bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMaterialShader* program,
-                             StandardTextureSlots& textures, MaterialUBO& out, uint32_t graphParameterBase = 0);
+                             StandardTextureSlots& textures, MaterialUBO& out, uint32_t graphParameterBase = 0,
+                             RenderParameterBlocks* blocks = nullptr);
+
+/// The texture slots compiled layers read (vec4s: layerCount * kStandardLayerVec4s values of a block).
+void ForEachStandardLayerTexture(const std::array<float, 4>* vec4s, uint32_t layerCount,
+                                 const std::function<void(uint32_t slot)>& visit);
+
+/// The program cannot draw what the material asks for: it is older than lightmaps, layers and multiply blending.
+bool StandardProgramOutdated(const UniversalMaterial& material, const CompiledMaterialShader& program);
 
 /// Particles tint their material over their life: base colour times tint, opacity times alpha, and an opaque
 /// material blends so that it can fade. Applied to the compiled data of the emitter's material.

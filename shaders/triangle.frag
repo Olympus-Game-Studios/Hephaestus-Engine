@@ -4,13 +4,14 @@
 #extension GL_EXT_ray_query : require
 #endif
 
-#define MAX_TEXTURE_SLOTS 128
+#define MAX_TEXTURE_SLOTS 512 // engine/Gfx/MaterialTextureSlots.h
 layout(location = 0) in vec3 fragWorldPos;
 layout(location = 1) in vec3 fragNormal;
 layout(location = 2) in vec3 fragColor;
 layout(location = 3) in vec2 fragTexCoord;
 layout(location = 4) in vec4 fragLightSpacePos;
 layout(location = 5) flat in vec3 fragObjectPos;
+layout(location = 6) in vec2 fragLightmapUV;
 
 layout(location = 0) out vec4 outColor;
 
@@ -52,18 +53,21 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     float opacity;            // offset 116
     float opacityMask;        // offset 120
     float refraction;         // offset 124 (reserved)
-    uint blendMode;           // offset 128: 0 opaque, 1 alpha blend, 2 additive, 3 masked
-    uint textureChannels;     // offset 132: roughness, metallic, AO map channel, 2 bits each (0 R .. 3 A)
+    uint blendMode;           // offset 128: 0 opaque, 1 alpha blend, 2 additive, 3 masked, 4 multiply, 5 multiply 2x
+    uint textureChannels;     // offset 132: roughness, metallic, AO map channel, 2 bits each (0 R .. 3 A); 0x100 unlitColor draws it
     uint graphParameterBase;  // offset 136: first vec4 of the material's graph parameter block (materialParameters)
     uint graphPadding1;       // offset 140
     uvec4 graphTextureSlots[4]; // offset 144: texture slots a compiled material graph samples
+    uint reserved;            // offset 208: 0
+    uint lightmapTextureIndex; // offset 212: baked lighting at the second UV set; 0: none
+    uint layerCount;          // offset 216
+    uint layerBase;           // offset 220: the layers' first vec4 in materialParameters
 } material;
 
-#ifdef MATERIAL_GRAPH
 // Graph parameter values (A4.7): one vec4 per runtime parameter, one block per material, starting at
-// material.graphParameterBase. A value changes without compiling the program again.
+// material.graphParameterBase. A value changes without compiling the program again. Texture layers are blocks too
+// (material_layers.glsl).
 layout(std430, set = 0, binding = 9) readonly buffer MaterialParameters { vec4 materialParameters[]; };
-#endif
 
 layout(set = 0, binding = 3) uniform sampler2D materialTextures[MAX_TEXTURE_SLOTS];
 layout(set = 0, binding = 5) uniform sampler2D environmentMap;
@@ -75,6 +79,9 @@ layout(set = 0, binding = 5) uniform sampler2D environmentMap;
 #define GI_SET 2
 #include "probe_common.glsl"
 #include "material_common.glsl"
+
+#define LAYER_ENVIRONMENT_UVS
+#include "material_layers.glsl"
 
 layout(set = 0, binding = 4) uniform sampler2D shadowMap;
 layout(set = 0, binding = 6) uniform sampler2D localShadowAtlas;  // 8 x 4 square tiles
@@ -414,6 +421,32 @@ vec3 perturbNormal(vec3 n, vec3 worldPos, vec2 uv, vec3 tangentNormal) {
 #include "material_surface.glsl"
 #endif
 
+// What a multiply blend multiplies the image behind by: the colour, faded by opacity toward the mode's neutral
+// (white for multiply; mid grey for multiply 2x, whose blend doubles it).
+vec3 multiplyColor(vec3 color, float opacity) {
+    vec3 neutral = vec3(material.blendMode == 5u ? 0.5 : 1.0);
+    return mix(neutral, color, opacity);
+}
+
+// Surfaces no dynamic light reaches: texture layers, baked lightmaps, additive and multiply blending, and the unlit view.
+vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
+    bool additive = material.blendMode == 2u, multiply = material.blendMode >= 4u;
+    vec3 color = albedo + emissive;
+    if (material.layerCount > 0u) {
+        // Layers make the whole colour, lighting included (a lightmap is one of the layers).
+        vec4 layered = evaluateLayers();
+        color = layered.rgb;
+        if (multiply || material.blendMode == 1u) opacity *= clamp(layered.a, 0.0, 1.0);
+    } else if (multiply) {
+        color = albedo;
+    } else if (material.lightmapTextureIndex != 0u && !additive && ubo.shadingMode <= 0.5) {
+        // Baked lighting replaces every light, ambient and probe term.
+        color = albedo * texture(materialTextures[material.lightmapTextureIndex % MAX_TEXTURE_SLOTS], fragLightmapUV).rgb + emissive;
+    }
+    if (multiply) return vec4(multiplyColor(color, opacity), 1.0);
+    return vec4(additive ? color * opacity : color, opacity);
+}
+
 void main() {
     vec3 N = normalize(fragNormal);
     vec3 V = normalize(ubo.viewPos - fragWorldPos);
@@ -434,14 +467,10 @@ void main() {
     } else if (opacity < clamp(surface.clipThreshold, 0.0, 1.0)) {
         discard;
     }
-    if (material.blendMode == 2u) {
-        outColor = vec4((albedo + surface.emissive) * opacity, opacity);
-        return;
-    }
-
-    // Unlit viewport mode: albedo (+ emissive), skip lighting
-    if (ubo.shadingMode > 0.5) {
-        outColor = vec4(albedo + surface.emissive, opacity);
+    // One test for everything without dynamic lighting: testing for each kind here cost lit materials up to 6% of their
+    // GPU time.
+    if ((material.textureChannels & 0x100u) != 0u || ubo.shadingMode > 0.5) {
+        outColor = unlitColor(albedo, surface.emissive, opacity);
         return;
     }
 

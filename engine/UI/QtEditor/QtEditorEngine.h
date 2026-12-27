@@ -224,6 +224,10 @@ public:
     void SetPreRenderCallback(std::function<void(float dt)> callback) {
         m_preRenderCallback = std::move(callback);
     }
+    /// Runs as Play starts, before the scene is snapshotted, such as to undo an editor preview.
+    void SetBeforePlayCallback(std::function<void()> callback) {
+        m_beforePlayCallback = std::move(callback);
+    }
 
     void SetDebugOverlay(std::vector<EditorDebugLine> lines, std::vector<EditorDebugPoint> points) {
         m_debugLines = std::move(lines);
@@ -470,6 +474,7 @@ private:
     double m_runtimeMouseDeltaX = 0.0;
     double m_runtimeMouseDeltaY = 0.0;
     double m_runtimeScrollDeltaY = 0.0;
+    std::string m_runtimeTypedText;
     Hephaestus::InputSystem m_gameplayInput;
 
     // Vulkan resources (owned by main.cpp in legacy mode, but we need our own here)
@@ -483,6 +488,7 @@ private:
     // Render-relevant state extracted from the active scene once per frame, just before RenderFrame.
     Hephaestus::RenderScene m_renderScene;
     std::function<void(float dt)> m_preRenderCallback;
+    std::function<void()> m_beforePlayCallback;
     std::vector<EditorDebugLine> m_debugLines;
     std::vector<EditorDebugPoint> m_debugPoints;
     

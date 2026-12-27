@@ -5,7 +5,10 @@
 #include "../../Assets/AssetManager.h"
 #include "../../Assets/AssetPathPolicy.h"
 
+#include <QCheckBox>
 #include <QDialogButtonBox>
+#include <QSettings>
+#include <set>
 #include <QListWidgetItem>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -15,9 +18,19 @@
 namespace Hephaestus {
 namespace QtEditor {
 
-AssetPickerDialog::AssetPickerDialog(AssetType type, QWidget* parent)
+namespace {
+
+QString LowerExtension(const std::string& path) {
+    return QString::fromStdString(std::filesystem::path(path).extension().string()).toLower();
+}
+
+} // namespace
+
+AssetPickerDialog::AssetPickerDialog(AssetType type, QWidget* parent, const QStringList& defaultFormats,
+                                     const QString& formatsKey)
     : QDialog(parent)
     , m_type(type)
+    , m_formatsKey(formatsKey)
 {
     setWindowTitle(tr("Select %1").arg(QString::fromUtf8(ToString(type))));
     resize(420, 480);
@@ -26,6 +39,35 @@ AssetPickerDialog::AssetPickerDialog(AssetType type, QWidget* parent)
     m_search->setPlaceholderText(tr("Search…"));
     m_search->setClearButtonEnabled(true);
     layout->addWidget(m_search);
+    if (!formatsKey.isEmpty()) {
+        // The formats there are, each a toggle; the ones last left on (else the defaults) start on.
+        std::set<QString> formats;
+        for (const auto& asset : AssetManager::GetInstance().GetAssetsByType(type)) {
+            const QString extension = LowerExtension(asset.absolutePath);
+            if (!extension.isEmpty()) formats.insert(extension);
+        }
+        for (const QString& format : defaultFormats) formats.insert(format.toLower());
+        const QStringList shown =
+            QSettings().value(QStringLiteral("AssetPicker/") + formatsKey, defaultFormats).toStringList();
+        auto* row = new QHBoxLayout();
+        row->addWidget(new QLabel(tr("Formats:"), this));
+        for (const QString& format : formats) {
+            auto* toggle = new QCheckBox(format, this);
+            toggle->setChecked(shown.contains(format, Qt::CaseInsensitive));
+            connect(toggle, &QCheckBox::toggled, this, [this]() {
+                QStringList on;
+                for (const QCheckBox* box : m_formatToggles) {
+                    if (box->isChecked()) on << box->text();
+                }
+                QSettings().setValue(QStringLiteral("AssetPicker/") + m_formatsKey, on);
+                rebuildList();
+            });
+            m_formatToggles.push_back(toggle);
+            row->addWidget(toggle);
+        }
+        row->addStretch(1);
+        layout->addLayout(row);
+    }
     m_list = new QListWidget(this);
     layout->addWidget(m_list, 1);
     m_preview = new QLabel(this);
@@ -70,7 +112,14 @@ void AssetPickerDialog::rebuildList()
     std::sort(assets.begin(), assets.end(), [](const AssetInfo& a, const AssetInfo& b) {
         return a.name < b.name;
     });
+    QStringList formats; // empty: every format
+    for (const QCheckBox* box : m_formatToggles) {
+        if (box->isChecked()) formats << box->text();
+    }
     for (const auto& asset : assets) {
+        if (!m_formatToggles.empty() && !formats.contains(LowerExtension(asset.absolutePath))) {
+            continue;
+        }
         const QString name = QString::fromStdString(asset.name);
         std::string portable = Hephaestus::AssetPathPolicy::ToPortableKey(
             std::filesystem::path(AssetManager::GetInstance().GetProjectRoot()),
@@ -94,9 +143,10 @@ void AssetPickerDialog::rebuildList()
 }
 
 std::optional<QString> AssetPickerDialog::Choose(AssetType type, QWidget* parent,
-                                                 const QString& currentPath)
+                                                 const QString& currentPath, const QStringList& defaultFormats,
+                                                 const QString& formatsKey)
 {
-    AssetPickerDialog dialog(type, parent);
+    AssetPickerDialog dialog(type, parent, defaultFormats, formatsKey);
     if (!currentPath.isEmpty()) {
         for (int i = 0; i < dialog.m_list->count(); ++i) {
             if (dialog.m_list->item(i)->data(Qt::UserRole).toString().compare(

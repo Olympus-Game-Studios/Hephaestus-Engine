@@ -37,6 +37,10 @@ public:
 
     /// Drops every entry and the change log; entry 0 becomes defaultData. Ids from before are invalid.
     void Reset(size_t entrySize, const void* defaultData);
+    /// Entries hold, at byte offset, the base of a parameter block they read (0: none). Each live entry keeps a
+    /// reference to its block, so the block lives exactly as long as an entry that names it. Set before Reset; the
+    /// default entry never names a block.
+    void SetBlocks(class RenderParameterBlocks* blocks, size_t offset);
 
     /// The id of an entry with this data (entrySize bytes), with one more reference.
     uint32_t Acquire(const void* data);
@@ -65,9 +69,12 @@ public:
 
 private:
     static uint64_t Hash(const void* data, size_t size);
+    uint32_t blockOf(uint32_t id) const; ///< the block the entry names; 0: none
     void logChange(uint32_t id) { m_log.push_back(id); }
 
     size_t m_entrySize = 0;
+    class RenderParameterBlocks* m_blocks = nullptr;
+    size_t m_blockOffset = 0;
     std::vector<uint8_t> m_data;
     std::vector<uint32_t> m_refs;      ///< references per id; 0: free
     std::vector<uint64_t> m_hashes;    ///< data hash per id
@@ -103,6 +110,7 @@ public:
     void Clear();
     /// The base of a block holding values[0..count), with one more reference; 0 when count is 0.
     uint32_t Acquire(const Value* values, uint32_t count);
+    void AddRef(uint32_t base); ///< base 0 is ignored
     void Release(uint32_t base);
 
     const Value* Data() const { return m_values.data(); }
@@ -203,6 +211,9 @@ public:
     void InvalidateMaterial(MaterialId id);
     /// The record (RenderObjectId::index) is rebuilt when next used: a change to what its own copy draws with.
     void InvalidateRecord(uint32_t index);
+    /// Gives back the entries of shared materials no record uses any more (they are built again when next used), so
+    /// what they hold can be reused. Only between frames, before anything resolves: built-ins have no records.
+    void ReleaseUnused();
     /// Caches built from incomplete data are rebuilt when next used.
     void Retry() { ++m_retry; }
     /// Start of a frame on scene (may be null): releases the entries of records destroyed since the last call, or of

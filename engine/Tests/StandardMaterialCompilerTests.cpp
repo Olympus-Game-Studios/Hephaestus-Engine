@@ -8,8 +8,10 @@
 #include "Gfx/StandardMaterialCompiler.h"
 #include "Material/MaterialAsset.h"
 #include "Material/UniversalMaterial.h"
+#include "Render/RenderMaterialRegistry.h"
 #include "Scene/Components.h"
 
+#include <bit>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -111,13 +113,15 @@ bool LegacyPack(const MaterialComponent* values, const CompiledMaterialShader* p
     return complete;
 }
 
-/// The one documented difference: a scalar map that is not drawn reads no channel (its bits are 0).
+/// The documented differences: a scalar map that is not drawn reads no channel (its bits are 0), and additive materials
+/// carry the shader's unlit bit.
 void NormalizeLegacy(const MaterialComponent* v, MaterialUBO& legacy)
 {
     auto drawn = [](bool use, const std::string& path) { return use && !path.empty(); };
     if (!v || !drawn(v->useRoughnessTexture, v->roughnessTexturePath)) legacy.textureChannels &= ~3u;
     if (!v || !drawn(v->useMetallicTexture, v->metallicTexturePath)) legacy.textureChannels &= ~(3u << 2);
     if (!v || !drawn(v->useAoTexture, v->aoTexturePath)) legacy.textureChannels &= ~(3u << 4);
+    if (legacy.blendMode == 2) legacy.textureChannels |= kStandardUnlit;
 }
 
 std::string WordDifferences(const MaterialUBO& a, const MaterialUBO& b)
@@ -284,7 +288,7 @@ void DefaultsBlendModesParticles()
     CHECK(Same(Compile(&defaults, b), legacy)); // no material and default semantics draw the same
 
     for (MaterialBlendMode m : {MaterialBlendMode::Opaque, MaterialBlendMode::AlphaBlend, MaterialBlendMode::Additive,
-                                MaterialBlendMode::Masked}) {
+                                MaterialBlendMode::Masked, MaterialBlendMode::Multiply, MaterialBlendMode::Multiply2x}) {
         MaterialComponent component;
         component.blendMode = m;
         CHECK(StandardBlendMode(LowerMaterial(component).surface.coverage) == static_cast<uint32_t>(m));
@@ -451,6 +455,75 @@ void ParameterBlocks()
           values[2][0] == 0.1f);
 }
 
+/// Baked lightmaps and texture layers (shader interface version 3), and what older graph programs do with them.
+void LightmapLayersAndOldPrograms()
+{
+    FakeSlots slots;
+    RenderParameterBlocks blocks;
+    MaterialUBO out;
+    MaterialComponent values;
+    values.useLightmap = true;
+    values.lightmapTexturePath = "textures/lightmap.png";
+    values.layers.resize(2);
+    values.layers[0].frames = {"textures/a.png", "textures/b.png"};
+    values.layers[0].scroll[1] = 0.25f;
+    values.layers[0].clamp = true;
+    values.layers[1].source = MaterialLayer::Source::Lightmap;
+    values.layers[1].src = MaterialLayer::Factor::DstColor;
+    const UniversalMaterial lit = LowerMaterial(values);
+    CHECK(CompileStandardMaterial(&lit, nullptr, slots, out, 0, &blocks));
+    const uint32_t lightmap = slots.slots.at({"textures/lightmap.png", false}), a = slots.slots.at({"textures/a.png", false}),
+                   b = slots.slots.at({"textures/b.png", false});
+    CHECK(out.lightmapTextureIndex == lightmap && out.reserved == 0);
+    CHECK(out.textureChannels & kStandardUnlit);
+    CHECK(out.layerCount == 2 && out.layerBase != 0 && blocks.BlockSize(out.layerBase) == 2 * kStandardLayerVec4s);
+    const auto* packed = blocks.Data() + out.layerBase;
+    CHECK(std::bit_cast<uint32_t>(packed[0][0]) == 0x100u && std::bit_cast<uint32_t>(packed[0][2]) == 2);
+    CHECK(packed[6][3] == 0.25f);
+    CHECK((std::bit_cast<uint32_t>(packed[kStandardLayerVec4s][0]) & 0xffu) == uint32_t(MaterialLayer::Source::Lightmap));
+    std::set<uint32_t> read;
+    ForEachStandardLayerTexture(packed, out.layerCount, [&](uint32_t slot) { read.insert(slot); });
+    CHECK((read == std::set<uint32_t>{0, a, b}));
+
+    // Equal layers share a block; a layer reading a lightmap that is missing draws white; no storage, no layers.
+    MaterialUBO again;
+    CompileStandardMaterial(&lit, nullptr, slots, again, 0, &blocks);
+    CHECK(Same(out, again) && blocks.RefCount(out.layerBase) == 2);
+    slots.missing = {"textures/lightmap.png"};
+    CHECK(!CompileStandardMaterial(&lit, nullptr, slots, again, 0, &blocks));
+    CHECK(again.lightmapTextureIndex == 0);
+    CHECK((std::bit_cast<uint32_t>(blocks.Data()[again.layerBase + kStandardLayerVec4s][0]) & 0xffu) ==
+          uint32_t(MaterialLayer::Source::White));
+    slots.missing.clear();
+    CompileStandardMaterial(&lit, nullptr, slots, again);
+    CHECK(again.layerCount == 0 && again.layerBase == 0);
+
+    // Programs from before version 3 cannot draw these features, and address only the first 128 textures.
+    CompiledMaterialShader program;
+    program.textures = {{"textures/graph.png", false}};
+    MaterialComponent plain;
+    plain.useAlbedoTexture = true;
+    plain.albedoTexturePath = "textures/a.png";
+    const UniversalMaterial simple = LowerMaterial(plain);
+    MaterialComponent multiply;
+    multiply.blendMode = MaterialBlendMode::Multiply;
+    const UniversalMaterial stain = LowerMaterial(multiply);
+    CHECK((Compile(&stain, slots).textureChannels & kStandardUnlit) && !(Compile(&simple, slots).textureChannels & kStandardUnlit));
+    for (uint32_t version : {1u, 2u}) {
+        program.interfaceVersion = version;
+        CHECK(StandardProgramOutdated(lit, program) && StandardProgramOutdated(LowerMaterial(multiply), program));
+        CHECK(!StandardProgramOutdated(simple, program));
+    }
+    program.interfaceVersion = kMaterialShaderInterfaceVersion;
+    CHECK(!StandardProgramOutdated(lit, program));
+    slots.slots[{"textures/graph.png", false}] = kOldMaterialTextureSlots;
+    CHECK(CompileStandardMaterial(&simple, &program, slots, out) && out.graphTextureSlots[0] == kOldMaterialTextureSlots);
+    program.interfaceVersion = 2;
+    // The texture is there, so the material is complete: compiling it again would change nothing.
+    CHECK(CompileStandardMaterial(&simple, &program, slots, out) && out.graphTextureSlots[0] == 0);
+    CHECK(out.albedoTextureIndex == a);
+}
+
 int main(int argc, char** argv)
 {
     const fs::path repo = argc > 1 ? fs::path(argv[1]) : fs::current_path();
@@ -460,6 +533,7 @@ int main(int argc, char** argv)
     DefaultsBlendModesParticles();
     Extensions();
     ParameterBlocks();
+    LightmapLayersAndOldPrograms();
     ChannelsCompletenessDeterminism();
     if (const char* bench = std::getenv("HEPHAESTUS_MATERIAL_BENCH"); bench && std::string(bench) == "1") Bench();
     if (g_failures) {

@@ -26,6 +26,8 @@ public:
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t mipLevels = 1;
+    /// How CreateSampler samples past the edges: REPEAT for tiling material UVs; the UI asks for CLAMP_TO_EDGE.
+    VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     uint32_t sourceWidth = 0;  ///< the file's size before LoadFromFile's maxDimension halved it
     uint32_t sourceHeight = 0;
 

@@ -9,6 +9,7 @@
 #include <unordered_set>
 
 #include <nlohmann/json.hpp>
+#include "../../Scene/MaterialLayersJson.h"
 
 namespace MaterialEditor {
 namespace {

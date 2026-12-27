@@ -421,6 +421,8 @@ void VisibilityAndEligibility()
     Entity viewModel = AddMesh(scene, "ViewModel", Vec3(2, 0, 0));
     viewModel.GetComponent<MeshRendererComponent>().viewModel = true;
     Entity editorOnly = AddMesh(scene, "EditorOnly", Vec3(3, 0, 0));
+    Entity offscreen = AddMesh(scene, "Offscreen", Vec3(7, 0, 0));
+    offscreen.GetComponent<MeshRendererComponent>().renderTarget = "monitor";
     editorOnly.GetComponent<MeshRendererComponent>().hideInGame = true;
     Entity dynamic = AddMesh(scene, "Dynamic", Vec3(4, 0, 0));
     auto& body = dynamic.AddComponent<RigidBodyComponent>();
@@ -435,6 +437,8 @@ void VisibilityAndEligibility()
     CHECK(!get(hidden)->ShadowEligible() && !get(hidden)->RayTraceEligible());
     CHECK(!get(noShadow)->ShadowEligible() && get(noShadow)->RayTraceEligible());
     CHECK(!get(viewModel)->ShadowEligible() && !get(viewModel)->RayTraceEligible());
+    CHECK(get(offscreen)->Has(Hephaestus::kRenderToTarget) && renderScene.Path(get(offscreen)->renderTarget) == "monitor");
+    CHECK(!get(offscreen)->ShadowEligible() && !get(offscreen)->RayTraceEligible() && !get(offscreen)->ProbeStatic());
     CHECK(get(editorOnly)->ShadowEligible() && !get(editorOnly)->RayTraceEligible());
     CHECK(get(dynamic)->RayTraceEligible() && !get(dynamic)->ProbeStatic());
     CHECK(!get(noMesh)->Has(Hephaestus::kRenderHasMesh) && !get(noMesh)->ShadowEligible());
@@ -444,6 +448,14 @@ void VisibilityAndEligibility()
     renderScene.Synchronize(scene);
     CHECK(get(hidden)->ShadowEligible());
     CHECK(renderScene.Stats().contentChanged == 1);
+
+    offscreen.GetComponent<MeshRendererComponent>().renderTarget = "mirror";
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Path(get(offscreen)->renderTarget) == "mirror" && renderScene.Stats().contentChanged == 1);
+    offscreen.GetComponent<MeshRendererComponent>().renderTarget.clear();
+    renderScene.Synchronize(scene);
+    CHECK(!get(offscreen)->Has(Hephaestus::kRenderToTarget) && get(offscreen)->ShadowEligible());
+    ExpectMatchesFresh(renderScene, scene, "render targets");
 }
 
 void SceneSwitchingAndUnloading()

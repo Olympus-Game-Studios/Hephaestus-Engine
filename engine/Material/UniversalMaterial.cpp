@@ -38,6 +38,8 @@ MaterialCoverage Coverage(MaterialBlendMode mode)
     case MaterialBlendMode::AlphaBlend: return MaterialCoverage::Blended;
     case MaterialBlendMode::Additive: return MaterialCoverage::Additive;
     case MaterialBlendMode::Masked: return MaterialCoverage::Masked;
+    case MaterialBlendMode::Multiply: return MaterialCoverage::Multiply;
+    case MaterialBlendMode::Multiply2x: return MaterialCoverage::Multiply2x;
     case MaterialBlendMode::Opaque: break;
     }
     return MaterialCoverage::Opaque;
@@ -57,8 +59,12 @@ void DeriveRequirements(UniversalMaterial& material)
     case MaterialCoverage::Masked: r.required |= uint32_t(MaterialFeature::Masked); break;
     case MaterialCoverage::Blended: r.required |= uint32_t(MaterialFeature::Blended); break;
     case MaterialCoverage::Additive: r.required |= uint32_t(MaterialFeature::Additive); break;
+    case MaterialCoverage::Multiply:
+    case MaterialCoverage::Multiply2x: r.required |= uint32_t(MaterialFeature::MultiplyBlend); break;
     case MaterialCoverage::Opaque: break;
     }
+    if (s.lightmap) r.required |= uint32_t(MaterialFeature::Lightmap);
+    if (!s.layers.empty()) r.required |= uint32_t(MaterialFeature::Layers);
     if (s.normalTexture) r.optional |= uint32_t(MaterialFeature::NormalMap);
     if (s.metallicTexture || s.roughnessTexture || s.occlusionTexture) r.optional |= uint32_t(MaterialFeature::ScalarMaps);
 }
@@ -243,6 +249,13 @@ UniversalMaterial LowerMaterial(const MaterialComponent& m, std::vector<std::str
     s.alphaCutoff = m.opacityMask;
     s.uv = {m.useWorldAlignedTexture ? MaterialUvSource::WorldAligned : MaterialUvSource::Mesh0,
             m.worldTextureScale};
+    s.lightmap = Texture(m.useLightmap, m.lightmapTexturePath, MaterialColorSpace::Srgb, MaterialTextureRead::Rgb,
+                         "useLightmap", diagnostics);
+    s.layers = m.layers;
+    if (s.layers.size() > kMaxMaterialLayers) {
+        Note(diagnostics, "Only the first " + std::to_string(kMaxMaterialLayers) + " layers are drawn");
+        s.layers.resize(kMaxMaterialLayers);
+    }
     if (s.coverage == MaterialCoverage::Opaque &&
         std::clamp(s.opacity, 0.0f, 1.0f) < std::clamp(s.alphaCutoff, 0.0f, 1.0f)) {
         Note(diagnostics, "Opaque with opacity below opacityMask: every fragment is cut out");

@@ -3,8 +3,12 @@
 #include "AddComponentPopup.h"
 
 #include <QEvent>
+#include <QGuiApplication>
+#include <QScreen>
 #include <QKeyEvent>
 #include <QVBoxLayout>
+
+#include <algorithm>
 
 namespace Hephaestus {
 namespace QtEditor {
@@ -37,12 +41,23 @@ AddComponentPopup::AddComponentPopup(QWidget* parent)
     });
 }
 
-void AddComponentPopup::Present(const QPoint& globalPos, const std::vector<AddComponentItem>& items)
+void AddComponentPopup::Present(const QPoint& globalPos, const std::vector<AddComponentItem>& items, int flipBottomY)
 {
     m_items = items;
     m_search->clear();
     rebuildList();
-    move(globalPos);
+    adjustSize();
+    QPoint pos = globalPos;
+    if (QScreen* screen = QGuiApplication::screenAt(globalPos)) {
+        const QRect area = screen->availableGeometry();
+        // Open upward (ending at flipBottomY, e.g. the button's top) when there is no room below.
+        if (pos.y() + height() > area.bottom()) {
+            pos.setY((flipBottomY != INT_MIN ? flipBottomY : globalPos.y()) - height());
+        }
+        pos.setX(std::clamp(pos.x(), area.left(), std::max(area.left(), area.right() - width())));
+        pos.setY(std::clamp(pos.y(), area.top(), std::max(area.top(), area.bottom() - height())));
+    }
+    move(pos);
     show();
     m_search->setFocus();
 }

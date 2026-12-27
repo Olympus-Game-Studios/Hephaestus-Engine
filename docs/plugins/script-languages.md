@@ -138,3 +138,54 @@ New services are only appended to the table. Check `structSize` before using a m
 - Languages stay registered until the editor restarts, even if their plugin is disabled.
 
 `engine/Tests/ScriptLanguageTestPlugin.c` is a complete minimal language written in C, used by `ScriptLanguagePluginTests` and `PackageLayoutTests`. `Plugins/CppScripting` is a full first-party language: it compiles each `.cpp` script into a DLL with the user's Visual Studio and implements every optional callback.
+
+## Game modules
+
+A runtime module can also export native game modules: gameplay code that runs for the whole play session rather than per entity. See [GameModuleAPI.h](../../engine/PluginAPI/GameModuleAPI.h).
+
+```c
+static const HPGameModule g_game = {
+    sizeof(HPGameModule), HP_GAME_MODULE_API_VERSION,
+    "com.example.mygame", "My Game", BeginPlay, Update, EndPlay
+};
+static const HPGameModule* const g_games[] = { &g_game };
+
+HP_SCRIPT_LANGUAGE_EXPORT const HPGameModule* const*
+HP_GetGameModules(uint32_t hostApiVersion, uint32_t* count) {
+    if (hostApiVersion != HP_GAME_MODULE_API_VERSION) return NULL;
+    *count = 1;
+    return g_games;
+}
+```
+
+`BeginPlay` receives the `HPScriptHostAPI` table and returns the module's session state (or `NULL` to sit the session out). `Update` runs once per frame before any script, and `EndPlay` runs when play stops, in reverse start order. A module may export languages, game modules or both; it fails to load only when it exports neither.
+
+Game modules, like scripts, can mount read only ZIP or PK3 archives with `archiveMount` and read their files with `archiveReadFile`. Mounted files share one namespace that ignores case, a later mount wins for the same path, and every mount is removed when play stops. A game that reads content the player owns (an install folder outside the project) mounts it this way at runtime, so it is never packaged.
+
+`meshCreate` builds an entity from triangle sections (`HPMeshSection`, one material slot each, counter-clockwise front faces, positions in metres). Its GPU buffers are freed when play stops, together with the session's archives.
+
+`meshUpdate` replaces that mesh's geometry, for animation: pass the same number of sections (their vertex and index counts may change); a section with a material changes that slot's material (a NULL one keeps it), and its bounds follow the new vertices. Uploads go to host visible buffers and never wait on the GPU, so a module can pose a model each frame.
+
+`meshSetViewModel` makes such a mesh a first-person view model: its position, rotation and scale are then in the view's frame (+X forward, +Y up, +Z right, metres), it draws in front of the world in play and casts no shadows. It follows the active camera entity, or the view camera the module drives when no entity has a camera. Pass 0 to make it an ordinary mesh again.
+
+`videoPlay` plays a video file (absolute, or relative to the project root) with its sound, for cutscenes. Each new frame becomes the image named by its `imageId`, so a UI image created with that image id (for example with `uiCreateWidget(..., HP_UI_IMAGE, imageId)` and scale mode `fit`) shows it, in packaged games and Editor Play. Call `videoUpdate` every frame while it plays; it returns 0 once the video has ended or failed, and `videoStop` then frees it and its image. Playing videos stop with play. Windows plays them through Media Foundation (MP4 with H.264 and AAC, and other formats Windows decodes); other platforms have no video backend yet, so `videoPlay` returns 0 there.
+
+`getKeyValues` copies an entity's Key Values component (string pairs you edit in the Inspector's Key Values table) into a buffer as key, NUL, value, NUL, and so on, ending with one more NUL, in the component's order. It returns the size that takes, so call it with a buffer size of 0 first to size the buffer; it returns 0 when the entity has no Key Values component. A game module can keep per-entity settings there, such as the keys of a level entity it imported into the scene.
+
+`audioGetLevel` returns how loud a sound started with `audioPlay` is at its playback position, from 0 to 1 (the peak of 20 ms of the file there), or 0 when it is not playing. Use it to move a talking character's mouth with its voice. The first call for a file decodes it once to build its level envelope.
+
+`uiGetLayoutSize` reports the game UI's size in layout units (1080 tall in games, as wide as the window's shape makes it), so a module can lay its menus out for any aspect ratio, and `uiGetMousePosition` reports the mouse in the same units, for hit testing the widgets a module places with `uiSet`.
+
+`viewCameraSetFieldOfView` and `viewCameraGetFieldOfView` set and read the view camera's vertical field of view in degrees, for a module that drives the view camera with no Camera entity (where `setCameraLens` has no lens to change).
+
+`renderTargetSet` asks for a render target: an off-screen image of the given size, drawn every frame from a camera at `eye` looking at `target` (engine units, +Y up, vertical field of view in degrees) over a transparent background. `meshSetRenderTarget` sends a mesh made by `meshCreate` into it: the mesh is then drawn there, unlit (its material's layers or albedo texture), and no longer in the view, its shadows or editor picking. A UI image whose image id is the target's shows it, so a 3D model can sit on top of the UI, such as a talking head in a subtitle box. The image is one frame behind the world, and targets are removed when play stops; a size of 0 removes one sooner.
+
+`timelinePlay`, `timelineStop`, `timelineGetTime` and `timelineIsPlaying` drive an entity's Timeline component, as Lua's `Timeline` table does: play from a time (firing the keys at that time too), stop, and read its time and whether it plays. Event keys on a timeline call the named function, with no arguments, on the target entity's script, a game module's script included.
+
+`screenshotSave` asks for a picture of the next finished frame (the view with its UI) as a PNG at a path, scaled down to at most a width; it is written a frame or two later, and not at all without a window. Take it before a menu draws over the view, such as on the frame a pause menu opens.
+
+Hiding a mesh with `setMeshVisible` turns off the colliders these calls gave it until it is shown again. `colliderAddMesh` gives an entity one static triangle-mesh collider (points in its local space, metres, three indices per triangle) that goes with it, like `colliderAddConvexHulls` but one body however many triangles: use it for a whole level. `bodyCreateSphere` makes an entity with a dynamic sphere body at a point, already moving, with its mass, bounce (restitution) and friction; it simulates from the next physics step under the engine's gravity, so read it back each frame with `getPosition`, `getRotation` and `getLinearVelocity`, and remove it with `destroyEntity`.
+
+`audioSetPosition` makes a sound started with `audioPlay` 3D at a point in metres: louder near it, panned to its side and duller far off, at full volume inside `minDistance` and silent at `maxDistance` (0 or less keeps the sound's own). `audioSetListener` places the ears for a module that drives the view itself; an active Camera entity moves them back each frame.
+
+`meshSetBackfaceCulling` draws a mesh made by `meshCreate` with its back faces culled (1) or both sides (0, the default), for geometry whose source culls them, such as id Tech 3 surfaces not marked two-sided.

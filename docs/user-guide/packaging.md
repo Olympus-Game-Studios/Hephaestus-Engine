@@ -32,7 +32,7 @@ For a quick test, **Play > Build and Run** (`Ctrl+B`, or a click on the **Build 
 
 Packages carry only what the renderers ticked in **Project Settings > Graphics** need. A game that supports Standard Performance alone has no ray tracing shaders, for example. See [Renderers and graphics quality](graphics-settings.md).
 
-**Report possibly unused assets** lists files nothing seems to reference. It's only advice: Hephaestus packages everything in your `assets` folder anyway, because scripts can load files by name and there's no way to know for sure what they'll ask for.
+**Report possibly unused assets** lists files nothing seems to reference. It's only advice: Hephaestus packages everything in your `assets` folder anyway, because scripts can load files by name and there's no way to know for sure what they'll ask for. Two kinds of file are left out: Blender and Maya scenes, and anything inside a folder named `EditorOnly`. Put content only the editor needs there, such as a preview mesh an entity draws with **Hide in Game**.
 
 ## What's in the package
 

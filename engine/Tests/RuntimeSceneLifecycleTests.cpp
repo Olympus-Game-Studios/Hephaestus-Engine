@@ -1,4 +1,3 @@
-#include "Animation/CharacterPlayback.h"
 #include "Automation/EntityRef.h"
 #include "Core/EditorCameraController.h"
 #include "Core/PlayModeManager.h"
@@ -60,7 +59,6 @@ void ScriptEngine::AwakeScripts() {}
 void ScriptEngine::DestroyScripts() {}
 void ScriptEngine::UpdateScripts(float) {}
 void ScriptEngine::LateUpdateScripts(float) {}
-void Hephaestus::CharacterAnimationSystem::Tick(Scene&, float) {}
 
 namespace {
 

@@ -142,7 +142,7 @@ class EditorMainWindow : public QMainWindow
 
 public:
     /** Editor 2.0 workspace modes; each keeps its own saved dock layout. */
-    enum class EditorMode { Default, Artist, Programmer };
+    enum class EditorMode { Default, Artist, Programmer, Animation };
 
     explicit EditorMainWindow(
         QWidget* parent = nullptr,
@@ -363,6 +363,8 @@ private:
     QDockWidget* m_codeEditorDock = nullptr;
     QDockWidget* m_searchDock = nullptr;
     QDockWidget* m_debuggerDock = nullptr;
+    QDockWidget* m_timelineDock = nullptr;
+    class TimelinePanel* m_timelinePanel = nullptr;
     ProjectSearchPanel* m_searchPanel = nullptr;
     DebuggerPanel* m_debuggerPanel = nullptr;
     QList<QShortcut*> m_debuggerShortcuts;

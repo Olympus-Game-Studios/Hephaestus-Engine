@@ -1,3 +1,4 @@
+#include "Assets/MeshAsset.h"
 #include "Core/EngineLog.h"
 #include "Physics/CharacterMotor.h"
 #include "Physics/JoltPhysicsEngine.h"
@@ -11,7 +12,9 @@
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
 
+#include <algorithm>
 #include <cmath>
+#include <memory>
 #include <iostream>
 #include <string>
 #include <tuple>
@@ -577,6 +580,53 @@ int main()
                           "restoring leaves a pose that was not interpolated alone");
         }
         world.Shutdown();
+    }
+
+    // A game module's level and grenade (colliderAddMesh, bodyCreateSphere): a small fast sphere thrown down at a
+    // one-sided triangle-mesh floor, a child of the level's mesh entity, bounces off it rather than passing through.
+    {
+        Physics::JoltPhysicsEngine world;
+        world.Initialize();
+        world.BeginPlayWorld(Physics::PhysicsLayerConfig::Seed());
+        float lowest = 100.0f;
+        {
+            Scene scene("MeshFloor");
+            Physics::JoltPhysicsSystem system(world);
+            Entity level = scene.CreateEntity("Level");
+            Entity collider = scene.CreateEntity("Collision");
+            auto mesh = std::make_shared<MeshData>();
+            const float corners[4][3] = {{-10, 0, -10}, {10, 0, -10}, {-10, 0, 10}, {10, 0, 10}};
+            mesh->vertices.resize(4);
+            for (int i = 0; i < 4; ++i) {
+                for (int c = 0; c < 3; ++c) mesh->vertices[i].pos[c] = corners[i][c];
+            }
+            mesh->indices = {0, 2, 1, 1, 2, 3}; // counter-clockwise seen from above
+            PhysicsShapeComponent floorShape;
+            floorShape.type = PhysicsShapeType::Mesh;
+            floorShape.triangles = mesh;
+            collider.AddComponent<PhysicsShapeComponent>(floorShape);
+            auto& floorBody = collider.AddComponent<RigidBodyComponent>();
+            floorBody.isStatic = true;
+            floorBody.motion = RigidBodyMotion::Static;
+            floorBody.mass = 0.0f;
+            floorBody.useGravity = false;
+            floorBody.layer = 1;
+            scene.SetParent(collider, level, false);
+            Entity grenade = scene.CreateEntity("Grenade");
+            grenade.GetComponent<TransformComponent>().position = Vec3(0.0f, 1.0f, 0.0f);
+            grenade.AddComponent<PhysicsShapeComponent>(PhysicsShapeComponent::CreateSphere(0.1f));
+            auto& body = grenade.AddComponent<RigidBodyComponent>();
+            body.SetMotion(RigidBodyMotion::Dynamic);
+            body.mass = 0.4f;
+            body.restitution = 0.5f;
+            body.linearVelocity = Vec3(2.0f, -15.0f, 0.0f);
+            for (int frame = 0; frame < 120; ++frame) {
+                system.Update(scene, 1.0f / 60.0f);
+                lowest = std::min(lowest, grenade.GetComponent<TransformComponent>().position.y);
+            }
+        }
+        world.Shutdown();
+        pass &= Check(lowest > 0.0f, "a fast sphere bounces off a static triangle-mesh floor (lowest " + std::to_string(lowest) + ")");
     }
 
     if (!pass) {

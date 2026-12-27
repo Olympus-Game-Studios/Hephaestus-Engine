@@ -70,7 +70,8 @@ void ProjectCardDelegate::paint(QPainter* painter, const QStyleOptionViewItem& o
 
     int textRight = timeRect.left() - kPadding;
     const QString mode = index.data(ProjectCardModel::EditorModeRole).toString();
-    if (mode == QLatin1String("default") || mode == QLatin1String("artist") || mode == QLatin1String("programmer")) {
+    if (mode == QLatin1String("default") || mode == QLatin1String("artist") || mode == QLatin1String("programmer") ||
+        mode == QLatin1String("animation")) {
         QFont badgeFont = SizedFont(option.font, 11, QFont::Medium);
         badgeFont.setLetterSpacing(QFont::AbsoluteSpacing, 0.4);
         const QString badgeText = mode.toUpper();

@@ -388,15 +388,16 @@ bool LoadGLTF(const std::filesystem::path& path, MeshData& outMesh, std::string&
         }
         const bool flipWinding = Determinant3(world) < 0.0f;
         // Primitives of one mesh often share their vertex accessors (one per material); load those vertices once.
-        std::map<std::array<int, 3>, std::pair<uint32_t, int>> loadedVertices;
+        std::map<std::array<int, 5>, std::pair<uint32_t, int>> loadedVertices;
         for (const json& primitive : meshes[static_cast<size_t>(meshIndex)].value("primitives", json::array())) {
             if (primitive.value("mode", 4) != 4 || !primitive.contains("attributes") ||
                 !primitive["attributes"].contains("POSITION")) {
                 continue;
             }
             const json& attributes = primitive["attributes"];
-            const std::array<int, 3> vertexKey = {attributes["POSITION"].get<int>(), attributes.value("NORMAL", -1),
-                                                  attributes.value("TEXCOORD_0", -1)};
+            const std::array<int, 5> vertexKey = {attributes["POSITION"].get<int>(), attributes.value("NORMAL", -1),
+                                                  attributes.value("TEXCOORD_0", -1), attributes.value("TEXCOORD_1", -1),
+                                                  attributes.value("COLOR_0", -1)};
             uint32_t base = static_cast<uint32_t>(outMesh.vertices.size());
             int vertexCount = 0;
             if (const auto shared = loadedVertices.find(vertexKey); shared != loadedVertices.end()) {
@@ -413,9 +414,22 @@ bool LoadGLTF(const std::filesystem::path& path, MeshData& outMesh, std::string&
             }
             std::vector<float> normals;
             std::vector<float> uvs;
+            std::vector<float> lightmapUvs;
+            std::vector<float> colors;
+            // COLOR_0 is VEC3 or VEC4 (alpha is not kept); TEXCOORD_1 is the lightmap UV set.
+            const int colorIndex = attributes.value("COLOR_0", -1);
+            const json accessorList = root.value("accessors", json::array());
+            const int colorComponents = colorIndex >= 0 && colorIndex < static_cast<int>(accessorList.size()) &&
+                                                accessorList[static_cast<size_t>(colorIndex)].value("type", "") == "VEC4"
+                                            ? 4
+                                            : 3;
             if (!ReadOptionalVecAttribute(root, buffers, attributes, "NORMAL", positions.count, 3, normals,
                                           errorMessage) ||
                 !ReadOptionalVecAttribute(root, buffers, attributes, "TEXCOORD_0", positions.count, 2, uvs,
+                                          errorMessage) ||
+                !ReadOptionalVecAttribute(root, buffers, attributes, "TEXCOORD_1", positions.count, 2, lightmapUvs,
+                                          errorMessage) ||
+                !ReadOptionalVecAttribute(root, buffers, attributes, "COLOR_0", positions.count, colorComponents, colors,
                                           errorMessage)) {
                 return false;
             }
@@ -437,9 +451,16 @@ bool LoadGLTF(const std::filesystem::path& path, MeshData& outMesh, std::string&
                 vert.normal[1] = normal.y;
                 vert.normal[2] = normal.z;
                 vert.color[0] = vert.color[1] = vert.color[2] = 1.0f;
+                for (int c = 0; c < 3 && !colors.empty(); ++c) {
+                    vert.color[c] = colors[static_cast<size_t>(i * colorComponents + c)];
+                }
                 if (!uvs.empty()) {
                     vert.texCoord[0] = uvs[static_cast<size_t>(i * 2)];
                     vert.texCoord[1] = uvs[static_cast<size_t>(i * 2 + 1)];
+                }
+                if (!lightmapUvs.empty()) {
+                    vert.lightmapUV[0] = lightmapUvs[static_cast<size_t>(i * 2)];
+                    vert.lightmapUV[1] = lightmapUvs[static_cast<size_t>(i * 2 + 1)];
                 }
                 outMesh.vertices.push_back(vert);
             }

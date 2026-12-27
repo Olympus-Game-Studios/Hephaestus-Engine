@@ -67,6 +67,9 @@ enum RenderObjectFlags : uint32_t {
     kRenderCharacterController = 1u << 10,
     kRenderDynamicBody = 1u << 11,        ///< entity has a non-static RigidBodyComponent
     kRenderHasMesh = 1u << 12,            ///< MeshRendererComponent::HasValidMesh
+    /// Drawn only into the off-screen image RenderObject::renderTarget names, never in the view, shadows, picking, ray
+    /// tracing or probes.
+    kRenderToTarget = 1u << 13,
 };
 
 /// Copy of a character's bone palette, the deformation input of skinned mesh parts.
@@ -81,6 +84,7 @@ struct RenderObject {
     entt::entity entity = entt::null;
     uint32_t entityId = UINT32_MAX;     ///< static_cast<uint32_t>(entity): ID buffer value and editor id lists
     uint32_t flags = 0;
+    uint32_t renderTarget = 0;          ///< interned MeshRendererComponent::renderTarget (0 = none)
     std::string name;                   ///< TagComponent, for diagnostics only
 
     Mat4 world;                         ///< entity world transform
@@ -118,13 +122,14 @@ struct RenderObject {
     bool Has(uint32_t flag) const { return (flags & flag) != 0; }
     /// Draws in shadow maps (before view filters): visible, has a mesh, casts shadows, not a view model.
     bool ShadowEligible() const {
-        return Has(kRenderVisible) && Has(kRenderHasMesh) && Has(kRenderCastShadows) && !Has(kRenderViewModel);
+        return Has(kRenderVisible) && Has(kRenderHasMesh) && Has(kRenderCastShadows) && !Has(kRenderViewModel) &&
+               !Has(kRenderToTarget);
     }
     /// Instances of the ray-traced scene: in-game visible, non-character, non-view-model geometry.
     /// Never camera-culled.
     bool RayTraceEligible() const {
         return Has(kRenderVisible) && Has(kRenderHasMesh) && !Has(kRenderHideInGame) && !Has(kRenderViewModel) &&
-               !Has(kRenderCharacter);
+               !Has(kRenderCharacter) && !Has(kRenderToTarget);
     }
     /// Static geometry that probe baking and the probe sun map use.
     bool ProbeStatic() const {

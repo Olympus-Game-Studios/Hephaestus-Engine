@@ -222,6 +222,12 @@ static void FramebufferResizeCallback(GLFWwindow* /*window*/, int /*width*/, int
     g_FramebufferResized = true;
 }
 
+static std::vector<uint32_t> g_TypedCodepoints;
+
+static void CharCallback(GLFWwindow* /*window*/, unsigned int codepoint) {
+    g_TypedCodepoints.push_back(codepoint);
+}
+
 static void ScrollCallback(GLFWwindow* /*window*/, double xoffset, double yoffset) {
     g_ScrollDeltaX += xoffset;
     g_ScrollDeltaY += yoffset;
@@ -588,6 +594,7 @@ int main(int argc, char* argv[]) {
 
     glfwSetFramebufferSizeCallback(window, FramebufferResizeCallback);
     glfwSetScrollCallback(window, ScrollCallback);
+    glfwSetCharCallback(window, CharCallback);
     
     Bootstrap::EndStage(InitStage::Window, true);
 
@@ -838,12 +845,17 @@ int main(int argc, char* argv[]) {
     PluginScriptHost pluginScripts;
     pluginScripts.SetLuaEngine(&luaEngine);
     pluginScripts.SetInputSystem(&inputSystem);
+    pluginScripts.SetMeshSink(PluginScriptHost::MeshSink{
+        [&frameRenderer](size_t handle, const std::string& name, const MeshData& mesh) {
+            return frameRenderer.Meshes().UploadDynamicMesh(handle, name, mesh);
+        },
+        [&frameRenderer](size_t handle) { frameRenderer.Meshes().ReleaseDynamicMesh(handle); }});
     for (const fs::path& module : Hephaestus::Plugins::StagedRuntimeModules(g_RuntimeRoot)) {
         std::string moduleError;
         if (ScriptLanguageRegistry::Instance().LoadModule(module, moduleError)) {
-            HP_LOG(Info, "Loaded script language module: " + module.filename().string());
+            HP_LOG(Info, "Loaded runtime module: " + module.filename().string());
         } else {
-            HP_LOG(Error, "Script language module failed to load: " + moduleError);
+            HP_LOG(Error, "Runtime module failed to load: " + moduleError);
         }
     }
     bool sceneReloadRequested = false;
@@ -953,6 +965,10 @@ int main(int argc, char* argv[]) {
             g_GameCameraPtr->position = vadd(g_GameCameraPtr->position, delta);
         }
     };
+    cameraBinding.setFieldOfView = [](float degrees) {
+        if (g_GameCameraPtr) g_GameCameraPtr->fovDeg = degrees;
+    };
+    cameraBinding.getFieldOfView = []() { return g_GameCameraPtr ? g_GameCameraPtr->fovDeg : 0.0f; };
     luaEngine.SetCameraBinding(std::move(cameraBinding));
     
     // Hydrate script components
@@ -1494,6 +1510,8 @@ int main(int argc, char* argv[]) {
         lastCursorY = cursorY;
         hasLastCursorPosition = true;
         inputSystem.AddScrollDelta(g_ScrollDeltaX, g_ScrollDeltaY);
+        for (const uint32_t codepoint : g_TypedCodepoints) inputSystem.AddTypedCodepoint(codepoint);
+        g_TypedCodepoints.clear();
         g_ScrollDeltaX = 0.0;
         g_ScrollDeltaY = 0.0;
 
