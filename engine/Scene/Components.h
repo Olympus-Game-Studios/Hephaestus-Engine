@@ -692,6 +692,9 @@ struct MaterialComponent {
     bool useWorldAlignedTexture = false;
     float worldTextureScale = 1.0f;  // Scale factor for world-space UV (1.0 = 1 meter per texture repeat)
 
+    /// Every member, so a new field can never be missed by the renderer's change detection (RenderScene).
+    bool operator==(const MaterialComponent&) const = default;
+
     MaterialComponent()
         : albedo(1.0f, 1.0f, 1.0f)
         , metallic(0.0f)

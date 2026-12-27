@@ -2870,7 +2870,7 @@ bool EngineFrameRenderer::createShadowResources()
     // Vertex input - only position needed
     VkVertexInputBindingDescription bindingDescription{};
     bindingDescription.binding = 0;
-    bindingDescription.stride = sizeof(float) * 11; // Same vertex format as main mesh
+    bindingDescription.stride = sizeof(Vertex); // Same vertex format as main mesh
     bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
     
     VkVertexInputAttributeDescription attributeDescription{};
@@ -7930,7 +7930,7 @@ void EngineFrameRenderer::OutlineRenderer::Init(VkDevice device, VkRenderPass re
     // Vertex input - same as main pipeline (position, normal, color, texcoord)
     VkVertexInputBindingDescription bindingDescription{};
     bindingDescription.binding = 0;
-    bindingDescription.stride = sizeof(float) * 11; // pos(3) + normal(3) + color(3) + texcoord(2)
+    bindingDescription.stride = sizeof(Vertex);
     bindingDescription.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
     
     std::array<VkVertexInputAttributeDescription, 4> attributeDescriptions{};

@@ -61,7 +61,12 @@ struct alignas(16) MaterialUBO {
     uint32_t graphPadding;
     uint32_t graphTextureSlots[16]; // shaders/triangle.frag graphTextureSlots, read by compiled material graphs
 };
-static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144);
+// Compiled Material Graph programs hold these offsets: moving a field needs a new kMaterialShaderInterfaceVersion.
+static_assert(offsetof(MaterialUBO, metallic) == 16 && offsetof(MaterialUBO, emissive) == 32);
+static_assert(offsetof(MaterialUBO, roughness) == 48 && offsetof(MaterialUBO, useAlbedoTexture) == 60);
+static_assert(offsetof(MaterialUBO, worldTextureScale) == 104 && offsetof(MaterialUBO, blendMode) == 128);
+static_assert(offsetof(MaterialUBO, graphParameterBase) == 136);
+static_assert(offsetof(MaterialUBO, graphTextureSlots) == 144 && sizeof(MaterialUBO) == 208);
 
 /// The renderer's texture table, as the compiler sees it.
 class StandardTextureSlots {

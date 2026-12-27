@@ -15,6 +15,7 @@ struct Vec3 {
     float x, y, z; 
     Vec3() : x(0), y(0), z(0) {}
     Vec3(float x, float y, float z) : x(x), y(y), z(z) {}
+    bool operator==(const Vec3&) const = default;
 };
 
 // Simple 4D vector

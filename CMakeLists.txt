@@ -195,6 +195,7 @@ endif()
 # ─────────────────────────────────────────────────────────────────────────────
 # Build Configuration Options
 # ─────────────────────────────────────────────────────────────────────────────
+option(HEPHAESTUS_BUILD_COMPAT_TESTS "Build material compatibility tests" ON)
 option(HEPHAESTUS_BUILD_EDITOR "Build the editor (HephaestusEngine.exe)" ON)
 option(HEPHAESTUS_BUILD_GAME "Build the standalone game runtime (HephaestusGame.exe)" ON)
 option(HEPHAESTUS_GAME_SCRIPTING "Start scripts (Lua and plugin languages) in the game runtime (Lua support itself follows LUA_FOUND)" ON)
@@ -1664,7 +1665,6 @@ endif()
 # ─────────────────────────────────────────────────────────────────────────────
 # Material compatibility tests
 # ─────────────────────────────────────────────────────────────────────────────
-option(HEPHAESTUS_BUILD_COMPAT_TESTS "Build material compatibility tests" ON)
 if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     include(CTest)
 

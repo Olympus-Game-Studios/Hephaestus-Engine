@@ -237,6 +237,61 @@ void TransformSynchronization()
     CHECK(object && SameMatrix(object->previousWorld, object->world));
 }
 
+// The previous world matrix is what motion vectors are built from: it must be the last synchronization's world while an
+// object moves and equal to the current one as soon as it stops, whatever else happens to the object meanwhile.
+void MotionHistory()
+{
+    Scene scene("Motion");
+    Entity e = AddMesh(scene, "E", Vec3(0, 0, 0));
+    Entity still = AddMesh(scene, "Still", Vec3(3, 0, 0));
+    e.AddComponent<MaterialComponent>();
+    RenderScene renderScene;
+    renderScene.Synchronize(scene);
+    auto settled = [&](Entity entity) {
+        const RenderObject* object = renderScene.FindByEntity(entity);
+        return object && SameMatrix(object->previousWorld, object->world);
+    };
+    auto move = [&](Entity entity, float x) { entity.GetComponent<TransformComponent>().position.x = x; };
+    CHECK(settled(e) && !renderScene.FindByEntity(e)->historyValid); // new: no motion and no history
+
+    // Moving every frame: previous is always exactly one synchronization behind.
+    for (int frame = 1; frame <= 3; ++frame) {
+        const Mat4 before = renderScene.FindByEntity(e)->world;
+        move(e, float(frame));
+        renderScene.Synchronize(scene);
+        const RenderObject* object = renderScene.FindByEntity(e);
+        CHECK(object->historyValid && SameMatrix(object->previousWorld, before) && !SameMatrix(object->world, before));
+        CHECK(settled(still));
+    }
+
+    // It stops, and something else about it changes in the same synchronization, then nothing changes.
+    e.GetComponent<MaterialComponent>().roughness = 0.9f;
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Stats().contentChanged == 1 && settled(e));
+    renderScene.Synchronize(scene);
+    CHECK(settled(e));
+
+    // It stops while its name keeps changing.
+    move(e, 10.0f);
+    renderScene.Synchronize(scene);
+    for (int frame = 0; frame < 3; ++frame) {
+        e.GetComponent<TagComponent>().tag = "Name" + std::to_string(frame);
+        renderScene.Synchronize(scene);
+        CHECK(settled(e));
+    }
+
+    // Removed right after moving; the object that takes its slot starts with no motion and no history.
+    move(e, 20.0f);
+    renderScene.Synchronize(scene);
+    const uint32_t slot = renderScene.FindByEntity(e)->id.index;
+    scene.DestroyEntity(e);
+    renderScene.Synchronize(scene);
+    Entity next = AddMesh(scene, "Next", Vec3(-5, 0, 0));
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.FindByEntity(next)->id.index == slot && settled(next));
+    CHECK(!renderScene.FindByEntity(next)->historyValid && settled(still));
+}
+
 void HierarchyUpdates()
 {
     Scene scene("Hierarchy");
@@ -991,6 +1046,7 @@ int main()
     DeletionAndRecreation();
     ComponentAddAndRemove();
     TransformSynchronization();
+    MotionHistory();
     HierarchyUpdates();
     MaterialOverridesAndMeshReplacement();
     AnimationAndSkinning();

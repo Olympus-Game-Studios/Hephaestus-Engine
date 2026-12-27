@@ -23,22 +23,6 @@ bool SameVec4(const Vec4& a, const Vec4& b) { return SameBits(&a, &b, sizeof(Vec
 bool SameMat4(const Mat4& a, const Mat4& b) { return SameBits(a.m, b.m, sizeof(a.m)); }
 bool SameAabb(const AABB& a, const AABB& b) { return SameVec3(a.min, b.min) && SameVec3(a.max, b.max); }
 
-bool SameMaterial(const MaterialComponent& a, const MaterialComponent& b)
-{
-    return SameVec3(a.albedo, b.albedo) && a.metallic == b.metallic && a.roughness == b.roughness && a.ao == b.ao &&
-           SameVec3(a.emissive, b.emissive) && a.emissiveStrength == b.emissiveStrength &&
-           a.reflectionStrength == b.reflectionStrength && a.specular == b.specular && a.opacity == b.opacity &&
-           a.opacityMask == b.opacityMask && a.refraction == b.refraction && a.blendMode == b.blendMode &&
-           a.useAlbedoTexture == b.useAlbedoTexture && a.albedoTexturePath == b.albedoTexturePath &&
-           a.useNormalTexture == b.useNormalTexture && a.normalTexturePath == b.normalTexturePath &&
-           a.useRoughnessTexture == b.useRoughnessTexture && a.roughnessTexturePath == b.roughnessTexturePath &&
-           a.useMetallicTexture == b.useMetallicTexture && a.metallicTexturePath == b.metallicTexturePath &&
-           a.useAoTexture == b.useAoTexture && a.aoTexturePath == b.aoTexturePath &&
-           a.roughnessChannel == b.roughnessChannel && a.metallicChannel == b.metallicChannel &&
-           a.aoChannel == b.aoChannel && a.useWorldAlignedTexture == b.useWorldAlignedTexture &&
-           a.worldTextureScale == b.worldTextureScale;
-}
-
 // Same order of operations as TransformComponent::GetLocalMatrix, so world matrices match
 // Scene::GetWorldTransform bit for bit.
 Mat4 LocalMatrix(const Vec3& position, const Vec3& rotation, const Vec3& scale)
@@ -208,7 +192,7 @@ bool RenderScene::syncMaterial(RenderObject& object, const MaterialComponent* ma
         object.material = std::make_unique<MaterialComponent>(*material); // identity on request (RequestMaterialId)
         return true;
     }
-    if (SameMaterial(*object.material, *material)) return false;
+    if (*object.material == *material) return false;
     *object.material = *material; // in place: same identity (if any), new revision
     if (m_materialStore) m_materialStore->Changed(object.materialId, object.material.get());
     return true;
@@ -531,7 +515,7 @@ bool RenderScene::contentMatches(const entt::registry& registry, entt::entity en
     if (object.name != (tag ? tag->tag : m_paths[0])) return false;
     const auto* material = registry.try_get<MaterialComponent>(entity);
     if (static_cast<bool>(material) != static_cast<bool>(object.material) ||
-        (material && !SameMaterial(*material, *object.material))) {
+        (material && *material != *object.material)) {
         return false;
     }
     return SamePose(object, (flags & kRenderCharacter) ? registry.try_get<CharacterComponent>(entity) : nullptr);
@@ -557,7 +541,11 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
 
     std::vector<uint32_t> order;
     order.reserve(m_ordered.size());
-    const std::vector<uint32_t> movedLastSync = std::move(m_movedLastSync);
+    // Last sync's motion is over: previous catches up with current before anything moves again, whatever else about
+    // the object changes in this sync. An object that moves now takes its previous world from here below.
+    for (uint32_t slot : m_movedLastSync) {
+        if (m_slots[slot].id) m_slots[slot].previousWorld = m_slots[slot].world;
+    }
     m_movedLastSync.clear();
 
     m_scratchEntities.assign(view.begin(), view.end());
@@ -746,14 +734,6 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
         if (poseChanged) ++m_stats.posesChanged;
     }
 
-    // Motion ended: previous catches up with current.
-    for (uint32_t slot : movedLastSync) {
-        RenderObject& object = m_slots[slot];
-        if (object.id && object.changedSync != m_syncSerial) {
-            object.previousWorld = object.world;
-        }
-    }
-
     // Each visit matched one live record, so more live records than visits means some entity left the view.
     if (m_liveObjects != visited || FullScan()) {
         m_stats.removalScan = true;
@@ -914,7 +894,7 @@ std::string RenderScene::CompareWithFreshExtraction(Scene& scene, const RenderSc
         }
         bool materialsMatch = a.materialPaths.size() == b.materialPaths.size() &&
                               static_cast<bool>(a.material) == static_cast<bool>(b.material) &&
-                              (!a.material || SameMaterial(*a.material, *b.material));
+                              (!a.material || *a.material == *b.material);
         for (size_t s = 0; materialsMatch && s < a.materialPaths.size(); ++s) {
             materialsMatch = Path(a.materialPaths[s]) == fresh.Path(b.materialPaths[s]);
         }
