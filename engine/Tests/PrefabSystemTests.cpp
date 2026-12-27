@@ -1159,6 +1159,95 @@ bool TestRigidBodyMotionInvariant(const fs::path& outDir) {
     return ok;
 }
 
+// Lightmaps and texture layers set on an entity's own material: scene files, prefabs and prefab overrides keep them.
+bool TestMaterialTexturesPersist(const fs::path& outDir) {
+    bool ok = true;
+    MaterialComponent authored;
+    authored.useLightmap = true;
+    authored.lightmapTexturePath = "assets/textures/Room_LM.png";
+    authored.refraction = 0.25f;
+    authored.roughnessChannel = 1;
+    MaterialLayer base;
+    base.frames = {"assets/textures/A \"1\".png", "assets/textures/B.png"};
+    base.frameRate = 7.5f;
+    base.scroll[1] = 0.5f;
+    MaterialLayer light;
+    light.source = MaterialLayer::Source::Lightmap;
+    light.src = MaterialLayer::Factor::DstColor;
+    light.alphaWave.function = MaterialWave::Function::Sin;
+    authored.layers = {base, light};
+
+    // Scene file, written and opened twice.
+    Scene scene("Materials");
+    scene.CreateEntity("Wall").AddComponent<MaterialComponent>() = authored;
+    scene.CreateEntity("Plain").AddComponent<MaterialComponent>();
+    const std::string text = SceneSerializer(scene).SerializeToString();
+    Scene reopened("Reopened");
+    ok &= Check(SceneSerializer::DeserializeFromString(reopened, text), "a scene with layers opens");
+    Entity wall = FindByTag(reopened, "Wall");
+    ok &= Check(wall && wall.GetComponent<MaterialComponent>() == authored, "a scene keeps every material value");
+    ok &= Check(FindByTag(reopened, "Plain").GetComponent<MaterialComponent>() == MaterialComponent(),
+                "a material without them stays without them");
+    Scene again("Again");
+    ok &= Check(SceneSerializer::DeserializeFromString(again, SceneSerializer(reopened).SerializeToString()) &&
+                    FindByTag(again, "Wall").GetComponent<MaterialComponent>() == authored,
+                "a second save and open changes nothing");
+    Scene damaged("Damaged");
+    ok &= Check(SceneSerializer::DeserializeFromString(damaged, R"({"scene":{"name":"D"},"entities":[{"id":1,"name":"Wall",
+        "components":{"Tag":"Wall","Material":{"metallic":0.5,"layers":[{"frames":["a.png"],"frameRate":"fast"}]}}}]})"),
+                "a malformed layer does not stop the scene from opening");
+    if (Entity broken = FindByTag(damaged, "Wall"); broken && broken.HasComponent<MaterialComponent>()) {
+        ok &= Check(broken.GetComponent<MaterialComponent>().layers.empty() &&
+                        Near(broken.GetComponent<MaterialComponent>().metallic, 0.5f),
+                    "a malformed layer is dropped alone");
+    } else {
+        ok &= Check(false, "the damaged scene has its wall");
+    }
+
+    // Prefab file.
+    Entity root, shade;
+    if (!BuildLampHierarchy(scene, root, shade)) return Check(false, "build lamp");
+    shade.GetComponent<MaterialComponent>() = authored;
+    PrefabAsset asset;
+    const fs::path path = outDir / "LitLamp.hpprefab";
+    ok &= Check(SavePrefabFromHierarchy(scene, root, path, asset), "save prefab with layers");
+    Scene level("Level");
+    Entity instance = InstantiateAt(level, asset, path.generic_string(), Vec3(0.0f, 0.0f, 0.0f));
+    Entity part = instance ? FindChildByTag(level, instance, "Shade") : Entity{};
+    if (!Check(static_cast<bool>(part), "instantiate the lit lamp")) return false;
+    ok &= Check(part.GetComponent<MaterialComponent>() == authored, "a prefab keeps every material value");
+    PrefabOverrideSystem::SyncEntityOverrides(level, part);
+    ok &= Check(instance.GetComponent<PrefabInstanceComponent>().overrides.empty(), "an unchanged instance has no overrides");
+
+    // Overrides: one instance changes the layers and removes the lightmap.
+    auto& changed = part.GetComponent<MaterialComponent>();
+    changed.layers.pop_back();
+    changed.layers[0].frames = {"assets/textures/C.png"};
+    changed.useLightmap = false;
+    changed.lightmapTexturePath.clear();
+    changed.roughnessChannel = 0;
+    const MaterialComponent expected = changed;
+    PrefabOverrideSystem::SyncEntityOverrides(level, part);
+    Scene loaded("Loaded");
+    ok &= Check(SceneSerializer::DeserializeFromString(loaded, SceneSerializer(level).SerializeToString()),
+                "open a scene with material overrides");
+    Entity loadedLamp = FindByTag(loaded, "Lamp");
+    Entity loadedPart = loadedLamp ? FindChildByTag(loaded, loadedLamp, "Shade") : Entity{};
+    ok &= Check(loadedPart && loadedPart.GetComponent<MaterialComponent>() == expected,
+                "changed layers and a removed lightmap survive as overrides");
+    ok &= Check(PrefabOverrideSystem::RevertComponent(level, part, "Material") &&
+                    part.GetComponent<MaterialComponent>() == authored,
+                "reverting brings the prefab's lightmap and layers back");
+    // The other way: the prefab's material has neither, the instance adds them, then reverts.
+    MaterialComponent plain;
+    PrefabComponentEntry entry;
+    entry.type = "Material";
+    PrefabComponentIO::CaptureComponent(FindByTag(reopened, "Plain"), "Material", entry);
+    ok &= Check(PrefabComponentIO::ApplyEntry(wall, entry) && wall.GetComponent<MaterialComponent>() == plain,
+                "applying a whole plain material clears an earlier lightmap and layers");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1196,6 +1285,7 @@ int main(int argc, char** argv) {
     run("HierarchySceneComponentTypes", TestHierarchySceneComponentTypes, outDir);
     run("RigidBodyMotionInvariant", TestRigidBodyMotionInvariant, outDir);
     run("NestedPrefabs", TestNestedPrefabs, outDir);
+    run("MaterialTexturesPersist", TestMaterialTexturesPersist, outDir);
 
     if (failed > 0) {
         std::cerr << failed << " prefab test(s) failed\n";

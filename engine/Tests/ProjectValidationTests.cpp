@@ -65,6 +65,21 @@ int main() {
     ok &= Check(!Has(problems, "MATERIAL_UNSUPPORTED", ProblemSeverity::Error),
                 "a project without materials has no material problems");
 
+    // Textures named only by a material's lightmap or layers are part of the project too.
+    const auto missingTexture = [&](const std::string& name) {
+        for (const EditorProblem& problem : problems) {
+            if (problem.code == "ASSET_REFERENCE_MISSING" && problem.assetPath.find(name) != std::string::npos) return true;
+        }
+        return false;
+    };
+    Write(root / "assets" / "materials" / "Fire.hematerial",
+          R"({"name":"Fire","useLightmap":true,"lightmapTexturePath":"assets/textures/GoneLightmap.png",
+              "layers":[{"source":"texture","frames":["assets/textures/GoneLayer.png"]}]})");
+    problems = validator.validate(root);
+    ok &= Check(missingTexture("GoneLightmap.png"), "a missing lightmap is an error");
+    ok &= Check(missingTexture("GoneLayer.png"), "a missing layer texture is an error");
+    fs::remove(root / "assets" / "materials" / "Fire.hematerial");
+
     // Material compatibility (A4.6): an unknown required extension blocks packaging; an optional one warns, and
     // blocks only under the project's strict policy.
     Write(root / "assets" / "materials" / "Sparkle.hematerial",

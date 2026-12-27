@@ -1,5 +1,6 @@
 #include "PrefabComponentIO.h"
 
+#include "MaterialLayersJson.h"
 #include "Scene.h"
 #include "../Assets/AssetPathPolicy.h"
 #include "../Animation/Timeline.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <sstream>
 #include <unordered_set>
 
@@ -354,6 +356,12 @@ void CaptureMaterial(const MaterialComponent& material, JsonValue& data) {
     if (material.roughnessChannel != 0) data.objectValue["roughnessChannel"] = MakeNumber(material.roughnessChannel);
     if (material.metallicChannel != 0) data.objectValue["metallicChannel"] = MakeNumber(material.metallicChannel);
     if (material.aoChannel != 0) data.objectValue["aoChannel"] = MakeNumber(material.aoChannel);
+    if (material.refraction != 0.0f) data.objectValue["refraction"] = MakeNumber(material.refraction);
+    if (material.useLightmap || !material.lightmapTexturePath.empty()) {
+        data.objectValue["useLightmap"] = MakeBool(material.useLightmap);
+        data.objectValue["lightmapTexturePath"] = MakeString(material.lightmapTexturePath);
+    }
+    if (!material.layers.empty()) data.objectValue["layers"] = MaterialLayersToJsonValue(material.layers);
     data.objectValue["useWorldAlignedTexture"] = MakeBool(material.useWorldAlignedTexture);
     data.objectValue["worldTextureScale"] = MakeNumber(material.worldTextureScale);
 }
@@ -454,6 +462,22 @@ void ApplyMaterial(MaterialComponent& material, const JsonValue& data) {
                                 std::pair{"aoChannel", &material.aoChannel}}) {
         if (const JsonValue* value = data.Find(key); value && value->IsNumber()) {
             *channel = static_cast<uint32_t>(value->AsNumber()) & 3u;
+        }
+    }
+    if (const JsonValue* value = data.Find("refraction"); value && value->IsNumber()) {
+        material.refraction = static_cast<float>(value->AsNumber());
+    }
+    if (const JsonValue* value = data.Find("useLightmap")) {
+        material.useLightmap = ParseBoolLike(*value, material.useLightmap);
+    }
+    if (const JsonValue* value = data.Find("lightmapTexturePath"); value && value->IsString()) {
+        material.lightmapTexturePath = value->AsString();
+    }
+    if (const JsonValue* value = data.Find("layers")) {
+        std::string layerError;
+        if (!ParseMaterialLayers(*value, material.layers, layerError)) {
+            material.layers.clear();
+            std::cerr << "[PrefabComponentIO] Ignored a material's \"layers\": " << layerError << std::endl;
         }
     }
     if (const JsonValue* worldAlignedValue = data.Find("useWorldAlignedTexture")) {
@@ -1344,6 +1368,18 @@ void DiffJson(const JsonValue& current, const JsonValue& baseline,
     }
 }
 
+void AddOmittedKeys(const std::string& type, JsonValue& data) {
+    if (type != "Material" || !data.IsObject()) {
+        return;
+    }
+    for (const char* key : {"roughnessChannel", "metallicChannel", "aoChannel", "refraction"}) {
+        data.objectValue.emplace(key, MakeNumber(0.0));
+    }
+    data.objectValue.emplace("useLightmap", MakeBool(false));
+    data.objectValue.emplace("lightmapTexturePath", MakeString(""));
+    data.objectValue.emplace("layers", MakeArray());
+}
+
 void MergeOverrides(JsonValue& data, const std::unordered_map<std::string, PropertyValue>& properties) {
     if (!data.IsObject()) {
         data = MakeObject();
@@ -1609,7 +1645,9 @@ bool ApplyComponentJson(Entity entity, const std::string& type, const JsonValue&
 }
 
 bool ApplyEntry(Entity entity, const PrefabComponentEntry& entry) {
-    return ApplyComponentJson(entity, entry.type, entry.data, entry.enabled);
+    JsonValue data = entry.data;
+    AddOmittedKeys(entry.type, data);
+    return ApplyComponentJson(entity, entry.type, data, entry.enabled);
 }
 
 bool HasComponent(Entity entity, const std::string& type) {

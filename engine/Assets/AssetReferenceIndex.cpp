@@ -78,7 +78,7 @@ AssetReferenceFieldKind FieldKindFromKey(const std::string& key) {
     }
     if (key == "albedoTexturePath" || key == "normalTexturePath" ||
         key == "roughnessTexturePath" || key == "metallicTexturePath" ||
-        key == "aoTexturePath") {
+        key == "aoTexturePath" || key == "lightmapTexturePath") {
         return AssetReferenceFieldKind::TexturePath;
     }
     if (key == "scriptPath") {
@@ -194,6 +194,17 @@ bool AllowKeyForExtension(const std::string& ext, const std::string& key) {
     return false;
 }
 
+/// Arrays of asset paths: a mesh's materials, and the textures ("frames") of a material layer.
+AssetReferenceFieldKind PathArrayKind(const std::string& ext, const std::string& key, const std::string& parentKey) {
+    if (key == "appliedMaterialPaths" && AllowKeyForExtension(ext, key)) {
+        return AssetReferenceFieldKind::AppliedMaterialPath;
+    }
+    if (key == "frames" && parentKey == "layers" && (ext == ".hpscene" || ext == ".hpprefab" || ext == ".hematerial")) {
+        return AssetReferenceFieldKind::TexturePath;
+    }
+    return AssetReferenceFieldKind::Unknown;
+}
+
 std::string JoinLocation(const std::string& parent, const std::string& child) {
     if (parent.empty()) {
         return child;
@@ -289,12 +300,12 @@ void WalkCollect(CollectContext& ctx, const json& node, const std::string& locat
                         EmitReference(ctx, AssetReferenceFieldKind::NestedAssetPath, childLoc, value, true);
                     }
                 }
-            } else if (child.is_array() && key == "appliedMaterialPaths" &&
-                       AllowKeyForExtension(ctx.extension, key)) {
+            } else if (const AssetReferenceFieldKind kind = PathArrayKind(ctx.extension, key, parentKey);
+                       child.is_array() && kind != AssetReferenceFieldKind::Unknown) {
                 for (size_t i = 0; i < child.size(); ++i) {
                     if (child[i].is_string()) {
                         const std::string idxLoc = childLoc + "/" + std::to_string(i);
-                        EmitReference(ctx, AssetReferenceFieldKind::AppliedMaterialPath, idxLoc,
+                        EmitReference(ctx, kind, idxLoc,
                                       child[i].get_ref<const std::string&>(), false);
                     }
                 }
@@ -357,8 +368,8 @@ int WalkRewrite(json& node,
                     count += RewriteStringIfMatch(value, oldPath, newPath);
                     child = value;
                 }
-            } else if (child.is_array() && key == "appliedMaterialPaths" &&
-                       AllowKeyForExtension(extension, key)) {
+            } else if (child.is_array() &&
+                       PathArrayKind(extension, key, parentKey) != AssetReferenceFieldKind::Unknown) {
                 for (auto& entry : child) {
                     if (entry.is_string()) {
                         std::string value = entry.get<std::string>();
@@ -391,6 +402,7 @@ void CollectFallbackSceneKeys(CollectContext& ctx, const std::string& text) {
         "roughnessTexturePath",
         "metallicTexturePath",
         "aoTexturePath",
+        "lightmapTexturePath",
         "scriptPath",
         "clipPath",
         "hdriPath",

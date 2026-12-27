@@ -90,7 +90,7 @@ bool ReadJson(const std::filesystem::path& path, json& out, std::string& error) 
 bool IsKnownReferenceKey(const std::string& key) {
     static const std::set<std::string> keys = {
         "meshSource", "appliedMaterialPaths", "albedoTexturePath", "normalTexturePath",
-        "roughnessTexturePath", "metallicTexturePath", "aoTexturePath", "scriptPath",
+        "roughnessTexturePath", "metallicTexturePath", "aoTexturePath", "lightmapTexturePath", "scriptPath",
         "clipPath", "hdriPath", "hdrPath", "environmentPath", "skyboxPath", "skybox",
         "prefabPath", "blueprintPath", "resourcePath", "imageId", "backgroundImageId",
         "controller", "defaultScene", "lastScene", "defaultInputProfile",
@@ -106,12 +106,12 @@ void CollectRawPaths(const json& node, const std::string& parentKey,
             if (it.value().is_string() && IsKnownReferenceKey(it.key())) {
                 paths.push_back(it.value().get<std::string>());
             } else {
-                CollectRawPaths(it.value(), it.key(), paths);
+                CollectRawPaths(it.value(), parentKey == "layers" && it.key() == "frames" ? "layers/frames" : it.key(), paths);
             }
         }
     } else if (node.is_array()) {
         for (const auto& value : node) {
-            if (value.is_string() && parentKey == "appliedMaterialPaths") {
+            if (value.is_string() && (parentKey == "appliedMaterialPaths" || parentKey == "layers/frames")) {
                 paths.push_back(value.get<std::string>());
             } else {
                 CollectRawPaths(value, parentKey, paths);

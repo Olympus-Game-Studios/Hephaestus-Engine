@@ -56,6 +56,8 @@ Json MaterialToJson(const MaterialComponent& material)
         {"useMetallicTexture", material.useMetallicTexture},
         {"aoTexturePath", material.aoTexturePath},
         {"useAoTexture", material.useAoTexture},
+        {"lightmapTexturePath", material.lightmapTexturePath},
+        {"useLightmap", material.useLightmap},
         {"useWorldAlignedTexture", material.useWorldAlignedTexture},
         {"worldTextureScale", material.worldTextureScale},
     };
@@ -75,7 +77,7 @@ bool IsTextureProperty(const std::string& name)
 {
     static const char* const kTextures[] = {
         "albedoTexturePath", "normalTexturePath", "roughnessTexturePath",
-        "metallicTexturePath", "aoTexturePath",
+        "metallicTexturePath", "aoTexturePath", "lightmapTexturePath",
     };
     return std::find(std::begin(kTextures), std::end(kTextures), name) != std::end(kTextures);
 }
@@ -161,6 +163,9 @@ bool ApplyMaterialProperties(MaterialComponent& material, const Json& properties
             } else if (name == "aoTexturePath") {
                 material.aoTexturePath = path;
                 material.useAoTexture = !path.empty();
+            } else if (name == "lightmapTexturePath") {
+                material.lightmapTexturePath = path;
+                material.useLightmap = !path.empty();
             }
         } else if (name == "useAlbedoTexture") {
             if (!value.is_boolean()) {
@@ -192,6 +197,12 @@ bool ApplyMaterialProperties(MaterialComponent& material, const Json& properties
                 return false;
             }
             material.useAoTexture = value.get<bool>();
+        } else if (name == "useLightmap") {
+            if (!value.is_boolean()) {
+                outError = "Property 'useLightmap' must be a boolean";
+                return false;
+            }
+            material.useLightmap = value.get<bool>();
         } else {
             outError = "Unknown material property: " + name;
             return false;

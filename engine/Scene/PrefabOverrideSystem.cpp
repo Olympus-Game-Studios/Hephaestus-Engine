@@ -607,8 +607,13 @@ PrefabAsset PrefabOverrideSystem::CollapseNested(const PrefabAsset& expanded, co
                 for (const PrefabComponentEntry& component : part.components) {
                     const PrefabComponentEntry* base = FindAssetComponent(*original, component.type);
                     std::unordered_map<std::string, PropertyValue> changed;
-                    PrefabComponentIO::DiffJson(component.data, base ? base->data : PrefabComponentIO::MakeObject(),
-                                                changed);
+                    JsonValue mine = component.data;
+                    JsonValue theirs = base ? base->data : PrefabComponentIO::MakeObject();
+                    if (base) {
+                        PrefabComponentIO::AddOmittedKeys(component.type, mine);
+                        PrefabComponentIO::AddOmittedKeys(component.type, theirs);
+                    }
+                    PrefabComponentIO::DiffJson(mine, theirs, changed);
                     if (!changed.empty()) {
                         overrideData.componentOverrides[component.type].properties = std::move(changed);
                     }
@@ -728,6 +733,8 @@ void PrefabOverrideSystem::SyncEntityOverrides(Scene& scene, Entity entity) {
         JsonValue baseData = assetComp->data;
         StripRuntimeKeys(type, liveData);
         StripRuntimeKeys(type, baseData);
+        PrefabComponentIO::AddOmittedKeys(type, liveData);
+        PrefabComponentIO::AddOmittedKeys(type, baseData);
         std::unordered_map<std::string, PropertyValue> diff;
         PrefabComponentIO::DiffJson(liveData, baseData, diff);
         if (diff.empty()) {

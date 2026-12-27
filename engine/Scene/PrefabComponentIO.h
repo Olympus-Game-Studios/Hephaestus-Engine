@@ -29,6 +29,9 @@ bool JsonEquals(const JsonValue& a, const JsonValue& b, float epsilon = kEpsilon
 const JsonValue* GetPath(const JsonValue& root, const std::string& path);
 bool SetPath(JsonValue& root, const std::string& path, const JsonValue& value);
 
+/// Adds the default values of keys that captures leave out, so a value removed on one side is a difference and
+/// applying a whole component clears it.
+void AddOmittedKeys(const std::string& type, JsonValue& data);
 void DiffJson(const JsonValue& current, const JsonValue& baseline,
               std::unordered_map<std::string, PropertyValue>& outDiff,
               const std::string& prefix = {});

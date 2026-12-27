@@ -4,6 +4,7 @@
 #include "Scene.h"
 #include "Components.h"
 #include "Json.h"
+#include "MaterialLayersJson.h"
 #include "PrefabSerializer.h"
 #include "PrefabInstantiator.h"
 #include "PrefabOverrideSystem.h"
@@ -1403,6 +1404,22 @@ static bool DeserializeSceneText(Scene& scene, std::string_view contents, const 
                     *channel = static_cast<uint32_t>(value->AsNumber()) & 3u;
                 }
             }
+            if (const JsonValue* value = materialObj->Find("refraction"); value && value->IsNumber()) {
+                material.refraction = static_cast<float>(value->AsNumber());
+            }
+            if (const JsonValue* value = materialObj->Find("useLightmap")) {
+                material.useLightmap = ParseBoolLike(*value, material.useLightmap);
+            }
+            if (const JsonValue* value = materialObj->Find("lightmapTexturePath"); value && value->IsString()) {
+                material.lightmapTexturePath = value->AsString();
+            }
+            if (const JsonValue* value = materialObj->Find("layers")) {
+                std::string layerError;
+                if (!ParseMaterialLayers(*value, material.layers, layerError)) {
+                    material.layers.clear();
+                    std::cerr << "[SceneSerializer] Ignored a material's \"layers\": " << layerError << std::endl;
+                }
+            }
             if (const JsonValue* useWorldAlignedValue = materialObj->Find("useWorldAlignedTexture")) {
                 material.useWorldAlignedTexture = ParseBoolLike(*useWorldAlignedValue, material.useWorldAlignedTexture);
             }
@@ -2464,6 +2481,21 @@ std::string SceneSerializer::SerializeToString() const
                 if (channel != 0) {
                     oss << "          \"" << key << "\": " << channel << ",\n";
                 }
+            }
+            if (material->refraction != 0.0f) {
+                oss << "          \"refraction\": " << FormatFloat(material->refraction) << ",\n";
+            }
+            if (material->useLightmap || !material->lightmapTexturePath.empty()) {
+                oss << "          \"useLightmap\": " << (material->useLightmap ? "true" : "false") << ",\n";
+                oss << "          \"lightmapTexturePath\": \""
+                    << EscapeString(NormalizeAssetPathForSave(material->lightmapTexturePath)) << "\",\n";
+            }
+            if (!material->layers.empty()) {
+                std::vector<MaterialLayer> layers = material->layers;
+                for (MaterialLayer& layer : layers) {
+                    for (std::string& frame : layer.frames) frame = NormalizeAssetPathForSave(frame);
+                }
+                oss << "          \"layers\": " << MaterialLayersToJson(layers).dump() << ",\n";
             }
             oss << "          \"useWorldAlignedTexture\": " << (material->useWorldAlignedTexture ? "true" : "false") << ",\n";
             oss << "          \"worldTextureScale\": " << FormatFloat(material->worldTextureScale) << "\n";

@@ -284,6 +284,40 @@ bool TestRewriteAndMalformed(const fs::path& project) {
     return ok;
 }
 
+// A material's lightmap and the frames of its texture layers, in all three documents that can hold a material.
+bool TestLightmapAndLayerTextures(const fs::path& project) {
+    bool ok = true;
+    const std::string material = R"("useLightmap": true, "lightmapTexturePath": "assets/textures/Room_LM.png",
+        "layers": [{"source": "texture", "frames": ["assets/textures/Fire1.png", "assets/textures/Fire2.png"]},
+                   {"source": "lightmap"}])";
+    const fs::path documents[] = {project / "assets/materials/Fire.hematerial", project / "assets/scenes/Fire.hpscene",
+                                  project / "assets/prefabs/Fire.hpprefab"};
+    WriteText(documents[0], "{" + material + "}");
+    WriteText(documents[1], R"({"entities": [{"id": 1, "components": {"Material": {)" + material + "}}}]}");
+    WriteText(documents[2], R"({"nodes": [{"id": "a", "components": [{"type": "Material", "data": {)" + material + "}}]}]}");
+    AssetReferenceIndex index;
+    index.ScanProject(project);
+    for (const fs::path& document : documents) {
+        const auto refs = index.GetDependencies(document.lexically_relative(project).generic_string());
+        const std::string name = document.filename().generic_string();
+        ok &= Check(ContainsRef(refs, AssetReferenceFieldKind::TexturePath, "assets/textures/Room_LM.png"),
+                    name + " lists its lightmap");
+        ok &= Check(ContainsRef(refs, AssetReferenceFieldKind::TexturePath, "assets/textures/Fire1.png") &&
+                        ContainsRef(refs, AssetReferenceFieldKind::TexturePath, "assets/textures/Fire2.png"),
+                    name + " lists every layer frame");
+        ok &= Check(refs.size() == 3, name + " lists each texture once");
+    }
+    ok &= Check(index.GetReferrers("assets/textures/Fire2.png").size() == 3, "a layer texture knows its three users");
+    // Moving the textures updates every document.
+    index.RewriteReferences("assets/textures/Fire2.png", "assets/fx/Fire2.png");
+    index.RewriteReferences("assets/textures/Room_LM.png", "assets/fx/Room_LM.png");
+    index.ScanProject(project);
+    ok &= Check(index.GetReferrers("assets/fx/Fire2.png").size() == 3 && index.GetReferrers("assets/fx/Room_LM.png").size() == 3 &&
+                    index.GetReferrers("assets/textures/Fire2.png").empty(),
+                "moving a texture rewrites lightmap and layer references");
+    return ok;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -302,6 +336,7 @@ int main(int argc, char** argv) {
     bool ok = true;
     ok &= TestSceneAndPrefabIndex(scratch / "ProjA");
     ok &= TestRewriteAndMalformed(scratch / "ProjB");
+    ok &= TestLightmapAndLayerTextures(scratch / "ProjC");
 
     if (!ok) {
         return 1;

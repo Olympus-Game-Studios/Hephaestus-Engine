@@ -113,6 +113,46 @@ bool ParseLayer(const Json& json, MaterialLayer& layer, std::string& error) {
     return true;
 }
 
+Json ToJson(const JsonValue& value) {
+    switch (value.type) {
+    case JsonValue::Type::Bool: return value.boolValue;
+    case JsonValue::Type::Number: return value.numberValue;
+    case JsonValue::Type::String: return value.stringValue;
+    case JsonValue::Type::Array: {
+        Json out = Json::array();
+        for (const JsonValue& item : value.arrayValue) out.push_back(ToJson(item));
+        return out;
+    }
+    case JsonValue::Type::Object: {
+        Json out = Json::object();
+        for (const auto& [key, item] : value.objectValue) out[key] = ToJson(item);
+        return out;
+    }
+    default: return nullptr;
+    }
+}
+
+JsonValue FromJson(const Json& json) {
+    JsonValue value;
+    if (json.is_boolean()) {
+        value.type = JsonValue::Type::Bool;
+        value.boolValue = json.get<bool>();
+    } else if (json.is_number()) {
+        value.type = JsonValue::Type::Number;
+        value.numberValue = json.get<double>();
+    } else if (json.is_string()) {
+        value.type = JsonValue::Type::String;
+        value.stringValue = json.get<std::string>();
+    } else if (json.is_array()) {
+        value.type = JsonValue::Type::Array;
+        for (const Json& item : json) value.arrayValue.push_back(FromJson(item));
+    } else if (json.is_object()) {
+        value.type = JsonValue::Type::Object;
+        for (const auto& [key, item] : json.items()) value.objectValue.emplace(key, FromJson(item));
+    }
+    return value;
+}
+
 } // namespace
 
 bool ParseMaterialLayers(const Json& layersJson, std::vector<MaterialLayer>& layers, std::string& error) {
@@ -127,12 +167,25 @@ bool ParseMaterialLayers(const Json& layersJson, std::vector<MaterialLayer>& lay
     }
     for (const Json& json : layersJson) {
         MaterialLayer layer;
-        if (!ParseLayer(json, layer, error)) {
+        try {
+            if (!ParseLayer(json, layer, error)) {
+                return false;
+            }
+        } catch (const Json::exception& e) { // a number or flag of the wrong type
+            error = std::string("a layer has a bad value: ") + e.what();
             return false;
         }
         layers.push_back(std::move(layer));
     }
     return true;
+}
+
+bool ParseMaterialLayers(const JsonValue& layersJson, std::vector<MaterialLayer>& layers, std::string& error) {
+    return ParseMaterialLayers(ToJson(layersJson), layers, error);
+}
+
+JsonValue MaterialLayersToJsonValue(const std::vector<MaterialLayer>& layers) {
+    return FromJson(MaterialLayersToJson(layers));
 }
 
 Json MaterialLayersToJson(const std::vector<MaterialLayer>& layers) {
