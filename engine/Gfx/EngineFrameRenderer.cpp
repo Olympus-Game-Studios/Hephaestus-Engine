@@ -4598,10 +4598,10 @@ void EngineFrameRenderer::recordShadowPass(VkCommandBuffer cmd, uint32_t imageIn
     vkCmdEndRenderPass(cmd);
 }
 
-const MeshLodLevel* EngineFrameRenderer::drawnLevel(const RenderObject& object, size_t part, const MeshGPU& mesh,
-                                                   bool remember)
+const MeshLodLevel* EngineFrameRenderer::chooseLevel(const RenderObject& object, size_t part, const MeshGPU& mesh,
+                                                    bool remember)
 {
-    if (mesh.lods.empty() || m_quality.meshDetailError <= 0 || object.Has(kRenderViewModel)) return nullptr;
+    if (object.Has(kRenderViewModel)) return nullptr;
     // Pixels per mesh unit at the mesh's nearest point: projection scale over distance, times the object's scale.
     const Vec3 centre = vscale(vadd(mesh.bounds.min, mesh.bounds.max), 0.5f);
     const float* m = object.model.m;
@@ -6107,13 +6107,13 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 return (*materials)[slot];
             };
             const bool viewModel = depthLayer == kViewModelLayer;
-            const bool moved = synced && object.changedSync == scene->SyncSerial() && object.historyValid &&
+            const bool moved = moves && synced && object.changedSync == scene->SyncSerial() && object.historyValid &&
                                !SameMatrix(object.previousWorld, object.world);
             std::optional<MotionRow> motionRow; // made for the first part that needs it
             const auto motionItem = [&](const MeshGPU& mesh, uint32_t offset, uint32_t count, bool reactive) {
                 if (!motionRow) {
                     motionRow = {object.model, object.model};
-                    if (moves && moved) {
+                    if (moved) {
                         motionRow->previousModel =
                             SameMatrix(object.model, object.world)
                                 ? object.previousWorld

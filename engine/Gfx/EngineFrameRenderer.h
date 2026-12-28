@@ -939,7 +939,10 @@ private:
     void batchMotion();
     /// The coarser level of a mesh part the current view draws; null: the original. remember: the main view's choice,
     /// which keeps a mesh at a threshold from flickering.
-    const MeshLodLevel* drawnLevel(const RenderObject& object, size_t part, const MeshGPU& mesh, bool remember);
+    const MeshLodLevel* drawnLevel(const RenderObject& object, size_t part, const MeshGPU& mesh, bool remember) {
+        return mesh.lods.empty() || m_quality.meshDetailError <= 0 ? nullptr : chooseLevel(object, part, mesh, remember);
+    }
+    const MeshLodLevel* chooseLevel(const RenderObject& object, size_t part, const MeshGPU& mesh, bool remember);
     // shortcut: parts past the fourth of an object share the fourth's level memory; widen when models with more parts
     // flicker between levels.
     static constexpr size_t kLevelParts = 4;
