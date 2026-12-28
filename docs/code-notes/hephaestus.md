@@ -573,7 +573,7 @@ Layouts follow FigCraft pages "12 Material Editor", "13 UI Editor" (Layout mode 
 
 ## Test user data root (2026-11-11)
 
-- `engine/Core/AppPaths.cpp:SetUserDataRootOverride`: one override for both `LocalAppDataFor` (runtime log and crash dumps through `RuntimeBootstrap`) and `UserDataFor` (Lua storage and config roots in `GameMain.cpp`), so a test package writes nothing to the real per-user folder. Only `engine/Game/GameMain.cpp:main` sets it, from `HEPHAESTUS_USER_DATA_ROOT`, and only under `HEPHAESTUS_RUNTIME_AUTOMATION`, before `Bootstrap::Initialize` opens the log; Release runtimes compile the read out. The editor never sets it. Covered by `engine/Tests/AppPathsTests.cpp`.
+- `engine/Core/AppPaths.cpp:SetUserDataRootOverride`: one override for both `LocalAppDataFor` (runtime log and crash dumps through `RuntimeBootstrap`) and `UserDataFor` (Lua storage and config roots in `GameMain.cpp`), so a test package writes nothing to the real per-user folder. `engine/Game/GameMain.cpp:main` sets it from `HEPHAESTUS_USER_DATA_ROOT` before `Bootstrap::Initialize` opens the log, in automation builds and unpackaged runtimes; a shipped Release game ignores the variable. The editor, launcher and Qt tests call `IsolateUserData` first thing in `main`, which also moves the known folders and, on Windows, the registry that `QSettings` uses, and exits with 77 when any of it fails. Covered by `engine/Tests/AppPathsTests.cpp`.
 
 ## TDM route points (2026-11-11)
 

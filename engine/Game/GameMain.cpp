@@ -312,13 +312,21 @@ static fs::path GameUserData() {
     return Hephaestus::UserDataFor(g_Config.projectName.empty() ? std::string("HephaestusGame") : g_Config.projectName);
 }
 
+// Test runs keep saves, settings and logs out of the player's real folder. A shipped game never reads this.
+static const char* TestUserDataRoot() {
+#if !HEPHAESTUS_RUNTIME_AUTOMATION
+    std::error_code ec;
+    if (fs::exists(Hephaestus::ResourceRootFor(Hephaestus::ExecutableDirectory()) / "game.ini", ec)) return nullptr;
+#endif
+    const char* root = std::getenv("HEPHAESTUS_USER_DATA_ROOT");
+    return root && *root ? root : nullptr;
+}
+
 // Where an older engine kept the player's quality choice, imported once (ImportLegacyUserGraphics).
 static fs::path LegacyUserGraphicsPath() {
-#if HEPHAESTUS_RUNTIME_AUTOMATION
-    if (const char* root = std::getenv("HEPHAESTUS_USER_DATA_ROOT"); root && *root) {
+    if (TestUserDataRoot()) {
         return GameUserData() / "graphics.ini"; // tests never read the player's own
     }
-#endif
     std::string name = g_Config.projectName.empty() ? "HephaestusGame" : g_Config.projectName;
     for (char& c : name) {
         if (c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' ||
@@ -576,12 +584,9 @@ static void LoadConfigFile(GameConfig& config) {
 // ──────────────────────────────────────────────────────────────────────────────
 
 int main(int argc, char* argv[]) {
-#if HEPHAESTUS_RUNTIME_AUTOMATION
-    // Test packages keep saves, settings and logs out of the player's real folder.
-    if (const char* testRoot = std::getenv("HEPHAESTUS_USER_DATA_ROOT"); testRoot && *testRoot) {
+    if (const char* testRoot = TestUserDataRoot()) {
         Hephaestus::SetUserDataRootOverride(testRoot);
     }
-#endif
     // ── Bootstrap ─────────────────────────────────
     BootstrapConfig bootstrapConfig;
     bootstrapConfig.applicationName = "HephaestusGame";

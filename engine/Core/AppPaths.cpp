@@ -11,7 +11,9 @@
 #endif
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
+#include <utility>
 
 namespace Hephaestus {
 
@@ -113,6 +115,62 @@ std::filesystem::path UserDataFor(const std::filesystem::path& appName)
     const char* home = std::getenv("HOME");
     return home ? std::filesystem::path(home) / ".local" / "share" / appName : std::filesystem::path{};
 #endif
+}
+
+bool IsolateUserData(std::string& error)
+{
+    const char* named = std::getenv("HEPHAESTUS_USER_DATA_ROOT");
+    if (!named || !*named) {
+        return true;
+    }
+    std::error_code ec;
+    const std::filesystem::path root = std::filesystem::weakly_canonical(std::filesystem::u8path(named), ec);
+    const std::filesystem::path local = root / "AppData" / "Local";
+    const std::filesystem::path roaming = root / "AppData" / "Roaming";
+    for (const std::filesystem::path& folder : {local, roaming, root / "Documents"}) {
+        if (!ec) std::filesystem::create_directories(folder, ec);
+    }
+    if (ec) {
+        error = std::string("HEPHAESTUS_USER_DATA_ROOT cannot be used: ") + named + ": " + ec.message();
+        return false;
+    }
+#ifdef _WIN32
+    _wputenv_s(L"USERPROFILE", root.c_str());
+    _wputenv_s(L"LOCALAPPDATA", local.c_str());
+    _wputenv_s(L"APPDATA", roaming.c_str());
+    HKEY scratch = nullptr;
+    LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\HephaestusTest", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+                                     &scratch, nullptr);
+    if (status == ERROR_SUCCESS) {
+        status = RegOverridePredefKey(HKEY_CURRENT_USER, scratch);
+        RegCloseKey(scratch);
+    }
+    if (status != ERROR_SUCCESS) {
+        error = "the registry could not be redirected for this test run (error " + std::to_string(status) + ")";
+        return false;
+    }
+    // Windows resolves these through the redirected registry; anything else would be the user's own folder.
+    for (const auto& [id, expected] : {std::pair(FOLDERID_LocalAppData, local), std::pair(FOLDERID_RoamingAppData, roaming)}) {
+        wchar_t* found = nullptr;
+        const HRESULT known = SHGetKnownFolderPath(id, 0, nullptr, &found);
+        const bool moved = SUCCEEDED(known) && std::filesystem::equivalent(found, expected, ec);
+        CoTaskMemFree(found);
+        if (!moved) {
+            error = "Windows still reports the user's own folder instead of " + expected.string();
+            return false;
+        }
+    }
+#elif defined(__APPLE__)
+    error = "HEPHAESTUS_USER_DATA_ROOT is not supported on macOS: its preferences cannot be redirected";
+    return false;
+#else
+    setenv("HOME", root.c_str(), 1);
+    for (const char* name : {"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}) {
+        unsetenv(name);
+    }
+#endif
+    SetUserDataRootOverride(local);
+    return true;
 }
 
 } // namespace Hephaestus

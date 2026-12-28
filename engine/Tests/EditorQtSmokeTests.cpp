@@ -6,6 +6,7 @@
  * patterns used by Asset Browser search UX.
  */
 
+#include "IsolatedQtTest.h"
 #include "UI/QtEditor/PropertyEditors.h"
 #include "UI/QtEditor/EditorCommandSearch.h"
 #include "UI/QtEditor/CodeEditorPanel.h"
@@ -45,6 +46,8 @@
 
 class EditorQtSmokeTests : public QObject {
     Q_OBJECT
+public:
+    static void initMain() { RequireIsolatedUserData(); }
 private slots:
     // A floated panel becomes a normal top-level window (native title bar), and docks again from its menu.
     void floatingDockIsNativeWindow() {

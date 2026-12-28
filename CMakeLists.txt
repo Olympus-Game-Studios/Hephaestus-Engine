@@ -1230,6 +1230,7 @@ if(NOT TARGET Qt6::Svg)
 endif()
 add_executable(HephaestusLauncher
     engine/UI/Launcher/LauncherMain.cpp
+    engine/Core/AppPaths.cpp
     engine/UI/Launcher/LauncherProject.h
     engine/UI/Launcher/LauncherProjectManager.h
     engine/UI/Launcher/LauncherProjectManager.cpp
@@ -3202,6 +3203,14 @@ if(HEPHAESTUS_BUILD_QT_TESTS AND HEPHAESTUS_USE_QT AND Qt6_FOUND)
         message(STATUS "HEPHAESTUS_BUILD_QT_TESTS=ON but Qt6 Test not found; skipping")
     endif()
 endif()
+
+# Tests keep caches and settings out of the developer's own folders.
+get_property(HEPHAESTUS_ALL_TESTS DIRECTORY PROPERTY TESTS)
+if(HEPHAESTUS_ALL_TESTS)
+    set_property(TEST ${HEPHAESTUS_ALL_TESTS} APPEND PROPERTY ENVIRONMENT
+        "HEPHAESTUS_USER_DATA_ROOT=${CMAKE_BINARY_DIR}/test-user-data" "HEPHAESTUS_PIPELINE_CACHE=0")
+endif()
+unset(HEPHAESTUS_ALL_TESTS)
 
 # Keep test runners out of the editor/runtime output directory.  This preserves
 # a clean Release root for the three user-facing executables while leaving the

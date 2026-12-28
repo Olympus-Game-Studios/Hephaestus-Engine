@@ -1,13 +1,20 @@
 #include "LauncherWindow.h"
 #include "../QtEditor/EditorTheme.h"
 
+#include "../../Core/AppPaths.h"
 #include "../../ToolsCommon/VersionInfo.h"
 
 #include <QApplication>
 #include <QIcon>
 
+#include <iostream>
+
 int main(int argc, char** argv)
 {
+    if (std::string error; !Hephaestus::IsolateUserData(error)) {
+        std::cerr << "[Error] " << error << '\n';
+        return 77;
+    }
     QApplication app(argc, argv);
     QApplication::setApplicationName(QStringLiteral("HephaestusLauncher"));
     QApplication::setApplicationVersion(Hephaestus::Tools::VersionInfo::EngineVersion());

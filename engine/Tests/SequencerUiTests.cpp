@@ -6,6 +6,7 @@
  *        saved scene, and responsiveness with a large sequence. Offscreen; no Vulkan.
  */
 
+#include "IsolatedQtTest.h"
 #include "Animation/AnimationLibrary.h"
 #include "Animation/Timeline.h"
 #include "Core/EditorContext.h"
@@ -64,6 +65,9 @@ const AnimationTrack* TrackOf(const AnimationAsset& asset, const std::string& pr
 class SequencerUiTests : public QObject {
     Q_OBJECT
 
+public:
+    static void initMain() { RequireIsolatedUserData(); }
+private:
     EditorContext m_ctx;
     SequencerPanel* m_panel = nullptr;
     SequencerDocument* m_doc = nullptr;

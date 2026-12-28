@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <system_error>
 
 namespace Hephaestus {
@@ -56,6 +57,10 @@ std::filesystem::path LocalAppDataFor(const std::filesystem::path& appName);
 std::filesystem::path UserDataFor(const std::filesystem::path& appName);
 // Replaces the per-user folder root for LocalAppDataFor and UserDataFor (<root>/<appName>); empty restores the default.
 void SetUserDataRootOverride(const std::filesystem::path& root);
+// When HEPHAESTUS_USER_DATA_ROOT names a folder (test runs), moves everything this process keeps for the user there: the
+// override above, the known folders and home, and on Windows the registry's HKEY_CURRENT_USER, where QSettings lives (a
+// scratch key). Call it first in main. False means the run could still reach the user's own settings: exit with `error`.
+bool IsolateUserData(std::string& error);
 
 // Where logs go when LocalAppDataFor is empty: beside the resources, except a shipped .app
 // (which must not modify itself) logs to ~/Library/Logs/<app name>.
