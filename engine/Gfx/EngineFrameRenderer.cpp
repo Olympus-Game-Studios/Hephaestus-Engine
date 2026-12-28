@@ -1628,6 +1628,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     vmaGetHeapBudgets(m_device->allocator, budgets);
     for (uint32_t heap = 0; heap < memory->memoryHeapCount; ++heap) {
         sample.vmaBytes += budgets[heap].statistics.blockBytes;
+        sample.vmaUsedBytes += budgets[heap].statistics.allocationBytes;
         if (memory->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) sample.vmaBudgetBytes += budgets[heap].budget;
     }
     sample.pointLights = m_lightCounts.points;

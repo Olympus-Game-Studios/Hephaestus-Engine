@@ -49,6 +49,7 @@ struct FrameSample {
     uint32_t accelerationStructureBuilds = 0;
     uint64_t indexedTriangles = 0; ///< triangles submitted by indexed draws, all passes and instances
     uint64_t vmaBytes = 0;         ///< bytes VMA has allocated from device memory at the end of the frame
+    uint64_t vmaUsedBytes = 0;     ///< the part of vmaBytes that resources occupy
     uint64_t vmaBudgetBytes = 0;   ///< what the driver lets the process use of device-local memory, as VMA estimates it
     uint32_t pointLights = 0;      ///< lights the main view is lit by
     uint32_t spotLights = 0;

@@ -81,6 +81,7 @@ Json ToJson(const FrameSample& s)
             {"accelerationStructureBuilds", s.accelerationStructureBuilds},
             {"indexedTriangles", s.indexedTriangles},
             {"vmaBytes", s.vmaBytes},
+            {"vmaUsedBytes", s.vmaUsedBytes},
             {"uploadBytes", s.uploadBytes},
             {"renderScene",
              {{"syncMs", s.sceneSyncMs},
@@ -792,9 +793,13 @@ Json SummarizeRendererProfile(const EngineFrameRenderer& renderer, uint64_t firs
         {"batchMs", ToJson(column([](const FrameSample& s) { return s.shadowBatchMs; }))},
         {"recordMs", ToJson(column([](const FrameSample& s) { return s.shadowRecordMs; }))},
         {"memoryBytes", ToJson(column([](const FrameSample& s) { return static_cast<double>(s.shadowCullMemoryBytes); }))}};
-    uint64_t peak = 0;
-    for (const FrameSample& s : samples) peak = std::max(peak, s.vmaBytes);
+    uint64_t peak = 0, used = 0;
+    for (const FrameSample& s : samples) {
+        peak = std::max(peak, s.vmaBytes);
+        used = std::max(used, s.vmaUsedBytes);
+    }
     out["peakVmaBytes"] = peak;
+    out["peakVmaUsedBytes"] = used;
     return out;
 }
 

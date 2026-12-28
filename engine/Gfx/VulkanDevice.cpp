@@ -417,6 +417,8 @@ void VulkanDevice::createAllocator() {
   allocatorInfo.physicalDevice = physicalDevice;
   allocatorInfo.device = device;
   allocatorInfo.instance = instance;
+  // VMA grows its blocks up to this size. Its default of 256 MB leaves up to half of a small scene's memory unused.
+  allocatorInfo.preferredLargeHeapBlockSize = VkDeviceSize(64) << 20;
   if (m_rayQuery) {
     allocatorInfo.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     allocatorInfo.vulkanApiVersion = VK_API_VERSION_1_2;
