@@ -228,7 +228,8 @@ void TemporalResolve::Record(VkCommandBuffer cmd, TemporalHistory& history, cons
     const bool blend = view.accumulate && history.HasLastResult(view.scene);
     Push push;
     push.currentToPrevious = blend ? history.ReprojectionFrom(view.viewProj) : Mat4::Identity();
-    push.params = Vec4(kCurrentWeight, blend ? 0.0f : 1.0f, view.withMotion ? 1.0f : 0.0f, 0.0f);
+    history.m_frames = blend ? history.m_frames + 1 : 1;
+    push.params = Vec4(std::max(kCurrentWeight, 1.0f / static_cast<float>(history.m_frames)), blend ? 0.0f : 1.0f, view.withMotion ? 1.0f : 0.0f, 0.0f);
     push.cameraDepth = view.cameraDepth;
     push.frame = Vec4(static_cast<float>(view.sceneExtent.width), static_cast<float>(view.sceneExtent.height), view.jitter.x,
                       view.jitter.y);

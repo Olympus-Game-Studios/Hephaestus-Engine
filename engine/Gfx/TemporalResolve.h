@@ -51,6 +51,7 @@ private:
     uint32_t m_parity = 0;
     bool m_layoutReady = false;
     bool m_valid = false;
+    uint32_t m_frames = 0;  // since the history last started again
     SceneKey m_scene{};
     Mat4 m_previousViewProj = Mat4::Identity();
 };

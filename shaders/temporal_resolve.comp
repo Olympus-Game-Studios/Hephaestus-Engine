@@ -17,7 +17,7 @@ layout(set = 0, binding = 4) uniform sampler2D motionVectors; // rg = uv now - u
 
 layout(push_constant) uniform Push {
     mat4 currentToPrevious;  // previous view-projection * inverse(current view-projection), unjittered
-    vec4 params;             // x = weight of the current frame, y = 1 to discard history, z = 1 when motion vectors exist
+    vec4 params;             // x = weight of the current frame (higher just after a cut), y = 1 to discard history, z = 1 when motion vectors exist
     vec4 cameraDepth;        // x = near, y = far, z = 1 for perspective, 0 for orthographic
     vec4 frame;              // xy = drawn size in pixels, zw = this frame's jitter in drawn pixels
     vec4 outputs;            // pixels of the result: xy = this frame, zw = the frame the history shows
@@ -27,6 +27,34 @@ layout(push_constant) uniform Push {
 float linearDepth(float d) {
     float n = pc.cameraDepth.x, f = pc.cameraDepth.y;
     return pc.cameraDepth.z > 0.5 ? n * f / (f - d * (f - n)) : n + d * (f - n);
+}
+
+// Without history: the jittered drawing read back at this pixel's centre.
+vec3 fresh(vec2 drawn) {
+    return textureLod(currentColor, drawn / vec2(textureSize(currentColor, 0)), 0.0).rgb;
+}
+
+// Sharper than one bilinear read, which blurs the history a little more every frame the picture moves.
+vec4 sampleHistory(vec2 at) {
+    vec2 size = vec2(textureSize(historyColor, 0));
+    vec2 centre = floor(at - 0.5) + 0.5;
+    vec2 f = at - centre;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 low = vec2(0.5), high = pc.outputs.zw - 0.5;
+    vec2 p0 = clamp(centre - 1.0, low, high) / size;
+    vec2 p12 = clamp(centre + w2 / w12, low, high) / size;
+    vec2 p3 = clamp(centre + 2.0, low, high) / size;
+    vec3 sum = textureLod(historyColor, vec2(p12.x, p0.y), 0.0).rgb * (w12.x * w0.y) +
+               textureLod(historyColor, vec2(p0.x, p12.y), 0.0).rgb * (w0.x * w12.y) +
+               textureLod(historyColor, p12, 0.0).rgb * (w12.x * w12.y) +
+               textureLod(historyColor, vec2(p3.x, p12.y), 0.0).rgb * (w3.x * w12.y) +
+               textureLod(historyColor, vec2(p12.x, p3.y), 0.0).rgb * (w12.x * w3.y);
+    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return vec4(max(sum / weight, vec3(0.0)), textureLod(historyColor, clamp(at, low, high) / size, 0.0).a);
 }
 
 void main() {
@@ -40,11 +68,12 @@ void main() {
     vec2 centre = (vec2(pixel) + 0.5) * internalSize / vec2(outSize);
     vec2 drawn = clamp(centre + pc.frame.zw, vec2(0.5), internalSize - 0.5);
     ivec2 nearest = clamp(ivec2(floor(drawn)), ivec2(0), internalMax);
-    vec3 current = textureLod(currentColor, drawn / vec2(textureSize(currentColor, 0)), 0.0).rgb;
+    vec3 current = texelFetch(currentColor, nearest, 0).rgb; // as drawn: averaging the jittered samples smooths edges
 
-    // Neighbourhood bounds, and the nearest surface in it (silhouettes take the foreground's motion).
-    vec3 lo = current, hi = current;
-    float closest = 1.0;
+    // Neighbourhood bounds, and the nearest surface in it (silhouettes take the foreground's motion, with or without
+    // motion vectors: the jitter flips which surface the middle pixel shows, so its own depth is not steady there).
+    vec3 lo = current, hi = current, m1 = vec3(0.0), m2 = vec3(0.0);
+    float closest = 1.0, farthest = 0.0;
     ivec2 closestPixel = nearest;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
@@ -52,7 +81,11 @@ void main() {
             vec3 c = texelFetch(currentColor, p, 0).rgb;
             lo = min(lo, c);
             hi = max(hi, c);
+            m1 += c;
+            m2 += c * c;
+            if (x != 0 && y != 0) continue; // the depths of the four direct neighbours are enough
             float d = texelFetch(currentDepth, p, 0).r;
+            farthest = max(farthest, d);
             if (d < closest) {
                 closest = d;
                 closestPixel = p;
@@ -64,7 +97,7 @@ void main() {
     // surfaces march screen-space reflections through it, and the next resolve rejects mismatched history.
     float viewDepth = linearDepth(depth);
     if (pc.params.y > 0.5) {
-        imageStore(resolved, pixel, vec4(current, viewDepth));
+        imageStore(resolved, pixel, vec4(fresh(drawn), viewDepth));
         return;
     }
 
@@ -72,36 +105,46 @@ void main() {
     vec4 motion = pc.params.z > 0.5 ? texelFetch(motionVectors, closestPixel, 0) : vec4(0.0);
     bool moving = motion.a > 0.5;
     vec2 previousUV;
-    float expectedDepth = 0.0;
+    float expectedNear = 0.0, expectedFar = 0.0;
     if (moving) {
         previousUV = uv - motion.rg;
     } else {
-        vec4 previous = pc.currentToPrevious * vec4(uv * 2.0 - 1.0, depth, 1.0);
+        vec4 previous = pc.currentToPrevious * vec4(uv * 2.0 - 1.0, closest, 1.0);
         if (previous.w <= 0.0) {
-            imageStore(resolved, pixel, vec4(current, viewDepth));
+            imageStore(resolved, pixel, vec4(fresh(drawn), viewDepth));
             return;
         }
         previousUV = previous.xy / previous.w * 0.5 + 0.5;
-        expectedDepth = linearDepth(previous.z / previous.w);
+        vec4 far = pc.currentToPrevious * vec4(uv * 2.0 - 1.0, farthest, 1.0);
+        expectedNear = linearDepth(previous.z / previous.w);
+        expectedFar = far.w > 0.0 ? linearDepth(far.z / far.w) : 0.0;
     }
     if (any(lessThan(previousUV, vec2(0.0))) || any(greaterThan(previousUV, vec2(1.0)))) {
-        imageStore(resolved, pixel, vec4(current, viewDepth));
+        imageStore(resolved, pixel, vec4(fresh(drawn), viewDepth));
         return;
     }
     // History from a different surface (newly revealed background, or a foreground that moved away) is dropped
-    // before clamping, since both colours can sit in the 3x3 neighbourhood at a silhouette. Moving surfaces follow
-    // their own motion, so only the clamp guards them.
-    vec4 historySample = texture(historyColor, clamp(previousUV * pc.outputs.zw, vec2(0.5), pc.outputs.zw - 0.5) /
-                                                   vec2(textureSize(historyColor, 0)));
-    if (!moving && abs(historySample.a - expectedDepth) > 0.05 * expectedDepth + 0.01) {
-        imageStore(resolved, pixel, vec4(current, viewDepth));
+    // before clamping, since both colours can sit in the 3x3 neighbourhood at a silhouette; any surface of this
+    // neighbourhood is a match. Moving surfaces follow their own motion, so only the clamp guards them.
+    vec4 historySample = sampleHistory(previousUV * pc.outputs.zw);
+    if (!moving && (historySample.a < expectedNear * 0.95 - 0.01 || historySample.a > expectedFar * 1.05 + 0.01)) {
+        imageStore(resolved, pixel, vec4(fresh(drawn), viewDepth));
         return;
     }
-    vec3 history = clamp(historySample.rgb, lo, hi);
+    m1 /= 9.0;
+    // The clamp: within 1.25 standard deviations of the neighbourhood, and never outside it.
+    vec3 spread = sqrt(max(m2 / 9.0 - m1 * m1, vec3(0.0))) * 1.25;
+    vec3 history = clamp(historySample.rgb, max(lo, m1 - spread), min(hi, m1 + spread));
     // A drawn sample near this output pixel counts for more; one further away (upscaling) for less. Reactive
     // surfaces (transparency) lean on the current frame, so they do not smear.
     float offset = length(drawn - (vec2(nearest) + 0.5));
+    // The picture resampled every frame it moves would soften, so moving pixels keep a shorter history.
     float weight = pc.params.x * (0.4 + 0.6 * exp(-2.5 * offset * offset));
+    float speed = length((uv - previousUV) * vec2(outSize));
+    weight = mix(weight, max(weight, 0.2), min(speed, 1.0));
     weight = mix(weight, 0.8, clamp(motion.b, 0.0, 1.0));
-    imageStore(resolved, pixel, vec4(mix(history, current, weight), viewDepth));
+    // Weighted by brightness, so one bright sample does not flicker.
+    float keep = (1.0 - weight) / (1.0 + max(history.r, max(history.g, history.b)));
+    float add = weight / (1.0 + max(current.r, max(current.g, current.b)));
+    imageStore(resolved, pixel, vec4((history * keep + current * add) / (keep + add), viewDepth));
 }
