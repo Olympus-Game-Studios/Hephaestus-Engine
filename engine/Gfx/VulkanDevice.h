@@ -40,6 +40,8 @@ public:
         PFN_vkGetAccelerationStructureBuildSizesKHR getBuildSizes = nullptr;
         PFN_vkCmdBuildAccelerationStructuresKHR cmdBuildAccelerationStructures = nullptr;
         PFN_vkGetAccelerationStructureDeviceAddressKHR getAccelerationStructureAddress = nullptr;
+        PFN_vkCmdCopyAccelerationStructureKHR cmdCopyAccelerationStructure = nullptr;
+        PFN_vkCmdWriteAccelerationStructuresPropertiesKHR cmdWriteAccelerationStructuresProperties = nullptr;
     };
     /** True when VK_KHR_ray_query, acceleration structures and buffer device addresses are enabled. */
     bool SupportsRayQuery() const { return m_rayQuery; }

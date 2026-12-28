@@ -75,7 +75,7 @@ enum RenderObjectFlags : uint32_t {
 /// Copy of a character's bone palette, the deformation input of skinned mesh parts.
 struct RenderPose {
     std::vector<Mat4> bonePalette;
-    uint64_t version = 0; ///< advances whenever bonePalette changes
+    uint64_t version = 0; ///< changes whenever bonePalette does; never repeats within one RenderScene
 };
 
 /// One renderable mesh instance (an entity with Transform and MeshRenderer).
@@ -356,6 +356,7 @@ private:
     uint64_t m_syncSerial = 0;
     uint32_t m_generationCounter = 0;
     uint64_t m_worldVersionCounter = 0;
+    uint64_t m_poseVersion = 0;         ///< last RenderPose::version handed out
 
     std::vector<RenderObject> m_slots;
     std::vector<uint32_t> m_freeSlots;

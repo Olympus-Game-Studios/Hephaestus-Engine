@@ -377,6 +377,11 @@ void VulkanDevice::createLogicalDevice() {
         vkGetDeviceProcAddr(device, "vkCmdBuildAccelerationStructuresKHR"));
     m_rayTracing.getAccelerationStructureAddress = reinterpret_cast<PFN_vkGetAccelerationStructureDeviceAddressKHR>(
         vkGetDeviceProcAddr(device, "vkGetAccelerationStructureDeviceAddressKHR"));
+    m_rayTracing.cmdCopyAccelerationStructure = reinterpret_cast<PFN_vkCmdCopyAccelerationStructureKHR>(
+        vkGetDeviceProcAddr(device, "vkCmdCopyAccelerationStructureKHR"));
+    m_rayTracing.cmdWriteAccelerationStructuresProperties =
+        reinterpret_cast<PFN_vkCmdWriteAccelerationStructuresPropertiesKHR>(
+            vkGetDeviceProcAddr(device, "vkCmdWriteAccelerationStructuresPropertiesKHR"));
     std::cout << "[VulkanDevice] Hardware ray queries enabled\n";
   }
 

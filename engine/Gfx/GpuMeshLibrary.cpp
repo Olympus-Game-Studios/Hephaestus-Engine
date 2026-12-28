@@ -270,7 +270,9 @@ size_t GpuMeshLibrary::AddSkinnedMesh(const std::string& name, const std::vector
     if (mesh.skinBounds.valid) {
         mesh.restPoseBounds = PosedSkinBounds(mesh.skinBounds, palette.data(), palette.size());
     }
-    mesh.boneBuffer.Create(m_device->allocator, kSkinBoneUboSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+    mesh.boneBuffer.Create(m_device->allocator, kSkinBoneUboSize,
+                           VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                               (m_device->SupportsRayQuery() ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u),
                            VMA_MEMORY_USAGE_CPU_TO_GPU);
     if (vmaMapMemory(m_device->allocator, mesh.boneBuffer.allocation, &mapped) == VK_SUCCESS) {
         std::memcpy(mapped, palette.data(), static_cast<size_t>(kSkinBoneUboSize));

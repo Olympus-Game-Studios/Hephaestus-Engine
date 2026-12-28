@@ -110,9 +110,9 @@ layout(set = 0, binding = 10) uniform sampler2D previousFrame;  // rgb = last fr
 #ifdef RAY_TRACED_SHADOWS
 layout(set = GI_SET, binding = 11) uniform accelerationStructureEXT sceneStructure;  // engine/Gfx/ProbeGI.cpp kScene
 struct TraceInstance {
-    vec4 albedo;
+    vec4 albedo;     // w = floats from one vertex to the next (13: engine/Gfx/Vertex.h, 3: a posed mesh)
     vec4 emissive;
-    uvec2 vertices;  // address of Vertex[] (engine/Gfx/Vertex.h, 13 floats each)
+    uvec2 vertices;  // address of the vertices, position first
     uvec2 indices;   // address of uint[]
 };
 layout(std430, set = GI_SET, binding = 20) readonly buffer SceneInstances { TraceInstance sceneInstances[]; };
@@ -307,8 +307,8 @@ vec3 rayOrigin() {
     return fragWorldPos + normalize(fragNormal) * 0.01;
 }
 
-vec3 hitVertex(VertexFloats vertices, uint index) {
-    uint base = index * 13u;
+vec3 hitVertex(VertexFloats vertices, uint stride, uint index) {
+    uint base = index * stride;
     return vec3(vertices.v[base], vertices.v[base + 1u], vertices.v[base + 2u]);
 }
 
@@ -328,9 +328,10 @@ vec3 tracedReflection(vec3 origin, vec3 dir) {
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(query, true));
     IndexWords indices = IndexWords(inst.indices);
     VertexFloats vertices = VertexFloats(inst.vertices);
-    vec3 a = hitVertex(vertices, indices.i[primitive * 3u]);
-    vec3 b = hitVertex(vertices, indices.i[primitive * 3u + 1u]);
-    vec3 c = hitVertex(vertices, indices.i[primitive * 3u + 2u]);
+    uint stride = uint(inst.albedo.w);
+    vec3 a = hitVertex(vertices, stride, indices.i[primitive * 3u]);
+    vec3 b = hitVertex(vertices, stride, indices.i[primitive * 3u + 1u]);
+    vec3 c = hitVertex(vertices, stride, indices.i[primitive * 3u + 2u]);
     mat3 objectToWorld = mat3(rayQueryGetIntersectionObjectToWorldEXT(query, true));
     vec3 n = normalize(transpose(inverse(objectToWorld)) * cross(b - a, c - a));
     if (dot(n, dir) > 0.0) n = -n;

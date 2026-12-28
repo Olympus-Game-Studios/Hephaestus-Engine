@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Hephaestus {
@@ -215,7 +216,14 @@ public:
     /// what they hold can be reused. Only between frames, before anything resolves: built-ins have no records.
     void ReleaseUnused();
     /// Caches built from incomplete data are rebuilt when next used.
-    void Retry() { ++m_retry; }
+    void Retry()
+    {
+        ++m_retry;
+        if (std::exchange(m_incomplete, false)) ++m_incompleteRetries;
+    }
+    /// Changes whenever a record may draw with other material data although its contentSync is the same: what was
+    /// derived from Record() before is then outdated.
+    uint64_t Stamp() const { return m_epoch + m_totals.materialInvalidations + m_incompleteRetries; }
     /// Start of a frame on scene (may be null): releases the entries of records destroyed since the last call, or of
     /// every record when the scene is another one. Resets the frame statistics.
     void BeginFrame(const RenderScene* scene);
@@ -269,6 +277,8 @@ private:
     const MaterialStore& m_store;
     uint64_t m_epoch = 1;
     uint64_t m_retry = 1;
+    bool m_incomplete = false;       ///< a record was built from incomplete data since the last Retry
+    uint64_t m_incompleteRetries = 0;
     std::vector<RecordCache> m_records; ///< by RenderObjectId::index
     size_t m_slotCapacity = 0;
     std::unordered_map<MaterialId, SharedEntry, MaterialIdHash> m_shared;

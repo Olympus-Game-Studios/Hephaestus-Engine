@@ -683,7 +683,7 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
             if (palette.size() != character->bonePalette.size() ||
                 !SameBits(palette.data(), character->bonePalette.data(), palette.size() * sizeof(Mat4))) {
                 palette = character->bonePalette;
-                ++object.pose->version;
+                object.pose->version = ++m_poseVersion;
                 poseChanged = true;
             }
         } else if (object.pose) {

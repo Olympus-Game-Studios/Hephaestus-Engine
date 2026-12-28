@@ -460,6 +460,7 @@ const std::vector<RenderMaterialCache::Slot>& RenderMaterialCache::Record(const 
     cache.epoch = epoch;
     cache.retry = m_retry;
     cache.incomplete = incomplete;
+    m_incomplete |= incomplete;
     m_frame.resolveMs += std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count();
     return cache.resolved;
 }

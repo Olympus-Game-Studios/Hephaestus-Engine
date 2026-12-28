@@ -53,16 +53,18 @@ public:
     void DestroySwapchainResources();
 
     // Before command recording for imageIndex: (re)loads the bake, fills the parameters and descriptor sets.
-    // collectInstances is called only when the volume traces with hardware ray tracing or traceShadows is set.
+    // traceScene gives the up-to-date instances. Called only when the volume traces with hardware ray tracing or
+    // traceShadows is set; what ray tracing holds on the GPU is released a few frames after the last such frame.
     // camera: where the camera-following probe grids (SetQuality) are centred.
     void Prepare(const RenderScene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
                  const Vec3* sunDirection, bool traceShadows, const Vec3& camera,
-                 const std::function<std::vector<ProbeTraceInstance>()>& collectInstances);
+                 const std::function<ProbeTraceScene&()>& traceScene);
     bool Active() const { return m_active; }
     // When true, DrawSet binds the scene acceleration structure at binding 11 and surfaces use triangle_rt.frag.
     bool HardwareRayTracingAvailable() const { return m_tracerReady; }
-    // Whether this frame's scene acceleration structure holds the scene (Prepare collected instances).
+    // Whether this frame's scene acceleration structure holds the scene (Prepare read traceScene).
     bool SceneTraced() const { return m_sceneTraced; }
+    RayTracingMemory TracingMemory() const { return m_tracer.Memory(); }
     // Builds the scene acceleration structure Prepare filled and updates the camera-following probe grids;
     // before RecordUpdate and the scene pass.
     void RecordScene(VkCommandBuffer cmd, uint32_t imageIndex);
@@ -99,7 +101,7 @@ private:
     void writeDescriptorSets(uint32_t imageIndex, VkBuffer lightingBuffer);
     void writeCascadeDescriptors(uint32_t imageIndex);
     void prepareScene(const RenderScene* scene, uint32_t imageIndex, VkBuffer lightingBuffer, bool traceScene,
-                      const std::function<std::vector<ProbeTraceInstance>()>& collectInstances);
+                      const std::function<ProbeTraceScene&()>& instances);
 
     VulkanDevice* m_device = nullptr;
     VkSampler m_atlasSampler = VK_NULL_HANDLE;

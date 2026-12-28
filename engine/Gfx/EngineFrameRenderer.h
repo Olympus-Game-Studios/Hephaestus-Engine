@@ -348,6 +348,26 @@ private:
     void updateCameraUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera,
                          const FrameRenderConfig& config);
     void updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera);
+    /// The ray-traced scene, brought up to date: only records the last synchronization changed are read again, unless
+    /// something happened that can change any of them.
+    Hephaestus::ProbeTraceScene& traceScene(const RenderScene& scene);
+    void traceObject(const RenderScene& scene, const RenderObject& object);
+    void dropTracedObject(uint32_t index);
+    struct TracedObject {
+        uint32_t generation = 0; ///< of the record; 0: none
+        uint32_t first = 0, count = 0; ///< its places in m_traceScene.instances
+        uint64_t contentSync = 0;
+    };
+    struct TraceSources {
+        uint64_t scene = 0, generation = 0, meshes = 0, materials = 0;
+        bool operator==(const TraceSources&) const = default;
+    };
+    Hephaestus::ProbeTraceScene m_traceScene;
+    std::vector<TracedObject> m_tracedObjects;                 ///< by RenderObjectId::index
+    std::vector<Hephaestus::RenderObjectId> m_tracedSkinned;   ///< owners of m_traceScene.skinned
+    TraceSources m_traceSources;
+    uint64_t m_traceSync = 0;  ///< RenderScene::SyncSerial the scene is of; 0: none
+    size_t m_tracedCount = 0, m_unusedPlaces = 0;
     /// Every point and spot light of the frame (points first) and the world grid that finds them, per swapchain image:
     /// set 0 bindings 11 and 12, shared by every view.
     struct LightGridBuffers {

@@ -344,6 +344,19 @@ nlohmann::json EngineFrameRenderer::DescribeState(bool detailed) const
                                   {"sceneWidth", scene.width},
                                   {"sceneHeight", scene.height}};
     }
+    const Hephaestus::RayTracingMemory traced = m_probeGI.TracingMemory();
+    state["rayTracing"] = {{"traced", m_probeGI.SceneTraced()},
+                           {"instances", traced.places},
+                           {"meshes", traced.meshes},
+                           {"posedMeshes", traced.posed},
+                           {"bytes",
+                            {{"meshStructures", traced.meshStructures},
+                             {"posedStructures", traced.posedStructures},
+                             {"posedVertices", traced.posedVertices},
+                             {"sceneStructures", traced.sceneStructures},
+                             {"instances", traced.instances},
+                             {"scratch", traced.scratch},
+                             {"total", traced.Total()}}}};
     return state;
 }
 
@@ -1226,41 +1239,16 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     {
         Vec3 sunDirection;
         const bool hasSun = scene && FindShadowCastingSun(scene, sunDirection);
-        // Hardware tracing sees every visible mesh, animated ones in this frame's pose, so moving objects and
-        // characters block, bounce and reflect light too.
-        auto collectInstances = [&]() {
-            std::vector<ProbeTraceInstance> instances;
-            for (const RenderObject* object : scene->Objects()) {
-                if (!object->RayTraceEligible()) {
-                    continue;
-                }
-                const auto* material = reinterpret_cast<const MaterialUBO*>(
-                    m_materialRegistry.Data(resolvedMaterial(*scene, *object, 0).entry));
-                for (size_t meshHandle : object->meshParts) {
-                    if (meshHandle >= m_meshes.Entries().size()) continue;
-                    const MeshGPU& mesh = m_meshes.Entries()[meshHandle];
-                    ProbeTraceInstance instance;
-                    if (mesh.skinned) {
-                        // The palette the skinned draw uses: the character's live pose, else the mesh's rest pose.
-                        const VkDescriptorSet bones = resolveSkinnedBoneSet(*object, mesh);
-                        const auto palette = m_characterBonePalettes.find(object->id.Key());
-                        const bool live = palette != m_characterBonePalettes.end() &&
-                                          bones == palette->second.sets[m_boneSlot];
-                        instance.bones = live ? palette->second.buffers[m_boneSlot].buffer : mesh.boneBuffer.buffer;
-                        instance.poseKey = (static_cast<uint64_t>(object->id.index) << 32) | meshHandle;
-                    }
-                    instance.mesh = &mesh;
-                    instance.world = object->model;
-                    instance.albedo = material->albedo;
-                    instance.emissive = vscale(material->emissive, material->emissiveStrength);
-                    instances.push_back(instance);
-                }
-            }
-            return instances;
-        };
         m_probeGI.Prepare(scene, m_projectRoot, imageIndex, m_lightingBuffers[imageIndex].buffer,
                           hasSun ? &sunDirection : nullptr, scene && (m_traceShadows || rayReflectionMode() != 0),
-                          Vec3(camera.positionX, camera.positionY, camera.positionZ), collectInstances);
+                          Vec3(camera.positionX, camera.positionY, camera.positionZ),
+                          [&]() -> Hephaestus::ProbeTraceScene& { return traceScene(*scene); });
+        if (!m_probeGI.SceneTraced() && m_traceSync != 0) {
+            m_traceScene = {};
+            m_tracedObjects = {};
+            m_tracedSkinned = {};
+            m_traceSync = 0;
+        }
     }
 
     // Before the overlay is prepared: it draws the images render targets fill.
@@ -1774,7 +1762,9 @@ VkDescriptorSet EngineFrameRenderer::resolveSkinnedBoneSet(const RenderObject& o
     VulkanBuffer& buffer = gpu.buffers[slot];
     VkDescriptorSet& set = gpu.sets[slot];
     if (buffer.buffer == VK_NULL_HANDLE) {
-        buffer.Create(m_device->allocator, kBoneUboSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        buffer.Create(m_device->allocator, kBoneUboSize,
+                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                          (m_device->SupportsRayQuery() ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u),
                       VMA_MEMORY_USAGE_CPU_TO_GPU);
         VkDescriptorSetAllocateInfo alloc{};
         alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1830,6 +1820,121 @@ VkDescriptorSet EngineFrameRenderer::previousBoneSet(const RenderObject& object,
     if (current != gpu.sets[m_boneSlot] || !previous || gpu.previousUsedFrame + 1 != m_frameSerial) return current;
     changed = gpu.writtenVersion[m_previousBoneSlot] != object.pose->version;
     return changed ? previous : current;
+}
+
+void EngineFrameRenderer::dropTracedObject(uint32_t index)
+{
+    if (index >= m_tracedObjects.size() || m_tracedObjects[index].generation == 0) return;
+    const TracedObject traced = std::exchange(m_tracedObjects[index], {});
+    --m_tracedCount;
+    m_unusedPlaces += traced.count;
+    for (uint32_t place = traced.first; place < traced.first + traced.count; ++place) {
+        m_traceScene.instances[place] = {};
+        m_traceScene.changed.push_back(place);
+    }
+    for (size_t i = m_traceScene.skinned.size(); i-- > 0;) {
+        if (m_traceScene.skinned[i] - traced.first >= traced.count) continue;
+        m_traceScene.skinned.erase(m_traceScene.skinned.begin() + static_cast<ptrdiff_t>(i));
+        m_tracedSkinned.erase(m_tracedSkinned.begin() + static_cast<ptrdiff_t>(i));
+    }
+}
+
+void EngineFrameRenderer::traceObject(const RenderScene& scene, const RenderObject& object)
+{
+    auto& instances = m_traceScene.instances;
+    const uint32_t index = object.id.index;
+    if (index >= m_tracedObjects.size()) m_tracedObjects.resize(index + 1);
+    if (m_tracedObjects[index].generation == object.id.generation &&
+        m_tracedObjects[index].contentSync == object.contentSync) { // it moved
+        const TracedObject& traced = m_tracedObjects[index];
+        for (uint32_t place = traced.first; place < traced.first + traced.count; ++place) {
+            instances[place].world = object.model;
+            m_traceScene.changed.push_back(place);
+        }
+        return;
+    }
+
+    // Its content changed. Animated materials land here every frame, so the usual case keeps its places.
+    std::vector<ProbeTraceInstance> fresh;
+    if (object.RayTraceEligible()) {
+        const auto* material =
+            reinterpret_cast<const MaterialUBO*>(m_materialRegistry.Data(resolvedMaterial(scene, object, 0).entry));
+        for (size_t meshHandle : object.meshParts) {
+            if (meshHandle >= m_meshes.Entries().size()) continue;
+            ProbeTraceInstance instance;
+            instance.mesh = &m_meshes.Entries()[meshHandle];
+            instance.world = object.model;
+            instance.albedo = material->albedo;
+            instance.emissive = vscale(material->emissive, material->emissiveStrength);
+            instance.poseKey = (static_cast<uint64_t>(index) << 32) | meshHandle;
+            fresh.push_back(instance);
+        }
+    }
+    const bool known = m_tracedObjects[index].generation == object.id.generation;
+    const bool samePlaces = known && m_tracedObjects[index].count == fresh.size() &&
+                            std::equal(fresh.begin(), fresh.end(), instances.begin() + m_tracedObjects[index].first,
+                                       [](const ProbeTraceInstance& a, const ProbeTraceInstance& b) { return a.mesh == b.mesh; });
+    if (!samePlaces) {
+        dropTracedObject(index);
+        m_tracedObjects[index] = {object.id.generation, static_cast<uint32_t>(instances.size()),
+                                  static_cast<uint32_t>(fresh.size())};
+        ++m_tracedCount;
+        instances.resize(instances.size() + fresh.size());
+    }
+    TracedObject& traced = m_tracedObjects[index];
+    traced.contentSync = object.contentSync;
+    for (uint32_t i = 0; i < traced.count; ++i) {
+        const uint32_t place = traced.first + i;
+        instances[place] = fresh[i];
+        m_traceScene.changed.push_back(place);
+        if (!samePlaces && fresh[i].mesh->skinned) {
+            m_traceScene.skinned.push_back(place);
+            m_tracedSkinned.push_back(object.id);
+        }
+    }
+}
+
+// Hardware tracing sees every visible mesh, animated ones in this frame's pose, so moving objects and characters block,
+// bounce and reflect light too.
+Hephaestus::ProbeTraceScene& EngineFrameRenderer::traceScene(const RenderScene& scene)
+{
+    const TraceSources sources{scene.SceneIdentity(), scene.Generation(), m_meshes.MeshBoundsRevision(), m_materialCache.Stamp()};
+    const uint64_t sync = scene.SyncSerial();
+    bool all = m_traceSync == 0 || sources != m_traceSources || sync < m_traceSync || sync > m_traceSync + 1 ||
+               (sync != m_traceSync && scene.Stats().fullRebuild) ||
+               m_unusedPlaces > m_traceScene.instances.size() / 2 + 64;
+    if (!all && sync != m_traceSync) {
+        for (const Hephaestus::RenderObjectId id : scene.DestroyedObjects()) dropTracedObject(id.index);
+        for (const Hephaestus::RenderObjectId id : scene.ChangedObjects()) {
+            if (const RenderObject* object = scene.Find(id)) traceObject(scene, *object);
+        }
+        all = m_tracedCount != scene.Objects().size();
+    }
+    if (all) {
+        m_traceScene.instances.clear();
+        m_traceScene.skinned.clear();
+        m_tracedObjects.assign(scene.SlotCount(), {});
+        m_tracedSkinned.clear();
+        m_tracedCount = m_unusedPlaces = 0;
+        for (const RenderObject* object : scene.Objects()) traceObject(scene, *object);
+        m_traceScene.changed.clear();
+        m_traceScene.rebuilt = true;
+    }
+    m_traceSources = sources;
+    m_traceSync = sync;
+
+    // The palette the skinned draw uses: the character's live pose, else the mesh's rest pose.
+    for (size_t i = 0; i < m_tracedSkinned.size(); ++i) {
+        ProbeTraceInstance& instance = m_traceScene.instances[m_traceScene.skinned[i]];
+        const RenderObject* object = scene.Find(m_tracedSkinned[i]);
+        if (!object) continue;
+        const VkDescriptorSet bones = resolveSkinnedBoneSet(*object, *instance.mesh);
+        const auto palette = m_characterBonePalettes.find(object->id.Key());
+        const bool live = palette != m_characterBonePalettes.end() && bones == palette->second.sets[m_boneSlot];
+        instance.bones = live ? palette->second.buffers[m_boneSlot].buffer : instance.mesh->boneBuffer.buffer;
+        instance.poseVersion = live && object->pose ? object->pose->version : 0;
+    }
+    return m_traceScene;
 }
 
 VkPipeline EngineFrameRenderer::getSkinnedPipeline(bool backfaceCulling, bool wireframe) const

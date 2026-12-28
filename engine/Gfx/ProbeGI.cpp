@@ -623,7 +623,7 @@ bool ProbeGI::createAtlases(const int counts[3]) {
 
 void ProbeGI::Prepare(const RenderScene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
                       const Vec3* sunDirection, bool traceShadows, const Vec3& camera,
-                      const std::function<std::vector<ProbeTraceInstance>()>& collectInstances) {
+                      const std::function<ProbeTraceScene&()>& traceScene) {
     prepareVolume(scene, projectRoot, imageIndex, lightingBuffer, sunDirection);
     m_sceneTraced = false;
     if (!m_device || imageIndex >= m_sets.size()) return;
@@ -636,7 +636,7 @@ void ProbeGI::Prepare(const RenderScene* scene, const std::string& projectRoot, 
         }
     }
     if (m_tracerReady) {
-        prepareScene(scene, imageIndex, lightingBuffer, traceShadows || cascades, collectInstances);
+        prepareScene(scene, imageIndex, lightingBuffer, traceShadows || cascades, traceScene);
     }
     m_cascades.Prepare(imageIndex, cascades, camera, RandomRotation(m_rng), lightingBuffer,
                        m_sceneTraced ? m_tracer.SceneStructure(imageIndex) : VK_NULL_HANDLE,
@@ -645,9 +645,11 @@ void ProbeGI::Prepare(const RenderScene* scene, const std::string& projectRoot, 
 }
 
 void ProbeGI::prepareScene(const RenderScene* scene, uint32_t imageIndex, VkBuffer lightingBuffer, bool traceScene,
-                           const std::function<std::vector<ProbeTraceInstance>()>& collectInstances) {
+                           const std::function<ProbeTraceScene&()>& instances) {
     if (scene && (traceScene || (m_active && m_hardware))) {
-        m_sceneTraced = m_tracer.PrepareScene(imageIndex, collectInstances());
+        m_sceneTraced = m_tracer.PrepareScene(imageIndex, instances());
+    } else {
+        m_tracer.SkipScene(imageIndex);
     }
     if (m_active && m_hardware) {
         if (m_sceneTraced) {
@@ -662,7 +664,7 @@ void ProbeGI::prepareScene(const RenderScene* scene, uint32_t imageIndex, VkBuff
     const VkAccelerationStructureKHR structure = m_tracer.SceneStructure(imageIndex);
     asWrite.accelerationStructureCount = 1;
     asWrite.pAccelerationStructures = &structure;
-    const VkDescriptorBufferInfo instances{m_tracer.InstanceData(imageIndex), 0, VK_WHOLE_SIZE};
+    const VkDescriptorBufferInfo instanceData{m_tracer.InstanceData(imageIndex), 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
     writes[0].pNext = &asWrite;
     writes[0].dstSet = m_sets[imageIndex][1];
@@ -673,7 +675,7 @@ void ProbeGI::prepareScene(const RenderScene* scene, uint32_t imageIndex, VkBuff
     writes[1].dstBinding = kSceneInstances;
     writes[1].descriptorCount = 1;
     writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    writes[1].pBufferInfo = &instances;
+    writes[1].pBufferInfo = &instanceData;
     vkUpdateDescriptorSets(m_device->device, 2, writes, 0, nullptr);
 }
 
