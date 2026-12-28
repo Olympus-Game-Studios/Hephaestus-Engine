@@ -80,6 +80,14 @@ public:
     bool LoadMap(const std::filesystem::path& path, std::string& outError);
     const std::filesystem::path& GetMapPath() const { return m_MapPath; }
 
+    /// While a cinematic holds input, gameplay reads nothing: keys, mouse buttons and movement, actions and axes
+    /// read as released (the SkipCinematic action excepted). Mouse position and typed text are unaffected.
+    void SetGameplaySuppressed(bool suppressed) { m_Suppressed = suppressed; }
+    bool IsGameplaySuppressed() const { return m_Suppressed; }
+    /// Held state ignoring suppression, for the engine's own controls (skipping a cinematic).
+    bool IsKeyDownRaw(int key) const;
+    bool IsGamepadButtonDownRaw(int button) const;
+
     void SetCursorModeRequest(int mode) { m_CursorModeRequest = mode == 1 ? 1 : 0; }
     int GetCursorModeRequest() const { return m_CursorModeRequest; }
 
@@ -118,6 +126,8 @@ private:
     double m_QueuedMouseDeltaX = 0.0;
     double m_QueuedMouseDeltaY = 0.0;
     int m_CursorModeRequest = 0;
+    bool m_Suppressed = false;
+    bool Blocked(const std::string& action) const { return m_Suppressed && action != "SkipCinematic"; }
 };
 
 } // namespace Hephaestus

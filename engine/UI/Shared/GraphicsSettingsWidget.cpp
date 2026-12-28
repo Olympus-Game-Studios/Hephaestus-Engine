@@ -255,7 +255,7 @@ void GraphicsSettingsWidget::RebuildSettings()
     if (!renderer) renderer = &StandardRendererProfile();
     std::vector<std::string> messages;
     const RendererQualitySettings effective =
-        ResolveQuality(m_config, *renderer, profile, nlohmann::json::object(), messages);
+        ResolveQuality(m_config, *renderer, profile, {}, messages);
     const nlohmann::json& overrides = ScopeSettings();
 
     const auto infos = QualitySettings();
@@ -264,7 +264,7 @@ void GraphicsSettingsWidget::RebuildSettings()
         const QualitySettingInfo& info = infos[size_t(row)];
         auto* name = new QTableWidgetItem(QString::fromLatin1(info.label));
         QString tip = QString::fromLatin1(info.description);
-        if (std::string_view(info.key) == "rayTracing") {
+        if (std::string_view(info.key) == "rayTracing" || std::string_view(info.key) == "meshDetailError") {
             name->setText(name->text() + QStringLiteral(" (turning it on needs a restart)"));
         }
         name->setToolTip(tip);

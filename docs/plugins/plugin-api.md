@@ -47,3 +47,16 @@ See `Plugins/PrimitiveTools` for a complete example that registers commands, a d
 - A Qt library a plugin loads (for example Qt Network) stays loaded until the editor exits, even after the plugin unloads, because Qt calls into its libraries while the application shuts down.
 
 Scripting languages use a separate plain C interface so they can run in packaged games and be written in any language. See [script-languages.md](script-languages.md).
+
+
+## Animatable properties
+
+`IPluginContext::AnimatableProperties()` (appended to API 1; null in hosts without animation) returns an
+`IAnimatablePropertyService`. `RegisterProperty(AnimatablePropertyDescriptor)` adds a property the Sequencer, the
+Inspector's key diamonds and automation can animate: a component group and path (`"Warp"`, `"factor"` make
+`Warp.factor`), a display name, a kind (`AnimatableValueKind`: Float to Colour4 animate per channel, Bool and Int
+change at keys), an optional unit and range, and `get` and `set` callbacks on entity ids as `ISceneService` uses
+them. It is refused when the component and path already exist. The Inspector shows it with a key diamond with no
+plugin UI: on a card row labelled with its display name, or in the Animatable Properties card. Properties are
+removed when the plugin unloads. Game modules register theirs for play with `animationRegisterProperty` on
+`HPScriptHostAPI` (see script-languages.md).

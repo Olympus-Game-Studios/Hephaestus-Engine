@@ -1,9 +1,6 @@
 // Lighting UBO and light helpers shared by triangle.frag and probe_update.comp.
 // Define LIGHTING_SET and LIGHTING_BINDING before including; layout must match EngineFrameRenderer.cpp:LightingUBO.
 
-#define LIGHT_TILES_X 32
-#define LIGHT_TILES_Y 18
-
 layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingUBO {
     mat4 dirLightViewProj;
     vec4 dirShadowParams;          // x = bias, y = strength, z = texel size, w = enabled
@@ -31,13 +28,16 @@ layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingU
     mat4 localShadowViewProj[32];  // point/spot shadow atlas tiles
     vec4 pointShadowParams[16];    // x = first of six tiles (+X,-X,+Y,-Y,+Z,-Z), -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
     vec4 spotShadowParams[16];     // x = tile, -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
-    // Lights that can reach each tile of the view: bit i point light i, bit 16 + i spot light i (EngineFrameRenderer).
-    vec4 lightTileScale;           // xy = tiles per pixel
-    uvec4 lightTiles[LIGHT_TILES_X * LIGHT_TILES_Y / 4];
+    // Read only by Material Graph programs compiled before the light grid: which of the lights above reach each tile of
+    // the view (now simply all of them). Keeps those programs, and the fields after it, where they were.
+    vec4 oldLightTileScale;
+    uvec4 oldLightTiles[144];
     vec4 rayReflectionParams;      // x = 0 off, 1 mirror, 2 glossy; y = mirror roughness cutoff; z = glossy cutoff; w = frame number
     mat4 previousViewProj;         // camera of the previous temporal result (screen-space reflections)
     vec4 ssrParams;                // x = 1 when screen-space reflections run, y = near plane, z = far plane
     vec4 ssrHistoryScale;          // xy = the part of the previous temporal result that was drawn
+    vec4 lightGridMin;             // xyz = world corner of the light grid, w = 1 when the grid holds the frame's lights
+    vec4 lightGridCells;           // xyz = cells along each axis, w = cell size (metres)
 } lighting;
 
 // Calculate light attenuation for point lights

@@ -21,6 +21,20 @@ static void CountBytes(void* user, const void* data, size_t size) {
     *(size_t*)user = size;
 }
 
+static int32_t GetWarp(void* user, HPEntityId entity, float values[4]) {
+    (void)user;
+    (void)entity;
+    values[0] = g_Stats.warpFactor;
+    return 1;
+}
+
+static int32_t SetWarp(void* user, HPEntityId entity, const float values[4]) {
+    (void)user;
+    (void)entity;
+    g_Stats.warpFactor = values[0];
+    return 1;
+}
+
 static void* BeginPlay(const HPScriptHostAPI* host) {
     char root[1024];
     char path[1200];
@@ -31,6 +45,15 @@ static void* BeginPlay(const HPScriptHostAPI* host) {
     if (host->structSize < sizeof(HPScriptHostAPI) || !host->getProjectRoot ||
         host->getProjectRoot(host->host, root, sizeof root) > sizeof root) {
         return &g_Session;
+    }
+    {
+        HPAnimatableProperty warp = {sizeof(HPAnimatableProperty), "Warp", "factor", "Warp Factor", HP_ANIM_FLOAT, NULL,
+                                     1, 0.0f, 9.975f, GetWarp, SetWarp, NULL};
+        HPAnimatableProperty position = warp;
+        g_Stats.animPropertyRegistered = host->animationRegisterProperty(host->host, &warp);
+        position.component = "Transform";
+        position.path = "position";
+        g_Stats.animBuiltInRejected = host->animationRegisterProperty(host->host, &position) == 0;
     }
     snprintf(path, sizeof path, "%s/base.pk3", root);
     g_Stats.mounted = host->archiveMount(host->host, path, error, sizeof error);

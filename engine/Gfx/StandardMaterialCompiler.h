@@ -125,6 +125,10 @@ bool StandardProgramOutdated(const UniversalMaterial& material, const CompiledMa
 /// material blends so that it can fade. Applied to the compiled data of the emitter's material.
 void ApplyStandardParticleColor(MaterialUBO& material, const Vec3& tint, float alpha);
 
+/// Whether the material's layers or deformation change its picture on their own (waves, scrolling, animated frames), so
+/// temporal accumulation must not hold on to it. blocks: the ones it was compiled with.
+bool StandardMaterialAnimates(const MaterialUBO& material, const RenderParameterBlocks& blocks);
+
 /// The values of a graph program's runtime parameters, in its block order (CompiledMaterialShader::parameters), as
 /// Standard's parameter block holds them: one vec4 each. A value comes from the material's universal parameter
 /// declared by the same graph node when there is one (the authored value), otherwise from the program's file (a

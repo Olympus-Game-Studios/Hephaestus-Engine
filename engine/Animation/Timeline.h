@@ -7,11 +7,14 @@
 #pragma once
 
 #include "../Core/Math.h"
+#include "AnimationAsset.h"
+#include "SequencePlayer.h"
 
 #include <functional>
 #include <string>
 #include <vector>
 
+class AudioEngine;
 class Scene;
 class Entity;
 
@@ -57,13 +60,55 @@ struct TimelineComponent {
     bool playOnStart = false;
     bool loop = false;
     std::vector<TimelineTrack> tracks;
+    /// Tracks beyond what the Timeline panel edits (any animatable property, discrete keys, layers), bound by the
+    /// sequence's own slots and played together with `tracks`. Saved with the scene.
+    AnimationAsset sequence{AnimationAssetKind::Sequence};
+    /// A .hesequence or .heanim the timeline plays too (portable path); shared by every timeline that names it.
+    std::string animationPath;
+    /// This scene's bindings for the asset's slots, by slot name, where they differ from the asset's own.
+    std::vector<BindingSlot> bindingOverrides;
+    /// Cinematics: while it plays, gameplay input is ignored (the player can still skip when skippable).
+    bool blockInput = false;
+    /// The player can skip it (Escape, Enter, Space, or a gamepad's Start or A, or the SkipCinematic action); skipping
+    /// ends in the state watching to the end gives.
+    bool skippable = false;
+    /// Starts playing the first time something enters the trigger collider of the entity with this name.
+    std::string startTrigger;
 
     // Runtime-only state
     float time = 0.0f;
     bool playing = false;
     bool started = false;
     bool fireStartKeys = false;
+    /// `tracks` converted for the sequence player; rebuilt when playback starts and on every editor Evaluate.
+    AnimationAsset compiled;
+    bool compiledValid = false;
+    std::vector<SequenceRestValue> rest;
+    bool paused = false;
+    bool skipRequested = false;
+    bool engaged = false; ///< holding the view, sounds or the screen; released when it stops
+    struct Voice {
+        size_t track = 0;
+        size_t section = 0;
+        uint32_t handle = 0;
+        bool paused = false;
+    };
+    std::vector<Voice> voices;
 };
+
+/// What the playing cinematic asks of the host this frame: letterbox and titles to draw, whether gameplay input is
+/// ignored, whether it can be skipped, and a scene to load next. Kept in the scene's registry context.
+struct CinematicState {
+    entt::entity owner = entt::null;
+    bool blockInput = false;
+    bool skippable = false;
+    float letterbox = 0.0f;
+    std::vector<ActiveTitle> titles;
+    std::string requestScene; ///< the host loads it and clears this
+    bool skipHeld = false;    ///< a skip control was down last frame (skips on press, not hold)
+};
+
+CinematicState* GetCinematicState(Scene& scene);
 
 const char* TimelineTrackTypeName(TimelineTrackType type);
 bool ParseTimelineTrackType(const std::string& name, TimelineTrackType& out);
@@ -73,7 +118,7 @@ const char* TimelineEffectActionName(TimelineEffectAction action);
 bool ParseTimelineEffectAction(const std::string& name, TimelineEffectAction& out);
 
 /// Calls `function` on `target`'s script; set by the host that runs scripts.
-using TimelineEventHandler = std::function<void(Entity target, const std::string& function)>;
+using TimelineEventHandler = SequenceEventHandler;
 
 namespace Timeline {
 
@@ -84,6 +129,7 @@ Entity ResolveTarget(Scene& scene, Entity owner, const TimelineTrack& track);
 void SortKeys(TimelineTrack& track);
 
 /// Transform at `time` from a transform track's keys and smoothing (held before the first and after the last key).
+/// The original evaluator, kept as the reference the converted sequence is tested against.
 bool SampleTransform(const TimelineTrack& track, float time, Vec3& position, Vec3& rotation, Vec3& scale);
 
 /// Poses everything the timeline drives as it is at `time`: transform tracks, and each character on its latest
@@ -92,11 +138,29 @@ void Evaluate(Scene& scene, Entity owner, TimelineComponent& timeline, float tim
 
 /// Starts playing from `time` (clamped to the duration).
 void Play(TimelineComponent& timeline, float time = 0.0f);
+/// Stops; the next Tick gives back the view, stops its sounds and clears its titles.
 void Stop(TimelineComponent& timeline);
+/// Holds playback where it is (sounds pause too) and carries on from there.
+void Pause(TimelineComponent& timeline);
+void Resume(TimelineComponent& timeline);
+/// Moves a playing or paused timeline to `time` without firing the keys in between; sounds follow.
+void Seek(TimelineComponent& timeline, float time);
+/// Ends it on the next Tick as watching to the end would: essential events fire, the last effect and clip states
+/// are set, everything is posed at the end, and the skip scene (or next scene) loads.
+void Skip(TimelineComponent& timeline);
+/// True while a cinematic holds the screen, or one that plays on start has not had its first frame yet (so a game's
+/// own menus can stay out of its way from the first frame).
+bool IsCinematicActive(Scene& scene);
+/// Plays timelines whose startTrigger names `trigger` and that have not played yet.
+void NotifyTriggerEntered(Scene& scene, Entity trigger);
 
 /// Play-mode tick: starts playOnStart timelines, advances playing ones, applies transforms, and fires the clip,
-/// event and effect keys passed this frame (a loop fires the keys on both sides of the wrap).
-void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent);
+/// event and effect keys passed this frame (a loop fires the keys on both sides of the wrap). With `audio`, audio
+/// tracks play, and a master sound drives the clock. Fills the scene's CinematicState.
+void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngine* audio = nullptr);
+
+/// Stops every timeline's sounds and gives back the view (leaving Play).
+void ReleaseAll(Scene& scene, AudioEngine* audio);
 
 } // namespace Timeline
 } // namespace Hephaestus

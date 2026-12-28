@@ -367,6 +367,8 @@ private:
     QDockWidget* m_debuggerDock = nullptr;
     QDockWidget* m_timelineDock = nullptr;
     class TimelinePanel* m_timelinePanel = nullptr;
+    QDockWidget* m_sequencerDock = nullptr;
+    class SequencerPanel* m_sequencerPanel = nullptr;
     QDockWidget* m_cameraDock = nullptr;
     class CameraPanel* m_cameraPanel = nullptr;
     ProjectSearchPanel* m_searchPanel = nullptr;
@@ -441,6 +443,7 @@ private:
     LightInspector* m_lightInspector = nullptr;
     EnvironmentInspector* m_environmentInspector = nullptr;
     std::vector<ComponentInspector*> m_componentInspectors;
+    class AnimatablePropertiesCard* m_animatableCard = nullptr;
 
     // Header/controls
     QLabel*      m_entityIconLabel  = nullptr;

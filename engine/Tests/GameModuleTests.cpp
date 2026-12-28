@@ -1,3 +1,4 @@
+#include "Animation/AnimatableProperties.h"
 #include "Assets/ArchiveFileSystem.h"
 #include "Core/SimulationStep.h"
 #include "Assets/MeshAsset.h"
@@ -319,10 +320,22 @@ int main(int argc, char** argv)
         pass &= Check(stats.meshDestroyed == 1 && hullsLeft == 0 && !scene.GetRegistry().valid(meshEntity),
                       "destroying a mesh destroys the hull colliders it was given");
 
+        {
+            const auto* warp = Hephaestus::AnimatablePropertyRegistry::Instance().Find("Warp.factor");
+            Hephaestus::AnimValue value{7.5f, 0.0f, 0.0f, 0.0f};
+            pass &= Check(stats.animPropertyRegistered == 1 && warp && warp->kind == Hephaestus::AnimValueKind::Float &&
+                              warp->hasRange && warp->displayName == "Warp Factor",
+                          "a game module registers an animatable property");
+            pass &= Check(warp && warp->set(camera, value) && stats.warpFactor == 7.5f, "animation sets a module's property");
+            pass &= Check(stats.animBuiltInRejected == 1, "a module cannot replace an engine property");
+        }
         host.OnSimulationStopped();
         lua.OnSimulationStopped();
         pass &= Check(stats.ends == 1 && host.GameSessionCount() == 0 && host.Archives().MountCount() == 0,
                       "stopping play ends the session and unmounts its archives");
+        pass &= Check(!Hephaestus::AnimatablePropertyRegistry::Instance().Find("Warp.factor") &&
+                          Hephaestus::AnimatablePropertyRegistry::Instance().Find("Transform.position"),
+                      "a module's animatable properties go when its session ends, and the engine's stay");
         pass &= Check(releases == std::vector<size_t>{40, 41, 42}, "stopping play frees the session's meshes");
 
         lua.OnSimulationStarted();

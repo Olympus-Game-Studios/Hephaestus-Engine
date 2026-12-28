@@ -155,6 +155,14 @@ struct RendererFrameCapture {
     std::vector<uint8_t> rgba;
 };
 
+/// How the picture is made from what the scene is drawn at right now (dynamic resolution moves it).
+struct UpscalingStatus {
+    float scale = 1.0f; ///< of each side of the target
+    uint32_t width = 0, height = 0;
+    std::string upscaler = "Engine"; ///< UpscalerName of the one in use, after falling back
+    bool fsr3Available = false;      ///< its runtime is installed and has not failed
+};
+
 /// What a renderer needs from its host. Both pointers are borrowed and must outlive the renderer's Shutdown.
 struct RendererCreateInfo {
     VulkanDevice* device = nullptr;      ///< initialized shared device (queues, allocator, pipeline cache)
@@ -272,6 +280,7 @@ public:
     /// apply without restarting shows as a difference in GetQuality (QualityChangesNeedingRestart).
     virtual void SetQuality(const RendererQualitySettings& quality) = 0;
     virtual const RendererQualitySettings& GetQuality() const = 0;
+    virtual UpscalingStatus GetUpscalingStatus() const = 0;
 
     // --- Frames ---
     /// HUI draw commands for the next RenderFrame (the vector must stay alive until it returns).
@@ -291,6 +300,8 @@ public:
     virtual bool RequestFrameCapture(std::string& outError) = 0;
     virtual bool PollFrameCapture(RendererFrameCapture& out, std::string& outError) = 0;
     virtual void CancelFrameCapture() = 0;
+    /// Requested screenshots (ScreenshotRequests) are not written yet.
+    virtual bool HasPendingScreenshots() const = 0;
 
     // --- Diagnostics ---
     virtual const FrameStats& GetLastFrameStats() const = 0;

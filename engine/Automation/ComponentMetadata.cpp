@@ -54,6 +54,7 @@ ComponentMetadataRegistry::ComponentMetadataRegistry()
     m_Descriptors.push_back(Component("RigidBody", "Rigid Body", "Physics"));
     m_Descriptors.push_back(Component("ScriptComponent", "C++ Script", "Scripting"));
     m_Descriptors.push_back(Component("Timeline", "Timeline", "Animation"));
+    m_Descriptors.push_back(Component("Path", "Path", "Animation"));
 
     std::sort(m_Descriptors.begin(), m_Descriptors.end(),
               [](const ComponentDescriptor& left, const ComponentDescriptor& right) {

@@ -177,6 +177,18 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
     return complete;
 }
 
+bool StandardMaterialAnimates(const MaterialUBO& material, const RenderParameterBlocks& blocks)
+{
+    if (material.deformBase != 0) return true;
+    for (uint32_t i = 0; i < material.layerCount && material.layerBase != 0; ++i) {
+        const LayerValue* layer = blocks.Data() + material.layerBase + i * kStandardLayerVec4s; // PackLayer
+        const uint32_t frames = std::bit_cast<uint32_t>(layer[0][2]), waves = std::bit_cast<uint32_t>(layer[0][3]);
+        if (waves != 0 || (frames > 1 && layer[5][3] > 0.0f) || layer[6][2] != 0.0f || layer[6][3] != 0.0f ||
+            layer[7][0] != 0.0f || layer[7][1] != 0.0f) return true;
+    }
+    return false;
+}
+
 void StandardGraphParameterValues(const UniversalMaterial* material, const CompiledMaterialShader& program,
                                   std::vector<std::array<float, 4>>& out)
 {

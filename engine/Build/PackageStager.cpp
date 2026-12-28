@@ -599,6 +599,15 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
                 "Could not copy runtime prerequisite", copyError);
         return fail();
     }
+    // AMD's FidelityFX runtime for FSR 3.1 is optional: without it the game uses its own upscaler.
+    const auto fidelityFx = runtime.executable.parent_path() / "amd_fidelityfx_vk.dll";
+    if (std::filesystem::is_regular_file(fidelityFx, ec) &&
+        !CopyOne(fidelityFx, staging / "amd_fidelityfx_vk.dll", output / "amd_fidelityfx_vk.dll",
+                 request.incremental && !request.clean, copyError)) {
+        Problem(result, ProblemSeverity::Error, "PACKAGE_RUNTIME_COPY_FAILED",
+                "Could not copy runtime prerequisite", copyError);
+        return fail();
+    }
 #endif
     // Settings read from an older engine's project file are only in memory; that file does not ship.
     if (!graphics.importedFrom.empty() &&

@@ -17,7 +17,10 @@ const char* GpuPassName(GpuPass pass)
     case GpuPass::LocalShadows: return "localShadows";
     case GpuPass::ProbeGI: return "probeGI";
     case GpuPass::MainScene: return "mainScene";
+    case GpuPass::MotionVectors: return "motionVectors";
     case GpuPass::Temporal: return "temporal";
+    case GpuPass::Upscaling: return "upscaling";
+    case GpuPass::PostEffects: return "postEffects";
     case GpuPass::Bloom: return "bloom";
     case GpuPass::ToneMap: return "toneMap";
     case GpuPass::Overlays: return "overlays";

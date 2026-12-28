@@ -1,0 +1,35 @@
+#version 450
+
+// The inputs AMD FSR 3.1 needs, at the drawn size (engine/Gfx/FsrUpscaler.cpp): depth as a plain float image, motion
+// vectors for every pixel (moving and skinned surfaces from the motion pass, everything else from the camera) as
+// previous uv - current uv, and the reactive mask (transparency) from the motion pass.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D sceneDepth;    // full size; the drawn size at its top left
+layout(set = 0, binding = 1) uniform sampler2D motionVectors; // rg = uv now - uv last frame, b = reactive, a = 1 where drawn
+layout(set = 0, binding = 2, r32f) uniform writeonly image2D depthOut;
+layout(set = 0, binding = 3, rg16f) uniform writeonly image2D motionOut;
+layout(set = 0, binding = 4, r8) uniform writeonly image2D reactiveOut;
+
+layout(push_constant) uniform Push {
+    mat4 currentToPrevious; // previous view-projection * inverse(current), unjittered
+    vec4 frame;             // xy = drawn size, z = 1 when the motion pass drew this frame
+} pc;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(pc.frame.x) || pixel.y >= int(pc.frame.y)) return;
+    float depth = texelFetch(sceneDepth, pixel, 0).r;
+    vec2 uv = (vec2(pixel) + 0.5) / pc.frame.xy;
+    vec4 motion = pc.frame.z > 0.5 ? texelFetch(motionVectors, pixel, 0) : vec4(0.0);
+    vec2 toPrevious;
+    if (motion.a > 0.5) {
+        toPrevious = -motion.rg;
+    } else {
+        vec4 previous = pc.currentToPrevious * vec4(uv * 2.0 - 1.0, depth, 1.0);
+        toPrevious = previous.w > 0.0 ? previous.xy / previous.w * 0.5 + 0.5 - uv : vec2(0.0);
+    }
+    imageStore(depthOut, pixel, vec4(depth));
+    imageStore(motionOut, pixel, vec4(toPrevious, 0.0, 0.0));
+    imageStore(reactiveOut, pixel, vec4(clamp(motion.b, 0.0, 1.0)));
+}

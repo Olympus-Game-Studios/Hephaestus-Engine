@@ -32,6 +32,7 @@
 #include "../../Scene/Components.h"
 #include "../../Scene/Entity.h"
 #include "../../Scene/PrefabOverrideSystem.h"
+#include "../../Animation/AnimationLibrary.h"
 #include "../../Assets/AssetManager.h"
 #include "../../Construction/ConstructionGeometry.h"
 #include "../../Assets/MeshAsset.h"
@@ -54,6 +55,9 @@
 #include "../HephaestusUI/UISystem.h"
 #include "../HephaestusUI/UIContext.h"
 #include "../HephaestusUI/UIRenderer.h"
+#include "../HephaestusUI/CinematicOverlay.h"
+#include "../../Animation/Timeline.h"
+#include "../../Animation/MotionPaths.h"
 
 #include <QCoreApplication>
 #include <GLFW/glfw3.h>  // Shared physical key/button numbering
@@ -601,7 +605,7 @@ GraphicsSelection QtEditorEngine::resolveProjectGraphics()
         selection.messages.push_back(error + " The editor uses " + selection.renderer->name +
                                      " so that the project can be opened.");
         selection.settings = ResolveQuality(request.config, *selection.renderer, selection.profile,
-                                            nlohmann::json::object(), selection.messages);
+                                            {}, selection.messages);
     }
     for (const std::string& first : {imported, damage}) {
         if (!first.empty()) selection.messages.insert(selection.messages.begin(), first);
@@ -627,7 +631,7 @@ std::vector<std::string> QtEditorEngine::ReloadGraphicsSettings()
                         ". Restart the editor with the project to switch.");
         std::vector<std::string> ignored;
         selection.settings = ResolveQuality(m_graphics.request.config, running, selection.profile,
-                                            nlohmann::json::object(), ignored);
+                                            {}, ignored);
     }
     m_editorQuality = selection.settings;
     if (m_playModeManager.IsEditor()) m_frameRenderer->SetQuality(m_editorQuality);
@@ -648,7 +652,7 @@ bool QtEditorEngine::createSwapchain()
         static const RendererProfile* sessionRenderer = nullptr;
         if (sessionRenderer && sessionRenderer != selection.renderer) {
             selection.settings = ResolveQuality(m_graphics.request.config, *sessionRenderer, selection.profile,
-                                                nlohmann::json::object(), selection.messages);
+                                                {}, selection.messages);
             selection.renderer = sessionRenderer;
         }
         if (!sessionRenderer) {
@@ -2312,8 +2316,28 @@ void QtEditorEngine::onTick()
         ++m_runtimeUIUpdateSerial;
         runtimeUI->renderer->Reset();
         runtimeUI->system->Render(*runtimeUI->renderer);
-    } else if (!isPlayOrPause && runtimeUI && runtimeUI->renderer) {
-        runtimeUI->renderer->Reset();
+        if (m_editorContext.HasActiveScene()) {
+            if (const auto* cinematic = Hephaestus::GetCinematicState(*m_editorContext.GetActiveScene())) {
+                ::Hephaestus::HephaestusUI::DrawCinematicOverlay(*cinematic, *runtimeUI->renderer, runtimeUI->context->GetLayoutSize());
+            }
+        }
+    } else if (!isPlayOrPause) {
+        // Editing: a Sequencer preview of a cinematic shows its letterbox, titles and the safe-area guides.
+        const auto* cinematic = m_editorContext.HasActiveScene() ? Hephaestus::GetCinematicState(*m_editorContext.GetActiveScene()) : nullptr;
+        if (cinematic) {
+            RuntimeUIState& ui = EnsureRuntimeUIState(this);
+            if (!ui.context) {
+                ui.context = std::make_unique<::Hephaestus::HephaestusUI::UIContext>();
+                ui.context->SetReferenceHeight(::Hephaestus::HephaestusUI::kGameUIReferenceHeight);
+            }
+            if (!ui.renderer) ui.renderer = std::make_unique<::Hephaestus::HephaestusUI::UIRenderer>();
+            ui.context->SetViewportSize({static_cast<float>(m_swapchain->extent.width), static_cast<float>(m_swapchain->extent.height)});
+            ui.renderer->Reset();
+            ui.renderer->SetScale(ui.context->GetScale());
+            ::Hephaestus::HephaestusUI::DrawCinematicOverlay(*cinematic, *ui.renderer, ui.context->GetLayoutSize(), true);
+        } else if (runtimeUI && runtimeUI->renderer) {
+            runtimeUI->renderer->Reset();
+        }
     }
 
     Scene* interpolatedScene = nullptr;
@@ -2397,6 +2421,24 @@ static void AppendProbeVolumeDebugDraw(Scene& scene, std::vector<EditorDebugLine
 }
 
 // A short, faint frustum in front of each camera that shows its editor mesh, at a 16:9 aspect.
+// Paths objects can follow: the curve through their points, and the points themselves.
+static void AppendPathDebugDraw(Scene& scene, std::vector<EditorDebugLine>& lines, std::vector<EditorDebugPoint>& points)
+{
+    const Vec3 curveColour(0.95f, 0.65f, 0.25f), pointColour(1.0f, 0.85f, 0.4f);
+    for (entt::entity handle : scene.GetRegistry().view<PathComponent>()) {
+        Hephaestus::SplinePath path;
+        if (!Hephaestus::BuildPathFromEntity(scene, Entity(handle, &scene), path)) continue;
+        const int samples = std::clamp(static_cast<int>(path.Points().size()) * 24, 24, 2000);
+        Vec3 previous = path.PositionAt(0.0f);
+        for (int i = 1; i <= samples; ++i) {
+            const Vec3 p = path.PositionAt(static_cast<float>(i) / samples);
+            lines.push_back({previous, p, curveColour});
+            previous = p;
+        }
+        for (const Vec3& p : path.Points()) points.push_back({p, pointColour, 0.25f});
+    }
+}
+
 static void AppendCameraFrustumDebugDraw(Scene& scene, std::vector<EditorDebugLine>& lines)
 {
     constexpr float kDepth = 1.2f;
@@ -2414,7 +2456,7 @@ static void AppendCameraFrustumDebugDraw(Scene& scene, std::vector<EditorDebugLi
         const Vec3 forward(frame.m[0], frame.m[1], frame.m[2]);
         const Vec3 up(frame.m[4], frame.m[5], frame.m[6]);
         const Vec3 right(frame.m[8], frame.m[9], frame.m[10]);
-        const float halfHeight = std::tan(camera.fov * 0.5f * 3.14159265f / 180.0f) * kDepth;
+        const float halfHeight = std::tan(camera.EffectiveFov() * 0.5f * 3.14159265f / 180.0f) * kDepth;
         const float halfWidth = halfHeight * kAspect;
         const Vec3 center = vadd(cameraView.position, vscale(forward, kDepth));
         Vec3 corners[4];
@@ -2552,6 +2594,11 @@ void QtEditorEngine::renderFrame()
     AppendProbeVolumeDebugDraw(*scene, m_renderConfig.debugLines, m_renderConfig.debugPoints);
     AppendMeshColliderBoundsDebugDraw(*scene, m_renderConfig.debugLines);
     AppendCameraFrustumDebugDraw(*scene, m_renderConfig.debugLines);
+    if (m_playModeManager.IsEditor()) {
+        AppendPathDebugDraw(*scene, m_renderConfig.debugLines, m_renderConfig.debugPoints);
+        m_renderConfig.debugLines.insert(m_renderConfig.debugLines.end(), m_motionTrailLines.begin(), m_motionTrailLines.end());
+        m_renderConfig.debugPoints.insert(m_renderConfig.debugPoints.end(), m_motionTrailPoints.begin(), m_motionTrailPoints.end());
+    }
     if (m_playModeManager.IsEditor()) {
         m_constructionTool.AppendOverlay(*scene, m_construction, m_renderConfig.debugLines, m_renderConfig.debugPoints);
         m_renderConfig.debugLines.insert(m_renderConfig.debugLines.end(), m_heatmapLines.begin(), m_heatmapLines.end());
@@ -2889,6 +2936,7 @@ void QtEditorEngine::SetProjectRoot(const std::string& projectRoot)
 
     loadProjectInputMap();
     PrefabOverrideSystem::SetProjectRoot(std::filesystem::path(m_projectRoot));
+    Hephaestus::AnimationLibrary::SetProjectRoot(std::filesystem::path(m_projectRoot));
 
     // Keep Lua search paths in sync so relative script paths keep resolving.
     if (m_luaScriptEngine) {
@@ -3774,6 +3822,9 @@ void QtEditorEngine::StopPlayMode()
     }
 
     physicsStage.reset();
+    // Cinematics give back the view and input before the scene is put back.
+    if (m_editorContext.HasActiveScene()) Hephaestus::Timeline::ReleaseAll(*m_editorContext.GetActiveScene(), m_audioEngine.get());
+    m_gameplayInput.SetGameplaySuppressed(false);
     m_playModeManager.StopPlayMode();
     // The scene was rebuilt from the edit snapshot: render records and their history start over.
     m_renderScene.Reset();
@@ -3989,6 +4040,7 @@ void QtEditorEngine::simulateGameplayFrame(float dt)
     Hephaestus::SimulationStepContext step;
     step.scene = scene;
     step.audio = m_audioEngine.get();
+    step.input = &m_gameplayInput;
     step.physics = physicsActive() && m_playPhysicsEnabled ? m_joltPhysicsSystem.get() : nullptr;
     step.lua = m_luaScriptEngine.get();
     step.pluginScripts = m_pluginScriptHost.get();

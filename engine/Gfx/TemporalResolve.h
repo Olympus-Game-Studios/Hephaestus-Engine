@@ -31,6 +31,10 @@ public:
     using SceneKey = std::pair<uint64_t, uint64_t>;  // the scene's identity and generation
     bool HasLastResult() const { return m_valid; }
     bool HasLastResult(const SceneKey& scene) const { return m_valid && m_scene == scene; }
+    // Forget it: the next frame starts afresh (a camera cut, a change of settings).
+    void Reset() { m_valid = false; }
+    // The reprojection from a frame with this unjittered view-projection to the newest result.
+    Mat4 ReprojectionFrom(const Mat4& viewProj) const;
 
 private:
     friend class TemporalResolve;
@@ -43,7 +47,7 @@ private:
     VkDescriptorSet m_sets[2] = {};  // [parity]: writes image[parity], reads image[1 - parity]
     Image m_images[2];
     VkExtent2D m_extent{};
-    VkExtent2D m_previousSceneExtent{};
+    VkExtent2D m_previousOutput{};
     uint32_t m_parity = 0;
     bool m_layoutReady = false;
     bool m_valid = false;
@@ -51,22 +55,29 @@ private:
     Mat4 m_previousViewProj = Mat4::Identity();
 };
 
+// Inverse of a view-projection; identity when singular.
+Mat4 InverseViewProjection(const Mat4& viewProj);
+
 // Temporal accumulation of the HDR scene between the scene pass and tone mapping (shaders/temporal_resolve.comp):
-// the pipeline every view's history is resolved with.
+// the pipeline every view's history is resolved with. With a jittered camera it is also the engine's upscaler.
 class TemporalResolve {
 public:
     bool Init(VulkanDevice* device);
     void Shutdown();
     bool Ready() const { return m_pipeline != VK_NULL_HANDLE; }
 
-    bool CreateHistory(const VulkanSwapchain& target, TemporalHistory& history);
+    /// motionVectors: MotionVectorPass::View(), null while nothing draws them (then View::withMotion stays false).
+    bool CreateHistory(const VulkanSwapchain& target, VkImageView motionVectors, TemporalHistory& history);
     /// The GPU must be done with it.
     void DestroyHistory(TemporalHistory& history);
 
     struct View {
         Mat4 viewProj;
         Vec4 cameraDepth;  // near, far, 1 = perspective (0 = orthographic)
-        VkExtent2D sceneExtent{};
+        VkExtent2D sceneExtent{};   // drawn, at the images' top left
+        VkExtent2D outputExtent{};  // of the result; larger than sceneExtent upscales over the frames
+        Vec2 jitter{};              // how far the picture was moved, in drawn pixels
+        bool withMotion = false;    // the motion vector pass drew this frame
         TemporalHistory::SceneKey scene{};
         bool accumulate = true;  // false only keeps this frame's colour and depth, for the next frame's reflections
     };

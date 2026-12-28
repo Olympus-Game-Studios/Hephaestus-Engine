@@ -13,11 +13,13 @@ class JoltPhysicsSystem;
 }
 
 namespace Hephaestus {
+class InputSystem;
 
 // Systems one gameplay frame drives. Null members are skipped.
 struct SimulationStepContext {
     Scene* scene = nullptr;
     AudioEngine* audio = nullptr;
+    InputSystem* input = nullptr; ///< a cinematic that holds input suppresses it, and its skip controls are read here
     Physics::JoltPhysicsSystem* physics = nullptr;
     LuaScriptEngine* lua = nullptr;
     PluginScriptHost* pluginScripts = nullptr;

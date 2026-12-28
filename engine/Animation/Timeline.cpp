@@ -5,15 +5,15 @@
 
 #include "Timeline.h"
 
-#include "CharacterPlayback.h"
-#include "../Scene/CharacterComponent.h"
+#include "LegacyTimeline.h"
+#include "../Audio/AudioEngine.h"
+#include "../Scene/ActiveCameraSync.h"
 #include "../Scene/Components.h"
-#include "../Scene/Entity.h"
-#include "../Scene/ParticleSimulation.h"
 #include "../Scene/Scene.h"
 
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 
 namespace Hephaestus {
 
@@ -59,6 +59,11 @@ bool ParseTimelineEase(const std::string& name, TimelineEase& out)
     return false;
 }
 
+CinematicState* GetCinematicState(Scene& scene)
+{
+    return scene.GetRegistry().ctx().find<CinematicState>();
+}
+
 const char* TimelineEffectActionName(TimelineEffectAction action)
 {
     switch (action) {
@@ -86,97 +91,6 @@ namespace {
 Vec3 Lerp(const Vec3& a, const Vec3& b, float t)
 {
     return Vec3(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t);
-}
-
-// shortcut: Euler angles are interpolated per axis (no quaternion slerp), so keys more than 180 degrees apart on
-// an axis turn the long way; add an in-between key, or switch to quaternions if that becomes common.
-void ApplyTransformTrack(Entity target, const TimelineTrack& track, float time)
-{
-    if (!target.HasComponent<TransformComponent>()) return;
-    auto& transform = target.GetComponent<TransformComponent>();
-    SampleTransform(track, time, transform.position, transform.rotation, transform.scale);
-}
-
-// The latest clip key at or before `time`.
-const TimelineKey* ActiveClipKey(const TimelineTrack& track, float time)
-{
-    const TimelineKey* active = nullptr;
-    for (const TimelineKey& key : track.keys) {
-        if (key.time > time) break;
-        if (!key.text.empty()) active = &key;
-    }
-    return active;
-}
-
-void SampleClip(CharacterComponent& character, const TimelineKey& key, float time)
-{
-    if (!character.runtimeReady) return;
-    float local = std::max(0.0f, time - key.time);
-    const float length = CharacterAnimationSystem::ClipDuration(character, key.text.c_str());
-    std::string error;
-    const AnimationClip* clip = FindClip(character.clips, key.text, error);
-    if (!clip) return;
-    if (clip->loop && length > 0.0f) local = std::fmod(local, length);
-    CharacterAnimationSystem::SampleAtTime(character, key.text, clip->startTime + local, error);
-}
-
-void FireKey(Scene& scene, Entity target, const TimelineTrack& track, const TimelineKey& key,
-             const TimelineEventHandler& onEvent)
-{
-    switch (track.type) {
-    case TimelineTrackType::Animation:
-        if (target.HasComponent<CharacterComponent>() && !key.text.empty()) {
-            std::string error;
-            auto& character = target.GetComponent<CharacterComponent>();
-            if (key.value > 0.0f) {
-                CharacterAnimationSystem::CrossFade(character, key.text, key.value, error);
-            } else {
-                CharacterAnimationSystem::Play(character, key.text, error);
-            }
-        }
-        break;
-    case TimelineTrackType::Event:
-        if (onEvent && !key.text.empty()) onEvent(target, key.text);
-        break;
-    case TimelineTrackType::Effect:
-        if (target.HasComponent<ParticleEmitterComponent>()) {
-            auto& emitter = target.GetComponent<ParticleEmitterComponent>();
-            const Mat4 world = scene.GetWorldTransform(target);
-            if (key.action == TimelineEffectAction::Play) {
-                Particles::Play(emitter, world);
-            } else if (key.action == TimelineEffectAction::Stop) {
-                Particles::Stop(emitter);
-            } else {
-                const int count = key.value > 0.0f ? static_cast<int>(key.value) : std::max(1, emitter.burst);
-                Particles::Burst(emitter, world, count);
-            }
-        }
-        break;
-    default:
-        break;
-    }
-}
-
-// Fires keys with from < time <= to; keys at 0 also fire when from is negative (the first frame).
-void FireRange(Scene& scene, Entity owner, TimelineComponent& timeline, float from, float to,
-               const TimelineEventHandler& onEvent)
-{
-    for (const TimelineTrack& track : timeline.tracks) {
-        if (track.muted || track.type == TimelineTrackType::Transform) continue;
-        Entity target = ResolveTarget(scene, owner, track);
-        if (!target) continue;
-        for (const TimelineKey& key : track.keys) {
-            if (key.time > from && key.time <= to) FireKey(scene, target, track, key, onEvent);
-        }
-    }
-}
-
-void ApplyTransforms(Scene& scene, Entity owner, const TimelineComponent& timeline, float time)
-{
-    for (const TimelineTrack& track : timeline.tracks) {
-        if (track.muted || track.type != TimelineTrackType::Transform || track.keys.empty()) continue;
-        if (Entity target = ResolveTarget(scene, owner, track)) ApplyTransformTrack(target, track, time);
-    }
 }
 
 } // namespace
@@ -255,23 +169,33 @@ bool SampleTransform(const TimelineTrack& track, float time, Vec3& position, Vec
     return true;
 }
 
+namespace {
+
+const AnimationAsset& Compiled(TimelineComponent& timeline)
+{
+    if (!timeline.compiledValid) {
+        timeline.compiled = ConvertLegacyTimeline(timeline);
+        timeline.rest.clear();
+        timeline.compiledValid = true;
+    }
+    return timeline.compiled;
+}
+
+} // namespace
+
 void Evaluate(Scene& scene, Entity owner, TimelineComponent& timeline, float time)
 {
-    ApplyTransforms(scene, owner, timeline, time);
-    for (const TimelineTrack& track : timeline.tracks) {
-        if (track.muted || track.type != TimelineTrackType::Animation) continue;
-        Entity target = ResolveTarget(scene, owner, track);
-        if (!target || !target.HasComponent<CharacterComponent>()) continue;
-        if (const TimelineKey* key = ActiveClipKey(track, time)) {
-            SampleClip(target.GetComponent<CharacterComponent>(), *key, time);
-        }
-    }
+    timeline.compiledValid = false; // the editor may have changed the tracks since the last call
+    SequencePlayer::Apply(scene, owner, Compiled(timeline), time, timeline.rest, true);
 }
 
 void Play(TimelineComponent& timeline, float time)
 {
-    timeline.time = std::clamp(time, 0.0f, std::max(0.0f, timeline.duration));
+    timeline.compiledValid = false;
+    timeline.time = std::max(0.0f, time); // clamped to the compiled duration on the first tick
     timeline.playing = true;
+    timeline.paused = false;
+    timeline.skipRequested = false;
     timeline.started = true;
     timeline.fireStartKeys = true;
 }
@@ -279,35 +203,276 @@ void Play(TimelineComponent& timeline, float time)
 void Stop(TimelineComponent& timeline)
 {
     timeline.playing = false;
+    timeline.paused = false;
 }
 
-void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent)
+void Pause(TimelineComponent& timeline)
 {
+    if (timeline.playing) {
+        timeline.playing = false;
+        timeline.paused = true;
+    }
+}
+
+void Resume(TimelineComponent& timeline)
+{
+    if (timeline.paused) {
+        timeline.paused = false;
+        timeline.playing = true;
+    }
+}
+
+void Seek(TimelineComponent& timeline, float time)
+{
+    timeline.time = std::max(0.0f, time);
+    for (auto& voice : timeline.voices) voice.section = static_cast<size_t>(-1); // resynced (restarted) by the next tick
+}
+
+void Skip(TimelineComponent& timeline)
+{
+    if (timeline.playing || timeline.paused) timeline.skipRequested = true;
+}
+
+bool IsCinematicActive(Scene& scene)
+{
+    if (const CinematicState* state = GetCinematicState(scene); state && state->owner != entt::null) return true;
+    auto view = scene.GetEntitiesWith<TimelineComponent>();
+    for (auto handle : view) {
+        const auto& t = view.get<TimelineComponent>(handle);
+        if (!t.started && t.playOnStart && (t.blockInput || t.skippable)) return true;
+    }
+    return false;
+}
+
+void NotifyTriggerEntered(Scene& scene, Entity trigger)
+{
+    if (!trigger || !trigger.HasComponent<TagComponent>()) return;
+    const std::string& name = trigger.GetComponent<TagComponent>().tag;
+    auto view = scene.GetEntitiesWith<TimelineComponent>();
+    for (auto handle : view) {
+        auto& timeline = view.get<TimelineComponent>(handle);
+        if (!timeline.started && !timeline.startTrigger.empty() && timeline.startTrigger == name) Play(timeline, 0.0f);
+    }
+}
+
+namespace {
+
+bool HasAnySolo(const AnimationAsset& asset)
+{
+    return std::any_of(asset.tracks.begin(), asset.tracks.end(), [](const AnimationTrack& t) { return t.solo; });
+}
+
+void StopVoice(AudioEngine& audio, TimelineComponent::Voice& voice)
+{
+    if (voice.handle) audio.Stop(voice.handle, 0.05f);
+    voice.handle = 0;
+}
+
+// Plays, fades, pauses and stops the sounds of audio tracks so they match the timeline at its time. Sounds that
+// drift from where the picture is are moved back, except a master sound, which the picture follows instead.
+void SyncAudio(const AnimationAsset& asset, TimelineComponent& timeline, AudioEngine& audio, bool running)
+{
+    const bool anySolo = HasAnySolo(asset);
+    const double t = timeline.time;
+    std::vector<TimelineComponent::Voice> kept;
+    for (size_t ti = 0; ti < asset.tracks.size(); ++ti) {
+        const AnimationTrack& track = asset.tracks[ti];
+        if (track.kind != AnimationTrackKind::Audio) continue;
+        const bool trackOn = !track.muted && (!anySolo || track.solo);
+        for (size_t si = 0; si < track.audio.size(); ++si) {
+            const AudioSection& s = track.audio[si];
+            auto it = std::find_if(timeline.voices.begin(), timeline.voices.end(),
+                                   [&](const TimelineComponent::Voice& v) { return v.track == ti && v.section == si; });
+            const bool active = trackOn && !s.muted && !s.sound.empty() && t >= s.time && t < s.End();
+            if (!active) {
+                if (it != timeline.voices.end()) StopVoice(audio, *it);
+                continue;
+            }
+            const float automation = track.curves[0].Empty() ? 1.0f : std::max(0.0f, track.curves[0].Evaluate(t));
+            const float volume = s.volume * automation * FadeWeight(s.time, s.End(), s.fadeIn, s.fadeOut, t);
+            const double expected = s.trimIn + (t - s.time);
+            TimelineComponent::Voice voice;
+            if (it != timeline.voices.end()) voice = *it;
+            if (!voice.handle) {
+                if (!running) continue;
+                AudioEngine::PlayParams params;
+                params.volume = volume;
+                params.bus = s.bus;
+                params.startOffset = static_cast<float>(expected);
+                params.priority = 100;
+                voice = {ti, si, audio.Play(s.sound, params), false};
+                if (!voice.handle) continue;
+            } else if (!running) {
+                if (!voice.paused) audio.Pause(voice.handle);
+                voice.paused = true;
+            } else {
+                if (voice.paused) audio.Resume(voice.handle);
+                voice.paused = false;
+                audio.SetVolume(voice.handle, volume);
+                const float cursor = audio.GetCursorSeconds(voice.handle);
+                if (!s.master && cursor >= 0.0f && std::fabs(cursor - expected) > 0.08) audio.Seek(voice.handle, static_cast<float>(expected));
+            }
+            kept.push_back(voice);
+        }
+    }
+    // Voices of sections that no longer exist (the timeline was edited or seeked) are stopped.
+    for (auto& voice : timeline.voices) {
+        const bool stillKept = std::any_of(kept.begin(), kept.end(), [&](const TimelineComponent::Voice& k) { return k.handle == voice.handle; });
+        if (!stillKept) StopVoice(audio, voice);
+    }
+    timeline.voices = std::move(kept);
+}
+
+// Where a master sound that is playing puts the picture, so it never drifts from the music.
+bool MasterClock(const AnimationAsset& asset, const TimelineComponent& timeline, AudioEngine& audio, double& time)
+{
+    for (const TimelineComponent::Voice& voice : timeline.voices) {
+        if (voice.track >= asset.tracks.size() || voice.section >= asset.tracks[voice.track].audio.size() || voice.paused) continue;
+        const AudioSection& s = asset.tracks[voice.track].audio[voice.section];
+        if (!s.master || !audio.IsPlaying(voice.handle)) continue;
+        const float cursor = audio.GetCursorSeconds(voice.handle);
+        if (cursor < 0.0f) continue;
+        time = s.time + (cursor - s.trimIn);
+        return true;
+    }
+    return false;
+}
+
+void Release(Scene& scene, Entity owner, TimelineComponent& timeline, AudioEngine* audio)
+{
+    if (audio) {
+        for (auto& voice : timeline.voices) StopVoice(*audio, voice);
+    }
+    timeline.voices.clear();
+    ClearCinematicCamera(scene, owner);
+    timeline.engaged = false;
+}
+
+std::string OwnerName(Entity owner)
+{
+    return owner.HasComponent<TagComponent>() ? owner.GetComponent<TagComponent>().tag : std::string("timeline");
+}
+
+bool IsCinematic(const TimelineComponent& timeline, const AnimationAsset& asset)
+{
+    if (timeline.blockInput || timeline.skippable || asset.letterbox > 0.0f) return true;
+    return std::any_of(asset.tracks.begin(), asset.tracks.end(), [](const AnimationTrack& t) {
+        return t.kind == AnimationTrackKind::Title || t.kind == AnimationTrackKind::CameraCut || t.kind == AnimationTrackKind::Shots ||
+               std::any_of(t.audio.begin(), t.audio.end(), [](const AudioSection& s) { return !s.subtitle.empty(); });
+    });
+}
+
+} // namespace
+
+void ReleaseAll(Scene& scene, AudioEngine* audio)
+{
+    auto view = scene.GetEntitiesWith<TimelineComponent>();
+    for (auto handle : view) Release(scene, Entity(handle, &scene), view.get<TimelineComponent>(handle), audio);
+    ClearCinematicCamera(scene);
+    scene.GetRegistry().ctx().erase<CinematicState>();
+}
+
+void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngine* audio)
+{
+    CinematicState next;
+    if (const CinematicState* previous = GetCinematicState(scene)) {
+        next.skipHeld = previous->skipHeld;
+        next.requestScene = previous->requestScene;
+    }
+    bool anyCinematic = false;
+    if (const CinematicCameraOverride* held = GetCinematicCamera(scene); held && !scene.GetRegistry().valid(held->owner)) {
+        ClearCinematicCamera(scene); // its director is gone (scene changed)
+    }
     auto view = scene.GetEntitiesWith<TimelineComponent>();
     for (auto handle : view) {
         auto& timeline = view.get<TimelineComponent>(handle);
         Entity owner(handle, &scene);
         if (!timeline.started && timeline.playOnStart) Play(timeline, 0.0f);
-        if (!timeline.playing) continue;
+        if (!timeline.playing && !timeline.paused) {
+            if (timeline.engaged) Release(scene, owner, timeline, audio);
+            continue;
+        }
+        const AnimationAsset& asset = Compiled(timeline);
+        timeline.engaged = true;
+        const bool cinematic = IsCinematic(timeline, asset);
+        auto describe = [&](double at) {
+            if (!cinematic) return;
+            anyCinematic = true;
+            next.owner = handle;
+            next.blockInput = next.blockInput || timeline.blockInput;
+            next.skippable = next.skippable || timeline.skippable;
+            next.letterbox = std::max(next.letterbox, asset.letterbox);
+            SequencePlayer::CollectTitles(asset, at, next.titles);
+        };
 
-        const float duration = std::max(0.0f, timeline.duration);
+        if (timeline.skipRequested) {
+            // The same end state as watching: essential events, the last effect and clip states, the final pose.
+            const double end = std::max(0.0, asset.duration);
+            SequencePlayer::FireRange(scene, owner, asset, timeline.fireStartKeys ? timeline.time - 1e-4 : timeline.time, end, onEvent,
+                                      FireFilter::Essential);
+            timeline.time = static_cast<float>(end);
+            SequencePlayer::Apply(scene, owner, asset, end, timeline.rest, false);
+            timeline.playing = false;
+            timeline.paused = false;
+            timeline.skipRequested = false;
+            timeline.fireStartKeys = false;
+            Release(scene, owner, timeline, audio);
+            const std::string& scenePath = !asset.skipScene.empty() ? asset.skipScene : asset.nextScene;
+            if (!scenePath.empty()) next.requestScene = scenePath;
+            if (cinematic) {
+                std::cout << "[Cinematic] '" << OwnerName(owner) << "' skipped; ended as at " << end << " s"
+                          << (scenePath.empty() ? std::string() : "; loading " + scenePath) << std::endl;
+            }
+            continue;
+        }
+        if (timeline.paused) {
+            if (audio) SyncAudio(asset, timeline, *audio, false);
+            describe(timeline.time);
+            continue;
+        }
+
+        const float duration = std::max(0.0f, static_cast<float>(asset.duration)); // the timeline's, or its asset file's if longer
+        timeline.time = std::min(timeline.time, duration);
         // A timeline just started fires the keys at its start time too.
         float from = timeline.fireStartKeys ? timeline.time - 1e-4f : timeline.time;
         timeline.fireStartKeys = false;
         float to = timeline.time + dt * timeline.speed;
+        double clock = 0.0;
+        if (audio && timeline.speed == 1.0f && MasterClock(asset, timeline, *audio, clock)) {
+            to = static_cast<float>(std::max<double>(clock, timeline.time)); // the music leads; never back (keys would fire twice)
+        }
+        bool finished = false;
         if (to >= duration) {
             if (timeline.loop && duration > 0.0f) {
-                FireRange(scene, owner, timeline, from, duration, onEvent);
+                SequencePlayer::FireRange(scene, owner, asset, from, duration, onEvent);
                 from = -1e-4f;
                 to = std::fmod(to, duration);
             } else {
                 to = duration;
                 timeline.playing = false;
+                finished = true;
             }
         }
-        FireRange(scene, owner, timeline, from, to, onEvent);
+        SequencePlayer::FireRange(scene, owner, asset, from, to, onEvent);
         timeline.time = to;
-        ApplyTransforms(scene, owner, timeline, to);
+        SequencePlayer::Apply(scene, owner, asset, to, timeline.rest, false);
+        if (finished) {
+            Release(scene, owner, timeline, audio);
+            if (!asset.nextScene.empty()) next.requestScene = asset.nextScene;
+            if (cinematic) {
+                std::cout << "[Cinematic] '" << OwnerName(owner) << "' finished"
+                          << (asset.nextScene.empty() ? std::string() : "; loading " + asset.nextScene) << std::endl;
+            }
+            continue;
+        }
+        if (audio) SyncAudio(asset, timeline, *audio, true);
+        describe(to);
+    }
+    auto& ctx = scene.GetRegistry().ctx();
+    if (anyCinematic || !next.requestScene.empty() || next.skipHeld) {
+        ctx.insert_or_assign(std::move(next));
+    } else {
+        ctx.erase<CinematicState>();
     }
 }
 

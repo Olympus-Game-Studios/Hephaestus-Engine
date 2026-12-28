@@ -20,6 +20,8 @@ inline nlohmann::json FrameStatsJson(const Renderer& renderer)
         {"drawCalls", s.draws},
         {"triangles", s.indexedTriangles},
         {"meshesCulled", s.visibilityCulled},
+        {"meshesReduced", s.meshesReduced},
+        {"trianglesSaved", s.trianglesSaved},
         {"entitiesSkipped", renderer.GetLastFrameStats().entitiesSkipped},
         {"pointLights", s.pointLights},
         {"spotLights", s.spotLights},
@@ -29,6 +31,9 @@ inline nlohmann::json FrameStatsJson(const Renderer& renderer)
         {"gpuMemoryBudgetMB", static_cast<double>(s.vmaBudgetBytes) / (1024.0 * 1024.0)},
         {"renderer", renderer.Profile().id},
         {"quality", QualityToJson(renderer.GetQuality())},
+        {"sceneWidth", s.sceneWidth},
+        {"sceneHeight", s.sceneHeight},
+        {"upscaler", renderer.GetUpscalingStatus().upscaler},
         {"gpuMs", nullptr},  // timestamps not supported or not collected yet
     };
     if (const FrameSample* gpu = renderer.LatestGpuSample(); gpu && gpu->gpuFrameMs >= 0.0f) {

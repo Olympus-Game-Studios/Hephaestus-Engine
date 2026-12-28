@@ -92,6 +92,7 @@ const std::vector<InspectorComponentDesc>& InspectorAddableComponents()
         { "ParticleEmitter", "Particle Emitter", "Rendering", false },
         { "Character", "Character", "Animation", false },
         { "Timeline", "Timeline", "Animation", false },
+        { "Path", "Path", "Animation", false },
         { "CharacterController", "Character Controller", "Physics", false },
         { "LuaScript", "Lua Script", "Scripting", false },
         { "ScriptComponent", "Script Component", "Scripting", false },
@@ -164,6 +165,9 @@ bool InspectorEntityHasComponent(const entt::registry& reg, entt::entity entity,
     if (type == "Timeline") {
         return reg.all_of<Hephaestus::TimelineComponent>(entity);
     }
+    if (type == "Path") {
+        return reg.all_of<PathComponent>(entity);
+    }
     if (type == "Character") {
         return reg.all_of<CharacterComponent>(entity);
     }
@@ -190,7 +194,7 @@ std::vector<std::string> InspectorComponentsOn(const entt::registry& reg, entt::
     static const char* kInspectable[] = {
         "MeshRenderer", "MeshCollider", "PhysicsShape", "RigidBody",
         "Light", "Camera", "LuaScript", "ScriptComponent", "AudioSource", "Character",
-        "CharacterController", "Environment", "ProbeVolume", "ParticleEmitter", "KeyValues", "Timeline"
+        "CharacterController", "Environment", "ProbeVolume", "ParticleEmitter", "KeyValues", "Timeline", "Path"
     };
     std::vector<std::string> out;
     for (const char* type : kInspectable) {

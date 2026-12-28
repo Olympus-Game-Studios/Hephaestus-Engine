@@ -2,6 +2,7 @@
 
 #include "RenderProfiling.h"
 #include "VulkanDevice.h"
+#include "../Assets/MeshLod.h"
 #include "../Scene/Components.h"
 
 #include <algorithm>
@@ -82,6 +83,13 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
     mesh.bounds = data.bounds;
     mesh.imported = imported;
     copyCpuTriangles(mesh, data);
+    // Coarser levels follow the original's indices in the same buffer: the original stays at offset 0.
+    std::vector<uint32_t> withLevels;
+    if (m_makeLevels) {
+        withLevels = data.indices;
+        mesh.lods = BuildMeshLods(data, withLevels);
+    }
+    const std::vector<uint32_t>& indices = mesh.lods.empty() ? data.indices : withLevels;
 
     // Ray-traced probes build acceleration structures from these buffers and read triangles by address.
     const VkBufferUsageFlags rayTracingUsage = m_device->SupportsRayQuery()
@@ -92,7 +100,7 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
     mesh.vertexBuffer.Create(allocator, vbSize,
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rayTracingUsage,
         VMA_MEMORY_USAGE_GPU_ONLY);
-    const VkDeviceSize ibSize = data.indices.size() * sizeof(uint32_t);
+    const VkDeviceSize ibSize = indices.size() * sizeof(uint32_t);
     mesh.indexBuffer.Create(allocator, ibSize,
         VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rayTracingUsage,
         VMA_MEMORY_USAGE_GPU_ONLY);
@@ -107,7 +115,7 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
     VulkanBuffer stagingIB;
     stagingIB.Create(allocator, ibSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
     vmaMapMemory(allocator, stagingIB.allocation, &mapped);
-    std::memcpy(mapped, data.indices.data(), static_cast<size_t>(ibSize));
+    std::memcpy(mapped, indices.data(), static_cast<size_t>(ibSize));
     vmaUnmapMemory(allocator, stagingIB.allocation);
 
     VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};

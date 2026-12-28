@@ -808,7 +808,8 @@ void RenderScene::syncOthers(Scene& scene)
     }
     m_activeCamera.reset();
     if (const std::optional<ActiveCameraView> active = TryReadActiveCameraView(scene)) {
-        m_activeCamera = RenderActiveCamera{*active, scene.GetWorldTransform(Entity(active->entity, &scene))};
+        m_activeCamera = RenderActiveCamera{*active, scene.GetWorldTransform(Entity(active->entity, &scene)),
+                                            GetCinematicCamera(scene) != nullptr};
     }
 
     m_probeVolumes.clear();

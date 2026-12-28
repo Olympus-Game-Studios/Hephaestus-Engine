@@ -18,6 +18,14 @@
 
 namespace Hephaestus {
 
+inline constexpr uint32_t kMaxLocalLights = 512;
+inline constexpr double kMinRenderScale = 0.5;
+
+/// What makes the full-size picture when the scene is drawn smaller (UpscalerName, "engine", "fsr1", "fsr3").
+/// Engine: temporal accumulation where it is on, otherwise bilinear. Fsr1: AMD FSR 1, spatial. Fsr3: AMD FSR 3.1,
+/// temporal; needs amd_fidelityfx_vk.dll, otherwise the engine's is used.
+enum class Upscaler : uint32_t { Engine, Fsr1, Fsr3 };
+
 /// What a renderer draws with, independent of which renderer it is. The defaults are Standard Fidelity's High.
 /// Every setting changes live except enabling ray tracing, whose shaders are chosen when the renderer starts.
 struct RendererQualitySettings {
@@ -26,17 +34,23 @@ struct RendererQualitySettings {
     uint32_t localShadowResolution = 512; ///< one spot light's or point light face's tile
     uint32_t shadowedPointLights = 4;
     uint32_t shadowedSpotLights = 8;
-    uint32_t localLights = 16;            ///< point lights, and as many spot lights, that light the scene; lower limits keep the nearest
+    uint32_t localLights = kMaxLocalLights; ///< point lights, and as many spot lights, that light the scene; lower limits keep the nearest
     bool globalIllumination = true;       ///< probe volumes
     bool reflections = true;              ///< environment reflections
     bool rayTracing = true;               ///< hardware ray queries where the device and the scene use them
     bool bloom = true;
     bool filmEffects = true;              ///< vignette, grain and scanlines
-    double renderScale = 1.0;             ///< of the target's size; below 1 the image is upsampled (bilinear)
+    double renderScale = 1.0;             ///< of the target's size; below 1 the image is upscaled
+    Upscaler upscaler = Upscaler::Engine; ///< only used while the scene is drawn smaller than the target
+    bool dynamicResolution = false;       ///< lowers the scale from renderScale, to kMinRenderScale, to hold targetFps
+    uint32_t targetFps = 60;
+    /// Meshes draw a coarser version of themselves while it strays at most this many pixels; 0: always the original.
+    /// The coarser versions are made as meshes load, so turning it on needs a restart.
+    uint32_t meshDetailError = 0;
     uint32_t maxTextureSize = 0;          ///< longer side of material textures; 0: full size
     bool softSunShadows = true;           ///< the sun's shadow edges widen with distance, from its angular size
     // Off unless a project or player asks for them; nothing is allocated, compiled in or recorded for one that is off.
-    bool temporal = false;                ///< accumulates frames: steadies noisy shadows and reflections
+    bool temporal = false;                ///< accumulates jittered frames: smooth edges, steady shadows and reflections
     uint32_t dynamicGi = 0;               ///< camera-following probe grids, ray traced: 1 24x12x24 probes, 2 32x16x32
     uint32_t rayTracedReflections = 0;    ///< 1 mirrors, 2 glossy surfaces too
     bool screenSpaceReflections = false;  ///< from the previous frame, where reflections are not ray traced
@@ -65,6 +79,26 @@ void SetQualitySetting(RendererQualitySettings& settings, const QualitySettingIn
 void ApplyQualityOverrides(RendererQualitySettings& settings, const nlohmann::json& overrides,
                            std::vector<std::string>& messages);
 nlohmann::json QualityToJson(const RendererQualitySettings& settings);
+
+/// A player-facing way to choose renderScale, temporal and dynamicResolution together. No profile uses anything but
+/// Native, and nothing picks another one by itself.
+struct UpscalingMode {
+    const char* name; ///< Native, NativeAA, Quality, Balanced, Performance, Dynamic
+    double renderScale;
+    bool temporal;    ///< false: as the profile has it
+    bool dynamic;
+};
+std::span<const UpscalingMode> UpscalingModes();
+/// By name, ignoring case and spaces; null when unknown.
+const UpscalingMode* FindUpscalingMode(std::string_view name);
+/// The mode these settings amount to; null for a scale no mode has.
+const UpscalingMode* UpscalingModeOf(const RendererQualitySettings& settings);
+/// Puts the mode's settings into overrides, replacing an earlier mode's.
+void SetUpscalingMode(nlohmann::json& overrides, const UpscalingMode& mode);
+const char* UpscalerName(Upscaler upscaler);
+/// "Engine", "FSR1" ("FSR 1"), "FSR3" ("FSR 3.1"), ignoring case and spaces; false when unknown.
+bool ParseUpscaler(std::string_view name, Upscaler& upscaler);
+
 /// Wanted settings a renderer still does not run with after SetQuality: they take effect when it restarts.
 std::vector<std::string> QualityChangesNeedingRestart(const RendererQualitySettings& running,
                                                       const RendererQualitySettings& wanted);
@@ -118,11 +152,12 @@ struct UserGraphicsSettings {
     std::string renderer; ///< empty: not chosen
     std::string profile;  ///< empty: not chosen
     nlohmann::json custom = nlohmann::json::object(); ///< settings of the custom profile
+    nlohmann::json always = nlohmann::json::object(); ///< settings that hold in every profile (the upscaling choice)
 };
 /// A missing or damaged file is an empty choice (damage is reported in `error`).
 UserGraphicsSettings LoadUserGraphicsSettings(const std::string& path, std::string& error);
 /// Once, for a player of a game made with an older engine: when `path` does not exist and the graphics.ini at `legacyIni`
-/// holds a quality tier, `settings` becomes that choice and is saved to `path`. The ini is never changed, and never read
+/// holds a quality tier or an upscaling choice, `settings` becomes that choice and is saved to `path`. The ini is never changed, and never read
 /// again once `path` exists. True when a choice was imported; `error` when it could not be saved (it is tried again next
 /// time).
 bool ImportLegacyUserGraphics(const std::string& path, const std::string& legacyIni, UserGraphicsSettings& settings,
@@ -137,6 +172,7 @@ struct GraphicsRequest {
     UserGraphicsSettings user;
     std::string rendererOverride; ///< command line or environment
     std::string profileOverride;
+    nlohmann::json settingOverrides = nlohmann::json::object(); ///< command line; apply after everything else
     const DeviceProfile* device = nullptr; ///< null: the device is not considered
     /// Packages: only allowed renderers can run, their data is all that was cooked. Unpackaged projects may override it.
     bool packaged = false;
@@ -171,9 +207,9 @@ struct GraphicsSession {
 /// by the project's fallback list (and, for a player's or profile's choice, the project default), with the reason.
 GraphicsSelection ResolveGraphics(const GraphicsRequest& request);
 /// Settings of a renderer in a profile: its own defaults, then the project's renderer and profile overrides, then the
-/// player's (custom profile only). Unsupported settings are turned off.
+/// player's (UserGraphicsSettings). Unsupported settings are turned off.
 RendererQualitySettings ResolveQuality(const GraphicsConfig& config, const RendererProfile& renderer,
-                                       const std::string& profile, const nlohmann::json& custom,
+                                       const std::string& profile, const UserGraphicsSettings& user,
                                        std::vector<std::string>& messages);
 /// Why a renderer cannot run here; empty when it can.
 std::string WhyRendererUnavailable(const RendererProfile& renderer, const GraphicsConfig& config,

@@ -19,7 +19,10 @@ enum class GpuPass : uint8_t {
     ProbeGI,
     OutlineMask,     ///< editor: selected meshes' depth (only when something is outlined)
     MainScene,
+    MotionVectors,   ///< what moves by itself, for temporal accumulation, FSR 3.1 and motion blur (only when they run)
     Temporal,        ///< temporal accumulation, or keeping the frame for screen-space reflections (only when they run)
+    Upscaling,       ///< FSR 1 or 3.1 (the engine's own upscaler is part of Temporal)
+    PostEffects,     ///< depth of field and motion blur
     Bloom,
     ToneMap,
     Overlays,        ///< editor grid, billboards, outlines, gizmos and runtime HUI
@@ -50,6 +53,10 @@ struct FrameSample {
     uint32_t pointLights = 0;      ///< lights the main view is lit by
     uint32_t spotLights = 0;
     uint32_t lightsDropped = 0;    ///< enabled point and spot lights beyond the renderer's or the setting's limit
+    uint32_t meshesReduced = 0;    ///< drawn by the main view at a coarser level (meshDetailError)
+    uint64_t trianglesSaved = 0;   ///< by those levels
+    uint32_t sceneWidth = 0;       ///< what the scene was drawn at, before upscaling
+    uint32_t sceneHeight = 0;
     uint32_t localShadowTiles = 0; ///< spot and point light shadow views
     uint64_t uploadBytes = 0;      ///< per-frame scene data written for the GPU: camera, lighting, material, bone uniforms
     // Shared render scene synchronization that preceded this frame (host side, before RenderFrame).

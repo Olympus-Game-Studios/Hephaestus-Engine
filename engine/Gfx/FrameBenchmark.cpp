@@ -47,7 +47,7 @@ bool FrameBenchmark::Begin(const Options& options, std::string& outError)
         return false;
     }
     m_csv << "frame,gameTime,frameIntervalMs,cpuWaitMs,cpuRenderMs,cpuPresentMs,sceneSyncMs,drawCalls,triangles,meshesCulled,"
-             "pointLights,spotLights,lightsDropped,localShadowTiles,gpuMemoryMB,gpuFrame,gpuTotalMs";
+             "pointLights,spotLights,lightsDropped,localShadowTiles,gpuMemoryMB,meshesReduced,trianglesSaved,sceneWidth,sceneHeight,gpuFrame,gpuTotalMs";
     for (size_t i = 0; i < kGpuPassCount; ++i) m_csv << ',' << GpuPassName(static_cast<GpuPass>(i)) << "Ms";
     m_csv << '\n';
     m_active = true;
@@ -67,6 +67,9 @@ bool FrameBenchmark::Record(const FrameSample& s, const FrameSample* gpu, float 
         m_cpuRender += cpuRenderMs;
         m_cpuWait += s.cpuWaitMs;
         m_cpuPresent += s.cpuSubmitMs;
+        m_triangles += static_cast<double>(s.indexedTriangles);
+        m_trianglesSaved += static_cast<double>(s.trianglesSaved);
+        m_drawCalls += s.draws;
         if (timed) {
             m_gpuTotal += gpu->gpuFrameMs;
             ++m_gpuSamples;
@@ -75,7 +78,8 @@ bool FrameBenchmark::Record(const FrameSample& s, const FrameSample* gpu, float 
     m_csv << m_frame << ',' << m_gameTime << ',' << s.frameIntervalMs << ',' << s.cpuWaitMs << ',' << cpuRenderMs << ','
           << s.cpuSubmitMs << ',' << s.sceneSyncMs << ',' << s.draws << ',' << s.indexedTriangles << ','
           << s.visibilityCulled << ',' << s.pointLights << ',' << s.spotLights << ',' << s.lightsDropped << ','
-          << s.localShadowTiles << ',' << static_cast<double>(s.vmaBytes) / (1024.0 * 1024.0) << ',';
+          << s.localShadowTiles << ',' << static_cast<double>(s.vmaBytes) / (1024.0 * 1024.0) << ',' << s.meshesReduced << ',' << s.trianglesSaved << ','
+          << s.sceneWidth << ',' << s.sceneHeight << ',';
     if (timed) m_csv << gpu->frame << ',' << gpu->gpuFrameMs;
     else m_csv << ',';
     for (size_t i = 0; i < kGpuPassCount; ++i) {
@@ -105,6 +109,8 @@ std::string FrameBenchmark::Finish(const std::string& description)
         << "  CPU ms: record " << m_cpuRender / n << ", wait " << m_cpuWait / n << ", present " << m_cpuPresent / n << "\n"
         << "  GPU ms: " << (m_gpuSamples ? m_gpuTotal / static_cast<double>(m_gpuSamples) : 0.0)
         << (m_gpuSamples ? "" : " (no timestamps)") << "\n"
+        << "  scene: " << std::setprecision(0) << m_drawCalls / n << " draws, " << m_triangles / n << " triangles, "
+        << m_trianglesSaved / n << " left out by automatic levels\n" << std::setprecision(2)
         << "  rows: " << m_options.csvPath.string() << "\n";
     std::ofstream summary(m_options.csvPath.string() + ".summary.txt", std::ios::trunc);
     summary << out.str();

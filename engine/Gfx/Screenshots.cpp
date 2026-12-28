@@ -33,6 +33,12 @@ void ScreenshotRequests::Return(const ScreenshotRequest& request) {
     m_Requests.push_front(request);
 }
 
+bool ScreenshotRequests::Empty()
+{
+    std::lock_guard<std::mutex> lock(m_Mutex);
+    return m_Requests.empty();
+}
+
 void ScreenshotRequests::Clear() {
     std::lock_guard<std::mutex> lock(m_Mutex);
     m_Requests.clear();

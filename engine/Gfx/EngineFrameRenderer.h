@@ -42,12 +42,17 @@
 #include "ProbeGI.h"
 #include "StandardMaterialCompiler.h"
 #include "TemporalResolve.h"
+#include "FsrUpscaler.h"
+#include "LightGrid.h"
+#include "MotionVectors.h"
+#include "PostEffects.h"
 #include "RenderProfiling.h"
 #include "../Assets/CompiledMaterialShader.h"
 #include "../Assets/MeshAsset.h"
 #include "../Material/MaterialAssetLibrary.h"
 #include "../Scene/Components.h"
 #include "../Core/EditorDebugDraw.h"
+#include "../Render/FramePicture.h"
 #include "../Render/RenderBatching.h"
 #include "../Render/RenderMaterialRegistry.h"
 #include "../Render/RenderPreparation.h"
@@ -127,6 +132,7 @@ public:
 
     const RendererQualitySettings& GetQuality() const override { return m_quality; }
     void SetQuality(const RendererQualitySettings& quality) override;
+    UpscalingStatus GetUpscalingStatus() const override;
 
     void SubmitHUICommands(const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands) override;
     /// Every pass reads the render scene; none reads the ECS.
@@ -140,6 +146,7 @@ public:
     bool RequestFrameCapture(std::string& outError) override;
     bool PollFrameCapture(RendererFrameCapture& out, std::string& outError) override;
     void CancelFrameCapture() override;
+    bool HasPendingScreenshots() const override;
 
     const FrameStats& GetLastFrameStats() const override { return m_lastFrameStats; }
     uint64_t RenderedFrameCount() const override { return m_renderedFrameCount; }
@@ -185,6 +192,9 @@ public:
         bool probeSun = false;
         bool bloom = false;
         bool history = false;   ///< per view: two HDR images for temporal accumulation or screen-space reflections
+        bool motion = false;    ///< motion vectors, for temporal accumulation, FSR 3.1 and motion blur
+        FsrMode fsr = FsrMode::Off;
+        bool post = false;      ///< depth of field and motion blur, while a camera of the scene asks for either
         bool operator==(const RenderTargets&) const = default;
     };
     const RenderTargets& AllocatedTargets() const { return m_targets; }
@@ -277,19 +287,48 @@ private:
     void destroyShadowResources();
     void writeShadowDescriptors(size_t imageIndex);
     void writeBloomDescriptor();
-    /// Creates or releases this view's temporal history to match m_targets.history (the GPU must be done with it).
-    void updateHistory();
+    /// Makes what turns this view's scene into its picture (temporal history; the main view's motion vectors, FSR and
+    /// post effects) match m_targets. The GPU must be done with it.
+    void updatePictureResources();
+    void releasePictureResources();
     /// Binding 10 of the view's set: its newest history result, or a placeholder.
     void writeHistoryDescriptor(VkDescriptorSet set);
-    void recordTemporal(VkCommandBuffer cmd, const RenderScene* scene);
+    /// How this frame's scene becomes its picture, decided before anything is prepared.
+    struct FramePicture {
+        VkExtent2D scene{};              ///< drawn, at the targets' top left
+        VkExtent2D resolved{};           ///< of the temporal result
+        FsrMode fsr = FsrMode::Off;
+        bool accumulate = false;
+        Vec2 jitter{};                   ///< how far the scene is moved, in drawn pixels
+    };
+    FramePicture m_picture;              ///< the main view's
+    bool m_scaled = false;               ///< Play and games: drawn at the render scale, jittered and upscaled
+    float m_dynamicScale = 1.0f;
+    uint32_t m_dynamicCooldown = 0;
+    void beginPicture();
+    FramePicture viewPicture() const;    ///< the current view's
+    /// Whether the scene pass ends early, so something can read it before the tone map.
+    bool splitsScenePass() const
+    {
+        return m_toneMap.bloomThisFrame || m_history.Exists() ||
+               (!m_outerSwapchain && (m_fsr.Mode() != FsrMode::Off || m_post.Exists()));
+    }
+    /// What the tone map shows.
+    struct ShownPicture {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkExtent2D extent{};
+    };
+    /// Between the scene pass and the pass that resumes it: motion vectors, temporal accumulation, upscaling and the
+    /// camera's lens.
+    ShownPicture recordPicture(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene);
+    /// The viewports of the depth layers (MainDepthLayer) of a scene drawn at this size.
+    std::array<VkViewport, 3> layerViewports(VkExtent2D scene) const;
     /// 0 off, 1 mirror, 2 glossy: ray-traced reflections as this device and quality run them.
     uint32_t rayReflectionMode() const;
     bool screenSpaceReflectionsWanted() const { return m_quality.screenSpaceReflections && rayReflectionMode() == 0; }
     /// The surface shaders are built with these terms compiled in only while a setting uses one of them.
     bool extendedLightingWanted() const;
     Cell probeGridCounts() const;
-    /// LightingUBO::lightTiles: which lights can reach each tile of the view.
-    void assignLightTiles(struct LightingUBO& lighting) const;
     bool createBillboardResources();
     bool createSkinnedBoneLayout();
     bool createSkinnedMainPipelines();
@@ -300,13 +339,27 @@ private:
     void cleanupSkinnedResources();
     void allocateSkinnedBoneDescriptor(MeshGPU& mesh);
     VkDescriptorSet resolveSkinnedBoneSet(const RenderObject& object, const MeshGPU& mesh);
+    /// The pose the last frame drew this object in, once resolveSkinnedBoneSet gave this frame's; changed: it differs.
+    VkDescriptorSet previousBoneSet(const RenderObject& object, VkDescriptorSet current, bool& changed) const;
     void destroyCharacterBonePalettes();
     VkPipeline getSkinnedPipeline(bool backfaceCulling, bool wireframe) const;
 
     // Per-frame helpers
-    void updateCameraUBO(uint32_t imageIndex, const RenderCamera& camera,
+    void updateCameraUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera,
                          const FrameRenderConfig& config);
     void updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera);
+    /// Every point and spot light of the frame (points first) and the world grid that finds them, per swapchain image:
+    /// set 0 bindings 11 and 12, shared by every view.
+    struct LightGridBuffers {
+        VulkanBuffer lights, cells;
+        void* lightsMapped = nullptr;
+        void* cellsMapped = nullptr;
+        VkDeviceSize lightsBytes = 0, cellsBytes = 0;
+    };
+    std::vector<LightGridBuffers> m_lightGrids;
+    std::vector<GridLight> m_gridLights; ///< this frame's
+    bool growLightGrid(uint32_t imageIndex, VkDeviceSize lights, VkDeviceSize cells);
+    void writeLightGrid(uint32_t imageIndex, struct LightingUBO& lighting);
     /// The cascades of the first enabled, shadow-casting directional light for this camera (m_shadowCascadeVP), or
     /// false when there is none. Computed once per frame, before draw lists are prepared, so culling and drawing
     /// use the same matrices.
@@ -454,12 +507,16 @@ private:
 
     // One palette per frame in flight: a frame still on the GPU keeps reading its own pose while the next is written.
     // Keyed by RenderObjectId::Key(); a buffer is rewritten only when its object's pose version moved on.
+    // While motion vectors are drawn there is one more, so the last frame's pose can be read beside this frame's.
+    static constexpr int kBoneSlots = MAX_FRAMES_IN_FLIGHT + 1;
     struct CharacterBoneGpu {
-        VulkanBuffer buffers[MAX_FRAMES_IN_FLIGHT];
-        VkDescriptorSet sets[MAX_FRAMES_IN_FLIGHT] = {};
-        uint64_t writtenVersion[MAX_FRAMES_IN_FLIGHT] = {};
+        VulkanBuffer buffers[kBoneSlots];
+        VkDescriptorSet sets[kBoneSlots] = {};
+        uint64_t writtenVersion[kBoneSlots] = {};
         uint64_t lastUsedFrame = 0;
+        uint64_t previousUsedFrame = 0; // the frame before lastUsedFrame that used it
     };
+    uint32_t m_boneSlot = 0, m_previousBoneSlot = 0; // this frame's and the last frame's
     std::unordered_map<uint64_t, CharacterBoneGpu> m_characterBonePalettes;
     // Renderer-owned derived state per render object: generation of the object whose hidden-mesh textures were
     // loaded, by RenderObjectId::index.
@@ -833,9 +890,30 @@ private:
         float mainPrepareMs = 0.0f, mainBatchMs = 0.0f;  // main pass item collection and batching
         uint32_t drawnMain = 0;
         int skipped = 0;
+        uint32_t meshesReduced = 0;
+        uint64_t trianglesSaved = 0;
+        // What the motion vector pass draws: collected with the main view's draws, then sorted so copies of a mesh
+        // share one instanced draw.
+        struct MotionItem {
+            Hephaestus::MotionDraw draw;
+            Hephaestus::MotionRow row;
+        };
+        std::vector<MotionItem> motionItems;
+        std::vector<uint32_t> motionOrder;
+        std::vector<Hephaestus::MotionDraw> motionDraws;
+        std::vector<Hephaestus::MotionRow> motionRows;
     } m_drawLists;
     bool m_materialOverflowLogged = false;
     void prepareDrawLists(const RenderScene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
+    uint64_t m_motionSync = 0; ///< RenderScene::SyncSerial of the last frame whose motion was collected
+    void batchMotion();
+    /// The coarser level of a mesh part the current view draws; null: the original. remember: the main view's choice,
+    /// which keeps a mesh at a threshold from flickering.
+    const MeshLodLevel* drawnLevel(const RenderObject& object, size_t part, const MeshGPU& mesh, bool remember);
+    // shortcut: parts past the fourth of an object share the fourth's level memory; widen when models with more parts
+    // flicker between levels.
+    static constexpr size_t kLevelParts = 4;
+    std::vector<uint8_t> m_drawnLevels; ///< by record slot * kLevelParts
     /// Fills m_drawLists.shadowCasters with the instances of every shadow caster that at least one of this frame's
     /// shadow views kept (shadowViewSets), each caster's items adjacent.
     void collectShadowCasters(const RenderScene& scene, const FrameRenderConfig& config);
@@ -1020,6 +1098,7 @@ private:
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
         VkDescriptorSet historySets[2] = {}; // reading a temporal result instead; written while the history exists
+        VkDescriptorSet upscaledSet = VK_NULL_HANDLE, lensSet = VK_NULL_HANDLE; // FSR's and the post effects' output
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE; // linear, clamped: bloom and scene reads
@@ -1029,6 +1108,9 @@ private:
     ToneMap m_toneMap;
     Hephaestus::TemporalResolve m_temporal;
     Hephaestus::TemporalHistory m_history; // the view's (swapCameraViewState)
+    Hephaestus::MotionVectorPass m_motion; // the main view's, with FSR and the camera's lens
+    Hephaestus::FsrUpscaler m_fsr;
+    Hephaestus::PostEffects m_post;
 
     struct Bloom {
         VkImage image = VK_NULL_HANDLE;
@@ -1144,6 +1226,13 @@ private:
         Vec3 position = Vec3(0, 0, 0);
         Mat4 frame = Mat4::Identity(); // forward/up/right world frame
         Vec4 cameraDepth = Vec4(0.1f, 1000.0f, 1.0f, 0.0f); // near, far, 1 = perspective
+        Mat4 drawnProjection = Mat4::Identity(); // projection with this frame's jitter: what the GPU draws with
+        // Against the last frame. hasPrevious false (a new view, changed settings) or a camera cut starts afresh:
+        // nothing of the frames before may show.
+        bool hasPrevious = false;
+        bool cut = true;
+        Hephaestus::ViewKey key;
+        Mat4 previousViewProj = Mat4::Identity(); // unjittered; this frame's after a cut
     };
     ViewState m_view; // the main view's, or the camera view's being prepared or recorded
 

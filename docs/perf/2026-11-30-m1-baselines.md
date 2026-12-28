@@ -45,7 +45,7 @@ spot lights in the lighting UBO, so the 16 + 16 light limit was not reached here
    high-density scene) to show measurable gains.
 4. Real-time runs at 60 Hz show one or two doubled frames (33 ms) per 30 s in every scene even when the GPU and
    CPU are idle most of the frame; worth checking against present mode and frame pacing on the Deck.
-5. The Medium tier's GPU total (0.04 to 0.09 ms) is lower than the scene pass alone should be; the GPU timer's
+5. The Medium tier's GPU totals (0.04 to 0.09 ms) are small but consistent with these scenes: without ray tracing, voy1's 86,000 triangles at 1280x800 shade in about 10 microseconds on this GPU. They are not evidence of a timer fault (an earlier draft of this log suggested one).
    stage marks may not all run on Medium. Check before using Medium GPU numbers.
 6. The persistent pipeline cache made no difference to renderer start-up on this machine (about 80 ms either
    way) because the NVIDIA driver keeps its own shader cache.
@@ -64,9 +64,56 @@ Findings 1 and 2 were traced with temporary section timers in `RenderFrame` and 
   The remaining 1.9 s is spent in the Elite Force game module on the first gameplay frame after st_01 ends,
   before it starts st_04. It is game code, not engine code, and is not yet attributed further.
 
+## M1 closeout checks (2026-11-30)
+
+- `VideoPlayerTests` (new): a generated 64x64 H.264 clip played to the end three times through one player, stopped
+  mid-video and destroyed straight away five times (a skip), four players replacing each other without waiting,
+  and the process exiting with a teardown still running. Passes.
+- `HUIDynamicUploadTests` (new): a real Vulkan device with the validation layer, two frames in flight, 40 frames of
+  new same-size pictures, a size change, the image removed and set again, and Shutdown with a picture staged but
+  never recorded. The drawn centre pixel matches each frame's picture; no validation errors. With `RecordUploads`
+  removed the test fails, so it does check the upload.
+- Packaged EF voy1 quit during st_01 and during st_04 (scene teardown runs the same `PluginScriptHost` path that
+  clears videos on a scene change): exit code 0, no validation messages.
+- Not run separately: a level change from one EF map to another while a video plays.
+
+## M1 acceptance review
+
+"Implemented" means the code is in place and tested on this machine; "accepted" also needs every host in the plan,
+including the Steam Deck.
+
+| Requirement | Implemented | How it was validated | Open |
+| --- | --- | --- | --- |
+| Reconcile feature/probe-gi | Yes | Merged and builds; all tests pass; Redline from three fixed cameras matches the pre-merge build at High; Vulkan validation clean in the editor; packaged Release starts at Low, Medium, High and Ultra and logs the expected lighting path (Ultra builds the probe cascades) | Not compared against the GI branch's own build; no per-tier image comparison in the packaged game |
+| Camera frustum culling | Yes | Unit test (`FrustumCulling`); editor captures on Redline unchanged with culling on; draw counts drop when the camera turns away (40 to 3); shadows of off-screen meshes still cast | No image check on an EF interior (EF maps only exist in Play mode) |
+| GPU profiling | Yes | Per-stage GPU times in the overlay tooltip, `render.stats`, benchmark CSVs | — |
+| Frame statistics (`render.stats`) | Yes | Called through the editor's MCP; returns all fields | Not called in a packaged runtime (this build has runtime automation off) |
+| Persistent Vulkan pipeline cache | Yes | File written on exit, reloaded on the next run (1.29 MB), header checked against the GPU | No start-up gain measurable on NVIDIA (driver cache); untested on AMD/RADV |
+| Hardware capability report | Yes | Logged at device creation, in `render.stats` and every benchmark summary | — |
+| Fixed-step benchmark | Yes | `FrameBenchmark` unit test; packaged runs on FPS and EF | — |
+| Real-time playback test | Partly | Frame pacing, lows and hitches recorded in packaged runs; found and fixed the video stalls | Audio drift (needs M2's audio cursor), stall tagging by load/compile activity, camera-cut checks (M4) |
+| Packaged Release | Yes | FPS and EF packaged with `HephaestusBuild --config Release` and benchmarked | — |
+| Packaged Development | Yes | FPS packaged as Development (it ships the Debug runtime, rebuilt for this) and benchmarked: 10 s real time, steady 60 FPS, exit 0 | EF not packaged as Development |
+| Performance log with baselines | Yes | This file | Steam Deck rows |
+| Steam Deck baselines | No | — | No hardware; hardware acceptance stays open and does not block M2 |
+
 ## Not measured
 
 - Steam Deck (Proton and native) — no hardware.
 - Audio synchronisation drift — needs the audio cursor API planned for M2.
 - Streaming and pipeline-compile tagging of stalls — the stall above is found, not attributed.
 - Editor Play mode (the numbers above are packaged Release only).
+
+## EF voy1 skip stall (2026-11-30, Elite Force module only)
+
+The 1.9 s frame was the scene's "EF Skip Intro" fast-forwarding a 51.5 s camera shot (1,030 steps of 50 ms) in one
+frame. Measured per step with temporary timers in the module: AI think 0.72 ms, the player's nearest-waypoint search
+0.49 ms, explosion, flare and beam meshes 0.40 ms, scripts 0.16 ms, NPC posing 0.14 ms.
+
+- The skip now runs behind a black screen in slices of about 12 ms a frame; videos the skipped shot asks for still
+  wait for its end and only the last plays (st_01, skip, st_04 as before).
+- Skip steps leave out visual-only work: effect meshes, flare traces, NPC faces, head turns and poses (the frame's
+  last step poses them), and the waypoint search while the player stands still.
+- Packaged Release, voy1, High, real time, 1280x800: worst frame **1,995 → 155 ms** (two runs: 155, 159 ms); the skip
+  takes about 2.3 s of black. The remaining worst frame is one skip step that spawns NPCs and loads their models and
+  textures (about 120 ms), which the skip cannot leave out. End state after the skip matches the old one-frame skip.

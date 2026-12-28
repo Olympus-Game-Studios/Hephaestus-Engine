@@ -41,6 +41,8 @@ public:
 
     /// keepCpuCopies keeps triangle positions for CPU picking and probe baking (editor hosts).
     void Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks);
+    /// Whether static meshes uploaded from now on also get coarser levels (MeshLod.h), which take time to make and memory.
+    void SetMakeLevels(bool make) { m_makeLevels = make; }
     /// Destroys every mesh, retired ones included, without calling hooks. The device must be idle.
     void Shutdown();
 
@@ -90,6 +92,7 @@ private:
 
     VulkanDevice* m_device = nullptr;
     bool m_keepCpuCopies = false;
+    bool m_makeLevels = false;
     Hooks m_hooks;
     std::vector<MeshGPU> m_meshes;
     std::unordered_map<std::string, size_t> m_lookup;

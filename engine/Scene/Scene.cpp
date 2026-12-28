@@ -1,3 +1,5 @@
+#include <mutex>
+#include <random>
 #include "Scene.h"
 #include "../Construction/ConstructionShape.h"
 #include "PrefabComponentIO.h"
@@ -212,6 +214,28 @@ Mat4 Scene::GetWorldTransform(Entity entity)
     return localTransform;
 }
 
+std::uint64_t Scene::NewStableId()
+{
+    static std::mt19937_64 generator{std::random_device{}() ^ (static_cast<std::uint64_t>(std::random_device{}()) << 32)};
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    std::uint64_t id = 0;
+    while (id == 0) id = generator(); // 0 means "no id"
+    return id;
+}
+
+std::uint64_t Scene::EnsureStableId(Entity entity)
+{
+    if (!entity) return 0;
+    if (entity.HasComponent<StableIdComponent>() && entity.GetComponent<StableIdComponent>().id != 0) {
+        return entity.GetComponent<StableIdComponent>().id;
+    }
+    auto& stable = entity.HasComponent<StableIdComponent>() ? entity.GetComponent<StableIdComponent>()
+                                                             : entity.AddComponent<StableIdComponent>();
+    stable.id = NewStableId();
+    return stable.id;
+}
+
 Entity Scene::FindEntityByName(const std::string& name)
 {
     auto view = m_Registry.view<TagComponent>();
@@ -381,6 +405,7 @@ void Scene::ClearSelection()
 
 void Scene::Clear()
 {
+    ++m_ContentGeneration;
     m_Registry.clear();
     m_PrimarySelected = entt::null;
 }
@@ -430,6 +455,7 @@ std::string UniqueEntityName(Scene& scene, const std::string& original)
 
 EntitySnapshot CaptureSnapshot(Scene& scene, Entity source)
 {
+    const Scene::PreviewSuspension authoredValues(scene);
     EntitySnapshot snapshot;
     snapshot.name = source.HasComponent<TagComponent>() ? source.GetComponent<TagComponent>().tag : "Entity";
     if (source.HasComponent<PrefabInstanceComponent>()) {

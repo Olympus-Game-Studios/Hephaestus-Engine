@@ -1,6 +1,7 @@
 // Renderer selection and quality profiles: ids and aliases, the project file, precedence, device checks, fallbacks and
 // what each renderer needs cooked. No device: capabilities are declared.
 
+#include "Render/FramePicture.h"
 #include "Render/GraphicsSettings.h"
 
 #include <filesystem>
@@ -109,9 +110,10 @@ void Profiles()
         "profiles":{"high":{"settings":{"bloom":true}}}})");
     const RendererProfile& performance = StandardPerformanceRendererProfile();
     std::vector<std::string> messages;
-    RendererQualitySettings s = ResolveQuality(config, performance, "high", {{"localLights", 2}}, messages);
+    RendererQualitySettings s = ResolveQuality(config, performance, "high", {"", "", {{"localLights", 2}}}, messages);
     CHECK(s.sunShadowCascades == 1 && s.bloom && s.localLights == 16 && messages.empty());
-    s = ResolveQuality(config, performance, "custom", {{"localLights", 2}, {"rayTracing", true}}, messages);
+    s = ResolveQuality(config, performance, "custom",
+                       {"", "", {{"localLights", 2}, {"rayTracing", true}}}, messages);
     CHECK(s.sunShadowCascades == 1 && !s.bloom && s.localLights == 2 && !s.rayTracing && messages.size() == 1);
 
     // Values are clamped and rounded with a message; wrong types and names are skipped.
@@ -144,6 +146,7 @@ void Selection()
 {
     const DeviceProfile plain{"Plain GPU", kBaseline};
     const DeviceProfile bare{"Old GPU", 0};
+    const json noOverrides = json::object();
     GraphicsRequest request;
     request.config = Parse(R"({"defaultRenderer":"standard.fidelity",
         "allowedRenderers":["standard.fidelity","standard.performance"],
@@ -165,18 +168,18 @@ void Selection()
     expect("standard.performance", RendererChoice::Override, "ultra");
 
     // A saved choice that no longer works returns to the project default, and says so.
-    request = {request.config, {"spectra.realtime"}, {}, {}, &plain, true};
+    request = {request.config, {"spectra.realtime"}, {}, {}, noOverrides, &plain, true};
     GraphicsSelection s = ResolveGraphics(request);
     CHECK(s.renderer && s.renderer->id == "standard.fidelity" && s.fallback && !s.messages.empty());
     CHECK(s.messages.front().find("not available") != std::string::npos);
 
     // An override is a demand: without a fallback list it fails with the reason and what to do.
-    request = {request.config, {}, "no.such", {}, &plain, true};
+    request = {request.config, {}, "no.such", {}, noOverrides, &plain, true};
     s = ResolveGraphics(request);
     CHECK(!s.renderer && s.error.find("no.such") != std::string::npos && s.error.find("fallback") != std::string::npos);
 
     // Device requirements, with and without an explicit fallback.
-    request = {request.config, {}, {}, {}, &bare, true};
+    request = {request.config, {}, {}, {}, noOverrides, &bare, true};
     s = ResolveGraphics(request);
     CHECK(!s.renderer && s.error.find("Old GPU") != std::string::npos);
     request.device = &plain;
@@ -188,7 +191,7 @@ void Selection()
 
     // Packages run only what was cooked for them; an unpackaged project may try another renderer, with a warning.
     GraphicsConfig only = Parse(R"({"defaultRenderer":"standard.performance"})");
-    request = {only, {}, "standard.fidelity", {}, &plain, true};
+    request = {only, {}, "standard.fidelity", {}, noOverrides, &plain, true};
     CHECK(!ResolveGraphics(request).renderer);
     request.config.fallbackRenderers = {"standard.performance"};
     s = ResolveGraphics(request);
@@ -241,7 +244,7 @@ void Imports(const fs::path& root)
     CHECK(config.defaultProfile == "medium" && !config.importedFrom.empty() && ValidateGraphicsConfig(config).empty());
     CHECK(!fs::exists(project / kGraphicsConfigFile)); // reading changes nothing on disk
     const auto tier = [&](const char* profile) {
-        return ResolveQuality(config, StandardRendererProfile(), profile, json::object(), messages);
+        return ResolveQuality(config, StandardRendererProfile(), profile, {}, messages);
     };
     for (const char* profile : {"low", "medium", "high", "ultra"}) {
         const RendererQualitySettings s = tier(profile);
@@ -266,7 +269,7 @@ void Imports(const fs::path& root)
     CHECK(ValidateGraphicsConfig(config).empty());
     CHECK(tier("high").dynamicGi == 1 && tier("ultra").dynamicGi == 2 && tier("medium").dynamicGi == 0);
     CHECK(!tier("high").temporal && tier("high").rayTracedReflections == 0);
-    CHECK(ResolveQuality(config, StandardPerformanceRendererProfile(), "high", json::object(), messages).dynamicGi == 0);
+    CHECK(ResolveQuality(config, StandardPerformanceRendererProfile(), "high", {}, messages).dynamicGi == 0);
 
     // The player's old graphics.ini.
     const fs::path ini = root / "player" / "graphics.ini";
@@ -288,6 +291,103 @@ void Imports(const fs::path& root)
     CHECK(SaveUserGraphicsSettings(path, {"", "ultra", json::object()}, error));
     user = LoadUserGraphicsSettings(path, error);
     CHECK(!ImportLegacyUserGraphics(path, ini.string(), user, error) && user.profile == "ultra");
+
+    // The same file also held the player's upscaling, which every profile keeps.
+    std::ofstream(ini, std::ios::trunc) << "quality = Medium\nupscaling = balanced\nupscaler = FSR 1\ntarget_fps = 90\n";
+    fs::remove(path);
+    user = {};
+    CHECK(ImportLegacyUserGraphics(path, ini.string(), user, error) && user.profile == "medium");
+    user = LoadUserGraphicsSettings(path, error);
+    for (const char* profile : {"low", "high", "custom"}) {
+        const RendererQualitySettings s = ResolveQuality({}, StandardRendererProfile(), profile, user, messages);
+        CHECK(s.renderScale == 0.58 && s.temporal && s.upscaler == Upscaler::Fsr1 && s.targetFps == 90);
+    }
+    std::ofstream(ini, std::ios::trunc) << "quality = Low\nupscaling = Native\nupscaler = Engine\ntarget_fps = 60\n";
+    fs::remove(path);
+    user = {};
+    CHECK(ImportLegacyUserGraphics(path, ini.string(), user, error) && user.always.empty()); // never chosen
+}
+
+void Upscaling()
+{
+    CHECK(UpscalingModeOf({}) == FindUpscalingMode("Native"));
+    for (const UpscalingMode& mode : UpscalingModes()) {
+        CHECK(FindUpscalingMode(mode.name) == &mode);
+        // Choosing a mode after any other leaves exactly that mode, whatever the profile, and none by itself uses FSR.
+        for (const UpscalingMode& before : UpscalingModes()) {
+            UserGraphicsSettings user;
+            SetUpscalingMode(user.always, before);
+            SetUpscalingMode(user.always, mode);
+            for (const char* profile : kQualityProfiles) {
+                std::vector<std::string> messages;
+                const RendererQualitySettings s = ResolveQuality({}, StandardRendererProfile(), profile, user, messages);
+                CHECK(UpscalingModeOf(s) == &mode && s.upscaler == Upscaler::Engine && messages.empty());
+            }
+        }
+    }
+    CHECK(FindUpscalingMode("native aa") == FindUpscalingMode("NativeAA") && !FindUpscalingMode("FSR"));
+    RendererQualitySettings odd;
+    odd.renderScale = 0.8;
+    CHECK(!UpscalingModeOf(odd));
+    for (const Upscaler upscaler : {Upscaler::Engine, Upscaler::Fsr1, Upscaler::Fsr3}) {
+        Upscaler read;
+        CHECK(ParseUpscaler(UpscalerName(upscaler), read) && read == upscaler);
+    }
+    Upscaler read;
+    CHECK(ParseUpscaler("FSR 3.1", read) && read == Upscaler::Fsr3 && !ParseUpscaler("DLSS", read));
+    // No renderer's own profile draws below full size, jitters or uses FSR.
+    for (const RendererProfile* renderer : {&StandardRendererProfile(), &StandardPerformanceRendererProfile()}) {
+        for (const char* profile : kQualityProfiles) CHECK(UpscalingModeOf(BuiltInQuality(*renderer, profile))->renderScale == 1.0);
+    }
+    RendererQualitySettings running, wanted;
+    wanted.meshDetailError = 1;
+    CHECK(QualityChangesNeedingRestart(running, wanted) == std::vector<std::string>{"meshDetailError"});
+    CHECK(QualityChangesNeedingRestart(wanted, running).empty());
+}
+
+// What the renderer decides per frame before drawing: whether the last frame's pictures still apply, where the pixels
+// are sampled and how large the scene is drawn.
+void Frames()
+{
+    ViewKey last;
+    last.scene = 1;
+    last.camera = 7;
+    last.forward = {0.0f, 0.0f, -1.0f};
+    const auto cut = [&](auto change) {
+        ViewKey now = last;
+        change(now);
+        return IsCameraCut(last, now);
+    };
+    CHECK(!cut([](ViewKey&) {}));
+    CHECK(!cut([](ViewKey& k) { k.position.x = 2.0f; }));                              // sprinting, a fast car
+    CHECK(!cut([](ViewKey& k) { k.forward = {0.5f, 0.0f, -0.8660254f}; }));            // a flick of 30 degrees
+    CHECK(!cut([](ViewKey& k) { k.focalScale = 1.2f; }));                              // aiming, eased
+    CHECK(!cut([](ViewKey& k) { k.camera = 8; k.position.x = 0.2f; }));                // a blend's first camera
+    CHECK(cut([](ViewKey& k) { k.camera = 8; k.position.x = 1.0f; }));                 // another shot
+    CHECK(cut([](ViewKey& k) { k.camera = 8; k.forward = {0.5f, 0.0f, -0.8660254f}; }));
+    CHECK(cut([](ViewKey& k) { k.position.x = 20.0f; }));                              // a teleport
+    CHECK(cut([](ViewKey& k) { k.forward = {0.0f, 0.0f, 1.0f}; }));
+    CHECK(cut([](ViewKey& k) { k.focalScale = 2.0f; }));
+    CHECK(cut([](ViewKey& k) { k.scene = 2; }));
+    CHECK(cut([](ViewKey& k) { k.generation = 1; }));                                  // entering or leaving Play
+    CHECK(cut([](ViewKey& k) { k.perspective = false; }));
+
+    Vec2 sum;
+    for (uint64_t n = 0; n < 8; ++n) {
+        const Vec2 j = FrameJitter(n, 8);
+        const Vec2 again = FrameJitter(n + 8, 8);
+        CHECK(j.x >= -0.5f && j.x < 0.5f && j.y >= -0.5f && j.y < 0.5f && j.x == again.x && j.y == again.y);
+        sum.x += j.x;
+        sum.y += j.y;
+    }
+    CHECK(std::abs(sum.x) < 0.7f && std::abs(sum.y) < 0.7f); // centred: a still picture must not sit to one side
+
+    // 60 fps: down while over the budget, up while well under it, still in between, never outside the limits.
+    CHECK(NextRenderScale(1.0f, 20.0f, 60.0f, 0.5f, 1.0f) < 1.0f);
+    CHECK(NextRenderScale(0.7f, 5.0f, 60.0f, 0.5f, 1.0f) > 0.7f);
+    CHECK(NextRenderScale(0.7f, 13.0f, 60.0f, 0.5f, 1.0f) == 0.7f);
+    CHECK(NextRenderScale(0.5f, 99.0f, 60.0f, 0.5f, 1.0f) == 0.5f);
+    CHECK(NextRenderScale(0.77f, 1.0f, 60.0f, 0.5f, 0.77f) == 0.77f);
 }
 } // namespace
 
@@ -304,6 +404,8 @@ int main()
     CookingTargets();
     PlayerSettings(root);
     Imports(root);
+    Upscaling();
+    Frames();
     fs::remove_all(root, ec);
     if (g_failures) {
         std::cerr << g_failures << " failure(s)\n";

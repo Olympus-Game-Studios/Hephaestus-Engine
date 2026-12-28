@@ -25,6 +25,7 @@ public:
     bool Take(ScreenshotRequest& out);
     /// Puts a request back at the front (its frame could not be read yet).
     void Return(const ScreenshotRequest& request);
+    bool Empty();
     void Clear();
 
 private:

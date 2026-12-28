@@ -54,7 +54,7 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
 
     constexpr uint32_t kTextureArraySize = kMaxMaterialTextureSlots;
 
-    // Create descriptor set layout with 11 bindings:
+    // Create descriptor set layout with 13 bindings:
     // - binding 0: UBO (view/proj matrices + camera position)
     // - binding 1: Material UBO
     // - binding 2: Lighting UBO
@@ -66,7 +66,8 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     // - binding 8: Instance stream (storage buffer)
     // - binding 9: Material Graph parameter blocks (storage buffer, read by compiled graphs: shaders/triangle.frag)
     // - binding 10: the view's previous HDR frame (screen-space reflections; a placeholder while they are off)
-    VkDescriptorSetLayoutBinding bindings[11] = {};
+    // - bindings 11-12: the frame's point and spot lights and the world-space grid that finds them (storage buffers)
+    VkDescriptorSetLayoutBinding bindings[13] = {};
     
     // Binding 0: Camera/View UBO
     bindings[0].binding = 0;
@@ -128,8 +129,16 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     bindings[10].descriptorCount = 1;
     bindings[10].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    // Bindings 11-12: the light grid's lights and cells (triangle.frag)
+    for (uint32_t binding = 11; binding <= 12; ++binding) {
+        bindings[binding].binding = binding;
+        bindings[binding].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[binding].descriptorCount = 1;
+        bindings[binding].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    setInfo.bindingCount = 11;
+    setInfo.bindingCount = 13;
     setInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &descriptorSetLayout) != VK_SUCCESS)
         throw std::runtime_error("Failed to create descriptor set layout");

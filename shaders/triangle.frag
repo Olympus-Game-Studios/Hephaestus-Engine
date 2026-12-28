@@ -78,6 +78,21 @@ layout(set = 0, binding = 5) uniform sampler2D environmentMap;
 #define LIGHTING_SET 0
 #define LIGHTING_BINDING 2
 #include "lighting_common.glsl"
+
+// Every point and spot light of the frame (engine/Gfx/LightGrid.h GridLight), points first, and a world-space grid whose
+// cells list the lights reaching them, so a pixel only visits the lights that can light it.
+struct GridLight {
+    vec4 positionRange;   // xyz, range
+    vec4 colorIntensity;  // rgb, intensity
+    vec4 directionInner;  // spot: xyz direction, w inner cone (full aperture)
+    vec4 attenuation;     // xyz constant/linear/quadratic, w outer cone (spot)
+    vec4 shadow;          // x, y, w as pointShadowParams / spotShadowParams; z = 0 point, 1 point adding to baked light, 2 spot
+};
+layout(std430, set = 0, binding = 11) readonly buffer GridLights { GridLight gridLights[]; };
+layout(std430, set = 0, binding = 12) readonly buffer GridCells {
+    uint gridCells[];  // per cell: first index, count; then the light indices
+};
+
 #define GI_SET 2
 #include "probe_common.glsl"
 #include "material_common.glsl"
@@ -154,6 +169,18 @@ float GeometrySmith(vec3 N, vec3 V, vec3 L, float roughness) {
 // Fresnel-Schlick approximation
 vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+// Cook-Torrance: the light a surface sends to V of what arrives along L, cosine included.
+vec3 reflectedLight(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic, float roughness, vec3 F0) {
+    vec3 H = normalize(V + L);
+    float NDF = DistributionGGX(N, H, roughness);
+    float G = GeometrySmith(N, V, L, roughness);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+    float NdotL = max(dot(N, L), 0.0);
+    vec3 specular = NDF * G * F / (4.0 * max(dot(N, V), 0.0) * NdotL + 0.0001);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic); // what is not reflected; metals have no diffuse
+    return (kD * albedo / PI + specular) * NdotL;
 }
 
 // Rougher surfaces read a blurrier (smaller) mip of the environment.
@@ -365,8 +392,7 @@ float tracedLocalShadow(vec3 lightPos, float strength) {
 }
 #endif
 
-float pointShadow(int light, vec3 lightPos) {
-    vec4 params = lighting.pointShadowParams[light];
+float pointShadow(vec4 params, vec3 lightPos) {
 #ifdef RAY_TRACED_SHADOWS
     if (params.x < -1.5) {
         return tracedLocalShadow(lightPos, params.y);
@@ -383,14 +409,24 @@ float pointShadow(int light, vec3 lightPos) {
     return localShadow(int(params.x) + face, lightPos, params);
 }
 
-float spotShadow(int light, vec3 lightPos) {
-    vec4 params = lighting.spotShadowParams[light];
+float spotShadow(vec4 params, vec3 lightPos) {
 #ifdef RAY_TRACED_SHADOWS
     if (params.x < -1.5) {
         return tracedLocalShadow(lightPos, params.y);
     }
 #endif
     return params.x < 0.0 ? 1.0 : localShadow(int(params.x), lightPos, params);
+}
+
+// The light grid cell this fragment is in: x = first index into gridCells, y = count (0 outside the grid).
+uvec2 lightGridCell() {
+    if (lighting.lightGridMin.w < 0.5) return uvec2(0u);
+    vec3 cell = floor((fragWorldPos - lighting.lightGridMin.xyz) / lighting.lightGridCells.w);
+    if (any(lessThan(cell, vec3(0.0))) || any(greaterThanEqual(cell, lighting.lightGridCells.xyz))) return uvec2(0u);
+    uvec3 c = uvec3(cell);
+    uvec3 dims = uvec3(lighting.lightGridCells.xyz);
+    uint index = (c.z * dims.y + c.y) * dims.x + c.x;
+    return uvec2(gridCells[index * 2u], gridCells[index * 2u + 1u]);
 }
 
 // Fraction of the 16 Poisson taps in shadow for one cascade.
@@ -558,13 +594,6 @@ vec3 multiplyColor(vec3 color, float opacity) {
     return mix(neutral, color, opacity);
 }
 
-// Only the lights whose range reaches this tile of the view: bit i point light i, bit 16 + i spot light i.
-uint lightsOfTile() {
-    uvec2 lightTile = min(uvec2(gl_FragCoord.xy * lighting.lightTileScale.xy), uvec2(LIGHT_TILES_X - 1, LIGHT_TILES_Y - 1));
-    uint tileIndex = lightTile.y * LIGHT_TILES_X + lightTile.x;
-    return lighting.lightTiles[tileIndex / 4u][tileIndex % 4u];
-}
-
 // A runtime light's smooth falloff to nothing at its range (LightComponent::addsToBakedLight).
 float dynamicFalloff(float distance, float range) {
     float x = clamp(distance / range, 0.0, 1.0);
@@ -576,15 +605,16 @@ float dynamicFalloff(float distance, float range) {
 // round the surface so a blast against a wall lights it, and nothing behind it.
 vec3 bakedDynamicLight() {
     vec3 sum = vec3(0.0);
-    for (uint lights = lightsOfTile() & 0xFFFFu; lights != 0u; lights &= lights - 1u) {
-        int i = findLSB(lights);
-        if (lighting.pointLightAttenuation[i].w < 0.5) continue;
-        vec3 L = lighting.pointLightPositions[i].xyz - fragWorldPos;
-        float range = lighting.pointLightPositions[i].w;
+    uvec2 cell = lightGridCell();
+    for (uint k = 0u; k < cell.y; ++k) {
+        uint i = gridCells[cell.x + k];
+        if (gridLights[i].shadow.z != 1.0) continue;
+        vec3 L = gridLights[i].positionRange.xyz - fragWorldPos;
+        float range = gridLights[i].positionRange.w;
         float distance = length(L);
         if (distance >= range) continue;
         float facing = clamp((dot(normalize(fragNormal), L / max(distance, 1e-4)) + 0.25) / 1.25, 0.0, 1.0);
-        sum += lighting.pointLightColors[i].rgb * lighting.pointLightColors[i].w * dynamicFalloff(distance, range) * facing;
+        sum += gridLights[i].colorIntensity.rgb * gridLights[i].colorIntensity.w * dynamicFalloff(distance, range) * facing;
     }
     return sum;
 }
@@ -657,118 +687,36 @@ void main() {
     // Surfaces facing away from a light get nothing from it, so its shadow is not looked up either.
     if (lighting.dirLightDirIntensity.w > 0.0 && dot(N, normalize(-lighting.dirLightDirIntensity.xyz)) > 0.0) {
         vec3 L = normalize(-lighting.dirLightDirIntensity.xyz);
-        vec3 H = normalize(V + L);
-        vec3 radiance = lighting.dirLightColor.rgb * lighting.dirLightDirIntensity.w;
         float shadowFactor = sampleDirectionalShadow(fragLightSpacePos, N, L);
-
-        // Cook-Torrance BRDF
-        float NDF = DistributionGGX(N, H, roughness);
-        float G = GeometrySmith(N, V, L, roughness);
-        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-        
-        vec3 numerator = NDF * G * F;
-        float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001;
-        vec3 specular = numerator / denominator;
-        
-        // Energy conservation
-        vec3 kS = F;
-        vec3 kD = vec3(1.0) - kS;
-        kD *= 1.0 - metallic;
-        
-        float NdotL = max(dot(N, L), 0.0);
-        Lo += (kD * albedo / PI + specular) * radiance * NdotL * shadowFactor;
+        Lo += reflectedLight(N, V, L, albedo, metallic, roughness, F0) *
+              (lighting.dirLightColor.rgb * lighting.dirLightDirIntensity.w * shadowFactor);
     }
-    
-    uint tileLights = lightsOfTile();
 
-    // ── Point Lights ─────────────────────────────────────────
-    for (uint lights = tileLights & 0xFFFFu; lights != 0u; lights &= lights - 1u) {
-        int i = findLSB(lights);
-        vec3 lightPos = lighting.pointLightPositions[i].xyz;
-        float range = lighting.pointLightPositions[i].w;
-        vec3 lightColor = lighting.pointLightColors[i].rgb;
-        float intensity = lighting.pointLightColors[i].w;
-        vec3 attenuation = lighting.pointLightAttenuation[i].xyz;
-        
+    // ── Point and spot lights, from the light grid ───────────
+    uvec2 gridCell = lightGridCell();
+    for (uint k = 0u; k < gridCell.y; ++k) {
+        GridLight light = gridLights[gridCells[gridCell.x + k]];
+        vec3 lightPos = light.positionRange.xyz;
+        float range = light.positionRange.w;
         vec3 L = lightPos - fragWorldPos;
         float distance = length(L);
-        
-        // Skip if out of range
         if (distance > range) continue;
-        
-        L = L / distance; // Normalize
+        L = L / distance;
         if (dot(N, L) <= 0.0) continue;
-        vec3 H = normalize(V + L);
-        
-        float atten = lighting.pointLightAttenuation[i].w > 0.5 ? dynamicFalloff(distance, range)
-                                                                 : calculateAttenuation(distance, attenuation);
-        vec3 radiance = lightColor * intensity * atten * pointShadow(i, lightPos);
-        
-        // Cook-Torrance BRDF
-        float NDF = DistributionGGX(N, H, roughness);
-        float G = GeometrySmith(N, V, L, roughness);
-        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-        
-        vec3 numerator = NDF * G * F;
-        float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001;
-        vec3 specular = numerator / denominator;
-        
-        vec3 kS = F;
-        vec3 kD = vec3(1.0) - kS;
-        kD *= 1.0 - metallic;
-        
-        float NdotL = max(dot(N, L), 0.0);
-        Lo += (kD * albedo / PI + specular) * radiance * NdotL;
+
+        vec4 shadow = vec4(light.shadow.xy, range, light.shadow.w);
+        float atten;
+        if (light.shadow.z > 1.5) {
+            float cone = calculateSpotlightFalloff(light.directionInner.xyz, -L, light.directionInner.w, light.attenuation.w);
+            if (cone <= 0.0) continue;
+            atten = calculateAttenuation(distance, light.attenuation.xyz) * cone * spotShadow(shadow, lightPos);
+        } else {
+            atten = (light.shadow.z > 0.5 ? dynamicFalloff(distance, range) : calculateAttenuation(distance, light.attenuation.xyz)) *
+                    pointShadow(shadow, lightPos);
+        }
+        Lo += reflectedLight(N, V, L, albedo, metallic, roughness, F0) * (light.colorIntensity.rgb * light.colorIntensity.w * atten);
     }
-    
-    // ── Spot Lights ──────────────────────────────────────────
-    for (uint lights = tileLights >> 16; lights != 0u; lights &= lights - 1u) {
-        int i = findLSB(lights);
-        vec3 lightPos = lighting.spotLightPositions[i].xyz;
-        float range = lighting.spotLightPositions[i].w;
-        vec3 lightDir = lighting.spotLightDirections[i].xyz;
-        float innerAngle = lighting.spotLightDirections[i].w;
-        vec3 lightColor = lighting.spotLightColors[i].rgb;
-        float intensity = lighting.spotLightColors[i].w;
-        vec3 attenuation = lighting.spotLightAttenuation[i].xyz;
-        float outerAngle = lighting.spotLightAttenuation[i].w;
-        
-        vec3 L = lightPos - fragWorldPos;
-        float distance = length(L);
-        
-        // Skip if out of range
-        if (distance > range) continue;
-        
-        L = L / distance; // Normalize (points from fragment to light)
-        if (dot(N, L) <= 0.0) continue;
-        
-        // Calculate spotlight cone falloff (need direction from light to fragment)
-        vec3 lightToFrag = -L; // Invert to get direction from light to fragment
-        float spotFalloff = calculateSpotlightFalloff(lightDir, lightToFrag, innerAngle, outerAngle);
-        if (spotFalloff <= 0.0) continue;
-        
-        vec3 H = normalize(V + L);
-        
-        float atten = calculateAttenuation(distance, attenuation);
-        vec3 radiance = lightColor * intensity * atten * spotFalloff * spotShadow(i, lightPos);
-        
-        // Cook-Torrance BRDF
-        float NDF = DistributionGGX(N, H, roughness);
-        float G = GeometrySmith(N, V, L, roughness);
-        vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-        
-        vec3 numerator = NDF * G * F;
-        float denominator = 4.0 * max(dot(N, V), 0.0) * max(dot(N, L), 0.0) + 0.0001;
-        vec3 specular = numerator / denominator;
-        
-        vec3 kS = F;
-        vec3 kD = vec3(1.0) - kS;
-        kD *= 1.0 - metallic;
-        
-        float NdotL = max(dot(N, L), 0.0);
-        Lo += (kD * albedo / PI + specular) * radiance * NdotL;
-    }
-    
+
     // ── Ambient Lighting ─────────────────────────────────────
     vec3 ambient = lighting.ambientColorIntensity.rgb * lighting.ambientColorIntensity.w * albedo * ao;
     if (lighting.environmentReflectionParams.z > 0.5) {

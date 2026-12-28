@@ -167,6 +167,7 @@ struct RenderCameraEntity {
 struct RenderActiveCamera {
     ActiveCameraView view;
     Mat4 world;
+    bool cinematic = false; ///< a sequence holds the view: the player's view models are not in its shots
 };
 
 struct RenderProbeVolume {

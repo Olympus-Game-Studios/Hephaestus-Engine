@@ -1,6 +1,7 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "AudioSourceInspector.h"
+#include "KeyDiamond.h"
 #include "EditorUndoCommand.h"
 
 #include "../../Assets/AssetManager.h"
@@ -57,6 +58,7 @@ void AudioSourceInspector::buildUI()
     m_playOnStart = new BoolPropertyEditor(tr("Play On Start"), this);
     m_loop = new BoolPropertyEditor(tr("Loop"), this);
     m_volume = new NumericPropertyEditor(tr("Volume"), this);
+    AttachKeyDiamond(m_volume, [this]() { return GetEntity(); }, "AudioSource.volume");
     m_volume->setRange(0.0, 1.0);
     m_volume->setDecimals(3);
     m_volume->setSingleStep(0.05);

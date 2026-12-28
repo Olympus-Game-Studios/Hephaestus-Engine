@@ -509,6 +509,22 @@ void LightmapLayersAndOldPrograms()
     slots.missing.clear();
     CompileStandardMaterial(&lit, nullptr, slots, again);
     CHECK(again.layerCount == 0 && again.layerBase == 0 && again.deformBase == 0);
+    // What temporal accumulation must not hold on to: anything that changes by itself, not layers as such.
+    CHECK(StandardMaterialAnimates(out, blocks) && !StandardMaterialAnimates(again, blocks));
+    const auto animates = [&](auto change) {
+        MaterialComponent layered;
+        layered.layers.resize(2);
+        layered.layers[1].frames = {"textures/a.png"};
+        change(layered.layers[1]);
+        MaterialUBO data;
+        const UniversalMaterial lowered = LowerMaterial(layered);
+        CompileStandardMaterial(&lowered, nullptr, slots, data, 0, &blocks);
+        return StandardMaterialAnimates(data, blocks);
+    };
+    CHECK(!animates([](MaterialLayer&) {}) && !animates([](MaterialLayer& l) { l.frameRate = 5.0f; }));
+    CHECK(animates([](MaterialLayer& l) { l.scroll[0] = 0.1f; }) && animates([](MaterialLayer& l) { l.rotation = 5.0f; }));
+    CHECK(animates([](MaterialLayer& l) { l.colorWave.function = MaterialWave::Function::Sin; }));
+    CHECK(animates([](MaterialLayer& l) { l.frames.push_back("textures/b.png"); l.frameRate = 5.0f; }));
 
     // Programs from before version 4 cannot draw these features, and address only the first 128 textures.
     CompiledMaterialShader program;

@@ -4,6 +4,7 @@
 #include "VulkanDevice.h"
 #include "VulkanSwapchain.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <utility>
@@ -19,11 +20,14 @@ struct Push {
     Mat4 currentToPrevious;
     Vec4 params;
     Vec4 cameraDepth;
-    Vec4 sceneSizes;
+    Vec4 frame;
+    Vec4 outputs;
 };
 
-// General 4x4 inverse (Gauss-Jordan, partial pivoting) of a column-major matrix; identity when singular.
-Mat4 Inverse(const Mat4& m) {
+} // namespace
+
+// General 4x4 inverse (Gauss-Jordan, partial pivoting) of a column-major matrix.
+Mat4 InverseViewProjection(const Mat4& m) {
     double a[4][8];
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 4; ++c) {
@@ -53,7 +57,9 @@ Mat4 Inverse(const Mat4& m) {
     return out;
 }
 
-} // namespace
+Mat4 TemporalHistory::ReprojectionFrom(const Mat4& viewProj) const {
+    return Mat4::Multiply(m_previousViewProj, InverseViewProjection(viewProj));
+}
 
 bool TemporalResolve::Init(VulkanDevice* device) {
     m_device = device;
@@ -71,6 +77,7 @@ bool TemporalResolve::Init(VulkanDevice* device) {
         {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
     };
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layoutInfo.bindingCount = static_cast<uint32_t>(std::size(bindings));
@@ -96,16 +103,16 @@ bool TemporalResolve::Init(VulkanDevice* device) {
 }
 
 float TemporalHistory::LastScaleX() const {
-    return static_cast<float>(m_previousSceneExtent.width) / static_cast<float>(m_extent.width);
+    return static_cast<float>(m_previousOutput.width) / static_cast<float>(m_extent.width);
 }
 float TemporalHistory::LastScaleY() const {
-    return static_cast<float>(m_previousSceneExtent.height) / static_cast<float>(m_extent.height);
+    return static_cast<float>(m_previousOutput.height) / static_cast<float>(m_extent.height);
 }
 
-bool TemporalResolve::CreateHistory(const VulkanSwapchain& target, TemporalHistory& history) {
+bool TemporalResolve::CreateHistory(const VulkanSwapchain& target, VkImageView motionVectors, TemporalHistory& history) {
     DestroyHistory(history);
     VkDevice device = m_device->device;
-    history.m_extent = history.m_previousSceneExtent = target.extent;
+    history.m_extent = history.m_previousOutput = target.extent;
     // The pool comes last: a history that failed halfway does not Exist(), and the next DestroyHistory frees the rest.
     for (TemporalHistory::Image& kept : history.m_images) {
         VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -132,7 +139,7 @@ bool TemporalResolve::CreateHistory(const VulkanSwapchain& target, TemporalHisto
     }
 
     const VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2},
     };
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -150,15 +157,19 @@ bool TemporalResolve::CreateHistory(const VulkanSwapchain& target, TemporalHisto
         return false;
     }
     for (uint32_t parity = 0; parity < 2; ++parity) {
-        const VkDescriptorImageInfo current{m_pointSampler, target.hdrImageView,
+        // Linear: an upscaled output pixel reads between the drawn ones (texelFetch ignores the filter).
+        const VkDescriptorImageInfo current{m_linearSampler, target.hdrImageView,
                                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         const VkDescriptorImageInfo depth{m_pointSampler, target.depthImageView,
                                           VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
         const VkDescriptorImageInfo previous{m_linearSampler, history.m_images[1 - parity].view, VK_IMAGE_LAYOUT_GENERAL};
         const VkDescriptorImageInfo resolved{VK_NULL_HANDLE, history.m_images[parity].view, VK_IMAGE_LAYOUT_GENERAL};
-        const VkDescriptorImageInfo* infos[4] = {&current, &depth, &previous, &resolved};
-        VkWriteDescriptorSet writes[4] = {};
-        for (uint32_t b = 0; b < 4; ++b) {
+        // Without motion vectors the shader never reads this binding; the depth fills it.
+        const VkDescriptorImageInfo motion =
+            motionVectors ? VkDescriptorImageInfo{m_pointSampler, motionVectors, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL} : depth;
+        const VkDescriptorImageInfo* infos[5] = {&current, &depth, &previous, &resolved, &motion};
+        VkWriteDescriptorSet writes[5] = {};
+        for (uint32_t b = 0; b < 5; ++b) {
             writes[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             writes[b].dstSet = history.m_sets[parity];
             writes[b].dstBinding = b;
@@ -166,7 +177,7 @@ bool TemporalResolve::CreateHistory(const VulkanSwapchain& target, TemporalHisto
             writes[b].descriptorType = b == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             writes[b].pImageInfo = infos[b];
         }
-        vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
+        vkUpdateDescriptorSets(device, 5, writes, 0, nullptr);
     }
     return true;
 }
@@ -216,29 +227,31 @@ void TemporalResolve::Record(VkCommandBuffer cmd, TemporalHistory& history, cons
 
     const bool blend = view.accumulate && history.HasLastResult(view.scene);
     Push push;
-    push.currentToPrevious =
-        blend ? Mat4::Multiply(history.m_previousViewProj, Inverse(view.viewProj)) : Mat4::Identity();
-    push.params = Vec4(kCurrentWeight, blend ? 0.0f : 1.0f, 0.0f, 0.0f);
+    push.currentToPrevious = blend ? history.ReprojectionFrom(view.viewProj) : Mat4::Identity();
+    push.params = Vec4(kCurrentWeight, blend ? 0.0f : 1.0f, view.withMotion ? 1.0f : 0.0f, 0.0f);
     push.cameraDepth = view.cameraDepth;
-    push.sceneSizes = Vec4(static_cast<float>(view.sceneExtent.width), static_cast<float>(view.sceneExtent.height),
-                           static_cast<float>(history.m_previousSceneExtent.width),
-                           static_cast<float>(history.m_previousSceneExtent.height));
+    push.frame = Vec4(static_cast<float>(view.sceneExtent.width), static_cast<float>(view.sceneExtent.height), view.jitter.x,
+                      view.jitter.y);
+    push.outputs = Vec4(static_cast<float>(view.outputExtent.width), static_cast<float>(view.outputExtent.height),
+                        static_cast<float>(history.m_previousOutput.width),
+                        static_cast<float>(history.m_previousOutput.height));
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_pipelineLayout, 0, 1,
                             &history.m_sets[history.m_parity], 0, nullptr);
     vkCmdPushConstants(cmd, m_pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     CountDispatch();
-    vkCmdDispatch(cmd, (view.sceneExtent.width + 7) / 8, (view.sceneExtent.height + 7) / 8, 1);
+    vkCmdDispatch(cmd, (view.outputExtent.width + 7) / 8, (view.outputExtent.height + 7) / 8, 1);
 
     // The tone map, and the next frame's reflections, sample the result directly.
     VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     written.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     written.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1,
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                          &written, 0, nullptr, 0, nullptr);
 
     history.m_previousViewProj = view.viewProj;
-    history.m_previousSceneExtent = view.sceneExtent;
+    history.m_previousOutput = view.outputExtent;
     history.m_scene = view.scene;
     history.m_valid = true;
     history.m_parity = 1 - history.m_parity;

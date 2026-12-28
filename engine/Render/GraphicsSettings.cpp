@@ -36,7 +36,7 @@ constexpr QualitySettingInfo kSettings[] = {
     {"shadowedSpotLights", "Shadowed spot lights", "Spot lights that cast shadows; more than this and the nearest are kept.",
      QualitySettingKind::Count, 0, 8, false, HE_GET(shadowedSpotLights), HE_SET(shadowedSpotLights, uint32_t)},
     {"localLights", "Local lights", "Point lights, and as many spot lights, that light the scene; more than this and the nearest are kept.",
-     QualitySettingKind::Count, 0, 16, false, HE_GET(localLights), HE_SET(localLights, uint32_t)},
+     QualitySettingKind::Count, 0, kMaxLocalLights, false, HE_GET(localLights), HE_SET(localLights, uint32_t)},
     {"globalIllumination", "Global illumination", "Light from probe volumes.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(globalIllumination), HE_TOGGLE(globalIllumination)},
     {"reflections", "Reflections", "Environment reflections on surfaces.",
@@ -48,12 +48,20 @@ constexpr QualitySettingInfo kSettings[] = {
     {"filmEffects", "Film effects", "Vignette, grain and scanlines, where the scene enables them.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(filmEffects), HE_TOGGLE(filmEffects)},
     {"renderScale", "Render scale", "Scene resolution relative to the window; the UI always draws at full size.",
-     QualitySettingKind::Scale, 0.5, 1.0, false, HE_GET(renderScale), HE_SET(renderScale, double)},
+     QualitySettingKind::Scale, kMinRenderScale, 1.0, false, HE_GET(renderScale), HE_SET(renderScale, double)},
+    {"upscaler", "Upscaler", "What enlarges a scene drawn below full size: 0 the engine's own, 1 AMD FSR 1, 2 AMD FSR 3.1.",
+     QualitySettingKind::Count, 0, 2, false, HE_GET(upscaler), HE_SET(upscaler, Upscaler)},
+    {"dynamicResolution", "Dynamic resolution", "Lowers the render scale, down to 50%, while the graphics card misses the target frame rate.",
+     QualitySettingKind::Toggle, 0, 1, false, HE_GET(dynamicResolution), HE_TOGGLE(dynamicResolution)},
+    {"targetFps", "Target frame rate", "What dynamic resolution holds, in frames per second.",
+     QualitySettingKind::Count, 20, 360, false, HE_GET(targetFps), HE_SET(targetFps, uint32_t)},
+    {"meshDetailError", "Mesh detail error", "Distant meshes draw fewer triangles while that moves nothing by more than this many pixels; 0 always draws all of them.",
+     QualitySettingKind::Count, 0, 8, false, HE_GET(meshDetailError), HE_SET(meshDetailError, uint32_t)},
     {"maxTextureSize", "Maximum texture size", "Longer side of material textures; 0 keeps them at full size.",
      QualitySettingKind::PowerOfTwo, 64, 16384, true, HE_GET(maxTextureSize), HE_SET(maxTextureSize, uint32_t)},
     {"softSunShadows", "Soft sun shadows", "Shadow edges widen with the distance to what casts them; off uses one width.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(softSunShadows), HE_TOGGLE(softSunShadows)},
-    {"temporal", "Temporal accumulation", "Blends frames to steady noisy shadows and reflections; moving things can leave faint trails.",
+    {"temporal", "Temporal accumulation", "Blends frames to smooth edges and steady noisy shadows and reflections. Also what the engine's own upscaler works with.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(temporal), HE_TOGGLE(temporal)},
     {"dynamicGi", "Dynamic global illumination", "Ray-traced bounce light around the camera, without placed probes: 0 off, 1 standard, 2 denser. Needs hardware ray tracing.",
      QualitySettingKind::Count, 0, 2, false, HE_GET(dynamicGi), HE_SET(dynamicGi, uint32_t)},
@@ -131,13 +139,19 @@ bool ReadString(const json& document, const char* key, std::string& out, std::st
     return true;
 }
 
-/// "low" to "ultra" from an older engine's tier name, whatever its case and spacing; empty for anything else.
-std::string LegacyTier(std::string_view text)
+std::string Lowered(std::string_view text)
 {
     std::string name;
     for (const char c : text) {
         if (!std::isspace(static_cast<unsigned char>(c))) name += char(std::tolower(static_cast<unsigned char>(c)));
     }
+    return name;
+}
+
+/// "low" to "ultra" from an older engine's tier name, whatever its case and spacing; empty for anything else.
+std::string LegacyTier(std::string_view text)
+{
+    std::string name = Lowered(text);
     return IsQualityProfile(name) && name != kCustomQualityProfile ? name : std::string();
 }
 
@@ -154,6 +168,10 @@ RendererQualitySettings LegacyTierQuality(const std::string& tier)
     if (tier == "low") s.shadowedPointLights = s.shadowedSpotLights = 0;
     return s;
 }
+
+constexpr UpscalingMode kUpscalingModes[] = {{"Native", 1.0, false, false},      {"NativeAA", 1.0, true, false},
+                                             {"Quality", 0.667, true, false},    {"Balanced", 0.58, true, false},
+                                             {"Performance", 0.5, true, false},  {"Dynamic", 1.0, true, true}};
 
 bool ImportLegacyProjectQuality(const std::string& root, GraphicsConfig& config)
 {
@@ -203,6 +221,53 @@ void SetQualitySetting(RendererQualitySettings& settings, const QualitySettingIn
     info.set(settings, value);
 }
 
+std::span<const UpscalingMode> UpscalingModes() { return kUpscalingModes; }
+
+const UpscalingMode* FindUpscalingMode(std::string_view name)
+{
+    const std::string wanted = Lowered(name);
+    for (const UpscalingMode& mode : kUpscalingModes) {
+        if (wanted == Lowered(mode.name)) return &mode;
+    }
+    return nullptr;
+}
+
+const UpscalingMode* UpscalingModeOf(const RendererQualitySettings& settings)
+{
+    for (const UpscalingMode& mode : kUpscalingModes) {
+        if (settings.dynamicResolution ? mode.dynamic
+                                       : !mode.dynamic && std::abs(settings.renderScale - mode.renderScale) < 0.005 &&
+                                             (mode.renderScale < 1.0 || settings.temporal == mode.temporal)) {
+            return &mode;
+        }
+    }
+    return nullptr;
+}
+
+void SetUpscalingMode(json& overrides, const UpscalingMode& mode)
+{
+    if (!overrides.is_object()) overrides = json::object();
+    overrides["renderScale"] = mode.renderScale;
+    overrides["dynamicResolution"] = mode.dynamic;
+    if (mode.temporal) overrides["temporal"] = true;
+    else overrides.erase("temporal");
+}
+
+const char* UpscalerName(Upscaler upscaler)
+{
+    return upscaler == Upscaler::Fsr1 ? "FSR1" : upscaler == Upscaler::Fsr3 ? "FSR3" : "Engine";
+}
+
+bool ParseUpscaler(std::string_view name, Upscaler& upscaler)
+{
+    const std::string wanted = Lowered(name);
+    if (wanted == "engine") upscaler = Upscaler::Engine;
+    else if (wanted == "fsr1") upscaler = Upscaler::Fsr1;
+    else if (wanted == "fsr3" || wanted == "fsr3.1") upscaler = Upscaler::Fsr3;
+    else return false;
+    return true;
+}
+
 void ApplyQualityOverrides(RendererQualitySettings& settings, const json& overrides, std::vector<std::string>& messages)
 {
     if (!overrides.is_object()) return;
@@ -239,8 +304,10 @@ json QualityToJson(const RendererQualitySettings& settings)
 std::vector<std::string> QualityChangesNeedingRestart(const RendererQualitySettings& running,
                                                       const RendererQualitySettings& wanted)
 {
-    if (wanted.rayTracing && !running.rayTracing) return {"rayTracing"};
-    return {};
+    std::vector<std::string> changes;
+    if (wanted.rayTracing && !running.rayTracing) changes.push_back("rayTracing");
+    if (wanted.meshDetailError != 0 && running.meshDetailError == 0) changes.push_back("meshDetailError");
+    return changes;
 }
 
 bool IsQualityProfile(std::string_view id)
@@ -253,6 +320,7 @@ RendererQualitySettings BuiltInQuality(const RendererProfile& renderer, std::str
     RendererQualitySettings s; // Standard Fidelity, High
     if (renderer.id == "standard.performance") {
         s.rayTracing = false;
+        s.localLights = 16;
         if (profile == "ultra") return s; // Fidelity's High without ray tracing
         s.sunShadowResolution = 2048;
         s.sunShadowCascades = 3;
@@ -485,6 +553,7 @@ UserGraphicsSettings LoadUserGraphicsSettings(const std::string& path, std::stri
     if (document.is_object() && ReadString(document, "renderer", settings.renderer, why) &&
         ReadString(document, "profile", settings.profile, why)) {
         if (const auto it = document.find("custom"); it != document.end() && it->is_object()) settings.custom = *it;
+        if (const auto it = document.find("always"); it != document.end() && it->is_object()) settings.always = *it;
         return settings;
     }
     error = "Saved graphics settings are ignored (" + path + ": " + why + ")";
@@ -498,15 +567,29 @@ bool ImportLegacyUserGraphics(const std::string& path, const std::string& legacy
     if (std::filesystem::exists(path, ec) || ec || !std::filesystem::exists(legacyIni, ec)) return false;
     std::ifstream in(legacyIni);
     std::string line, tier;
-    while (tier.empty() && std::getline(in, line)) {
+    json upscaling = json::object();
+    while (std::getline(in, line)) {
         const size_t equals = line.find('=');
         if (equals == std::string::npos) continue;
         std::string key = line.substr(0, equals);
         std::erase_if(key, [](unsigned char c) { return std::isspace(c) != 0; });
-        if (key == "quality") tier = LegacyTier(std::string_view(line).substr(equals + 1));
+        const std::string value = line.substr(equals + 1);
+        Upscaler upscaler;
+        if (key == "quality") {
+            if (tier.empty()) tier = LegacyTier(value);
+        } else if (key == "upscaling") {
+            // Native is what a player who never chose has.
+            const UpscalingMode* mode = FindUpscalingMode(value);
+            if (mode && mode != kUpscalingModes) SetUpscalingMode(upscaling, *mode);
+        } else if (key == "upscaler" && ParseUpscaler(value, upscaler) && upscaler != Upscaler::Engine) {
+            upscaling["upscaler"] = uint32_t(upscaler);
+        } else if (key == "target_fps" && std::atof(value.c_str()) >= 20.0 && uint32_t(std::atof(value.c_str())) != 60) {
+            upscaling["targetFps"] = std::min(uint32_t(std::atof(value.c_str())), 360u);
+        }
     }
-    if (tier.empty()) return false;
+    if (tier.empty() && upscaling.empty()) return false;
     settings.profile = tier;
+    settings.always = upscaling;
     SaveUserGraphicsSettings(path, settings, error);
     return true;
 }
@@ -517,6 +600,7 @@ bool SaveUserGraphicsSettings(const std::string& path, const UserGraphicsSetting
     if (!settings.renderer.empty()) document["renderer"] = settings.renderer;
     if (!settings.profile.empty()) document["profile"] = settings.profile;
     if (!settings.custom.empty()) document["custom"] = settings.custom;
+    if (!settings.always.empty()) document["always"] = settings.always;
     return WriteText(path, document.dump(2) + "\n", error);
 }
 
@@ -546,7 +630,8 @@ std::string WhyRendererUnavailable(const RendererProfile& renderer, const Graphi
 }
 
 RendererQualitySettings ResolveQuality(const GraphicsConfig& config, const RendererProfile& renderer,
-                                       const std::string& profile, const json& custom, std::vector<std::string>& messages)
+                                       const std::string& profile, const UserGraphicsSettings& user,
+                                       std::vector<std::string>& messages)
 {
     RendererQualitySettings settings = BuiltInQuality(renderer, profile);
     if (const auto it = config.rendererSettings.find(renderer.id); it != config.rendererSettings.end()) {
@@ -555,7 +640,8 @@ RendererQualitySettings ResolveQuality(const GraphicsConfig& config, const Rende
     if (const auto it = config.profiles.find(profile); it != config.profiles.end()) {
         ApplyQualityOverrides(settings, it->second.settings, messages);
     }
-    if (profile == kCustomQualityProfile) ApplyQualityOverrides(settings, custom, messages);
+    if (profile == kCustomQualityProfile) ApplyQualityOverrides(settings, user.custom, messages);
+    ApplyQualityOverrides(settings, user.always, messages);
     for (const std::string& key : renderer.unsupportedSettings) {
         const QualitySettingInfo* info = FindQualitySetting(key);
         if (!info || info->get(settings) == 0.0) continue;
@@ -639,7 +725,8 @@ GraphicsSelection ResolveGraphics(const GraphicsRequest& request)
                                                               out.requested + "\" (" + RendererChoiceName(out.choice) +
                                                               "). " + reasons);
             }
-            out.settings = ResolveQuality(config, *profile, out.profile, request.user.custom, out.messages);
+            out.settings = ResolveQuality(config, *profile, out.profile, request.user, out.messages);
+            ApplyQualityOverrides(out.settings, request.settingOverrides, out.messages);
             return out;
         }
         reasons += (reasons.empty() ? "" : " ") + why + ".";
