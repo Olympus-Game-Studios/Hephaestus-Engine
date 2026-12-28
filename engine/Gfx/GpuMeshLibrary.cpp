@@ -5,10 +5,31 @@
 #include "../Assets/MeshLod.h"
 #include "../Scene/Components.h"
 
+#include <meshoptimizer.h>
+
 #include <algorithm>
 #include <cstring>
 
 namespace Hephaestus {
+
+namespace {
+
+// Merges vertices that are the same in every bit. Importers write one per triangle corner, several times what a mesh
+// needs; every pass and ray-traced pose then shades and stores the copies. Triangles keep their order.
+template <typename Vertex>
+void WeldVertices(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices)
+{
+    std::vector<uint32_t> remap(vertices.size());
+    const size_t unique = meshopt_generateVertexRemap(remap.data(), indices.data(), indices.size(), vertices.data(),
+                                                      vertices.size(), sizeof(Vertex));
+    if (unique == vertices.size()) return;
+    std::vector<Vertex> kept(unique);
+    meshopt_remapVertexBuffer(kept.data(), vertices.data(), vertices.size(), sizeof(Vertex), remap.data());
+    meshopt_remapIndexBuffer(indices.data(), indices.data(), indices.size(), remap.data());
+    vertices = std::move(kept);
+}
+
+} // namespace
 
 void GpuMeshLibrary::Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks)
 {
@@ -77,26 +98,24 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
     mesh.name = name;
     mesh.sourcePath = sourcePath;
     mesh.sourceKey = sourcePath.generic_string();
-    mesh.vertexCount = static_cast<uint32_t>(data.vertices.size());
     mesh.indexCount = static_cast<uint32_t>(data.indices.size());
     mesh.submeshes = data.submeshes;
     mesh.bounds = data.bounds;
     mesh.imported = imported;
     copyCpuTriangles(mesh, data);
     // Coarser levels follow the original's indices in the same buffer: the original stays at offset 0.
-    std::vector<uint32_t> withLevels;
-    if (m_makeLevels) {
-        withLevels = data.indices;
-        mesh.lods = BuildMeshLods(data, withLevels);
-    }
-    const std::vector<uint32_t>& indices = mesh.lods.empty() ? data.indices : withLevels;
+    std::vector<uint32_t> indices = data.indices;
+    if (m_makeLevels) mesh.lods = BuildMeshLods(data, indices);
+    std::vector<Vertex> vertices = data.vertices;
+    WeldVertices(vertices, indices);
+    mesh.vertexCount = static_cast<uint32_t>(vertices.size());
 
     // Ray-traced probes build acceleration structures from these buffers and read triangles by address.
     const VkBufferUsageFlags rayTracingUsage = m_device->SupportsRayQuery()
         ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
               VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
         : 0;
-    const VkDeviceSize vbSize = data.vertices.size() * sizeof(Vertex);
+    const VkDeviceSize vbSize = vertices.size() * sizeof(Vertex);
     mesh.vertexBuffer.Create(allocator, vbSize,
         VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rayTracingUsage,
         VMA_MEMORY_USAGE_GPU_ONLY);
@@ -109,7 +128,7 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
     stagingVB.Create(allocator, vbSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
     void* mapped = nullptr;
     vmaMapMemory(allocator, stagingVB.allocation, &mapped);
-    std::memcpy(mapped, data.vertices.data(), static_cast<size_t>(vbSize));
+    std::memcpy(mapped, vertices.data(), static_cast<size_t>(vbSize));
     vmaUnmapMemory(allocator, stagingVB.allocation);
 
     VulkanBuffer stagingIB;
@@ -214,16 +233,19 @@ void GpuMeshLibrary::ReleaseDynamicMesh(size_t handle)
     m_freeDynamicSlots.push_back(handle);
 }
 
-size_t GpuMeshLibrary::AddSkinnedMesh(const std::string& name, const std::vector<SkinnedVertex>& vertices,
-                                      const std::vector<uint32_t>& indices,
+size_t GpuMeshLibrary::AddSkinnedMesh(const std::string& name, const std::vector<SkinnedVertex>& sourceVertices,
+                                      const std::vector<uint32_t>& sourceIndices,
                                       const std::vector<MeshData::Submesh>& submeshes, const AABB& bounds,
                                       const std::vector<Mat4>& bonePalette, const std::filesystem::path& sourcePath,
                                       bool imported)
 {
     ScopedRenderCost uploadCost(Costs().meshUploads);
-    if (!m_device || vertices.empty() || indices.empty()) {
+    if (!m_device || sourceVertices.empty() || sourceIndices.empty()) {
         return SIZE_MAX;
     }
+    std::vector<SkinnedVertex> vertices = sourceVertices;
+    std::vector<uint32_t> indices = sourceIndices;
+    WeldVertices(vertices, indices);
 
     MeshGPU mesh{};
     mesh.name = name;
