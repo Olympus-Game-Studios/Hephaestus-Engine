@@ -42,7 +42,8 @@ inline std::filesystem::path ResourceRootFor(const std::filesystem::path& execut
     return contents.parent_path().parent_path();
 }
 
-// The folder holding the running executable; empty if the platform can't say.
+// The running executable, and the folder holding it; empty if the platform can't say.
+std::filesystem::path ExecutablePath();
 std::filesystem::path ExecutableDirectory();
 
 // %LOCALAPPDATA%\<appName> on Windows, where logs and crash dumps go so the install folder

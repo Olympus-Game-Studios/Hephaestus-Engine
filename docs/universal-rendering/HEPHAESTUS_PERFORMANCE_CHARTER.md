@@ -27,7 +27,7 @@ These are objectives to demonstrate with controlled benchmarks, not claims. Noth
 
 - Compare interleaved runs (A, B, B, A) against a snapshot of the previous baseline build, never against old numbers alone. One run is not evidence; run order noise of several percent has been measured (A4.8).
 - Log GPU clocks. The RTX 4090 downclocks on CPU-bound frames, so GPU times compare only at matching clocks.
-- State the cache conditions measured: application pipeline cache warm, application cache disabled (`HEPHAESTUS_PIPELINE_CACHE=0`), driver shader cache warm or cold. Do not change driver settings to obtain a cold driver cache without approval; when it cannot be measured, say so.
+- State the cache conditions measured: application pipeline cache warm, application cache disabled (`HEPHAESTUS_PIPELINE_CACHE=0`; `HEPHAESTUS_PIPELINE_CACHE_DIR=<folder>` keeps test runs out of your own caches), driver shader cache warm or cold. Do not change driver settings to obtain a cold driver cache without approval; when it cannot be measured, say so.
 - Separate the costs that look alike: shader source compilation, shader binary loading, shader module creation, driver pipeline creation, pipeline cache loading, pipeline binding.
 - Report startup and scene load as well as gameplay frames: moving work to load is a trade-off, not a free win, and its load cost is part of the result.
 - Distinguish verification levels (compilation, unit and integration tests, Editor Play, packaged Development and Release) as `.agents/testing.md` requires.

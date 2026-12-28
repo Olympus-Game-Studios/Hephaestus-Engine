@@ -50,24 +50,6 @@ static LONG WINAPI UnhandledExceptionHandler(EXCEPTION_POINTERS* exceptionInfo);
 static LPTOP_LEVEL_EXCEPTION_FILTER s_PreviousExceptionFilter = nullptr;
 static std::filesystem::path s_CrashDirectory;
 
-static std::filesystem::path ExecutablePath() {
-    std::wstring buffer(MAX_PATH, L'\0');
-    while (true) {
-        DWORD result = GetModuleFileNameW(nullptr, buffer.data(),
-                                          static_cast<DWORD>(buffer.size()));
-        if (result == 0) {
-            return {};
-        }
-        if (result < buffer.size() - 1) {
-            buffer.resize(result);
-            return std::filesystem::path(buffer);
-        }
-        buffer.resize(buffer.size() * 2);
-        if (buffer.size() > 32768) {
-            return {};
-        }
-    }
-}
 #endif
 
 bool Bootstrap::Initialize(const BootstrapConfig& config) {

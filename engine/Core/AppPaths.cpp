@@ -30,6 +30,11 @@ void SetUserDataRootOverride(const std::filesystem::path& root)
 
 std::filesystem::path ExecutableDirectory()
 {
+    return ExecutablePath().parent_path();
+}
+
+std::filesystem::path ExecutablePath()
+{
 #ifdef _WIN32
     std::wstring buffer(MAX_PATH, L'\0');
     while (true) {
@@ -40,7 +45,7 @@ std::filesystem::path ExecutableDirectory()
         }
         if (result < buffer.size() - 1) {
             buffer.resize(result);
-            return std::filesystem::path(buffer).parent_path();
+            return std::filesystem::path(buffer);
         }
         buffer.resize(buffer.size() * 2);
         if (buffer.size() > 32768) {
@@ -54,7 +59,7 @@ std::filesystem::path ExecutableDirectory()
         std::error_code ec;
         auto exePath = std::filesystem::canonical(buffer, ec);
         if (!ec) {
-            return exePath.parent_path();
+            return exePath;
         }
     }
     return {};
@@ -62,7 +67,7 @@ std::filesystem::path ExecutableDirectory()
     std::error_code ec;
     auto exePath = std::filesystem::read_symlink("/proc/self/exe", ec);
     if (!ec) {
-        return exePath.parent_path();
+        return exePath;
     }
     return {};
 #endif

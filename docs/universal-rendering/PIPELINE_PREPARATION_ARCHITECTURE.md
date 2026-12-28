@@ -50,7 +50,7 @@ Rendering is never skipped and a material is never drawn with another material's
 
 ## 4. Pipeline cache
 
-Unchanged from A4.8: one persistent `VkPipelineCache` per vendor and device in user data, validated by `pipelineCacheUUID`, never packaged, `HEPHAESTUS_PIPELINE_CACHE=0` to disable. Parallel creation uses the same cache handle. With Vulkan 1.3 the renderer chains `VkPipelineCreationFeedbackCreateInfo` into each creation and counts application cache hits and misses (`costs.pipelineCacheFeedback`); a hit means the cache supplied the pipeline without compilation. The driver's own shader cache is outside the engine and was warm in every measurement.
+Unchanged from A4.8: one persistent `VkPipelineCache` per GPU and executable in user data (`engine/Gfx/PipelineCacheFile.h`: 64 MB budget, `HEPHAESTUS_PIPELINE_CACHE_MB`; unused files go after 90 days), validated by `pipelineCacheUUID`, never packaged, `HEPHAESTUS_PIPELINE_CACHE=0` to disable. Parallel creation uses the same cache handle. With Vulkan 1.3 the renderer chains `VkPipelineCreationFeedbackCreateInfo` into each creation and counts application cache hits and misses (`costs.pipelineCacheFeedback`); a hit means the cache supplied the pipeline without compilation. The driver's own shader cache is outside the engine and was warm in every measurement.
 
 ## 5. Instrumentation
 

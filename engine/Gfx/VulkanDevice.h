@@ -6,6 +6,7 @@
 #include <string>
 #include "vk_mem_alloc.h"
 #include "NativeSurface.h"
+#include "PipelineCacheFile.h"
 
 class VulkanDevice {
 public:
@@ -77,6 +78,7 @@ private:
     void createAllocator();
     void createPipelineCache();
     void savePipelineCache();
+    Hephaestus::PipelineCacheData m_loadedPipelineCache; // without its data
 
     bool m_fillModeNonSolid = false;
     bool m_rayQuery = false;

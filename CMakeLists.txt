@@ -436,6 +436,7 @@ add_library(HephaestusRuntime STATIC
     engine/Gfx/PostEffects.cpp
     engine/Gfx/FsrUpscaler.cpp
     engine/Gfx/LightGrid.cpp
+    engine/Gfx/PipelineCacheFile.cpp
     engine/Gfx/FrameBenchmark.cpp
     engine/Animation/AnimationCurve.cpp
     engine/Animation/AnimatableProperties.cpp
@@ -2411,6 +2412,13 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(LightGridTests PRIVATE HephaestusRuntime)
     target_include_directories(LightGridTests PRIVATE engine extern)
     add_test(NAME LightGrid COMMAND LightGridTests)
+
+    add_executable(PipelineCacheFileTests
+        engine/Tests/PipelineCacheFileTests.cpp
+    )
+    target_link_libraries(PipelineCacheFileTests PRIVATE HephaestusRuntime)
+    target_include_directories(PipelineCacheFileTests PRIVATE engine extern)
+    add_test(NAME PipelineCacheFile COMMAND PipelineCacheFileTests)
 
     add_executable(DetailBakeTests
         engine/Tests/DetailBakeTests.cpp

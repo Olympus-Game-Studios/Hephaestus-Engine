@@ -5,6 +5,7 @@
 #include "Core/AppPaths.h"
 #include "RenderProfiling.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -439,54 +440,32 @@ void VulkanDevice::createCommandPool() {
 }
 
 namespace {
-// File layout: magic, payload size, FNV-1a of the payload, then the driver's cache blob.
-constexpr char kCacheMagic[8] = {'H', 'P', 'C', 'A', 'C', 'H', 'E', '1'};
-constexpr uint64_t kMaxCacheBytes = 512ull * 1024 * 1024;
-
-uint64_t Fnv1a(const std::vector<char>& data)
+Hephaestus::PipelineCacheDevice CacheDevice(const VkPhysicalDeviceProperties& props)
 {
-  uint64_t hash = 1469598103934665603ull;
-  for (char c : data) hash = (hash ^ static_cast<unsigned char>(c)) * 1099511628211ull;
-  return hash;
+  Hephaestus::PipelineCacheDevice device{props.vendorID, props.deviceID};
+  std::memcpy(device.uuid.data(), props.pipelineCacheUUID, device.uuid.size());
+  return device;
 }
 
+// HEPHAESTUS_PIPELINE_CACHE_DIR keeps test runs away from the user's own caches.
 std::filesystem::path PipelineCachePath(const VkPhysicalDeviceProperties& props)
 {
-  const std::filesystem::path root = Hephaestus::UserDataFor(HEPHAESTUS_ORGANIZATION);
-  if (root.empty()) return {};
-  return root / "PipelineCache" /
-         ("vk-" + std::to_string(props.vendorID) + "-" + std::to_string(props.deviceID) + ".bin");
+  std::filesystem::path directory;
+  if (const char* named = std::getenv("HEPHAESTUS_PIPELINE_CACHE_DIR"); named && *named) {
+    directory = std::filesystem::u8path(named);
+  } else if (const std::filesystem::path root = Hephaestus::UserDataFor(HEPHAESTUS_ORGANIZATION); !root.empty()) {
+    directory = root / "PipelineCache";
+  } else {
+    return {};
+  }
+  return directory / Hephaestus::PipelineCacheFileName(CacheDevice(props), Hephaestus::ExecutablePath().stem());
 }
 
-// Returns the payload if the file is intact and was written by this exact device and driver cache version.
-std::vector<char> ReadPipelineCache(const std::filesystem::path& path, const VkPhysicalDeviceProperties& props,
-                                    std::string& reason)
+uint64_t PipelineCacheBudget()
 {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) { reason = "no cache file"; return {}; }
-  char magic[sizeof(kCacheMagic)]{};
-  uint64_t size = 0, hash = 0;
-  in.read(magic, sizeof(magic));
-  in.read(reinterpret_cast<char*>(&size), sizeof(size));
-  in.read(reinterpret_cast<char*>(&hash), sizeof(hash));
-  if (!in || std::memcmp(magic, kCacheMagic, sizeof(magic)) != 0 || size > kMaxCacheBytes) {
-    reason = "unrecognised cache file";
-    return {};
-  }
-  std::vector<char> data(static_cast<size_t>(size));
-  in.read(data.data(), static_cast<std::streamsize>(data.size()));
-  if (!in || Fnv1a(data) != hash) { reason = "cache file is truncated or corrupt"; return {}; }
-
-  VkPipelineCacheHeaderVersionOne header{};
-  if (data.size() < sizeof(header)) { reason = "cache blob too small"; return {}; }
-  std::memcpy(&header, data.data(), sizeof(header));
-  if (header.headerSize < sizeof(header) || header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
-      header.vendorID != props.vendorID || header.deviceID != props.deviceID ||
-      std::memcmp(header.pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
-    reason = "cache was written by a different device or driver";
-    return {};
-  }
-  return data;
+  const char* megabytes = std::getenv("HEPHAESTUS_PIPELINE_CACHE_MB");
+  const long value = megabytes ? std::strtol(megabytes, nullptr, 10) : 0;
+  return value > 0 ? static_cast<uint64_t>(value) << 20 : Hephaestus::kDefaultPipelineCacheBudget;
 }
 } // namespace
 
@@ -498,31 +477,31 @@ void VulkanDevice::createPipelineCache() {
   // Creation feedback (core in 1.3; the instance asks for 1.3) reports application pipeline cache hits and misses.
   Hephaestus::Costs().pipelineFeedback = props.apiVersion >= VK_API_VERSION_1_3;
 
-  std::vector<char> data;
-  std::string reason = "disabled";
+  Hephaestus::PipelineCacheData& loaded = m_loadedPipelineCache;
+  loaded = {{}, "disabled"};
   if (persistent) {
     const std::filesystem::path path = PipelineCachePath(props);
-    if (path.empty()) reason = "no per-user data folder";
-    else data = ReadPipelineCache(path, props, reason);
+    if (path.empty()) loaded.reason = "no per-user data folder";
+    else loaded = Hephaestus::ReadPipelineCacheFile(path, CacheDevice(props), PipelineCacheBudget());
   }
 
   VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-  info.initialDataSize = data.size();
-  info.pInitialData = data.empty() ? nullptr : data.data();
-  if (vkCreatePipelineCache(device, &info, nullptr, &pipelineCache) != VK_SUCCESS && !data.empty()) {
+  info.initialDataSize = loaded.data.size();
+  info.pInitialData = loaded.data.empty() ? nullptr : loaded.data.data();
+  if (vkCreatePipelineCache(device, &info, nullptr, &pipelineCache) != VK_SUCCESS && !loaded.data.empty()) {
     // The driver rejected data that passed our checks; start empty rather than fail.
     info.initialDataSize = 0;
     info.pInitialData = nullptr;
-    reason = "driver rejected cache data";
-    data.clear();
+    loaded = {{}, "driver rejected cache data"};
     if (vkCreatePipelineCache(device, &info, nullptr, &pipelineCache) != VK_SUCCESS) pipelineCache = VK_NULL_HANDLE;
   }
+  std::vector<char>().swap(loaded.data); // the driver has its own copy
   if (!pipelineCache) {
     pipelineCacheStatus = "unavailable";
     return;
   }
-  pipelineCacheStatus = !persistent ? "disabled" : data.empty() ? "empty: " + reason
-                                                             : "loaded " + std::to_string(data.size()) + " bytes";
+  pipelineCacheStatus = !persistent ? "disabled" : loaded.size == 0 ? "empty: " + loaded.reason
+                                                               : "loaded " + std::to_string(loaded.size) + " bytes";
   if (!persistent) {
     // HEPHAESTUS_PIPELINE_CACHE=0 measures cold pipeline creation: no shared cache at all.
     vkDestroyPipelineCache(device, pipelineCache, nullptr);
@@ -543,27 +522,10 @@ void VulkanDevice::savePipelineCache() {
   if (vkGetPipelineCacheData(device, pipelineCache, &size, data.data()) != VK_SUCCESS) return;
   data.resize(size);
 
-  std::error_code ec;
-  std::filesystem::create_directories(path.parent_path(), ec);
-  // Write beside the target and rename so a crash mid-write never leaves a half-written cache.
-  std::filesystem::path temp = path;
-  temp += ".tmp";
-  {
-    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-    const uint64_t payload = data.size(), hash = Fnv1a(data);
-    out.write(kCacheMagic, sizeof(kCacheMagic));
-    out.write(reinterpret_cast<const char*>(&payload), sizeof(payload));
-    out.write(reinterpret_cast<const char*>(&hash), sizeof(hash));
-    out.write(data.data(), static_cast<std::streamsize>(data.size()));
-    if (!out) {
-      std::cerr << "[VulkanDevice] Could not write pipeline cache " << temp.string() << "\n";
-      std::filesystem::remove(temp, ec);
-      return;
-    }
+  std::string error;
+  if (!Hephaestus::WritePipelineCacheFile(path, data, m_loadedPipelineCache, error)) {
+    std::cerr << "[VulkanDevice] Pipeline cache: " << error << "\n";
   }
-  std::filesystem::rename(temp, path, ec);
-  if (ec) {
-    std::cerr << "[VulkanDevice] Could not replace pipeline cache: " << ec.message() << "\n";
-    std::filesystem::remove(temp, ec);
-  }
+  // A driver update or an uninstalled game leaves its file behind.
+  Hephaestus::RemoveStalePipelineCaches(path.parent_path(), std::chrono::hours(24 * 90));
 }

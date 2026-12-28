@@ -110,7 +110,7 @@ Graph pipelines (opaque, opaque two-sided, alpha blend, additive) are prepared b
 
 A set still built at draw time is logged as unexpected (`Built material pipelines at draw time for <material> ...`) and counted in `pipelinesDrawTimeTotal`.
 
-The persistent `VkPipelineCache` lives in user data, keyed by vendor and device and validated by `pipelineCacheUUID`; it is a device cache and is never packaged (it is not portable across GPUs or drivers). `HEPHAESTUS_PIPELINE_CACHE=0` disables it for cold measurements.
+The persistent `VkPipelineCache` lives in user data, one per GPU and executable, and is validated by `pipelineCacheUUID`; it is a device cache and is never packaged (it is not portable across GPUs or drivers). `HEPHAESTUS_PIPELINE_CACHE=0` disables it for cold measurements.
 
 Build time and runtime differ in what they can know: packaging knows every material a project ships, so it cooks programs (shader source to SPIR-V) for all of them; only the running game knows the GPU, driver and render passes, so driver pipelines are created at runtime, at scene load, from the cooked programs. A program missing or outdated at runtime is never compiled there (the game has no compiler); it takes the material's fallback above.
 
