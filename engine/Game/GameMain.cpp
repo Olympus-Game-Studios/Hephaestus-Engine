@@ -36,6 +36,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -177,11 +178,11 @@ struct GameConfig {
     std::string upscaler;       // --upscaler: Engine, FSR1 or FSR3, this run only
     int lodError = -1;          // --lod-error: the meshDetailError setting this run (0 = original geometry)
     bool noBatching = false;    // --no-batching: draw every mesh on its own (comparisons)
-    float captureAt = -1.0f;    // --capture <seconds> <png>: a picture of the frame at that game time (comparisons)
+    // --capture <seconds> <png>, any number of times: a picture of the frame at that game time (comparisons)
+    std::vector<std::pair<float, std::string>> captures;
     std::string exportDir;      // --export <dir>: every frame as a numbered PNG at a fixed frame rate (offline export)
     float exportFps = 30.0f;    // --export-fps
     int exportSupersample = 1;  // --export-supersample: draw this many times larger and filter down
-    std::string capturePath;
     Hephaestus::FrameBenchmark::Options benchmark;  // csvPath set by --benchmark
 #if HEPHAESTUS_RUNTIME_AUTOMATION
     bool automationEnabled = false;
@@ -463,8 +464,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
         } else if (arg == "--export-supersample" && i + 1 < argc) {
             config.exportSupersample = std::clamp(std::stoi(argv[++i]), 1, 4);
         } else if (arg == "--capture" && i + 2 < argc) {
-            config.captureAt = std::stof(argv[++i]);
-            config.capturePath = argv[++i];
+            const float at = std::stof(argv[++i]);
+            config.captures.emplace_back(at, argv[++i]);
         } else if (arg == "--title" || arg == "-t") {
             if (i + 1 < argc) {
                 config.windowTitle = argv[++i];
@@ -496,7 +497,7 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             std::cout << "  --upscaling <mode>     Native, NativeAA, Quality, Balanced, Performance or Dynamic (this run only)\n";
             std::cout << "  --upscaler <name>      Engine, FSR1 or FSR3 (this run only; FSR3 falls back to Engine without its DLL)\n";
             std::cout << "  --lod-error <pixels>   Automatic decimation: largest error a coarser level may show (0 = original geometry)\n";
-            std::cout << "  --capture <s> <png>    Save the frame shown at <s> seconds of game time as a PNG\n";
+            std::cout << "  --capture <s> <png>    Save the frame shown at <s> seconds of game time as a PNG; may be repeated\n";
             std::cout << "  --export <dir>         Offline export: every frame as <dir>/frame_00000.png at --export-fps (default 30)\n";
             std::cout << "                         for --benchmark-seconds of game time; --export-supersample <n> draws n times\n";
             std::cout << "                         larger and filters each frame down to --width\n";
@@ -1727,10 +1728,11 @@ int main(int argc, char* argv[]) {
         }
         static double captureClock = 0.0;
         captureClock += deltaTime;
-        if (g_Config.captureAt >= 0.0f && captureClock >= g_Config.captureAt) {
-            Hephaestus::ScreenshotRequests::Instance().Request({g_Config.capturePath, 0});
-            g_Config.captureAt = -1.0f;
-        }
+        std::erase_if(g_Config.captures, [](const auto& capture) {
+            if (captureClock < capture.first) return false;
+            Hephaestus::ScreenshotRequests::Instance().Request({capture.second, 0});
+            return true;
+        });
         uiContext.SetViewportSize({static_cast<float>(swap.extent.width), static_cast<float>(swap.extent.height)});
 
 #if HEPHAESTUS_RUNTIME_AUTOMATION

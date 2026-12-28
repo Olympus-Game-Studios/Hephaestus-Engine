@@ -1001,7 +1001,7 @@ private:
     uint32_t m_screenshotMaxWidth = 0;
     void recordRenderTargets(VkCommandBuffer cmd, uint32_t imageIndex);
 
-    std::chrono::steady_clock::time_point m_startTime = std::chrono::steady_clock::now();  // material graph Time
+    double m_shaderTime = 0.0;  // material graph Time: the frames' own steps, so an offline export animates at its frame rate
     ProbeGI m_probeGI;  // set 2 of the main and skinned surface pipelines
     void recordProbeGISunPass(VkCommandBuffer cmd, uint32_t imageIndex);
 

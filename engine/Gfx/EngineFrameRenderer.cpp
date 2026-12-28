@@ -1091,6 +1091,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
 {
     m_pacedFrameSeconds = 0.0;
     if (!m_initialized) return false;
+    m_shaderTime += deltaTime;
     if (m_deviceLost) {
         return false;
     }
@@ -4195,7 +4196,7 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderScene
     m_view.drawnProjection = ubo.proj;
     // Wireframe still uses Lit/Unlit shading branch; polygon mode is selected per draw.
     ubo.shadingMode = (config.shadingMode == ViewShadingMode::Unlit) ? 1.0f : 0.0f;
-    ubo.time = std::chrono::duration<float>(std::chrono::steady_clock::now() - m_startTime).count();
+    ubo.time = static_cast<float>(m_shaderTime);
     
     void* mapped = nullptr;
     vmaMapMemory(m_device->allocator, m_uniformBuffers[imageIndex].allocation, &mapped);
