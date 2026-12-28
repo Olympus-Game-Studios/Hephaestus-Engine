@@ -99,6 +99,8 @@ void InitialExtraction()
     CHECK(objectA && renderScene.Path(objectA->meshAsset) == "builtin://cube");
     CHECK(objectA && objectA->worldBounds.min.y == 0.5f && objectA->worldBounds.max.y == 1.5f);
     CHECK(objectA && !objectA->historyValid);
+    CHECK(renderScene.ParentOf(b) == static_cast<entt::entity>(parent) && renderScene.ParentOf(a) == entt::null);
+    CHECK(renderScene.ParentOf(entt::null) == entt::null);
 
     CHECK(renderScene.Lights().size() == 1);
     CHECK(renderScene.Lights().size() == 1 && renderScene.Lights()[0].hasTransform &&
@@ -110,6 +112,27 @@ void InitialExtraction()
     // Editor icons: the light and the environment (cameras show a mesh instead).
     CHECK(renderScene.EditorIcons().size() == 2);
     ExpectMatchesFresh(renderScene, scene, __func__);
+}
+
+// MaterialComponent's comparison is written by hand for speed: every kind of field must still count as a change.
+void EveryMaterialFieldIsCompared()
+{
+    using Change = void (*)(MaterialComponent&);
+    const Change changes[] = {
+        [](MaterialComponent& m) { m.albedo.x = 0.5f; }, [](MaterialComponent& m) { m.refraction = 1.0f; },
+        [](MaterialComponent& m) { m.blendMode = MaterialBlendMode::Masked; }, [](MaterialComponent& m) { m.aoChannel = 2; },
+        [](MaterialComponent& m) { m.worldTextureScale = 2.0f; }, [](MaterialComponent& m) { m.useAlbedoTexture = true; },
+        [](MaterialComponent& m) { m.useWorldAlignedTexture = true; }, [](MaterialComponent& m) { m.albedoTexturePath = "a"; },
+        [](MaterialComponent& m) { m.normalTexturePath = "a"; }, [](MaterialComponent& m) { m.roughnessTexturePath = "a"; },
+        [](MaterialComponent& m) { m.metallicTexturePath = "a"; }, [](MaterialComponent& m) { m.aoTexturePath = "a"; },
+        [](MaterialComponent& m) { m.lightmapTexturePath = "a"; }, [](MaterialComponent& m) { m.layers.resize(1); },
+        [](MaterialComponent& m) { m.deformWave.phase = 1.0f; }, [](MaterialComponent& m) { m.deformSpread = 1.0f; }};
+    CHECK(MaterialComponent() == MaterialComponent());
+    for (const Change change : changes) {
+        MaterialComponent changed;
+        change(changed);
+        CHECK(changed != MaterialComponent() && changed == MaterialComponent(changed));
+    }
 }
 
 void StableIdentityAndNoOp()
@@ -1054,6 +1077,7 @@ int main()
 {
     PreparationTracking();
     InitialExtraction();
+    EveryMaterialFieldIsCompared();
     StableIdentityAndNoOp();
     DeletionAndRecreation();
     ComponentAddAndRemove();

@@ -391,6 +391,12 @@ void RenderScene::syncTransforms(Scene& scene, const RenderSceneSyncOptions& opt
     }
 }
 
+entt::entity RenderScene::ParentOf(entt::entity entity) const
+{
+    const auto index = static_cast<size_t>(entt::to_entity(entity));
+    return index < m_transforms.size() && m_transforms[index].entity == entity ? m_transforms[index].parent : entt::null;
+}
+
 const RenderScene::TransformNode* RenderScene::resolveWorld(uint32_t index, int depth)
 {
     TransformNode& node = m_transforms[index];

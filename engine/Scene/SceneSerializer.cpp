@@ -670,7 +670,9 @@ std::string WriteTimelineJson(const Hephaestus::TimelineComponent& timeline)
         const TimelineTrack& track = timeline.tracks[t];
         oss << (t == 0 ? "\n" : ",\n") << "            {\"type\": \"" << TimelineTrackTypeName(track.type)
             << "\", \"target\": \"" << EscapeString(track.target) << "\", \"muted\": "
-            << (track.muted ? "true" : "false") << ", \"keys\": [";
+            << (track.muted ? "true" : "false");
+        if (track.type == TimelineTrackType::Transform) oss << ", \"smoothing\": " << FormatFloat(track.smoothing);
+        oss << ", \"keys\": [";
         for (size_t k = 0; k < track.keys.size(); ++k) {
             const TimelineKey& key = track.keys[k];
             oss << (k == 0 ? "\n" : ",\n") << "              {\"time\": " << FormatFloat(key.time);
@@ -1418,6 +1420,11 @@ static bool DeserializeSceneText(Scene& scene, std::string_view contents, const 
                 if (!ParseMaterialLayers(*value, material.layers, layerError)) {
                     material.layers.clear();
                     std::cerr << "[SceneSerializer] Ignored a material's \"layers\": " << layerError << std::endl;
+                }
+            }
+            if (const JsonValue* value = materialObj->Find("deform")) {
+                if (!ParseMaterialDeform(*value, material.deformWave, material.deformSpread)) {
+                    std::cerr << "[SceneSerializer] Ignored a material's \"deform\"" << std::endl;
                 }
             }
             if (const JsonValue* useWorldAlignedValue = materialObj->Find("useWorldAlignedTexture")) {
@@ -2496,6 +2503,10 @@ std::string SceneSerializer::SerializeToString() const
                     for (std::string& frame : layer.frames) frame = NormalizeAssetPathForSave(frame);
                 }
                 oss << "          \"layers\": " << MaterialLayersToJson(layers).dump() << ",\n";
+            }
+            if (material->deformWave.function != MaterialWave::Function::None) {
+                oss << "          \"deform\": "
+                    << MaterialDeformToJson(material->deformWave, material->deformSpread).dump() << ",\n";
             }
             oss << "          \"useWorldAlignedTexture\": " << (material->useWorldAlignedTexture ? "true" : "false") << ",\n";
             oss << "          \"worldTextureScale\": " << FormatFloat(material->worldTextureScale) << "\n";

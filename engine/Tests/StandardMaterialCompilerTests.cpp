@@ -455,7 +455,7 @@ void ParameterBlocks()
           values[2][0] == 0.1f);
 }
 
-/// Baked lightmaps and texture layers (shader interface version 3), and what older graph programs do with them.
+/// Baked lightmaps and texture layers (shader interface version 4), and what older graph programs do with them.
 void LightmapLayersAndOldPrograms()
 {
     FakeSlots slots;
@@ -470,6 +470,12 @@ void LightmapLayersAndOldPrograms()
     values.layers[0].clamp = true;
     values.layers[1].source = MaterialLayer::Source::Lightmap;
     values.layers[1].src = MaterialLayer::Factor::DstColor;
+    values.layers[1].stretch.function = MaterialWave::Function::Sin;
+    values.layers[1].stretch.amplitude = 0.5f;
+    values.layers[1].specularOrigin[2] = 7.0f;
+    values.deformWave.function = MaterialWave::Function::Triangle;
+    values.deformWave.amplitude = 0.25f;
+    values.deformSpread = 3.0f;
     const UniversalMaterial lit = LowerMaterial(values);
     CHECK(CompileStandardMaterial(&lit, nullptr, slots, out, 0, &blocks));
     const uint32_t lightmap = slots.slots.at({"textures/lightmap.png", false}), a = slots.slots.at({"textures/a.png", false}),
@@ -481,6 +487,12 @@ void LightmapLayersAndOldPrograms()
     CHECK(std::bit_cast<uint32_t>(packed[0][0]) == 0x100u && std::bit_cast<uint32_t>(packed[0][2]) == 2);
     CHECK(packed[6][3] == 0.25f);
     CHECK((std::bit_cast<uint32_t>(packed[kStandardLayerVec4s][0]) & 0xffu) == uint32_t(MaterialLayer::Source::Lightmap));
+    CHECK((std::bit_cast<uint32_t>(packed[kStandardLayerVec4s][3]) >> 16 & 0xffu) == uint32_t(MaterialWave::Function::Sin));
+    CHECK(packed[kStandardLayerVec4s + 8][1] == 0.5f && packed[kStandardLayerVec4s + 9][2] == 7.0f);
+    const auto* deform = blocks.Data() + out.deformBase;
+    CHECK(out.deformBase != 0 && blocks.BlockSize(out.deformBase) == kStandardDeformVec4s);
+    CHECK(deform[0][1] == 0.25f && std::bit_cast<uint32_t>(deform[1][0]) == uint32_t(MaterialWave::Function::Triangle) &&
+          deform[1][1] == 3.0f);
     std::set<uint32_t> read;
     ForEachStandardLayerTexture(packed, out.layerCount, [&](uint32_t slot) { read.insert(slot); });
     CHECK((read == std::set<uint32_t>{0, a, b}));
@@ -488,7 +500,7 @@ void LightmapLayersAndOldPrograms()
     // Equal layers share a block; a layer reading a lightmap that is missing draws white; no storage, no layers.
     MaterialUBO again;
     CompileStandardMaterial(&lit, nullptr, slots, again, 0, &blocks);
-    CHECK(Same(out, again) && blocks.RefCount(out.layerBase) == 2);
+    CHECK(Same(out, again) && blocks.RefCount(out.layerBase) == 2 && blocks.RefCount(out.deformBase) == 2);
     slots.missing = {"textures/lightmap.png"};
     CHECK(!CompileStandardMaterial(&lit, nullptr, slots, again, 0, &blocks));
     CHECK(again.lightmapTextureIndex == 0);
@@ -496,9 +508,9 @@ void LightmapLayersAndOldPrograms()
           uint32_t(MaterialLayer::Source::White));
     slots.missing.clear();
     CompileStandardMaterial(&lit, nullptr, slots, again);
-    CHECK(again.layerCount == 0 && again.layerBase == 0);
+    CHECK(again.layerCount == 0 && again.layerBase == 0 && again.deformBase == 0);
 
-    // Programs from before version 3 cannot draw these features, and address only the first 128 textures.
+    // Programs from before version 4 cannot draw these features, and address only the first 128 textures.
     CompiledMaterialShader program;
     program.textures = {{"textures/graph.png", false}};
     MaterialComponent plain;
@@ -509,7 +521,7 @@ void LightmapLayersAndOldPrograms()
     multiply.blendMode = MaterialBlendMode::Multiply;
     const UniversalMaterial stain = LowerMaterial(multiply);
     CHECK((Compile(&stain, slots).textureChannels & kStandardUnlit) && !(Compile(&simple, slots).textureChannels & kStandardUnlit));
-    for (uint32_t version : {1u, 2u}) {
+    for (uint32_t version : {1u, 2u, 3u}) {
         program.interfaceVersion = version;
         CHECK(StandardProgramOutdated(lit, program) && StandardProgramOutdated(LowerMaterial(multiply), program));
         CHECK(!StandardProgramOutdated(simple, program));

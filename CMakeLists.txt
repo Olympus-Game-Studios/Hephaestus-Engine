@@ -800,6 +800,8 @@ if(HEPHAESTUS_USE_QT)
             engine/UI/QtEditor/TimelineInspector.h
             engine/UI/QtEditor/TimelinePanel.cpp
             engine/UI/QtEditor/TimelinePanel.h
+            engine/UI/QtEditor/CameraPanel.cpp
+            engine/UI/QtEditor/CameraPanel.h
             engine/UI/QtEditor/ParticleEmitterInspector.cpp
             engine/UI/QtEditor/ParticleEmitterInspector.h
             engine/UI/QtEditor/EditorUndoCommand.cpp
@@ -1369,9 +1371,7 @@ if (GLSLC_EXECUTABLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/entityid_skinned.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gizmo.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/gizmo.frag
-        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/outline.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/outline.frag
-        ${CMAKE_CURRENT_SOURCE_DIR}/shaders/outline_skinned.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/skybox.vert
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/skybox.frag
         ${CMAKE_CURRENT_SOURCE_DIR}/shaders/shadowmap.vert
@@ -2976,6 +2976,7 @@ if(HEPHAESTUS_BUILD_QT_TESTS AND HEPHAESTUS_USE_QT AND Qt6_FOUND)
             engine/UI/QtEditor/CodeEditorPanel.cpp
             engine/UI/QtEditor/ProjectSearchPanel.cpp
             engine/UI/QtEditor/EditorTheme.cpp
+            engine/UI/QtEditor/EditorDockTitleBar.cpp
             engine/UI/QtEditor/QtViewportWindow.cpp
             engine/UI/QtEditor/Resources/EditorResources.qrc
         )

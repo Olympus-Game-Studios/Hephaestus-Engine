@@ -11,6 +11,8 @@ const char* GpuPassName(GpuPass pass)
     switch (pass) {
     case GpuPass::IdPicking: return "idPicking";
     case GpuPass::DirectionalShadow: return "directionalShadow";
+    case GpuPass::OutlineMask: return "outlineMask";
+    case GpuPass::CameraViews: return "cameraViews";
     case GpuPass::ProbeScene: return "probeScene";
     case GpuPass::LocalShadows: return "localShadows";
     case GpuPass::ProbeGI: return "probeGI";

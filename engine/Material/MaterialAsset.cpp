@@ -166,6 +166,11 @@ bool ParseMaterialAsset(json root, MaterialAssetDocument& out, std::string& erro
             out.warnings.push_back("Ignored \"layers\": " + problem);
         }
     }
+    if (const auto deform = root.find("deform"); deform != root.end()) {
+        if (!ParseMaterialDeform(*deform, m.deformWave, m.deformSpread)) {
+            out.warnings.push_back("Ignored \"deform\": not a wave with a known function");
+        }
+    }
     read.Channel("roughnessChannel", m.roughnessChannel);
     read.Channel("metallicChannel", m.metallicChannel);
     read.Channel("aoChannel", m.aoChannel);
@@ -205,7 +210,7 @@ bool IsMaterialAssetKey(const std::string& key)
         "emissiveStrength", "reflectionStrength", "specular", "opacity", "opacityMask", "refraction", "blendMode",
         "useAlbedoTexture", "albedoTexturePath", "useNormalTexture", "normalTexturePath", "useRoughnessTexture",
         "roughnessTexturePath", "useMetallicTexture", "metallicTexturePath", "useAoTexture", "aoTexturePath",
-        "useLightmap", "lightmapTexturePath", "layers", "roughnessChannel", "metallicChannel", "aoChannel", "useWorldAlignedTexture", "worldTextureScale"};
+        "useLightmap", "lightmapTexturePath", "layers", "deform", "roughnessChannel", "metallicChannel", "aoChannel", "useWorldAlignedTexture", "worldTextureScale"};
     return std::any_of(std::begin(kKeys), std::end(kKeys), [&](const char* known) { return key == known; });
 }
 
@@ -254,6 +259,11 @@ void StoreMaterialAssetValues(const MaterialComponent& material, const std::stri
         root["layers"] = MaterialLayersToJson(material.layers);
     } else {
         root.erase("layers");
+    }
+    if (material.deformWave.function != MaterialWave::Function::None) {
+        root["deform"] = MaterialDeformToJson(material.deformWave, material.deformSpread);
+    } else {
+        root.erase("deform");
     }
     for (const auto& [key, channel] : {std::pair{"roughnessChannel", material.roughnessChannel},
                                        std::pair{"metallicChannel", material.metallicChannel},

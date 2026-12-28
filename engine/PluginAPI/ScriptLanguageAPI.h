@@ -520,6 +520,14 @@ typedef struct HPScriptHostAPI {
     int32_t (*timelineStop)(void* host, HPEntityId entity);
     float (*timelineGetTime)(void* host, HPEntityId entity);
     int32_t (*timelineIsPlaying)(void* host, HPEntityId entity);
+    /* Appended; check structSize. A point light a module drives itself, such as a blast's flash: makes `entity` (0
+       for a new entity named `name`) a shadowless point light at `position` (metres) of linear `color` times
+       `intensity`, fading to nothing at `range` metres. Unlike a scene's lights it also brightens lightmapped and
+       layered surfaces, as id Tech 3's dynamic lights add onto the baked light. Intensity 0 or less switches it off
+       (cheapest for a light kept for reuse). Returns the light's entity, or 0 with nothing made; destroyEntity
+       removes it. */
+    HPEntityId (*lightSetPoint)(void* host, HPEntityId entity, const char* name, HPVec3 position, HPVec3 color,
+                                float intensity, float range);
 } HPScriptHostAPI;
 
 /* Describes the script a runtime is asked to load for one entity: its Script

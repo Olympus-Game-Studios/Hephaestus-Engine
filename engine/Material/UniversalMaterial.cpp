@@ -65,6 +65,7 @@ void DeriveRequirements(UniversalMaterial& material)
     }
     if (s.lightmap) r.required |= uint32_t(MaterialFeature::Lightmap);
     if (!s.layers.empty()) r.required |= uint32_t(MaterialFeature::Layers);
+    if (s.deformWave.function != MaterialWave::Function::None) r.required |= uint32_t(MaterialFeature::VertexDeform);
     if (s.normalTexture) r.optional |= uint32_t(MaterialFeature::NormalMap);
     if (s.metallicTexture || s.roughnessTexture || s.occlusionTexture) r.optional |= uint32_t(MaterialFeature::ScalarMaps);
 }
@@ -255,6 +256,10 @@ UniversalMaterial LowerMaterial(const MaterialComponent& m, std::vector<std::str
     if (s.layers.size() > kMaxMaterialLayers) {
         Note(diagnostics, "Only the first " + std::to_string(kMaxMaterialLayers) + " layers are drawn");
         s.layers.resize(kMaxMaterialLayers);
+    }
+    if (m.deformWave.function != MaterialWave::Function::None) { // a still material's leftover numbers mean nothing
+        s.deformWave = m.deformWave;
+        s.deformSpread = m.deformSpread;
     }
     if (s.coverage == MaterialCoverage::Opaque &&
         std::clamp(s.opacity, 0.0f, 1.0f) < std::clamp(s.alphaCutoff, 0.0f, 1.0f)) {

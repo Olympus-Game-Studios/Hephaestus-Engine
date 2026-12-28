@@ -36,6 +36,7 @@
 #include "KeyValuesInspector.h"
 #include "TimelineInspector.h"
 #include "TimelinePanel.h"
+#include "CameraPanel.h"
 #include "ParticleEmitterInspector.h"
 #include "CharacterInspector.h"
 #include "CharacterControllerInspector.h"
@@ -94,6 +95,8 @@
 #include "../../UI/InspectorSelectionModel.h"
 #include "../../UI/ComponentClipboard.h"
 #include "../../Assets/AssetPathPolicy.h"
+#include "../../Build/MaterialCooker.h"
+#include "../MaterialEditor/MaterialShaderCompiler.h"
 #include "../../Assets/AssetReferenceIndex.h"
 #include "../../Assets/CharacterRuntime.h"
 #include "../../Build/BuildService.h"
@@ -3235,6 +3238,14 @@ void EditorMainWindow::setupDockWidgets()
     tabifyDockWidget(m_assetBrowserDock, m_timelineDock);
     m_assetBrowserDock->raise();
 
+    m_cameraDock = new QDockWidget(tr("Cameras"), this);
+    m_cameraDock->setObjectName("CameraDock");
+    m_cameraPanel = new CameraPanel([this]() { return m_engine.get(); }, m_cameraDock);
+    m_cameraDock->setWidget(m_cameraPanel);
+    InstallDockTitleBar(m_cameraDock);
+    addDockWidget(Qt::RightDockWidgetArea, m_cameraDock);
+    m_cameraDock->hide();
+
     m_debuggerDock = new QDockWidget(tr("Debugger"), this);
     m_debuggerDock->setObjectName("DebuggerDock");
     m_debuggerPanel = new DebuggerPanel(m_debuggerDock);
@@ -3295,6 +3306,7 @@ void EditorMainWindow::setupDockWidgets()
         viewMenu->addAction(m_searchDock->toggleViewAction());
         viewMenu->addAction(m_debuggerDock->toggleViewAction());
         viewMenu->addAction(m_timelineDock->toggleViewAction());
+        viewMenu->addAction(m_cameraDock->toggleViewAction());
         
         // Viewport rendering toggles are added after engine initialization
         // (see setupViewportRenderingToggles called from initializeEngine)
@@ -3533,6 +3545,12 @@ void EditorMainWindow::setupCentralWidget()
         connect(action, &QAction::toggled, overlay, &QToolButton::setChecked);
         connect(overlay, &QToolButton::toggled, action, &QAction::setChecked);
     }
+    QAction* cameraPreview = showMenu->addAction(tr("Selected camera preview"));
+    cameraPreview->setCheckable(true);
+    cameraPreview->setChecked(true);
+    connect(cameraPreview, &QAction::toggled, this, [this](bool enabled) {
+        if (m_engine) m_engine->SetSelectedCameraPreviewEnabled(enabled);
+    });
     showBtn->setMenu(showMenu);
     tbLayout->addWidget(showBtn);
 
@@ -4056,6 +4074,7 @@ void EditorMainWindow::onFrameRendered(float dt)
 {
     m_lastDt = dt;
     m_frameCount++;
+    if (m_cameraPanel) m_cameraPanel->OnFrameRendered();
 
     if (m_runtimeUIOverlay && m_engine) {
         if (m_viewportContainer) {
@@ -4856,11 +4875,15 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
 {
     const QList<QDockWidget*> editorDocks = { m_outlinerDock, m_detailsDock, m_assetBrowserDock,
                                               m_consoleDock, m_buildOutputDock, m_addActorsDock,
-                                              m_codeEditorDock, m_searchDock, m_debuggerDock, m_timelineDock };
+                                              m_codeEditorDock, m_searchDock, m_debuggerDock, m_timelineDock,
+                                              m_cameraDock };
     for (QDockWidget* dock : editorDocks) {
         dock->setFloating(false);
         removeDockWidget(dock);
     }
+    // Cameras opens under Details in Animation mode, for framing shots; elsewhere it stays docked but closed.
+    addDockWidget(Qt::RightDockWidgetArea, m_cameraDock);
+    m_cameraDock->setVisible(mode == EditorMode::Animation);
     auto place = [this](QDockWidget* dock, Qt::DockWidgetArea area) {
         addDockWidget(area, dock);
         dock->show();
@@ -4944,6 +4967,7 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         // The Timeline spans the bottom under the viewport, with the other bottom panels a tab away.
         place(m_outlinerDock, Qt::LeftDockWidgetArea);
         place(m_detailsDock, Qt::RightDockWidgetArea);
+        splitDockWidget(m_detailsDock, m_cameraDock, Qt::Vertical);
         placeBottomTabs();
         m_timelineDock->raise();
         placeHiddenCodeDock(Qt::LeftDockWidgetArea);
@@ -6462,6 +6486,31 @@ void EditorMainWindow::onOpenRecentProject()
     openProjectFile(projectPath);
 }
 
+// Material programs written by an older engine or another engine branch are compiled again in the background; the
+// renderer picks up each file as it is replaced, and says what it draws meanwhile.
+void EditorMainWindow::rebuildOutdatedMaterialPrograms()
+{
+    auto outdated = Hephaestus::Build::FindOutdatedMaterialPrograms(m_projectContext->GetProjectRootDir());
+    if (outdated.empty()) return;
+    std::cout << "[Materials] Compiling " << outdated.size()
+              << " material programs again: another engine version wrote them\n";
+    m_materialProgramThread = std::jthread([outdated = std::move(outdated)](std::stop_token stop) {
+        const std::filesystem::path shaders = MaterialEditor::FindMaterialShaderSourceDirectory();
+        size_t rebuilt = 0;
+        for (const auto& material : outdated) {
+            if (stop.stop_requested()) return;
+            std::string error;
+            if (Hephaestus::Build::RebuildMaterialProgram(material, shaders, error)) {
+                ++rebuilt;
+            } else {
+                std::cerr << "[Materials] Could not compile " << material.material.generic_string()
+                          << " again, so it is not drawn as authored: " << error << "\n";
+            }
+        }
+        std::cout << "[Materials] Compiled " << rebuilt << " of " << outdated.size() << " material programs again\n";
+    });
+}
+
 bool EditorMainWindow::openProjectFile(const QString& filepath)
 {
     if (filepath.isEmpty()) {
@@ -6531,6 +6580,7 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
                                  m_projectContext->GetProjectRootDir());
         m_pluginSystem->LoadEnabled();
     }
+    rebuildOutdatedMaterialPrograms();
 
     updateWindowTitle();
     refreshAssetBrowser();

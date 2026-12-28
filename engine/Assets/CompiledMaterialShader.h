@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -12,12 +13,13 @@ namespace Hephaestus {
 /// material_common.glsl, MaterialUBO); a file outside the versions read below is ignored and the material draws with
 /// the standard surface until the editor compiles it again. Version 2 (A4.7) reads runtime parameters from the
 /// material's parameter block; version 1 programs bake them and still draw unchanged. Version 3 adds baked lightmaps,
-/// texture layers, multiply blending and a 512-entry texture array; older programs still draw materials that use none
-/// of them, and address only the first kOldMaterialTextureSlots textures.
-inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 3;
+/// texture layers, multiply blending and a 512-entry texture array, and version 4 longer layers (stretch, highlight
+/// alphas) and lights that add to baked light; older programs still draw materials that use none of them, and address
+/// only the first kOldMaterialTextureSlots textures.
+inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 4;
 inline constexpr std::uint32_t kOldestMaterialShaderInterfaceVersion = 1;
-/// The first version whose programs evaluate lightmaps, layers and multiply blending.
-inline constexpr std::uint32_t kLayeredMaterialShaderInterfaceVersion = 3;
+/// The first version whose programs evaluate lightmaps, layers and multiply blending as they are laid out now.
+inline constexpr std::uint32_t kLayeredMaterialShaderInterfaceVersion = 4;
 /// Texture array size programs before that version were compiled with.
 inline constexpr std::uint32_t kOldMaterialTextureSlots = 128;
 
@@ -64,6 +66,9 @@ bool WriteCompiledMaterialShader(const std::filesystem::path& path, const Compil
 /// fails, saying so, when the directory is not given or the program is missing, malformed or for other hashes.
 bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMaterialShader& outShader,
                                 std::string& outError, const std::filesystem::path& programDirectory = {});
+
+/// The interface version a `.hemshader` was written for, readable or not; empty when it is missing or not such a file.
+std::optional<std::uint32_t> CompiledMaterialShaderInterfaceVersion(const std::filesystem::path& path);
 
 /// Where cooked packages keep their programs, relative to the content root.
 inline constexpr const char* kCookedMaterialProgramDirectory = "shaders/materials";

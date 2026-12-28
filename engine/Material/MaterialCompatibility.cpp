@@ -47,6 +47,7 @@ constexpr CapabilityName kCapabilityNames[] = {
     {RendererCapability::MultiplyBlend, "multiply blending"},
     {RendererCapability::BakedLightmap, "baked lightmaps"},
     {RendererCapability::TextureLayers, "texture layers"},
+    {RendererCapability::VertexDeform, "vertex deformation"},
 };
 
 std::string NamesOf(uint32_t capabilities)
@@ -129,7 +130,7 @@ RendererProfile MakeStandardProfile()
                           RendererCapability::ObjectPosition, RendererCapability::MaterialGraph,
                           RendererCapability::CustomShaderGlsl, RendererCapability::EnvironmentReflection,
                           RendererCapability::MultiplyBlend, RendererCapability::BakedLightmap,
-                          RendererCapability::TextureLayers);
+                          RendererCapability::TextureLayers, RendererCapability::VertexDeform);
     for (size_t op = 0; op <= size_t(GraphOp::Extension); ++op) p.graphOps |= uint64_t(1) << op;
     p.extensions = {{kStandardEnvironmentReflection, 1, 1}};
     // VulkanDevice refuses to create a device without these.
@@ -262,6 +263,7 @@ struct Evaluation {
             {MaterialFeature::Lightmap, Bits(RendererCapability::TextureSampling, RendererCapability::BakedLightmap),
              "lightmapTexturePath"},
             {MaterialFeature::Layers, Bits(RendererCapability::TextureSampling, RendererCapability::TextureLayers), "layers"},
+            {MaterialFeature::VertexDeform, Bits(RendererCapability::VertexDeform), "deform"},
         };
         if (const uint32_t missing = Bits(RendererCapability::SurfacePbr) & ~available) {
             cannotEvaluate(withheldBy(missing, CompatibilitySubject::Material), "surface", 0,

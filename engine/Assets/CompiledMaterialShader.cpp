@@ -228,8 +228,8 @@ bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMater
     const bool separateProgram = ok && shader.spirv.empty() && shader.spirvRayTraced.empty();
     if (!ok || (shader.spirv.empty() && !separateProgram) || (separateProgram && shader.interfaceVersion < 2)) {
         // Another engine branch numbered its own, differently laid out format 2: its files end up here.
-        outError = path.string() + " is malformed or was compiled by an incompatible engine build; save its material "
-                                   "to compile it again";
+        outError = path.string() + " is malformed or was compiled by an incompatible engine build; the editor compiles it "
+                                   "again when the project opens or its material is saved";
         return false;
     }
     if (separateProgram) {
@@ -242,6 +242,15 @@ bool ReadCompiledMaterialShader(const std::filesystem::path& path, CompiledMater
     }
     outShader = std::move(shader);
     return true;
+}
+
+std::optional<std::uint32_t> CompiledMaterialShaderInterfaceVersion(const std::filesystem::path& path) {
+    char header[sizeof(kMagic) + sizeof(std::uint32_t)];
+    std::ifstream in(path, std::ios::binary);
+    if (!in.read(header, sizeof(header)) || std::memcmp(header, kMagic, sizeof(kMagic)) != 0) return std::nullopt;
+    std::uint32_t version = 0;
+    std::memcpy(&version, header + sizeof(kMagic), sizeof(version));
+    return version;
 }
 
 std::uint64_t MaterialProgramKey(const CompiledMaterialShader& shader) {

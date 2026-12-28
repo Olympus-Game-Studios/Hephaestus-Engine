@@ -37,10 +37,10 @@ public:
 
     /// Drops every entry and the change log; entry 0 becomes defaultData. Ids from before are invalid.
     void Reset(size_t entrySize, const void* defaultData);
-    /// Entries hold, at byte offset, the base of a parameter block they read (0: none). Each live entry keeps a
-    /// reference to its block, so the block lives exactly as long as an entry that names it. Set before Reset; the
+    /// Entries hold, at these byte offsets, the bases of parameter blocks they read (0: none). Each live entry keeps a
+    /// reference to its blocks, so a block lives exactly as long as an entry that names it. Set before Reset; the
     /// default entry never names a block.
-    void SetBlocks(class RenderParameterBlocks* blocks, size_t offset);
+    void SetBlocks(class RenderParameterBlocks* blocks, std::vector<size_t> offsets);
 
     /// The id of an entry with this data (entrySize bytes), with one more reference.
     uint32_t Acquire(const void* data);
@@ -69,12 +69,12 @@ public:
 
 private:
     static uint64_t Hash(const void* data, size_t size);
-    uint32_t blockOf(uint32_t id) const; ///< the block the entry names; 0: none
+    template <typename F> void forEachBlock(uint32_t id, F&& visit) const; ///< the blocks the entry names
     void logChange(uint32_t id) { m_log.push_back(id); }
 
     size_t m_entrySize = 0;
     class RenderParameterBlocks* m_blocks = nullptr;
-    size_t m_blockOffset = 0;
+    std::vector<size_t> m_blockOffsets;
     std::vector<uint8_t> m_data;
     std::vector<uint32_t> m_refs;      ///< references per id; 0: free
     std::vector<uint64_t> m_hashes;    ///< data hash per id

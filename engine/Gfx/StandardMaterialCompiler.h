@@ -24,7 +24,7 @@ enum class MaterialCoverage : uint8_t;
 
 /// Raised whenever the same UniversalMaterial would compile to different data. Compiled data is never stored
 /// outside the running renderer, so a new version only needs every entry rebuilt, which a renderer start does.
-inline constexpr uint32_t kStandardMaterialCompilerVersion = 2;
+inline constexpr uint32_t kStandardMaterialCompilerVersion = 3;
 
 /// One material as the Standard shaders read it (shaders/triangle.frag, material_common.glsl). The layout is part of
 /// kMaterialShaderInterfaceVersion: compiled Material Graph programs read it too.
@@ -60,7 +60,7 @@ struct alignas(16) MaterialUBO {
     uint32_t blendMode;       // StandardBlendMode
     uint32_t textureChannels; // roughness, metallic, AO map channel, 2 bits each; kStandardUnlit
     uint32_t graphParameterBase; // first vec4 of the material's graph parameter block (binding 9); 0: none
-    uint32_t graphPadding;
+    uint32_t deformBase;      // first of the vertex deformation's two vec4s (triangle.vert); 0: none
     uint32_t graphTextureSlots[16]; // shaders/triangle.frag graphTextureSlots, read by compiled material graphs
     uint32_t reserved;            // stays 0: programs of the Foundations branch read a layer count here
     uint32_t lightmapTextureIndex; // 0 (the default texture's slot): no lightmap
@@ -80,7 +80,9 @@ static_assert(offsetof(MaterialUBO, layerBase) == 220 && sizeof(MaterialUBO) == 
 inline constexpr uint32_t kStandardUnlit = 0x100;
 
 /// Vec4s a texture layer takes in the parameter blocks (shaders/material_layers.glsl).
-inline constexpr uint32_t kStandardLayerVec4s = 8;
+inline constexpr uint32_t kStandardLayerVec4s = 10;
+/// Vec4s a vertex deformation takes there (shaders/triangle.vert).
+inline constexpr uint32_t kStandardDeformVec4s = 2;
 
 /// The renderer's texture table, as the compiler sees it.
 class StandardTextureSlots {
@@ -106,7 +108,8 @@ inline bool IsStandardTranslucent(uint32_t blendMode) { return blendMode != 0 &&
 /// in its parameter block storage. Returns false when a texture is not available yet: the data is usable, and
 /// compiled again once it loads. A program from before kLayeredMaterialShaderInterfaceVersion reaches only the first
 /// kOldMaterialTextureSlots textures; later ones draw as the default.
-/// blocks: where the material's layers go; the caller owns the reference to out.layerBase. Null: drawn without layers.
+/// blocks: where the material's layers and deformation go; the caller owns the references to out.layerBase and
+/// out.deformBase. Null: drawn without them.
 bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMaterialShader* program,
                              StandardTextureSlots& textures, MaterialUBO& out, uint32_t graphParameterBase = 0,
                              RenderParameterBlocks* blocks = nullptr);

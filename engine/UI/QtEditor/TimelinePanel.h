@@ -97,6 +97,7 @@ private:
     QLabel* m_keyLabel = nullptr;
     QDoubleSpinBox* m_keyTime = nullptr;
     QComboBox* m_ease = nullptr;
+    QSpinBox* m_smoothing = nullptr;
     QPushButton* m_setTransform = nullptr;
     QComboBox* m_clip = nullptr;
     QDoubleSpinBox* m_fade = nullptr;

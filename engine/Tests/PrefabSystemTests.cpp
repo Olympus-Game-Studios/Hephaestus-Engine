@@ -1175,7 +1175,14 @@ bool TestMaterialTexturesPersist(const fs::path& outDir) {
     light.source = MaterialLayer::Source::Lightmap;
     light.src = MaterialLayer::Factor::DstColor;
     light.alphaWave.function = MaterialWave::Function::Sin;
+    light.stretch.function = MaterialWave::Function::Triangle;
+    light.stretch.base = 1.5f;
+    light.specularOrigin[1] = 3.0f;
     authored.layers = {base, light};
+    authored.deformWave.function = MaterialWave::Function::Sin;
+    authored.deformWave.amplitude = 0.125f;
+    authored.deformWave.frequency = 0.5f;
+    authored.deformSpread = 2.5f;
 
     // Scene file, written and opened twice.
     Scene scene("Materials");

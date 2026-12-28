@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -139,7 +140,15 @@ MaterialCookResult CookMaterials(const MaterialCookRequest& request) {
         CompiledMaterialShader shader;
         if (!generated.ok) {
             // Typically a node whose plugin this tool has not loaded: ship what the editor compiled, said plainly.
-            if (!hasEditor) continue; // the graph's own problems are reported by validation
+            if (!hasEditor) {
+                if (!readError.empty()) { // a graph without any file is reported by validation
+                    problem(failure, "MATERIAL_COOK_FAILED",
+                            "Material graph could not be regenerated and its compiled program cannot be read",
+                            readError + "\n" + Join(generated.diagnostics), asset,
+                            "Package from the editor with the plugins its nodes come from enabled, or fix the graph");
+                }
+                continue;
+            }
             problem(ProblemSeverity::Warning, "MATERIAL_COOK_UNVERIFIED",
                     "Material graph could not be regenerated, so the editor's compiled program is packaged unverified",
                     Join(generated.diagnostics), asset,
@@ -286,6 +295,57 @@ MaterialCookResult CookMaterials(const MaterialCookRequest& request) {
     summary << " in " << static_cast<long long>(stats.milliseconds) << " ms";
     result.summary = summary.str();
     return result;
+}
+
+std::vector<OutdatedMaterialProgram> FindOutdatedMaterialPrograms(const std::filesystem::path& root) {
+    std::vector<OutdatedMaterialProgram> found;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        std::error_code entryError;
+        if (it->is_directory(entryError)) {
+            // Hidden folders hold no project assets, and a folder with cooked programs is a package's content.
+            if (it->path().filename().string().starts_with('.') ||
+                fs::is_directory(it->path() / kCookedMaterialProgramDirectory, entryError)) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (LowerExtension(it->path()) != ".hematerial") continue;
+        const std::optional<std::uint32_t> version =
+            CompiledMaterialShaderInterfaceVersion(CompiledMaterialShaderPath(it->path()));
+        if (!version || *version == kMaterialShaderInterfaceVersion) continue;
+        OutdatedMaterialProgram outdated;
+        outdated.material = it->path();
+        outdated.generated.ok = false; // until its graph generates
+        outdated.materialTime = fs::last_write_time(it->path(), entryError);
+        MaterialAssetDocument document;
+        std::string error;
+        LoweredMaterialGraph lowered;
+        if (!ReadMaterialAsset(it->path(), document, error)) {
+            outdated.generated.diagnostics = {error};
+        } else {
+            LowerMaterialAsset(document, nullptr, &lowered);
+            if (lowered.ir && !lowered.needsProgram) continue; // this version draws it without a program
+            if (lowered.ir) outdated.generated = MaterialEditor::GenerateMaterialShader(*lowered.ir);
+            else outdated.generated.diagnostics = {"The material holds no graph to compile"};
+        }
+        found.push_back(std::move(outdated));
+    }
+    return found;
+}
+
+bool RebuildMaterialProgram(const OutdatedMaterialProgram& outdated, const std::filesystem::path& shaderSourceDirectory,
+                            std::string& outError) {
+    const MaterialEditor::MaterialShaderCompileResult compiled =
+        MaterialEditor::CompileMaterialShader(outdated.generated, shaderSourceDirectory);
+    if (!compiled.ok) {
+        outError = Join(compiled.diagnostics);
+        return false;
+    }
+    std::error_code ec;
+    if (fs::last_write_time(outdated.material, ec) != outdated.materialTime || ec) return true; // saved: compiled then
+    return WriteCompiledMaterialShader(CompiledMaterialShaderPath(outdated.material), compiled.shader, outError);
 }
 
 } // namespace Hephaestus::Build

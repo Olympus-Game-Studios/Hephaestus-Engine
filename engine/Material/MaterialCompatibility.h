@@ -54,6 +54,7 @@ enum class RendererCapability : uint32_t {
     MultiplyBlend = 1u << 24,    ///< Multiply and Multiply2x coverage
     BakedLightmap = 1u << 25,    ///< baked lighting at the mesh's second UV set
     TextureLayers = 1u << 26,    ///< UniversalSurface::layers
+    VertexDeform = 1u << 27,     ///< UniversalSurface::deformWave
 };
 
 /// Hardware and device capabilities a renderer or an extension may need.

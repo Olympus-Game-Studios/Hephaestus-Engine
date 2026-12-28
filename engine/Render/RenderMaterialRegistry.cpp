@@ -6,6 +6,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstring>
+#include <utility>
 
 namespace Hephaestus {
 
@@ -34,17 +35,20 @@ uint64_t HashBytes(const void* data, size_t size)
 
 uint64_t RenderMaterialRegistry::Hash(const void* data, size_t size) { return HashBytes(data, size); }
 
-void RenderMaterialRegistry::SetBlocks(RenderParameterBlocks* blocks, size_t offset)
+void RenderMaterialRegistry::SetBlocks(RenderParameterBlocks* blocks, std::vector<size_t> offsets)
 {
     m_blocks = blocks;
-    m_blockOffset = offset;
+    m_blockOffsets = std::move(offsets);
 }
 
-uint32_t RenderMaterialRegistry::blockOf(uint32_t id) const
+template <typename F> void RenderMaterialRegistry::forEachBlock(uint32_t id, F&& visit) const
 {
-    uint32_t base = 0;
-    if (m_blocks) std::memcpy(&base, Data(id) + m_blockOffset, sizeof(base));
-    return base;
+    if (!m_blocks) return;
+    for (size_t offset : m_blockOffsets) {
+        uint32_t base = 0;
+        std::memcpy(&base, Data(id) + offset, sizeof(base));
+        if (base) visit(base);
+    }
 }
 
 void RenderMaterialRegistry::Reset(size_t entrySize, const void* defaultData)
@@ -85,7 +89,7 @@ uint32_t RenderMaterialRegistry::Acquire(const void* data)
         m_data.resize(m_data.size() + m_entrySize);
     }
     std::memcpy(m_data.data() + size_t(id) * m_entrySize, data, m_entrySize);
-    if (const uint32_t block = blockOf(id)) m_blocks->AddRef(block);
+    forEachBlock(id, [this](uint32_t block) { m_blocks->AddRef(block); });
     m_refs[id] = 1;
     m_hashes[id] = hash;
     m_lookup.emplace(hash, id);
@@ -115,7 +119,7 @@ void RenderMaterialRegistry::Release(uint32_t id)
             break;
         }
     }
-    if (const uint32_t block = blockOf(id)) m_blocks->Release(block);
+    forEachBlock(id, [this](uint32_t block) { m_blocks->Release(block); });
     m_free.push_back(id);
     --m_live;
     ++m_stats.freed;

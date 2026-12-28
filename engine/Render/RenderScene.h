@@ -273,6 +273,8 @@ public:
     /// on since then must not cull with these bounds.
     uint64_t SyncedMeshBoundsRevision() const { return m_meshBoundsRevision; }
     const RenderObject* FindByEntity(entt::entity entity) const;
+    /// The entity's transform parent at the last Synchronize; null for a root or an entity it did not see.
+    entt::entity ParentOf(entt::entity entity) const;
     bool IsValid(RenderObjectId id) const { return Find(id) != nullptr; }
     /// The identity of the record's own material copy, created in the sync store on first request and stable after
     /// that (RenderObject::materialId). Creating it is a content change of the record (a new contentSync stamp), so

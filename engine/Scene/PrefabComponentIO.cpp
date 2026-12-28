@@ -362,6 +362,9 @@ void CaptureMaterial(const MaterialComponent& material, JsonValue& data) {
         data.objectValue["lightmapTexturePath"] = MakeString(material.lightmapTexturePath);
     }
     if (!material.layers.empty()) data.objectValue["layers"] = MaterialLayersToJsonValue(material.layers);
+    if (material.deformWave.function != MaterialWave::Function::None) {
+        data.objectValue["deform"] = MaterialDeformToJsonValue(material.deformWave, material.deformSpread);
+    }
     data.objectValue["useWorldAlignedTexture"] = MakeBool(material.useWorldAlignedTexture);
     data.objectValue["worldTextureScale"] = MakeNumber(material.worldTextureScale);
 }
@@ -478,6 +481,11 @@ void ApplyMaterial(MaterialComponent& material, const JsonValue& data) {
         if (!ParseMaterialLayers(*value, material.layers, layerError)) {
             material.layers.clear();
             std::cerr << "[PrefabComponentIO] Ignored a material's \"layers\": " << layerError << std::endl;
+        }
+    }
+    if (const JsonValue* value = data.Find("deform")) {
+        if (!ParseMaterialDeform(*value, material.deformWave, material.deformSpread)) {
+            std::cerr << "[PrefabComponentIO] Ignored a material's \"deform\"" << std::endl;
         }
     }
     if (const JsonValue* worldAlignedValue = data.Find("useWorldAlignedTexture")) {
@@ -859,6 +867,7 @@ void CaptureTimeline(const Hephaestus::TimelineComponent& timeline, JsonValue& d
         trackJson.objectValue["type"] = MakeString(TimelineTrackTypeName(track.type));
         trackJson.objectValue["target"] = MakeString(track.target);
         trackJson.objectValue["muted"] = MakeBool(track.muted);
+        if (track.type == TimelineTrackType::Transform) trackJson.objectValue["smoothing"] = MakeNumber(track.smoothing);
         JsonValue keys = MakeArray();
         for (const TimelineKey& key : track.keys) {
             JsonValue keyJson = MakeObject();
@@ -907,6 +916,8 @@ void ApplyTimeline(Hephaestus::TimelineComponent& timeline, const JsonValue& dat
         if (!type || !type->IsString() || !ParseTimelineTrackType(type->AsString(), track.type)) continue;
         if (const JsonValue* value = trackJson.Find("target"); value && value->IsString()) track.target = value->AsString();
         if (const JsonValue* value = trackJson.Find("muted")) track.muted = ParseBoolLike(*value, false);
+        readFloat(trackJson, "smoothing", track.smoothing);
+        track.smoothing = std::clamp(track.smoothing, 0.0f, 100.0f);
         if (const JsonValue* keys = trackJson.Find("keys"); keys && keys->IsArray()) {
             for (const JsonValue& keyJson : keys->AsArray()) {
                 if (!keyJson.IsObject()) continue;
@@ -1378,6 +1389,7 @@ void AddOmittedKeys(const std::string& type, JsonValue& data) {
     data.objectValue.emplace("useLightmap", MakeBool(false));
     data.objectValue.emplace("lightmapTexturePath", MakeString(""));
     data.objectValue.emplace("layers", MakeArray());
+    data.objectValue.emplace("deform", MaterialDeformToJsonValue({}, 0.0f));
 }
 
 void MergeOverrides(JsonValue& data, const std::unordered_map<std::string, PropertyValue>& properties) {

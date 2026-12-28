@@ -57,7 +57,7 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     uint blendMode;           // offset 128: 0 opaque, 1 alpha blend, 2 additive, 3 masked, 4 multiply, 5 multiply 2x
     uint textureChannels;     // offset 132: roughness, metallic, AO map channel, 2 bits each (0 R .. 3 A); 0x100 unlit
     uint graphParameterBase;  // offset 136
-    uint graphPadding1;       // offset 140
+    uint deformBase;          // offset 140: the vertex deformation's first vec4 (triangle.vert); 0: none
     uvec4 graphTextureSlots[4]; // offset 144: texture slots a compiled material graph samples
     uint reserved;            // offset 208: 0
     uint lightmapTextureIndex; // offset 212: baked lighting at the second UV set; 0: none

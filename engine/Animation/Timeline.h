@@ -45,6 +45,9 @@ struct TimelineTrack {
     /// Entity name; empty is the timeline's own entity. A group moves with a transform track on its parent.
     std::string target;
     bool muted = false;
+    /// Transform tracks, 0-100: 0 follows the keys and their eases, 50 is a smooth curve through every key, and 100
+    /// is a straight move from the first key to the last (values between blend). Applied when sampling; keys stay.
+    float smoothing = 0.0f;
     std::vector<TimelineKey> keys; ///< kept sorted by time
 };
 
@@ -80,7 +83,7 @@ Entity ResolveTarget(Scene& scene, Entity owner, const TimelineTrack& track);
 /// Sorts keys by time (stable, so keys at one time keep their order).
 void SortKeys(TimelineTrack& track);
 
-/// Transform at `time` from a transform track's keys (held before the first and after the last key).
+/// Transform at `time` from a transform track's keys and smoothing (held before the first and after the last key).
 bool SampleTransform(const TimelineTrack& track, float time, Vec3& position, Vec3& rotation, Vec3& scale);
 
 /// Poses everything the timeline drives as it is at `time`: transform tracks, and each character on its latest

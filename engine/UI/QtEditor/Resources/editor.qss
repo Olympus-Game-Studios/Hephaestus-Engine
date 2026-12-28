@@ -1328,3 +1328,24 @@ QListWidget#WidgetPalette::item:selected {
     border-color: @border-focus;
     background: @surface-selected;
 }
+
+QFrame#CameraCard {
+    background: @surface-raised;
+    border: 1px solid @border-subtle;
+    border-radius: 6px;
+}
+QFrame#CameraCard:hover {
+    border-color: @border-default;
+}
+QFrame#CameraCard[selected="true"] {
+    border-color: @accent-selection;
+}
+QLabel#CameraCardImage {
+    background: @surface-viewport;
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+}
+QLabel#CameraCardActive {
+    color: @status-success;
+    font-size: 11px;
+}

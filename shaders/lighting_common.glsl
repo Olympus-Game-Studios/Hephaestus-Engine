@@ -21,7 +21,7 @@ layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingU
     int pointLightCount;
     int spotLightCount;
     int cascadeCount;
-    float csmPadding1;
+    float secondaryView;           // 1: a camera view; the cascades follow the main camera, not it
     mat4 cascadeViewProj[4];
     vec4 cascadeSplits;
     vec4 skyIrradianceSH[9]; // see engine/Gfx/SkyIrradiance.cpp

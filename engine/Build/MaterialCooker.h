@@ -3,6 +3,7 @@
 #include "Build/BuildTypes.h"
 #include "Build/EditorProblem.h"
 #include "Material/MaterialCompatibility.h"
+#include "UI/MaterialEditor/MaterialShaderGenerator.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -63,5 +64,19 @@ struct MaterialCookResult {
 /// file when its hashes match, the previous package); parameter values and texture paths are bindings, never a reason
 /// to compile.
 MaterialCookResult CookMaterials(const MaterialCookRequest& request);
+
+/// A project material whose compiled program an older engine, or another engine branch, wrote.
+struct OutdatedMaterialProgram {
+    std::filesystem::path material;
+    std::filesystem::file_time_type materialTime; ///< of the graph below
+    MaterialEditor::MaterialShaderGenerationResult generated; ///< its graph as this version generates it
+};
+/// Every material under root whose `.hemshader` has another interface version than this engine writes. Packages under
+/// root are left alone. Reads material graphs, so it runs where node plugins are loaded and stay loaded.
+std::vector<OutdatedMaterialProgram> FindOutdatedMaterialPrograms(const std::filesystem::path& root);
+/// Compiles one again and replaces its `.hemshader`, unless the material was saved meanwhile. Any thread. False, with
+/// the reason, when it cannot: the old file is kept.
+bool RebuildMaterialProgram(const OutdatedMaterialProgram& outdated,
+                            const std::filesystem::path& shaderSourceDirectory, std::string& outError);
 
 } // namespace Hephaestus::Build

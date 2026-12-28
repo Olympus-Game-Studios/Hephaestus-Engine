@@ -4,7 +4,7 @@
 // coverage, textures and how they are read, emission, extensions, and what evaluating it requires. It holds no
 // pipelines, descriptors, shader programs, GPU layouts or Vulkan resources; each renderer compiles it into its own
 // data (the Standard renderer's MaterialUBO from A4.4). Version 1 described what the Standard renderer drew when it was
-// introduced, with its conventions made explicit; version 2 adds baked lightmaps, texture layers and multiply coverage; docs/universal-rendering/UNIVERSAL_MATERIALS_A4.md lists them.
+// introduced, with its conventions made explicit; version 2 adds baked lightmaps, texture layers and multiply coverage; version 3 adds vertex deformation; docs/universal-rendering/UNIVERSAL_MATERIALS_A4.md lists them.
 //
 // Separate from the authored data (MaterialComponent, the .hematerial document), from identity and revision
 // (MaterialStore) and from GPU storage (RenderMaterialRegistry). LowerMaterial turns authored data into it: pure,
@@ -28,7 +28,7 @@ namespace Hephaestus {
 
 /// Schema version of UniversalMaterial. Raised when a field's meaning changes or a field is added that older
 /// consumers cannot ignore; lowering always produces the current version.
-inline constexpr uint32_t kUniversalMaterialVersion = 2;
+inline constexpr uint32_t kUniversalMaterialVersion = 3;
 
 enum class MaterialColorSpace : uint8_t {
     Srgb,   ///< colour data, sRGB-encoded: decoded to linear when sampled
@@ -111,6 +111,10 @@ struct UniversalSurface {
     /// Texture layers (at most kMaxMaterialLayers) drawn over each other in order; when present they make the whole
     /// colour, lighting included. Their frames are sRGB. A layer reading a missing lightmap is white.
     std::vector<MaterialLayer> layers;
+    /// Vertices pushed along their normals by the wave (metres), its phase offset by (x + y + z) * deformSpread. Drawing
+    /// only: shadows, picking and outlines use the still mesh. Function None: still.
+    MaterialWave deformWave;
+    float deformSpread = 0.0f;
     bool operator==(const UniversalSurface&) const = default;
 };
 
@@ -154,6 +158,7 @@ enum class MaterialFeature : uint32_t {
     MultiplyBlend = 1u << 8, ///< Multiply or Multiply2x coverage
     Lightmap = 1u << 9,
     Layers = 1u << 10,
+    VertexDeform = 1u << 11,
     MaterialGraph = 1u << 16, ///< the surface comes from an authored node graph (see rendererSpecific)
 };
 constexpr uint32_t operator|(MaterialFeature a, MaterialFeature b) { return uint32_t(a) | uint32_t(b); }

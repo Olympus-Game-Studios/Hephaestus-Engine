@@ -364,6 +364,13 @@ TimelinePanel::TimelinePanel(std::function<EditorContext*()> context, std::funct
         m_ease->addItem(tr(TimelineEaseName(ease)), static_cast<int>(ease));
     }
     m_ease->setToolTip(tr("How the transform moves on to the next key"));
+    m_smoothing = new QSpinBox(m_keyEditor);
+    m_smoothing->setRange(0, 100);
+    m_smoothing->setPrefix(tr("Smoothing "));
+    m_smoothing->setSuffix(tr("%"));
+    m_smoothing->setAccessibleName(tr("Track smoothing"));
+    m_smoothing->setToolTip(tr("Smooths this track's whole path: 0 follows the keys, 50 is a smooth curve through "
+                               "every key, 100 moves straight from the first key to the last. The keys are kept."));
     m_setTransform = new QPushButton(tr("Set to Current Transform"), m_keyEditor);
     m_clip = new QComboBox(m_keyEditor);
     m_clip->setEditable(true);
@@ -385,7 +392,7 @@ TimelinePanel::TimelinePanel(std::function<EditorContext*()> context, std::funct
     m_count->setRange(0, 100000);
     m_count->setPrefix(tr("Count "));
     m_count->setToolTip(tr("Particles for Burst; 0 uses the emitter's own burst"));
-    for (QWidget* widget : std::initializer_list<QWidget*>{ m_keyLabel, m_keyTime, m_ease, m_setTransform, m_clip, m_fade,
+    for (QWidget* widget : std::initializer_list<QWidget*>{ m_keyLabel, m_keyTime, m_ease, m_smoothing, m_setTransform, m_clip, m_fade,
                                                             m_function, m_action, m_count }) {
         keyLayout->addWidget(widget);
     }
@@ -449,6 +456,15 @@ TimelinePanel::TimelinePanel(std::function<EditorContext*()> context, std::funct
     connect(m_ease, &QComboBox::activated, this, [this, editKey](int index) {
         const auto ease = static_cast<TimelineEase>(m_ease->itemData(index).toInt());
         editKey("Edit timeline key", [&](TimelineKey& key) { key.ease = ease; });
+    });
+    connect(m_smoothing, &QSpinBox::editingFinished, this, [this]() {
+        TimelineComponent* timeline = CurrentTimeline();
+        if (m_updating || !timeline || m_track < 0) return;
+        const float smoothing = static_cast<float>(m_smoothing->value());
+        if (timeline->tracks[m_track].smoothing == smoothing) return;
+        Edit("Smooth timeline track");
+        CurrentTimeline()->tracks[m_track].smoothing = smoothing;
+        Preview();
     });
     connect(m_setTransform, &QPushButton::clicked, this, [this, editKey]() {
         Scene* scene = ActiveScene();
@@ -583,6 +599,7 @@ void TimelinePanel::RefreshKeyEditor()
     const bool event = track.type == TimelineTrackType::Event;
     const bool effect = track.type == TimelineTrackType::Effect;
     m_ease->setVisible(transform);
+    m_smoothing->setVisible(transform);
     m_setTransform->setVisible(transform);
     m_clip->setVisible(animation);
     m_fade->setVisible(animation);
@@ -590,6 +607,7 @@ void TimelinePanel::RefreshKeyEditor()
     m_action->setVisible(effect);
     m_count->setVisible(effect);
     m_ease->setCurrentIndex(m_ease->findData(static_cast<int>(key.ease)));
+    m_smoothing->setValue(static_cast<int>(std::lround(track.smoothing)));
     m_action->setCurrentIndex(m_action->findData(static_cast<int>(key.action)));
     m_count->setValue(static_cast<int>(key.value));
     m_fade->setValue(key.value);

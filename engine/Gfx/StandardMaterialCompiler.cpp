@@ -51,7 +51,8 @@ void PackLayer(const MaterialLayer& layer, const uint32_t (&frames)[MaterialLaye
               bits(uint32_t(layer.src) | uint32_t(layer.dst) << 8 | uint32_t(layer.alphaTest) << 16 |
                    uint32_t(layer.color) << 24),
               bits(frameCount),
-              bits(uint32_t(layer.colorWave.function) | uint32_t(layer.alphaWave.function) << 8)};
+              bits(uint32_t(layer.colorWave.function) | uint32_t(layer.alphaWave.function) << 8 |
+                   uint32_t(layer.stretch.function) << 16)};
     out[1] = {bits(frames[0]), bits(frames[1]), bits(frames[2]), bits(frames[3])};
     out[2] = {bits(frames[4]), bits(frames[5]), bits(frames[6]), bits(frames[7])};
     out[3] = wave(layer.colorWave);
@@ -59,6 +60,8 @@ void PackLayer(const MaterialLayer& layer, const uint32_t (&frames)[MaterialLaye
     out[5] = {layer.constantColor[0], layer.constantColor[1], layer.constantColor[2], layer.frameRate};
     out[6] = {layer.scale[0], layer.scale[1], layer.scroll[0], layer.scroll[1]};
     out[7] = {layer.rotation, layer.turbulenceAmplitude, layer.turbulenceFrequency, layer.turbulencePhase};
+    out[8] = wave(layer.stretch);
+    out[9] = {layer.specularOrigin[0], layer.specularOrigin[1], layer.specularOrigin[2], 0.0f};
 }
 
 } // namespace
@@ -163,6 +166,12 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
             PackLayer(layer, frames, static_cast<uint32_t>(frameCount), useLightmap != 0, &packed[i * kStandardLayerVec4s]);
         }
         out.layerBase = blocks->Acquire(packed.data(), out.layerCount * kStandardLayerVec4s);
+    }
+    if (blocks && s.deformWave.function != MaterialWave::Function::None) {
+        const LayerValue packed[kStandardDeformVec4s] = {
+            {s.deformWave.base, s.deformWave.amplitude, s.deformWave.phase, s.deformWave.frequency},
+            {std::bit_cast<float>(uint32_t(s.deformWave.function)), s.deformSpread, 0.0f, 0.0f}};
+        out.deformBase = blocks->Acquire(packed, kStandardDeformVec4s);
     }
     if (out.layerCount || useLightmap || out.blendMode == 2 || out.blendMode >= 4) out.textureChannels |= kStandardUnlit;
     return complete;

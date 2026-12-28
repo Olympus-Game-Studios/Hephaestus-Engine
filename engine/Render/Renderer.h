@@ -206,6 +206,26 @@ public:
     /// Static, visible triangles in world space for probe baking (extracts its own RenderScene).
     virtual ProbeBakeGeometry CollectProbeBakeGeometry(Scene& scene) = 0;
     virtual bool ProbeHardwareRayTracingAvailable() const = 0;
+
+    /// Another camera drawn each frame into its own image, lit and post-processed like the main view but without editor
+    /// overlays and with hidden-in-game meshes left out. Shadow cascades cover what the main camera sees.
+    struct CameraViewRequest {
+        uint64_t id = 0;              ///< caller's key for TakeCameraViewPixels
+        RenderCamera camera;
+        uint32_t width = 0, height = 0;
+        bool readback = false;        ///< copy the picture to the CPU (TakeCameraViewPixels)
+        bool overlay = false;         ///< copy it over the main view, framed, at overlayX/overlayY (pixels)
+        int32_t overlayX = 0, overlayY = 0;
+    };
+    static constexpr uint32_t kMaxCameraViews = 4;
+    /// The views drawn from the next frame on, until changed; the first kMaxCameraViews are kept.
+    virtual void SetCameraViews(std::vector<CameraViewRequest> views) = 0;
+    struct CameraViewPixels {
+        uint32_t width = 0, height = 0;
+        std::vector<uint8_t> rgba;    ///< 8-bit sRGB, opaque
+    };
+    /// The newest finished readback of the view with this id since the last call; false when there is none.
+    virtual bool TakeCameraViewPixels(uint64_t id, CameraViewPixels& out) = 0;
 };
 
 /**

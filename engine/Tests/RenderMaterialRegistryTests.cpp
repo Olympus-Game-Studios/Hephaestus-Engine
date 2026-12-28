@@ -492,7 +492,7 @@ void TestEntryBlocks()
     };
     RenderParameterBlocks blocks;
     RenderMaterialRegistry registry;
-    registry.SetBlocks(&blocks, offsetof(Entry, base));
+    registry.SetBlocks(&blocks, {offsetof(Entry, base)});
     const Entry none;
     registry.Reset(sizeof(Entry), &none);
     const RenderParameterBlocks::Value layer{1, 2, 3, 4};

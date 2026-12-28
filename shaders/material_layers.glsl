@@ -2,20 +2,22 @@
 // Needs the MaterialUBO as `material`, materialParameters, materialTextures, ubo.time, fragColor, fragTexCoord and
 // fragLightmapUV; with LAYER_ENVIRONMENT_UVS also ubo.viewPos, fragWorldPos and fragNormal.
 
-// Eight vec4s a layer in materialParameters, written by StandardMaterialCompiler.cpp:PackLayer.
+// Ten vec4s a layer in materialParameters, written by StandardMaterialCompiler.cpp:PackLayer.
 struct MaterialLayerData {
     uvec4 config;    // x source (0 texture, 1 lightmap, 2 white) | 0x100 clamp | 0x200 environment UVs; y src | dst << 8 | alpha test << 16 | colour << 24;
-                     // z frame count; w colour wave | alpha wave << 8
+                     // z frame count; w colour wave | alpha wave << 8 | stretch wave << 16
     uvec4 frames[2]; // texture slots of up to 8 frames
     vec4 colorWave;  // base, amplitude, phase, frequency
     vec4 alphaWave;
     vec4 constant;   // rgb constant colour, w frames a second
     vec4 uv0;        // scale xy, scroll xy (per second)
     vec4 uv1;        // rotation (degrees a second), turbulence amplitude, frequency, phase
+    vec4 stretchWave;
+    vec4 specularOrigin; // xyz the light of a lightingSpecular alpha, world space
 };
 
 MaterialLayerData materialLayer(uint index) {
-    uint base = material.layerBase + index * 8u;
+    uint base = material.layerBase + index * 10u;
     MaterialLayerData layer;
     layer.config = floatBitsToUint(materialParameters[base]);
     layer.frames[0] = floatBitsToUint(materialParameters[base + 1u]);
@@ -25,12 +27,23 @@ MaterialLayerData materialLayer(uint index) {
     layer.constant = materialParameters[base + 5u];
     layer.uv0 = materialParameters[base + 6u];
     layer.uv1 = materialParameters[base + 7u];
+    layer.stretchWave = materialParameters[base + 8u];
+    layer.specularOrigin = materialParameters[base + 9u];
     return layer;
 }
 
 float layerWave(uint function, vec4 wave) {
     if (function == 0u) {
         return 1.0;
+    }
+    if (function >= 7u) { // 7 noise: smooth, 8 random: a new value each period (id Tech 3's noise, Elite Force's random)
+        float x = wave.z + wave.w * ubo.time;
+        float i = floor(x);
+        float a = fract(sin(i * 12.9898 + 78.233) * 43758.5453) * 2.0 - 1.0;
+        if (function == 8u) return wave.x + wave.y * (a * 0.5 + 0.5);
+        float b = fract(sin((i + 1.0) * 12.9898 + 78.233) * 43758.5453) * 2.0 - 1.0;
+        float u = fract(x);
+        return wave.x + wave.y * mix(a, b, u * u * (3.0 - 2.0 * u));
     }
     float t = fract(wave.z + wave.w * ubo.time);
     float f = t;                                          // 4 sawtooth
@@ -81,6 +94,10 @@ vec4 sampleLayer(MaterialLayerData layer) {
         vec2 centred = uv - 0.5;
         uv = vec2(cos(angle) * centred.x - sin(angle) * centred.y, sin(angle) * centred.x + cos(angle) * centred.y) + 0.5;
     }
+    uint stretchFunction = (layer.config.w >> 16) & 0xFFu;
+    if (stretchFunction != 0u) { // RB_CalcStretchTexCoords
+        uv = (uv - 0.5) / max(abs(layerWave(stretchFunction, layer.stretchWave)), 0.001) + 0.5;
+    }
     uv += fract(layer.uv0.zw * ubo.time);
     if ((layer.config.x & 0x100u) != 0u) {
         uv = clamp(uv, 0.0, 1.0);
@@ -104,6 +121,17 @@ vec4 evaluateLayers() {
         else if (colorMode == 2u) src.rgb *= clamp(layerWave(layer.config.w & 0xFFu, layer.colorWave), 0.0, 1.0);
         else if (colorMode == 3u) src.rgb *= layer.constant.rgb;
         uint alphaFunction = (layer.config.w >> 8) & 0xFFu;
+#ifdef LAYER_ENVIRONMENT_UVS
+        if (alphaFunction == 10u) { // RB_CalcPortalAlpha: see-through near, solid from `base` metres away
+            src.a = clamp(length(ubo.viewPos - fragWorldPos) / max(layer.alphaWave.x, 0.01), 0.0, 1.0);
+        } else if (alphaFunction == 6u) { // RB_CalcSpecularAlpha: the light off the surface toward the eye, to the 4th power
+            vec3 n = normalize(fragNormal);
+            vec3 l = normalize(layer.specularOrigin.xyz - fragWorldPos);
+            vec3 r = n * 2.0 * dot(n, l) - l;
+            float s = max(dot(r, normalize(ubo.viewPos - fragWorldPos)), 0.0);
+            src.a = s * s * s * s;
+        } else
+#endif
         if (alphaFunction != 0u) {
             src.a = clamp(layerWave(alphaFunction, layer.alphaWave), 0.0, 1.0);
         }

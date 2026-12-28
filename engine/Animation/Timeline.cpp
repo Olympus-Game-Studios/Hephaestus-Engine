@@ -192,9 +192,11 @@ void SortKeys(TimelineTrack& track)
                      [](const TimelineKey& a, const TimelineKey& b) { return a.time < b.time; });
 }
 
-bool SampleTransform(const TimelineTrack& track, float time, Vec3& position, Vec3& rotation, Vec3& scale)
+namespace {
+
+// Transform at `time` straight from the keys and their eases.
+void SampleKeys(const TimelineTrack& track, float time, Vec3& position, Vec3& rotation, Vec3& scale)
 {
-    if (track.keys.empty()) return false;
     const auto next = std::find_if(track.keys.begin(), track.keys.end(),
                                    [time](const TimelineKey& key) { return key.time > time; });
     const TimelineKey& b = next == track.keys.end() ? track.keys.back() : *next;
@@ -208,6 +210,48 @@ bool SampleTransform(const TimelineTrack& track, float time, Vec3& position, Vec
     position = Lerp(a.position, b.position, t);
     rotation = Lerp(a.rotation, b.rotation, t);
     scale = Lerp(a.scale, b.scale, t);
+}
+
+} // namespace
+
+// Smoothing 0-50 blends the keyed path into a smooth curve through every key (a Catmull-Rom spline on key times,
+// so speed changes are smoothed too); 50-100 blends that curve into the straight line from the first key to the last.
+bool SampleTransform(const TimelineTrack& track, float time, Vec3& position, Vec3& rotation, Vec3& scale)
+{
+    if (track.keys.empty()) return false;
+    SampleKeys(track, time, position, rotation, scale);
+    const auto& keys = track.keys;
+    const TimelineKey& first = keys.front();
+    const TimelineKey& last = keys.back();
+    const float s = std::clamp(track.smoothing / 100.0f, 0.0f, 1.0f);
+    if (s <= 0.0f || last.time <= first.time || time <= first.time || time >= last.time) return true;
+
+    const size_t n = keys.size();
+    size_t i = 0;
+    while (i + 2 < n && keys[i + 1].time <= time) ++i;
+    const TimelineKey& a = keys[i];
+    const TimelineKey& b = keys[i + 1];
+    const float dt = b.time - a.time;
+    const float u = dt > 0.0f ? (time - a.time) / dt : 0.0f;
+    // Tangent (per second) at key k from its neighbours, one-sided at the ends.
+    auto tangent = [&](size_t k, const Vec3 TimelineKey::*field) {
+        const TimelineKey& prev = keys[k == 0 ? 0 : k - 1];
+        const TimelineKey& next = keys[k + 1 >= n ? n - 1 : k + 1];
+        const float span = next.time - prev.time;
+        return span > 0.0f ? vscale(vsub(next.*field, prev.*field), 1.0f / span) : Vec3();
+    };
+    const float u2 = u * u, u3 = u2 * u;
+    const float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f, h10 = u3 - 2.0f * u2 + u, h01 = 3.0f * u2 - 2.0f * u3, h11 = u3 - u2;
+    const float line = (time - first.time) / (last.time - first.time);
+    auto blend = [&](const Vec3 TimelineKey::*field, Vec3& out) {
+        const Vec3 curve = vadd(vadd(vscale(a.*field, h00), vscale(tangent(i, field), h10 * dt)),
+                                vadd(vscale(b.*field, h01), vscale(tangent(i + 1, field), h11 * dt)));
+        out = s <= 0.5f ? Lerp(out, curve, s * 2.0f)
+                        : Lerp(curve, Lerp(first.*field, last.*field, line), s * 2.0f - 1.0f);
+    };
+    blend(&TimelineKey::position, position);
+    blend(&TimelineKey::rotation, rotation);
+    blend(&TimelineKey::scale, scale);
     return true;
 }
 

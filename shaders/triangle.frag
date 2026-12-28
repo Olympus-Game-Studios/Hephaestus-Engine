@@ -56,7 +56,7 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     uint blendMode;           // offset 128: 0 opaque, 1 alpha blend, 2 additive, 3 masked, 4 multiply, 5 multiply 2x
     uint textureChannels;     // offset 132: roughness, metallic, AO map channel, 2 bits each (0 R .. 3 A); 0x100 unlitColor draws it
     uint graphParameterBase;  // offset 136: first vec4 of the material's graph parameter block (materialParameters)
-    uint graphPadding1;       // offset 140
+    uint deformBase;          // offset 140: the vertex deformation's first vec4 (triangle.vert); 0: none
     uvec4 graphTextureSlots[4]; // offset 144: texture slots a compiled material graph samples
     uint reserved;            // offset 208: 0
     uint lightmapTextureIndex; // offset 212: baked lighting at the second UV set; 0: none
@@ -368,19 +368,29 @@ float sampleDirectionalShadow(vec4 lightSpacePos, vec3 normal, vec3 lightDir) {
     }
 #endif
 
-    // Engine LookAt maps forward to +Z, so view-space Z is positive for objects in front
-    float viewDepth = (ubo.view * vec4(fragWorldPos, 1.0)).z;
-    vec4 splits = lighting.cascadeSplits;
-    if (viewDepth >= splits.w) {
-        return 1.0;
-    }
-    int cascade = viewDepth < splits.x ? 0 : viewDepth < splits.y ? 1 : viewDepth < splits.z ? 2 : 3;
+    int cascade = 0;
+    float t = 0.0;
+    if (lighting.secondaryView > 0.5) {
+        // The cascades follow the main camera, so a camera view uses the finest one holding the point.
+        for (; cascade < lighting.cascadeCount - 1; ++cascade) {
+            vec4 p = lighting.cascadeViewProj[cascade] * vec4(fragWorldPos, 1.0);
+            if (all(lessThan(abs(p.xy), vec2(0.95))) && p.z > 0.0 && p.z < 1.0) break;
+        }
+    } else {
+        // Engine LookAt maps forward to +Z, so view-space Z is positive for objects in front
+        float viewDepth = (ubo.view * vec4(fragWorldPos, 1.0)).z;
+        vec4 splits = lighting.cascadeSplits;
+        if (viewDepth >= splits.w) {
+            return 1.0;
+        }
+        cascade = viewDepth < splits.x ? 0 : viewDepth < splits.y ? 1 : viewDepth < splits.z ? 2 : 3;
 
-    // The last 10% of each cascade cross-fades into the next one, and the last 10% of the final
-    // cascade fades the shadow out, so neither the cascade seams nor the shadow distance show as a line.
-    float cascadeStart = cascade == 0 ? 0.0 : splits[cascade - 1];
-    float band = 0.1 * (splits[cascade] - cascadeStart);
-    float t = clamp((viewDepth - (splits[cascade] - band)) / max(band, 1e-4), 0.0, 1.0);
+        // The last 10% of each cascade cross-fades into the next one, and the last 10% of the final
+        // cascade fades the shadow out, so neither the cascade seams nor the shadow distance show as a line.
+        float cascadeStart = cascade == 0 ? 0.0 : splits[cascade - 1];
+        float band = 0.1 * (splits[cascade] - cascadeStart);
+        t = clamp((viewDepth - (splits[cascade] - band)) / max(band, 1e-4), 0.0, 1.0);
+    }
     float occlusion = cascadeOcclusion(cascade, lightDir);
     if (t > 0.0) {
         if (cascade == lighting.cascadeCount - 1) {
@@ -428,7 +438,39 @@ vec3 multiplyColor(vec3 color, float opacity) {
     return mix(neutral, color, opacity);
 }
 
-// Surfaces no dynamic light reaches: texture layers, baked lightmaps, additive and multiply blending, and the unlit view.
+// Only the lights whose range reaches this tile of the view: bit i point light i, bit 16 + i spot light i.
+uint lightsOfTile() {
+    uvec2 lightTile = min(uvec2(gl_FragCoord.xy * lighting.lightTileScale.xy), uvec2(LIGHT_TILES_X - 1, LIGHT_TILES_Y - 1));
+    uint tileIndex = lightTile.y * LIGHT_TILES_X + lightTile.x;
+    return lighting.lightTiles[tileIndex / 4u][tileIndex % 4u];
+}
+
+// A runtime light's smooth falloff to nothing at its range (LightComponent::addsToBakedLight).
+float dynamicFalloff(float distance, float range) {
+    float x = clamp(distance / range, 0.0, 1.0);
+    float f = 1.0 - x * x; // broad like id Tech 3's dlight image, still nothing at the range
+    return f * f;
+}
+
+// The dynamic lights (blasts, muzzle flashes) that add onto baked light, as id Tech 3's dlights do: a soft wrap
+// round the surface so a blast against a wall lights it, and nothing behind it.
+vec3 bakedDynamicLight() {
+    vec3 sum = vec3(0.0);
+    for (uint lights = lightsOfTile() & 0xFFFFu; lights != 0u; lights &= lights - 1u) {
+        int i = findLSB(lights);
+        if (lighting.pointLightAttenuation[i].w < 0.5) continue;
+        vec3 L = lighting.pointLightPositions[i].xyz - fragWorldPos;
+        float range = lighting.pointLightPositions[i].w;
+        float distance = length(L);
+        if (distance >= range) continue;
+        float facing = clamp((dot(normalize(fragNormal), L / max(distance, 1e-4)) + 0.25) / 1.25, 0.0, 1.0);
+        sum += lighting.pointLightColors[i].rgb * lighting.pointLightColors[i].w * dynamicFalloff(distance, range) * facing;
+    }
+    return sum;
+}
+
+// Surfaces the scene's lights do not shade: texture layers, baked lightmaps, additive and multiply blending, and the
+// unlit view. Lights that add to baked light still brighten the first two.
 vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
     bool additive = material.blendMode == 2u, multiply = material.blendMode >= 4u;
     vec3 color = albedo + emissive;
@@ -437,11 +479,14 @@ vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
         vec4 layered = evaluateLayers();
         color = layered.rgb;
         if (multiply || material.blendMode == 1u) opacity *= clamp(layered.a, 0.0, 1.0);
+        // id Tech 3 draws dlights over opaque surfaces as the image behind plus the image times the light.
+        else if (!additive) color *= vec3(1.0) + bakedDynamicLight();
     } else if (multiply) {
         color = albedo;
     } else if (material.lightmapTextureIndex != 0u && !additive && ubo.shadingMode <= 0.5) {
         // Baked lighting replaces every light, ambient and probe term.
-        color = albedo * texture(materialTextures[material.lightmapTextureIndex % MAX_TEXTURE_SLOTS], fragLightmapUV).rgb + emissive;
+        vec3 baked = texture(materialTextures[material.lightmapTextureIndex % MAX_TEXTURE_SLOTS], fragLightmapUV).rgb;
+        color = albedo * (baked + bakedDynamicLight()) + emissive;
     }
     if (multiply) return vec4(multiplyColor(color, opacity), 1.0);
     return vec4(additive ? color * opacity : color, opacity);
@@ -514,10 +559,7 @@ void main() {
         Lo += (kD * albedo / PI + specular) * radiance * NdotL * shadowFactor;
     }
     
-    // Only the lights whose range reaches this tile of the view.
-    uvec2 lightTile = min(uvec2(gl_FragCoord.xy * lighting.lightTileScale.xy), uvec2(LIGHT_TILES_X - 1, LIGHT_TILES_Y - 1));
-    uint tileIndex = lightTile.y * LIGHT_TILES_X + lightTile.x;
-    uint tileLights = lighting.lightTiles[tileIndex / 4u][tileIndex % 4u];
+    uint tileLights = lightsOfTile();
 
     // ── Point Lights ─────────────────────────────────────────
     for (uint lights = tileLights & 0xFFFFu; lights != 0u; lights &= lights - 1u) {
@@ -538,7 +580,8 @@ void main() {
         if (dot(N, L) <= 0.0) continue;
         vec3 H = normalize(V + L);
         
-        float atten = calculateAttenuation(distance, attenuation);
+        float atten = lighting.pointLightAttenuation[i].w > 0.5 ? dynamicFalloff(distance, range)
+                                                                 : calculateAttenuation(distance, attenuation);
         vec3 radiance = lightColor * intensity * atten * pointShadow(i, lightPos);
         
         // Cook-Torrance BRDF

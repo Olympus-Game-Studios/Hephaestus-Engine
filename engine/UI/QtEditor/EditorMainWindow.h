@@ -41,6 +41,7 @@
 #include "../../PluginAPI/PluginFirstParty.h"
 #include <memory>
 #include <optional>
+#include <thread>
 #include <atomic>
 #include <filesystem>
 #include <unordered_set>
@@ -326,6 +327,7 @@ private:
     void refreshAssetBrowser();
     bool promptSaveDirtyScene();  // Returns true if OK to proceed, false if cancelled
     bool openProjectFile(const QString& filepath);
+    void rebuildOutdatedMaterialPrograms();
     void pollAssetReimports();
 
     void setupRecoveryTimers();
@@ -365,6 +367,8 @@ private:
     QDockWidget* m_debuggerDock = nullptr;
     QDockWidget* m_timelineDock = nullptr;
     class TimelinePanel* m_timelinePanel = nullptr;
+    QDockWidget* m_cameraDock = nullptr;
+    class CameraPanel* m_cameraPanel = nullptr;
     ProjectSearchPanel* m_searchPanel = nullptr;
     DebuggerPanel* m_debuggerPanel = nullptr;
     QList<QShortcut*> m_debuggerShortcuts;
@@ -541,6 +545,7 @@ private:
 
     // Crash recovery / autosave
     RecoveryStore m_recoveryStore;
+    std::jthread m_materialProgramThread; // rebuildOutdatedMaterialPrograms; asked to stop and joined on destruction
     EditorNotificationService* m_notifications = nullptr;
     QTimer* m_recoveryHeartbeatTimer = nullptr;
     QTimer* m_autosaveTimer = nullptr;

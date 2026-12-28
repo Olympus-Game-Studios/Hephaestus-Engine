@@ -42,7 +42,6 @@ struct VulkanPipeline {
     VkPipeline pipelineAdditive{};
     VkPipeline pipelineMultiply{};
     VkPipeline pipelineMultiply2x{};
-    VkPipeline outlinePipeline{};
     VulkanPipeline() = default;
     VulkanPipeline(const VulkanPipeline&) = delete; // m_specialization points into this object
     VulkanPipeline& operator=(const VulkanPipeline&) = delete;
@@ -55,7 +54,6 @@ struct VulkanPipeline {
               const std::vector<VkDescriptorSetLayout>& extraSetLayouts = {},
               const std::string& fragmentShader = "triangle.frag.spv");
     void CreateBillboardPipeline(VkDevice dev, VkRenderPass rp, VkExtent2D ext, VkDescriptorSetLayout descLayout);
-    void CreateOutlinePipeline();
     void Cleanup();
 
     /// Pipelines sharing this layout and vertex shader, with a material's own fragment shader (no wireframe). Safe to

@@ -17,10 +17,12 @@ enum class GpuPass : uint8_t {
     ProbeScene,      ///< probe ray-query acceleration structures and scene trace
     LocalShadows,
     ProbeGI,
+    OutlineMask,     ///< editor: selected meshes' depth (only when something is outlined)
     MainScene,
     Bloom,
     ToneMap,
     Overlays,        ///< editor grid, billboards, outlines, gizmos and runtime HUI
+    CameraViews,     ///< editor camera previews, every pass of theirs
     Capture,
     Count
 };

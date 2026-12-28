@@ -2,6 +2,8 @@
 #include "../Core/Math.h"
 #include <entt/entt.hpp>
 #include <memory>
+#include <cstddef>
+#include <cstring>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -688,6 +690,7 @@ struct MaterialComponent {
     bool useAoTexture = false;
     bool useLightmap = false;
     bool useWorldAlignedTexture = false; // Textures use world position instead of UV coordinates
+    bool unusedFlag = false;             // the last byte before the paths, so operator== reads no padding
 
     std::string albedoTexturePath;
     std::string normalTexturePath;
@@ -700,8 +703,14 @@ struct MaterialComponent {
     /// Texture layers drawn over each other in order (see MaterialLayers.h); when present they make the whole colour
     std::vector<MaterialLayer> layers;
 
-    /// Every member, so a new field can never be missed by the renderer's change detection (RenderScene).
-    bool operator==(const MaterialComponent&) const = default;
+    /// id Tech 3's deformVertexes wave: vertices pushed along their normals by the wave (metres), its phase offset by
+    /// (x + y + z) * deformSpread so the surface ripples. Function None: still.
+    MaterialWave deformWave;
+    float deformSpread = 0.0f;
+
+    /// Every member: the renderer's change detection (RenderScene) runs this for every object every frame, so the
+    /// plain values are compared as one block. A new field must be added here (see the size check below).
+    bool operator==(const MaterialComponent& other) const;
 
     MaterialComponent()
         : albedo(1.0f, 1.0f, 1.0f)
@@ -731,6 +740,25 @@ struct MaterialComponent {
         , refraction(0.0f)
     {}
 };
+
+static_assert(offsetof(MaterialComponent, albedoTexturePath) == 88 &&
+                  sizeof(MaterialComponent) == 88 + 6 * sizeof(std::string) + sizeof(std::vector<MaterialLayer>) +
+                                                   sizeof(MaterialWave) + sizeof(float),
+              "MaterialComponent changed: compare the new field in operator==");
+
+inline bool MaterialComponent::operator==(const MaterialComponent& other) const
+{
+    auto same = [](const std::string& a, const std::string& b) {
+        return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size()) == 0);
+    };
+    return std::memcmp(static_cast<const void*>(this), static_cast<const void*>(&other),
+                       offsetof(MaterialComponent, albedoTexturePath)) == 0 &&
+           same(albedoTexturePath, other.albedoTexturePath) && same(normalTexturePath, other.normalTexturePath) &&
+           same(roughnessTexturePath, other.roughnessTexturePath) &&
+           same(metallicTexturePath, other.metallicTexturePath) && same(aoTexturePath, other.aoTexturePath) &&
+           same(lightmapTexturePath, other.lightmapTexturePath) && layers == other.layers &&
+           deformWave == other.deformWave && deformSpread == other.deformSpread;
+}
 
 /**
  * Light types supported by the engine
@@ -774,6 +802,7 @@ struct LightComponent {
     float shadowMaxDistance; // Max shadow range when auto-fit is on (caps camera farPlane)
     float sunAngularDiameter; // Directional only: apparent sun size in degrees; sets how fast shadows soften with distance
     bool rayTracedShadows;   // Trace this light's shadow with ray queries on GPUs that support them
+    bool addsToBakedLight = false; // Point only, runtime only: also brightens lightmapped and layered surfaces (id Tech 3 dynamic lights)
 
     LightComponent()
         : type(LightType::Point)

@@ -10,8 +10,29 @@ layout(std140, set = 0, binding = 0) uniform UBO {
     mat4 view;
     mat4 proj;
     vec3 viewPos;      // Camera position in world space
-    float padding1;
+    float shadingMode;
+    float time;        // seconds, as triangle.frag has it
 } ubo;
+
+layout(std140, set = 0, binding = 1) uniform MaterialUBO {
+    layout(offset = 140) uint deformBase; // 0: still; else two vec4s of materialParameters
+} material;
+layout(std430, set = 0, binding = 9) readonly buffer MaterialParameters { vec4 materialParameters[]; };
+
+// How far along its normal the material's deform wave pushes a vertex (StandardMaterialCompiler.cpp:PackDeform).
+float deformAt(vec3 p) {
+    vec4 wave = materialParameters[material.deformBase];             // base, amplitude, phase, frequency
+    vec4 params = materialParameters[material.deformBase + 1u];      // x function (MaterialWave), y spread
+    uint function = floatBitsToUint(params.x);
+    if (function == 9u) return sin(inTexCoord.x * wave.x + ubo.time * wave.w) * wave.y; // RB_CalcBulgeVertexes: a sine along u
+    float t = fract(wave.z + (p.x + p.y + p.z) * params.y + wave.w * ubo.time);         // RB_CalcDeformVertexes
+    float f = t;
+    if (function == 1u) f = sin(t * 6.28318530718);
+    else if (function == 2u) f = 1.0 - 4.0 * abs(fract(t + 0.25) - 0.5);
+    else if (function == 3u) f = t < 0.5 ? 1.0 : -1.0;
+    else if (function == 5u) f = 1.0 - t;
+    return wave.x + wave.y * f;
+}
 
 // Depth-layer transform applied after the instance's own (view-model rebase in play, otherwise identity).
 layout(push_constant) uniform PushConstants {
@@ -53,15 +74,15 @@ layout(location = 6) out vec2 fragLightmapUV;
 void main() {
     mat4 model = pc.layer * instanceRows.rows[currentInstanceRow()].model;
     vec4 worldPos = model * vec4(inPosition, 1.0);
+    // Transform normal to world space
+    mat3 normalMatrix = mat3(transpose(inverse(mat3(model))));
+    fragNormal = normalize(normalMatrix * inNormal);
+    if (material.deformBase != 0u) worldPos.xyz += fragNormal * deformAt(worldPos.xyz);
     gl_Position = ubo.proj * ubo.view * worldPos;
     
     fragWorldPos = worldPos.xyz;
     fragLightSpacePos = lighting.dirLightViewProj * worldPos;
     fragObjectPos = model[3].xyz;
-    
-    // Transform normal to world space
-    mat3 normalMatrix = mat3(transpose(inverse(mat3(model))));
-    fragNormal = normalize(normalMatrix * inNormal);
     
     fragColor = inColor;
     fragTexCoord = inTexCoord;

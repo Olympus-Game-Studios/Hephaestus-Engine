@@ -3,6 +3,7 @@
 #include "EditorDockTitleBar.h"
 #include "EditorTheme.h"
 
+#include <QApplication>
 #include <QDockWidget>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -10,6 +11,13 @@
 #include <QMenu>
 #include <QTimer>
 #include <QToolButton>
+
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace Hephaestus {
 namespace QtEditor {
@@ -27,6 +35,29 @@ void SyncHeaderWithTabs(QDockWidget* dock, QWidget* header, QWidget* collapsed)
         (tabbed ? header : collapsed)->hide();
         wanted->show();
     }
+}
+
+/**
+ * A floating dock is a frameless Qt::Tool window once it has a custom title bar.
+ * Turn it into a normal top-level window with the native title bar instead.
+ */
+void MakeFloatingDockNativeWindow(QDockWidget* dock)
+{
+    if (!dock->isFloating() || dock->windowType() == Qt::Window) return;
+    // Recreating the window mid-drag cancels the drag, so wait until the user lets go.
+    if (QApplication::mouseButtons() != Qt::NoButton) {
+        QTimer::singleShot(50, dock, [dock]() { MakeFloatingDockNativeWindow(dock); });
+        return;
+    }
+    const QRect frame = dock->geometry();
+    dock->setWindowFlags(Qt::Window);
+    dock->setGeometry(frame);
+    dock->show();
+#ifdef Q_OS_WIN
+    // Owned windows get no taskbar button by default; a floating panel should have one.
+    const HWND hwnd = reinterpret_cast<HWND>(dock->winId());
+    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_APPWINDOW);
+#endif
 }
 
 } // namespace
@@ -86,6 +117,10 @@ void InstallDockTitleBar(QDockWidget* dock, const QList<QWidget*>& actions)
     QObject::connect(dock, &QDockWidget::dockLocationChanged, dock, sync);
     QObject::connect(dock, &QDockWidget::topLevelChanged, dock, sync);
     QObject::connect(dock, &QDockWidget::visibilityChanged, dock, sync);
+    // Docking again (Panel options > Dock) resets the flags through QDockWidget::setFloating.
+    QObject::connect(dock, &QDockWidget::topLevelChanged, dock, [dock](bool floating) {
+        if (floating) QTimer::singleShot(0, dock, [dock]() { MakeFloatingDockNativeWindow(dock); });
+    });
     sync();
 }
 

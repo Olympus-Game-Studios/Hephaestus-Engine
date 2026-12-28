@@ -173,6 +173,8 @@ public:
     // consumer.
     ProbeBakeGeometry CollectProbeBakeGeometry(Scene& scene) override;
     bool ProbeHardwareRayTracingAvailable() const override { return m_probeGI.HardwareRayTracingAvailable(); }
+    void SetCameraViews(std::vector<CameraViewRequest> views) override;
+    bool TakeCameraViewPixels(uint64_t id, CameraViewPixels& out) override;
 
     // --- Standard diagnostics and comparison switches (RendererDiagnostics, SetOptimizations) ---
     /// The optional render targets that exist now; 0 or false: not allocated.
@@ -279,7 +281,7 @@ private:
     bool createSkinnedBoneLayout();
     bool createSkinnedMainPipelines();
     bool createSkinnedShadowPipeline();
-    bool createSkinnedOutlinePipelines();
+    bool createSkinnedOutlinePipeline();
     bool createSkinnedIdPipelines();
     void cleanupSkinnedGraphicsPipelines();
     void cleanupSkinnedResources();
@@ -314,8 +316,8 @@ private:
     void recordBillboards(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene);
     void recordLightGizmos(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene,
                            const FrameRenderConfig& config);
-    void recordOutlines(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene, 
-                        const FrameRenderConfig& config);
+    bool recordOutlineMask(VkCommandBuffer cmd, uint32_t imageIndex);
+    void recordOutlines(VkCommandBuffer cmd);
     void recordGrid(VkCommandBuffer cmd, uint32_t imageIndex, const FrameRenderConfig& config);
     void recordDebugOverlay(VkCommandBuffer cmd, uint32_t imageIndex, const FrameRenderConfig& config);
     void recordHUIOverlay(VkCommandBuffer cmd, uint32_t imageIndex);
@@ -330,6 +332,7 @@ private:
     bool bloomEnabled(const RenderScene* scene);
     void recordBloom(VkCommandBuffer cmd, const EnvironmentComponent::PostProcess& post);
     bool createOutlineResources();
+    bool createOutlineMask();
     void cleanupOutlineResources();
     
     // ID picking helpers
@@ -428,8 +431,6 @@ private:
         VkPipeline pipelineWireframeBackface = VK_NULL_HANDLE;
         VkPipelineLayout shadowLayout = VK_NULL_HANDLE;
         VkPipeline shadowPipeline = VK_NULL_HANDLE;
-        VkPipelineLayout outlineLayout = VK_NULL_HANDLE;
-        VkPipeline outlinePipeline = VK_NULL_HANDLE;
         VkPipeline outlineMaskPipeline = VK_NULL_HANDLE;
         VkPipelineLayout idLayout = VK_NULL_HANDLE;
         VkPipeline idPipeline = VK_NULL_HANDLE;
@@ -658,8 +659,9 @@ private:
     bool m_materialCacheEnabled = true;
     std::vector<uint32_t> m_transientMaterialEntries;  // this frame's per-draw materials (particles), one reference each
     std::vector<uint32_t> m_previousTransientEntries;
-    uint32_t m_pendingLayerBlock = 0; // the last built material's layers: kept until its registry entry holds them
-    uint32_t takeLayerBlock(uint32_t block); // the new pending block; gives back the one before
+    std::array<uint32_t, 2> m_pendingMaterialBlocks{}; // the last built material's layers and deformation: kept until
+                                                       // its registry entry holds them
+    void takeMaterialBlocks(const MaterialUBO& material); // the new pending blocks; gives back the ones before
     struct MaterialFrameStats {
         float sourcesMs = 0.0f;   // material files and model defaults rechecked
         float syncMs = 0.0f;      // registry entries and parameter blocks written to this image's copies
@@ -800,6 +802,7 @@ private:
         std::vector<Hephaestus::RenderVisibilitySet> shadowViewSets;  // one per shadow view, reused across frames
         BatchRange probeSun;
         BatchRange id;
+        BatchRange outline; // what the selection outline mask draws
         bool hasDirectionalShadow = false, hasLocalShadows = false, hasProbeSun = false, hasId = false;
         Hephaestus::DrawBatchStats mainStats;
         uint32_t shadowInstances = 0, shadowBatches = 0;  // all shadow views
@@ -1082,28 +1085,25 @@ private:
     };
     IdPicker m_idPicker;
 
-    // Selection outline
+    // Selection outline: outlined meshes are drawn into a depth-only mask before the main pass, then an edge pass in
+    // the overlay subpass draws a fixed-width ring around the mask (shaders/outline.frag).
     struct OutlineRenderer {
         bool initialized = false;
-        VkPipeline pipeline = VK_NULL_HANDLE;
-        VkPipeline maskPipeline = VK_NULL_HANDLE; // Depth-only pass so hidden meshes still clip the hull
-        VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-        
-        // Uses the same descriptor set layout as the main pipeline (camera UBO)
-        struct OutlinePushConstants {
-            Mat4 model;
-            float expand;
-            float padding[3];
-        };
-        
-        void Init(VkDevice device, VkRenderPass renderPass, VkExtent2D extent,
-                  VkDescriptorSetLayout cameraDescLayout, VmaAllocator allocator);
-        void Recreate(VkDevice device, VkRenderPass renderPass, VkExtent2D extent,
-                      VkDescriptorSetLayout cameraDescLayout);
-        void Draw(VkCommandBuffer cmd, VkDescriptorSet cameraDescSet, 
-                  VkBuffer vertexBuffer, VkBuffer indexBuffer, uint32_t indexCount,
-                  const Mat4& modelMatrix, bool depthMaskFirst);
-        void Cleanup(VkDevice device);
+        bool maskReady = false; // the mask holds this frame's outlined meshes
+        VkImage maskImage = VK_NULL_HANDLE;
+        VmaAllocation maskAllocation = VK_NULL_HANDLE;
+        VkImageView maskView = VK_NULL_HANDLE;
+        VkRenderPass maskPass = VK_NULL_HANDLE;
+        VkFramebuffer maskFramebuffer = VK_NULL_HANDLE;
+        VkPipelineLayout maskLayout = VK_NULL_HANDLE;
+        VkPipeline maskPipeline = VK_NULL_HANDLE; // shadowmap_masked shaders, so cutouts stay cut out
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkDescriptorSetLayout edgeSetLayout = VK_NULL_HANDLE;
+        VkDescriptorPool edgePool = VK_NULL_HANDLE;
+        VkDescriptorSet edgeSet = VK_NULL_HANDLE;
+        VkPipelineLayout edgeLayout = VK_NULL_HANDLE;
+        VkPipeline edgeVisiblePipeline = VK_NULL_HANDLE;
+        VkPipeline edgeHiddenPipeline = VK_NULL_HANDLE; // the part of the ring behind other geometry, dimmed
     };
     OutlineRenderer m_outlineRenderer;
 
@@ -1119,12 +1119,59 @@ private:
     // Directional light gizmo (editor-only)
     VulkanLightGizmo m_lightGizmo;
     bool m_lightGizmoInitialized = false;
-    Mat4 m_frameViewMatrix = Mat4::Identity();        // camera of the frame being recorded
-    Mat4 m_frameProjectionMatrix = Mat4::Identity();
-    Vec3 m_frameCameraPos = Vec3(0, 0, 0);
-    Mat4 m_frameViewFrame = Mat4::Identity();         // forward/up/right world frame of the frame's view
+    // One view's own state: the camera of the frame being recorded. Whatever a view must remember from one frame to
+    // the next belongs here, so it can never be another view's.
+    struct ViewState {
+        Mat4 view = Mat4::Identity();
+        Mat4 projection = Mat4::Identity();
+        Vec3 position = Vec3(0, 0, 0);
+        Mat4 frame = Mat4::Identity(); // forward/up/right world frame
+    };
+    ViewState m_view; // the main view's, or the camera view's being prepared or recorded
 
     bool m_editorOverlays = false;
+
+    // Camera views (RendererEditorFeatures::SetCameraViews): nothing is allocated for one until it is asked for, and
+    // it is released once it has not been for a while.
+    static constexpr uint64_t kCameraViewIdleFrames = 120;
+    struct CameraViewTarget {
+        std::unique_ptr<VulkanSwapchain> frame; // targets like the swapchain's
+        uint64_t lastUsedFrame = 0;             // m_frameSerial
+        // What swapCameraViewState swaps in.
+        ViewState state;
+        Bloom bloom;
+        ToneMap toneMap;
+        std::vector<VulkanBuffer> uniformBuffers, lightingBuffers; // per swapchain image
+        std::vector<VkDescriptorSet> descriptorSets, skyboxSets;
+        VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
+        Hephaestus::RenderVisibilitySet visibility;
+        bool visibilityCulls = false;
+        BatchRange batches;
+        std::vector<TranslucentDraw> translucent;
+        std::optional<Mat4> viewModelRebase; // never set: view models belong to the main view's player
+        struct Readback {
+            VulkanBuffer buffer;
+            uint64_t id = 0;
+            bool pending = false;
+            uint32_t width = 0, height = 0;
+        } readback[MAX_FRAMES_IN_FLIGHT];
+    };
+    std::array<CameraViewTarget, kMaxCameraViews> m_cameraViewTargets;
+    std::vector<CameraViewRequest> m_cameraViewRequests;
+    std::unordered_map<uint64_t, CameraViewPixels> m_cameraViewPixels;
+    VulkanSwapchain* m_outerSwapchain = nullptr; // the real swapchain while a camera view's state is swapped in
+    void swapCameraViewState(CameraViewTarget& view);
+    template <typename F> void forEachCameraView(F&& visit); // with each requested view's state swapped in
+    FrameRenderConfig cameraViewConfig(const FrameRenderConfig& config) const;
+    bool ensureCameraViewTarget(CameraViewTarget& view, uint32_t width, uint32_t height);
+    bool createCameraViewDescriptorSets(CameraViewTarget& view, uint32_t imageCount);
+    void writeCameraViewDescriptors(uint32_t imageIndex);
+    void destroyCameraViewTarget(CameraViewTarget& view);
+    void destroyCameraViews();
+    void prepareCameraViews(); // collects finished readbacks and (re)creates the requested targets
+    void recordCameraViews(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene,
+                           const FrameRenderConfig& viewConfig);
+    void recordCameraViewOverlays(VkCommandBuffer cmd, uint32_t imageIndex);
 };
 
 } // namespace Hephaestus

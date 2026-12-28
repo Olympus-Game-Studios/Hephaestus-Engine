@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -363,6 +364,61 @@ int main() {
         ok &= Check(plugin.success && HasProblem(plugin, "MATERIAL_COOK_UNVERIFIED", "assets/materials/C.hematerial") &&
                         fs::exists(stage / "assets/materials/C.hemshader"),
                     "a graph that cannot be regenerated keeps the editor's program, reported: " + plugin.summary);
+    }
+
+    // 10. Programs another engine version wrote: an older interface version, and the other branch's format 2 (no surface
+    //     hash or parameters). The project's are compiled again; a package's under it are left alone.
+    {
+        const fs::path project = Stage(source, root / "twelfth");
+        const fs::path folder = project / "assets/materials";
+        fs::create_directories(project / "Builds/Game");
+        fs::copy(first, project / "Builds/Game/Content", fs::copy_options::recursive);
+        ok &= Check(FindOutdatedMaterialPrograms(project).empty(), "current programs are left alone");
+        const auto rewriteVersion = [](const fs::path& path, std::uint32_t version) {
+            std::string bytes = ReadFile(path);
+            bytes.replace(4, sizeof(version), reinterpret_cast<const char*>(&version), sizeof(version));
+            WriteFile(path, bytes);
+        };
+        rewriteVersion(folder / "A.hemshader", 3);
+        rewriteVersion(project / "Builds/Game/Content/assets/materials/A.hemshader", 3);
+        std::string foreign = ReadFile(folder / "C.hemshader").substr(0, 4);
+        const auto put = [&foreign](auto value) { foreign.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
+        put(std::uint32_t(2));
+        put(std::uint64_t(7));                  // source hash
+        put(std::uint32_t(0));                  // textures
+        put(std::uint32_t(8));                  // SPIR-V words
+        for (std::uint32_t word : {0x07230203u, 0x00010500u, 0u, 1u, 0u, 0u, 0u, 0u}) put(word);
+        put(std::uint32_t(0));
+        WriteFile(folder / "C.hemshader", foreign);
+        CompiledMaterialShader read;
+        std::string readError;
+        ok &= Check(!Hephaestus::ReadCompiledMaterialShader(folder / "C.hemshader", read, readError) &&
+                        readError.find("incompatible engine build") != std::string::npos,
+                    "the other branch's file is refused with a reason: " + readError);
+
+        const auto outdated = FindOutdatedMaterialPrograms(project);
+        ok &= Check(outdated.size() == 2, "both outdated programs are found, the package's is not");
+        for (const OutdatedMaterialProgram& material : outdated) {
+            ok &= Check(RebuildMaterialProgram(material, shaders, readError), "it compiles again: " + readError);
+        }
+        ok &= Check(Snapshot(folder) == Snapshot(materials), "rebuilt files equal the ones a save writes");
+        ok &= Check(FindOutdatedMaterialPrograms(project).empty(), "nothing is outdated afterwards");
+
+        // Without its source graph, or saved meanwhile, the file is not replaced.
+        rewriteVersion(folder / "A.hemshader", 3);
+        const std::string kept = ReadFile(folder / "A.hemshader");
+        auto stale = FindOutdatedMaterialPrograms(project);
+        fs::last_write_time(folder / "A.hematerial", fs::last_write_time(folder / "A.hematerial") + std::chrono::seconds(2));
+        ok &= Check(stale.size() == 1 && RebuildMaterialProgram(stale[0], shaders, readError) &&
+                        ReadFile(folder / "A.hemshader") == kept,
+                    "a material saved meanwhile keeps the file its save wrote");
+        WriteFile(folder / "A.hematerial", R"({"name":"A","albedo":[1,1,1]})");
+        stale = FindOutdatedMaterialPrograms(project);
+        for (const OutdatedMaterialProgram& material : stale) {
+            ok &= Check(!RebuildMaterialProgram(material, shaders, readError) && !readError.empty(),
+                        "a program without its graph is reported, not replaced");
+        }
+        ok &= Check(ReadFile(folder / "A.hemshader") == kept, "its file is kept");
     }
 
     fs::remove_all(root);
