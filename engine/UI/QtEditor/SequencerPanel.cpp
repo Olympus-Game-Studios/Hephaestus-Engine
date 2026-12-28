@@ -725,8 +725,9 @@ void SequencerPanel::RefreshToolbar()
     m_timeSpin->setValue(m_doc->ShowFrames() ? std::round(m_doc->Time() * m_doc->FrameRate()) : m_doc->Time());
     m_recordingBadge->setVisible(m_doc->AutoKey());
     m_previewBadge->setVisible(m_doc->Previewing() && !m_doc->AutoKey());
-    m_frame->setStyleSheet(m_doc->AutoKey() ? QStringLiteral("QFrame#SequencerFrame { border: 2px solid #d93b3b; }")
-                                            : QStringLiteral("QFrame#SequencerFrame { border: 2px solid transparent; }"));
+    const QString frameStyle = m_doc->AutoKey() ? QStringLiteral("QFrame#SequencerFrame { border: 2px solid #d93b3b; }")
+                                                : QStringLiteral("QFrame#SequencerFrame { border: 2px solid transparent; }");
+    if (m_frame->styleSheet() != frameStyle) m_frame->setStyleSheet(frameStyle); // styles every widget in the panel again
     for (QWidget* w : {static_cast<QWidget*>(m_play), static_cast<QWidget*>(m_timeSpin), static_cast<QWidget*>(m_autoKey)}) w->setEnabled(open);
     m_updating = false;
 }

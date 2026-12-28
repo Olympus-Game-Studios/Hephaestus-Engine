@@ -127,6 +127,21 @@ private slots:
         m_doc = m_panel->Document();
     }
 
+    // The editor refreshes the Inspector when the panel says components changed, and that selects the object again.
+    void selectingAnObjectWithoutASequenceSettles()
+    {
+        const entt::entity ship = Find(m_ctx, "Ship");
+        int refreshes = 0;
+        m_panel->onComponentsChanged = [this, ship, &refreshes]() {
+            ++refreshes;
+            QMetaObject::invokeMethod(m_panel, [this, ship]() { m_panel->SetSelection(ship); }, Qt::QueuedConnection);
+        };
+        m_panel->SetSelection(ship);
+        QTest::qWait(100);
+        m_panel->onComponentsChanged = nullptr;
+        QVERIFY2(refreshes <= 1, qPrintable(QStringLiteral("refreshed %1 times").arg(refreshes)));
+    }
+
     // Usability task: key a light's colour and a material's emissive from the Inspector, see both as curves.
     void keyFromInspectorDiamonds()
     {

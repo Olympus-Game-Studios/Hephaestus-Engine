@@ -253,6 +253,8 @@ void SequencerDocument::Open(entt::entity owner)
         Sync();
         return;
     }
+    // Nothing is open and nothing is asked for. Announcing it again would refresh the Inspector, which selects again.
+    if (owner == entt::null && m_owner == entt::null && scene == m_scene) return;
     EndPreview();
     m_keys.clear();
     m_tracks.clear();
