@@ -697,6 +697,9 @@ if(HEPHAESTUS_BUILD_EDITOR)
 add_executable(HephaestusEngine
     engine/Core/main.cpp
 )
+if(MSVC)
+    target_compile_options(HephaestusEngine PRIVATE /bigobj)
+endif()
 
 if (WIN32)
     # Raster sizes of Branding/logo/pngs/HephaestusEngineLogo_Main.png, the same logo as the runtime window icon.
