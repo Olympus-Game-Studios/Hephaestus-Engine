@@ -84,6 +84,7 @@
 #include "../../ToolsCommon/ProjectCreationService.h"
 #include "../../Assets/AssetManager.h"
 #include "../../Assets/AssetTypes.h"
+#include "../../Assets/MeshLod.h"
 #include "../../Assets/EditorAssetPipeline.h"
 #include "../../Assets/ModelImporter.h"
 #include "../../Assets/MeshAsset.h"
@@ -3301,8 +3302,10 @@ void EditorMainWindow::setupDockWidgets()
                 if (i > 0) lines.push_back({positions[i - 1], positions[i], line});
                 points.push_back({positions[i], keyed[i] ? key : tick, keyed[i] ? 0.3f : 0.08f});
             }
+            if (doc->TrailDragging()) points.push_back({doc->TrailDragPosition(), Vec3(1.0f, 0.95f, 0.3f), 0.4f});
             m_engine->SetMotionTrail(std::move(lines), std::move(points));
         });
+
     }
     m_sequencerPanel->chooseAssetFile = [this](const QString& title, const QString& filter, bool save) -> QString {
         if (!m_projectContext) return {};
@@ -3329,6 +3332,7 @@ void EditorMainWindow::setupDockWidgets()
             syncTransformFieldsFromScene();
         });
         SequencerDocument* doc = m_sequencerPanel->Document();
+        doc->audio = [this]() { return m_engine ? m_engine->GetAudioEngine() : nullptr; };
         connect(doc, &SequencerDocument::timeChanged, refresh, qOverload<>(&QTimer::start));
         connect(doc, &SequencerDocument::assetChanged, refresh, qOverload<>(&QTimer::start));
         connect(doc, &SequencerDocument::stateChanged, refresh, qOverload<>(&QTimer::start));
@@ -3568,6 +3572,10 @@ void EditorMainWindow::setupCentralWidget()
         m_viewModeLitAction = shadingMenu->addAction(tr("Lit"));
         m_viewModeUnlitAction = shadingMenu->addAction(tr("Unlit"));
         m_viewModeWireframeAction = shadingMenu->addAction(tr("Wireframe"));
+        QAction* levelsAction = shadingMenu->addAction(tr("Simpler Versions"));
+        levelsAction->setCheckable(true);
+        levelsAction->setToolTip(tr("Colours each model by the version drawn: grey is the original, green to red the "
+                                    "simpler ones; a blue tint means it draws with surface detail."));
         m_viewModeLitAction->setCheckable(true);
         m_viewModeUnlitAction->setCheckable(true);
         m_viewModeWireframeAction->setCheckable(true);
@@ -3577,6 +3585,17 @@ void EditorMainWindow::setupCentralWidget()
         shadingGroup->addAction(m_viewModeLitAction);
         shadingGroup->addAction(m_viewModeUnlitAction);
         shadingGroup->addAction(m_viewModeWireframeAction);
+        shadingGroup->addAction(levelsAction);
+        QAction* lightCostAction = shadingMenu->addAction(tr("Light Cost"));
+        lightCostAction->setCheckable(true);
+        lightCostAction->setToolTip(tr("Colours each surface by how many lights reach it: blue few, green and yellow "
+                                       "more, red 16 or more. Shrink ranges where it runs red."));
+        shadingGroup->addAction(lightCostAction);
+        connect(lightCostAction, &QAction::triggered, this, [this]() {
+            m_viewModeBtn->setText(tr("Light Cost"));
+            if (auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr) ctx->GetViewportSettings().shadingMode = 4;
+            statusBar()->showMessage(tr("Shading: Light Cost"), 2000);
+        });
         m_viewModeBtn->setMenu(shadingMenu);
 
         auto applyShadingMode = [this](int mode, const QString& label) {
@@ -3595,6 +3614,9 @@ void EditorMainWindow::setupCentralWidget()
         });
         connect(m_viewModeWireframeAction, &QAction::triggered, this, [applyShadingMode]() {
             applyShadingMode(2, QObject::tr("Wireframe"));
+        });
+        connect(levelsAction, &QAction::triggered, this, [applyShadingMode]() {
+            applyShadingMode(3, QObject::tr("Simpler Versions"));
         });
     }
 
@@ -3618,6 +3640,67 @@ void EditorMainWindow::setupCentralWidget()
             m_qualityActions.push_back(action);
             connect(action, &QAction::triggered, this, [this, profile]() { applyGraphicsSettings(profile); });
         }
+        // How Play draws: the scene at a lower resolution and which upscaler builds the full picture. The editing
+        // viewport always draws at full size (its gizmos and picking need it).
+        qualityMenu->addSeparator();
+        QMenu* resolutionMenu = qualityMenu->addMenu(tr("Resolution in Play"));
+        auto* resolutionGroup = new QActionGroup(resolutionMenu);
+        const char* modeLabels[] = {"Native", "Native + anti-aliasing", "Quality (67%)", "Balanced (58%)",
+                                    "Performance (50%)", "Dynamic"};
+        for (int m = 0; m < 6; ++m) { // as UpscalingModes()
+            QAction* action = resolutionMenu->addAction(tr(modeLabels[m]));
+            action->setCheckable(true);
+            resolutionGroup->addAction(action);
+            m_upscaleModeActions.push_back(action);
+            connect(action, &QAction::triggered, this, [this, m]() {
+                nlohmann::json settings = nlohmann::json::object();
+                SetUpscalingMode(settings, UpscalingModes()[static_cast<size_t>(m)]);
+                if (m_engine) m_engine->PreviewGraphicsOverrides(settings);
+                refreshUpscaleMenu();
+            });
+        }
+        QMenu* upscalerMenu = qualityMenu->addMenu(tr("Upscaler in Play"));
+        auto* upscalerGroup = new QActionGroup(upscalerMenu);
+        const char* upscalerLabels[] = {"Hephaestus", "AMD FSR 1", "AMD FSR 3.1"};
+        for (int u = 0; u < 3; ++u) {
+            QAction* action = upscalerMenu->addAction(tr(upscalerLabels[u]));
+            action->setCheckable(true);
+            upscalerGroup->addAction(action);
+            m_upscalerActions.push_back(action);
+            connect(action, &QAction::triggered, this, [this, u]() {
+                if (m_engine) m_engine->PreviewGraphicsOverrides({{"upscaler", u}});
+                refreshUpscaleMenu();
+            });
+        }
+        // A/B comparison: hold the reference (the original geometry; native resolution in Play) while the action is
+        // on, and flip back and forth with the \ key to see what optimisation and upscaling change.
+        qualityMenu->addSeparator();
+        QAction* compareAction = qualityMenu->addAction(tr("Compare With Original"));
+        compareAction->setCheckable(true);
+        compareAction->setShortcut(QKeySequence(Qt::Key_Backslash));
+        compareAction->setShortcutContext(Qt::WindowShortcut);
+        addAction(compareAction);
+        compareAction->setToolTip(tr("Shows every model at its original geometry and, in Play, the scene at native "
+                                     "resolution. Toggle it (\\) to compare with the optimised picture."));
+        connect(compareAction, &QAction::toggled, this, [this](bool on) {
+            auto* renderer = m_engine ? m_engine->GetFrameRenderer() : nullptr;
+            if (!renderer) return;
+            if (on) {
+                RendererQualitySettings original = renderer->GetQuality();
+                original.meshDetailError = 0.0;
+                original.renderScale = 1.0;
+                original.dynamicResolution = false;
+                m_compared = {renderer->GetQuality(), original};
+                renderer->SetQuality(original);
+                statusBar()->showMessage(tr("Comparing: original geometry, native resolution"));
+            } else {
+                // Settings changed meanwhile (another profile, Play stopped) stay as they are.
+                if (renderer->GetQuality() == m_compared.second) renderer->SetQuality(m_compared.first);
+                statusBar()->showMessage(tr("Comparing: optimised"), 2000);
+            }
+            refreshUpscaleMenu();
+        });
+        connect(qualityMenu, &QMenu::aboutToShow, this, [this]() { refreshUpscaleMenu(); });
         m_qualityBtn->setMenu(qualityMenu);
     }
     tbLayout->addWidget(m_qualityBtn);
@@ -3894,12 +3977,32 @@ void EditorMainWindow::updateSystemUsage()
     m_statusCpu->setText(cpu >= 0.0 ? tr("CPU %1%").arg(cpu, 0, 'f', 1) : tr("CPU --"));
     const double gpu = m_systemUsage->GpuPercent();
     m_statusGpu->setText(gpu >= 0.0 ? tr("GPU %1%").arg(gpu, 0, 'f', 0) : tr("GPU --"));
+    // Models whose simpler versions and surface detail are being prepared in the background.
+    const size_t optimising = m_engine && m_engine->GetFrameRenderer() ? m_engine->GetFrameRenderer()->Meshes().PendingPreparations() : 0;
+    static size_t lastOptimising = 0;
+    if (optimising < lastOptimising) {
+        for (ComponentInspector* inspector : m_componentInspectors) inspector->Refresh(); // show what finished
+    }
+    lastOptimising = optimising;
+    if (optimising > 0) {
+        statusBar()->showMessage(tr("Optimising %n model(s) in the background", nullptr, static_cast<int>(optimising)), 1500);
+    }
 }
 
 bool EditorMainWindow::initializeEngine()
 {
     EngineLog::Info("initializeEngine: creating QtEditorEngine");
     m_engine = std::make_unique<QtEditorEngine>(this);
+    if (SequencerDocument* doc = m_sequencerPanel ? m_sequencerPanel->Document() : nullptr) {
+        // Key dots on the motion trail can be dragged in the viewport to reshape the path (position keys).
+        m_engine->viewportDrag = [doc](int phase, float x, float y, float width, float height, const Mat4& viewProj,
+                                       const Vec3& rayOrigin, const Vec3& rayDirection) {
+            if (phase == 0) return doc->BeginTrailDrag(viewProj, x, y, width, height, rayDirection);
+            if (phase == 1) doc->DragTrailKey(rayOrigin, rayDirection);
+            else doc->EndTrailDrag(true);
+            return true;
+        };
+    }
     m_engine->SetBeforePlayCallback([this]() {
         if (m_timelinePanel) m_timelinePanel->EndPreview();
         if (m_sequencerPanel) m_sequencerPanel->EndPreview();
@@ -8474,6 +8577,9 @@ void EditorMainWindow::rebuildComponentInspectors()
                 m_timelinePanel->SetSelection(entity);
             });
         }
+        if (auto* meshInspector = qobject_cast<MeshRendererInspector*>(insp)) {
+            meshInspector->SetMeshLibrary(m_engine && m_engine->GetFrameRenderer() ? &m_engine->GetFrameRenderer()->Meshes() : nullptr);
+        }
         if (auto* probeVolume = qobject_cast<ProbeVolumeInspector*>(insp)) {
             connect(probeVolume, &ProbeVolumeInspector::bakeRequested, this, &EditorMainWindow::bakeSelectedProbeVolumes);
             if (m_engine && m_engine->GetRendererEditorFeatures()) {
@@ -9957,6 +10063,27 @@ void EditorMainWindow::updateQualityButton()
         const bool current = action->data().toString() == profile;
         action->setChecked(current);
         if (current) m_qualityBtn->setText(action->text());
+    }
+}
+
+void EditorMainWindow::refreshUpscaleMenu()
+{
+    auto* renderer = m_engine ? m_engine->GetFrameRenderer() : nullptr;
+    if (!renderer) return;
+    const RendererQualitySettings& settings = renderer->GetQuality();
+    const UpscalingMode* mode = UpscalingModeOf(settings);
+    for (int m = 0; m < m_upscaleModeActions.size(); ++m) {
+        m_upscaleModeActions.at(m)->setChecked(mode == &UpscalingModes()[static_cast<size_t>(m)]);
+    }
+    const bool fsr3 = renderer->GetUpscalingStatus().fsr3Available;
+    for (int u = 0; u < m_upscalerActions.size(); ++u) {
+        QAction* action = m_upscalerActions.at(u);
+        // An upscaler this machine cannot run stays listed, greyed, with the reason.
+        const bool available = static_cast<Upscaler>(u) != Upscaler::Fsr3 || fsr3;
+        action->setEnabled(available);
+        action->setToolTip(available ? QString()
+                                     : tr("Not available on this machine; Play uses the Hephaestus upscaler instead."));
+        action->setChecked(settings.upscaler == static_cast<Upscaler>(u));
     }
 }
 

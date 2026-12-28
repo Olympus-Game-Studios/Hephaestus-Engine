@@ -47,7 +47,7 @@ bool FrameBenchmark::Begin(const Options& options, std::string& outError)
         return false;
     }
     m_csv << "frame,gameTime,frameIntervalMs,cpuWaitMs,cpuRenderMs,cpuPresentMs,sceneSyncMs,drawCalls,triangles,meshesCulled,"
-             "pointLights,spotLights,lightsDropped,localShadowTiles,gpuMemoryMB,meshesReduced,trianglesSaved,sceneWidth,sceneHeight,gpuFrame,gpuTotalMs";
+             "pointLights,spotLights,lightsDropped,localShadowTiles,gpuMemoryMB,meshesReduced,trianglesSaved,shadowTilesCached,sceneWidth,sceneHeight,gpuFrame,gpuTotalMs";
     for (size_t i = 0; i < kGpuPassCount; ++i) m_csv << ',' << GpuPassName(static_cast<GpuPass>(i)) << "Ms";
     m_csv << '\n';
     m_active = true;
@@ -62,6 +62,8 @@ bool FrameBenchmark::Record(const FrameSample& s, const FrameSample* gpu, float 
     const float cpuRenderMs = s.cpuPrepareMs + s.cpuRecordMs;
     const bool timed = gpu && gpu->gpuFrameMs >= 0.0f;
     // The first frames carry loading and first-use pipeline work; they are written but kept out of the summary.
+    if (m_pendingCut && s.frameIntervalMs > 0.0f) m_cutIntervals.push_back(s.frameIntervalMs); // the frame that showed the new shot
+    m_pendingCut = false;
     if (m_frame > 3) {
         if (s.frameIntervalMs > 0.0f) m_intervals.push_back(s.frameIntervalMs);
         m_cpuRender += cpuRenderMs;
@@ -79,6 +81,7 @@ bool FrameBenchmark::Record(const FrameSample& s, const FrameSample* gpu, float 
           << s.cpuSubmitMs << ',' << s.sceneSyncMs << ',' << s.draws << ',' << s.indexedTriangles << ','
           << s.visibilityCulled << ',' << s.pointLights << ',' << s.spotLights << ',' << s.lightsDropped << ','
           << s.localShadowTiles << ',' << static_cast<double>(s.vmaBytes) / (1024.0 * 1024.0) << ',' << s.meshesReduced << ',' << s.trianglesSaved << ','
+          << s.localShadowTilesCached << ','
           << s.sceneWidth << ',' << s.sceneHeight << ',';
     if (timed) m_csv << gpu->frame << ',' << gpu->gpuFrameMs;
     else m_csv << ',';
@@ -88,6 +91,17 @@ bool FrameBenchmark::Record(const FrameSample& s, const FrameSample* gpu, float 
     }
     m_csv << '\n';
     return m_gameTime < m_options.seconds;
+}
+
+void FrameBenchmark::NoteCinematic(double audioDrift, bool cut)
+{
+    if (!m_active) return;
+    ++m_cinematicFrames;
+    m_maxAudioDrift = std::max(m_maxAudioDrift, std::fabs(audioDrift));
+    if (cut) {
+        ++m_cinematicCuts;
+        m_pendingCut = true;
+    }
 }
 
 std::string FrameBenchmark::Finish(const std::string& description)
@@ -110,8 +124,14 @@ std::string FrameBenchmark::Finish(const std::string& description)
         << "  GPU ms: " << (m_gpuSamples ? m_gpuTotal / static_cast<double>(m_gpuSamples) : 0.0)
         << (m_gpuSamples ? "" : " (no timestamps)") << "\n"
         << "  scene: " << std::setprecision(0) << m_drawCalls / n << " draws, " << m_triangles / n << " triangles, "
-        << m_trianglesSaved / n << " left out by automatic levels\n" << std::setprecision(2)
-        << "  rows: " << m_options.csvPath.string() << "\n";
+        << m_trianglesSaved / n << " left out by automatic levels\n" << std::setprecision(2);
+    if (m_cinematicFrames > 0) {
+        // Real-time playback test: does the picture keep to the music, and do cuts land without a stall?
+        const double worstCut = m_cutIntervals.empty() ? 0.0 : *std::max_element(m_cutIntervals.begin(), m_cutIntervals.end());
+        out << "  cinematic: " << m_cinematicFrames << " frames, largest audio drift " << m_maxAudioDrift * 1000.0 << " ms, "
+            << m_cinematicCuts << " camera cuts, slowest frame at a cut " << worstCut << " ms\n";
+    }
+    out << "  rows: " << m_options.csvPath.string() << "\n";
     std::ofstream summary(m_options.csvPath.string() + ".summary.txt", std::ios::trunc);
     summary << out.str();
     std::cout << out.str();

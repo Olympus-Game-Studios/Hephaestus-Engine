@@ -59,7 +59,7 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     uint graphParameterBase;  // offset 136
     uint deformBase;          // offset 140: the vertex deformation's first vec4 (triangle.vert); 0: none
     uvec4 graphTextureSlots[4]; // offset 144: texture slots a compiled material graph samples
-    uint reserved;            // offset 208: 0
+    uint surfaceDetail;       // offset 208: triangle.frag's, unused here
     uint lightmapTextureIndex; // offset 212: baked lighting at the second UV set; 0: none
     uint layerCount;          // offset 216
     uint layerBase;           // offset 220: the layers' first vec4 in materialParameters
@@ -69,6 +69,7 @@ layout(std430, set = 0, binding = 9) readonly buffer MaterialParameters { vec4 m
 
 layout(set = 0, binding = 3) uniform sampler2D materialTextures[MAX_TEXTURE_SLOTS];
 
+#define LAYER_MIP_BIAS 0.0 // these images are never upscaled
 #include "material_layers.glsl"
 
 void main() {

@@ -12,6 +12,23 @@ RenderSceneSyncOptions Renderer::SceneSyncOptions(bool editorData) const
     return {editorData, &Meshes(), Materials()};
 }
 
+std::vector<std::string> ApplyGraphicsChoice(const GraphicsSession& session, Renderer& renderer,
+                                             std::vector<std::string>& messages)
+{
+    const GraphicsRequest& request = session.request;
+    RendererQualitySettings wanted =
+        ResolveQuality(request.config, renderer.Profile(), session.profile, request.user, messages);
+    ApplyQualityOverrides(wanted, request.settingOverrides, messages);
+    renderer.SetQuality(wanted);
+    std::vector<std::string> restart = QualityChangesNeedingRestart(renderer.GetQuality(), wanted);
+    const GraphicsSelection next = ResolveGraphics(request);
+    if (next.renderer && next.renderer->id != renderer.Profile().id) restart.push_back("renderer");
+    if (std::string error; !session.userPath.empty() && !SaveUserGraphicsSettings(session.userPath, request.user, error)) {
+        messages.push_back(error);
+    }
+    return restart;
+}
+
 namespace {
 /// Standard Performance's scene colour: half the memory and bandwidth of the default. It holds no negative values or
 /// alpha, and neither is read (the tone map clamps, blending uses the source's alpha).

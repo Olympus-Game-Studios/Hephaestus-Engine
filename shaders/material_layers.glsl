@@ -1,5 +1,5 @@
 // Texture layers of a layered material (engine/Scene/MaterialLayers.h), shared by triangle.frag and render_target.frag.
-// Needs the MaterialUBO as `material`, materialParameters, materialTextures, ubo.time, fragColor, fragTexCoord and
+// Needs the MaterialUBO as `material`, materialParameters, materialTextures, ubo.time, LAYER_MIP_BIAS, fragColor, fragTexCoord and
 // fragLightmapUV; with LAYER_ENVIRONMENT_UVS also ubo.viewPos, fragWorldPos and fragNormal.
 
 // Ten vec4s a layer in materialParameters, written by StandardMaterialCompiler.cpp:PackLayer.
@@ -105,7 +105,7 @@ vec4 sampleLayer(MaterialLayerData layer) {
     uint frameCount = max(layer.config.z, 1u);
     uint frame = layer.constant.w > 0.0 ? uint(floor(ubo.time * layer.constant.w)) % frameCount : 0u;
     uint slot = frame < 4u ? layer.frames[0][frame] : layer.frames[1][frame - 4u];
-    return texture(materialTextures[slot % MAX_TEXTURE_SLOTS], uv);
+    return texture(materialTextures[slot % MAX_TEXTURE_SLOTS], uv, LAYER_MIP_BIAS);
 }
 
 // The layers drawn over each other in order, as multipass blending would leave them. A layer whose alpha test

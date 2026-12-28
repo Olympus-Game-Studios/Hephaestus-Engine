@@ -31,9 +31,9 @@ constexpr QualitySettingInfo kSettings[] = {
      QualitySettingKind::Count, 0, 4, false, HE_GET(sunShadowCascades), HE_SET(sunShadowCascades, uint32_t)},
     {"localShadowResolution", "Local shadow resolution", "Shadow map size of one spot light or point light face.",
      QualitySettingKind::PowerOfTwo, 64, 1024, false, HE_GET(localShadowResolution), HE_SET(localShadowResolution, uint32_t)},
-    {"shadowedPointLights", "Shadowed point lights", "Point lights that cast shadows, six shadow views each; more than this and the nearest are kept.",
+    {"shadowedPointLights", "Shadowed point lights", "Point lights that cast shadows, six shadow views each; more than this and the ones that light most of the view are kept.",
      QualitySettingKind::Count, 0, 4, false, HE_GET(shadowedPointLights), HE_SET(shadowedPointLights, uint32_t)},
-    {"shadowedSpotLights", "Shadowed spot lights", "Spot lights that cast shadows; more than this and the nearest are kept.",
+    {"shadowedSpotLights", "Shadowed spot lights", "Spot and area lights that cast shadows; more than this and the ones that light most of the view are kept.",
      QualitySettingKind::Count, 0, 8, false, HE_GET(shadowedSpotLights), HE_SET(shadowedSpotLights, uint32_t)},
     {"localLights", "Local lights", "Point lights, and as many spot lights, that light the scene; more than this and the nearest are kept.",
      QualitySettingKind::Count, 0, kMaxLocalLights, false, HE_GET(localLights), HE_SET(localLights, uint32_t)},
@@ -51,12 +51,14 @@ constexpr QualitySettingInfo kSettings[] = {
      QualitySettingKind::Scale, kMinRenderScale, 1.0, false, HE_GET(renderScale), HE_SET(renderScale, double)},
     {"upscaler", "Upscaler", "What enlarges a scene drawn below full size: 0 the engine's own, 1 AMD FSR 1, 2 AMD FSR 3.1.",
      QualitySettingKind::Count, 0, 2, false, HE_GET(upscaler), HE_SET(upscaler, Upscaler)},
-    {"dynamicResolution", "Dynamic resolution", "Lowers the render scale, down to 50%, while the graphics card misses the target frame rate.",
+    {"dynamicResolution", "Dynamic resolution", "Lowers the render scale, down to the minimum below, while the graphics card misses the target frame rate.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(dynamicResolution), HE_TOGGLE(dynamicResolution)},
+    {"minimumRenderScale", "Dynamic resolution minimum", "The smallest render scale dynamic resolution uses.",
+     QualitySettingKind::Scale, 0.33, 1.0, false, HE_GET(minimumRenderScale), HE_SET(minimumRenderScale, double)},
     {"targetFps", "Target frame rate", "What dynamic resolution holds, in frames per second.",
      QualitySettingKind::Count, 20, 360, false, HE_GET(targetFps), HE_SET(targetFps, uint32_t)},
     {"meshDetailError", "Mesh detail error", "Distant meshes draw fewer triangles while that moves nothing by more than this many pixels; 0 always draws all of them.",
-     QualitySettingKind::Count, 0, 8, false, HE_GET(meshDetailError), HE_SET(meshDetailError, uint32_t)},
+     QualitySettingKind::Scale, 0, 8, false, HE_GET(meshDetailError), HE_SET(meshDetailError, double)},
     {"maxTextureSize", "Maximum texture size", "Longer side of material textures; 0 keeps them at full size.",
      QualitySettingKind::PowerOfTwo, 64, 16384, true, HE_GET(maxTextureSize), HE_SET(maxTextureSize, uint32_t)},
     {"softSunShadows", "Soft sun shadows", "Shadow edges widen with the distance to what casts them; off uses one width.",
@@ -159,19 +161,58 @@ std::string LegacyTier(std::string_view text)
 /// what these settings do there: screen-space reflections stand in for traced ones.
 RendererQualitySettings LegacyTierQuality(const std::string& tier)
 {
-    RendererQualitySettings s; // no tier changed shadow map sizes, light counts or textures
+    RendererQualitySettings s; // no tier changed shadow map sizes or textures
     s.temporal = true;
     s.rayTracing = tier == "high" || tier == "ultra";
     s.screenSpaceReflections = tier != "low";
     s.softSunShadows = tier != "low";
     s.dynamicGi = s.rayTracedReflections = tier == "ultra" ? 2 : tier == "high" ? 1 : 0;
     if (tier == "low") s.shadowedPointLights = s.shadowedSpotLights = 0;
+    if (tier == "medium") {
+        s.shadowedPointLights = 2;
+        s.shadowedSpotLights = 4;
+    }
     return s;
 }
 
 constexpr UpscalingMode kUpscalingModes[] = {{"Native", 1.0, false, false},      {"NativeAA", 1.0, true, false},
                                              {"Quality", 0.667, true, false},    {"Balanced", 0.58, true, false},
                                              {"Performance", 0.5, true, false},  {"Dynamic", 1.0, true, true}};
+
+/// The resolution and mesh detail an older engine stored as text ("upscaling = Dynamic", "dynamic_min = 50"), as setting
+/// overrides. What a project or player who never chose has is left out.
+void ImportLegacyResolution(json& settings, const std::string& key, const std::string& value)
+{
+    const double number = std::atof(value.c_str());
+    Upscaler upscaler;
+    if (key == "upscaling") {
+        const UpscalingMode* mode = FindUpscalingMode(value);
+        if (mode && mode != kUpscalingModes) SetUpscalingMode(settings, *mode);
+    } else if (key == "upscaler" && ParseUpscaler(value, upscaler) && upscaler != Upscaler::Engine) {
+        settings["upscaler"] = uint32_t(upscaler);
+    } else if ((key == "target_fps" || key == "targetFps") && number >= 20.0 && uint32_t(number) != 60) {
+        settings["targetFps"] = std::min(uint32_t(number), 360u);
+    } else if ((key == "dynamic_min" || key == "dynamicMin") && number > 0.0 && number != 50.0) {
+        settings["minimumRenderScale"] = std::clamp(number / 100.0, 0.33, 1.0);
+    } else if ((key == "dynamic_max" || key == "dynamicMax") && number > 0.0 && number < 100.0) {
+        settings["dynamicMax"] = std::clamp(number / 100.0, kMinRenderScale, 1.0); // FinishLegacyResolution
+    } else if (key == "mesh_detail" || key == "meshDetail") {
+        const std::string detail = Lowered(value);
+        if (detail == "fine") settings["meshDetailError"] = 0.5;
+        else if (detail == "balanced") settings["meshDetailError"] = 1.0;
+        else if (detail == "fast") settings["meshDetailError"] = 2.0;
+    }
+}
+
+/// Dynamic resolution's old upper limit is the render scale it starts from.
+void FinishLegacyResolution(json& settings)
+{
+    const auto highest = settings.find("dynamicMax");
+    if (highest == settings.end()) return;
+    const double scale = highest->get<double>();
+    settings.erase(highest);
+    if (settings.value("dynamicResolution", false)) settings["renderScale"] = scale;
+}
 
 bool ImportLegacyProjectQuality(const std::string& root, GraphicsConfig& config)
 {
@@ -183,17 +224,29 @@ bool ImportLegacyProjectQuality(const std::string& root, GraphicsConfig& config)
     const auto quality = stored.is_object() ? stored.find("quality") : stored.end();
     const std::string tier =
         stored.is_object() && quality != stored.end() && quality->is_string() ? LegacyTier(quality->get<std::string>()) : "";
-    if (tier.empty()) return false;
-    config.defaultProfile = tier;
+    json resolution = json::object();
+    if (stored.is_object()) {
+        for (const auto& [key, value] : stored.items()) {
+            if (value.is_string()) ImportLegacyResolution(resolution, key, value.get<std::string>());
+        }
+    }
+    FinishLegacyResolution(resolution);
+    if (tier.empty() && resolution.empty()) return false;
+    if (!tier.empty()) config.defaultProfile = tier;
     for (const char* profile : {"low", "medium", "high", "ultra"}) {
+        if (!resolution.empty()) config.profiles[profile].settings = resolution;
+        if (tier.empty()) continue;
         const RendererQualitySettings drew = LegacyTierQuality(profile);
         const RendererQualitySettings now = BuiltInQuality(StandardRendererProfile(), profile);
         const json wanted = QualityToJson(drew);
         for (const QualitySettingInfo& info : kSettings) {
-            if (info.get(drew) != info.get(now)) config.profiles[profile].settings[info.key] = wanted[info.key];
+            if (info.get(drew) != info.get(now) && !resolution.contains(info.key)) {
+                config.profiles[profile].settings[info.key] = wanted[info.key];
+            }
         }
     }
-    config.importedFrom = std::string(file) + " (visual quality " + quality->get<std::string>() + ")";
+    config.importedFrom = std::string(file) + (tier.empty() ? std::string(" (resolution settings)")
+                                                            : " (visual quality " + quality->get<std::string>() + ")");
     return true;
 }
 } // namespace
@@ -306,7 +359,7 @@ std::vector<std::string> QualityChangesNeedingRestart(const RendererQualitySetti
 {
     std::vector<std::string> changes;
     if (wanted.rayTracing && !running.rayTracing) changes.push_back("rayTracing");
-    if (wanted.meshDetailError != 0 && running.meshDetailError == 0) changes.push_back("meshDetailError");
+    if (wanted.meshDetailError > 0.0 && running.meshDetailError <= 0.0) changes.push_back("meshDetailError");
     return changes;
 }
 
@@ -534,6 +587,19 @@ std::vector<std::string> ValidateGraphicsConfig(const GraphicsConfig& config)
     return problems;
 }
 
+bool DrawsMeshLevels(const GraphicsConfig& config)
+{
+    std::vector<std::string> ignored;
+    for (const std::string& id : config.allowedRenderers) {
+        const RendererProfile* renderer = FindRendererProfile(id);
+        if (!renderer) continue;
+        for (const char* profile : kQualityProfiles) {
+            if (ResolveQuality(config, *renderer, profile, {}, ignored).meshDetailError > 0.0) return true;
+        }
+    }
+    return false;
+}
+
 uint32_t MaterialProgramsFor(const GraphicsConfig& config)
 {
     uint32_t programs = 0;
@@ -574,19 +640,13 @@ bool ImportLegacyUserGraphics(const std::string& path, const std::string& legacy
         std::string key = line.substr(0, equals);
         std::erase_if(key, [](unsigned char c) { return std::isspace(c) != 0; });
         const std::string value = line.substr(equals + 1);
-        Upscaler upscaler;
         if (key == "quality") {
             if (tier.empty()) tier = LegacyTier(value);
-        } else if (key == "upscaling") {
-            // Native is what a player who never chose has.
-            const UpscalingMode* mode = FindUpscalingMode(value);
-            if (mode && mode != kUpscalingModes) SetUpscalingMode(upscaling, *mode);
-        } else if (key == "upscaler" && ParseUpscaler(value, upscaler) && upscaler != Upscaler::Engine) {
-            upscaling["upscaler"] = uint32_t(upscaler);
-        } else if (key == "target_fps" && std::atof(value.c_str()) >= 20.0 && uint32_t(std::atof(value.c_str())) != 60) {
-            upscaling["targetFps"] = std::min(uint32_t(std::atof(value.c_str())), 360u);
+        } else {
+            ImportLegacyResolution(upscaling, key, value);
         }
     }
+    FinishLegacyResolution(upscaling);
     if (tier.empty() && upscaling.empty()) return false;
     settings.profile = tier;
     settings.always = upscaling;

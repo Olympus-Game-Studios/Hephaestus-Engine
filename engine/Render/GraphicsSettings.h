@@ -32,8 +32,8 @@ struct RendererQualitySettings {
     uint32_t sunShadowResolution = 4096;  ///< the sun's shadow atlas, 2x2 cascades
     uint32_t sunShadowCascades = 4;       ///< 0: the sun casts no shadow-mapped shadows
     uint32_t localShadowResolution = 512; ///< one spot light's or point light face's tile
-    uint32_t shadowedPointLights = 4;
-    uint32_t shadowedSpotLights = 8;
+    uint32_t shadowedPointLights = 4;     ///< the ones that light most of the view (LightImportance.h)
+    uint32_t shadowedSpotLights = 8;      ///< area lights count as spot lights
     uint32_t localLights = kMaxLocalLights; ///< point lights, and as many spot lights, that light the scene; lower limits keep the nearest
     bool globalIllumination = true;       ///< probe volumes
     bool reflections = true;              ///< environment reflections
@@ -42,11 +42,12 @@ struct RendererQualitySettings {
     bool filmEffects = true;              ///< vignette, grain and scanlines
     double renderScale = 1.0;             ///< of the target's size; below 1 the image is upscaled
     Upscaler upscaler = Upscaler::Engine; ///< only used while the scene is drawn smaller than the target
-    bool dynamicResolution = false;       ///< lowers the scale from renderScale, to kMinRenderScale, to hold targetFps
+    bool dynamicResolution = false;       ///< lowers the scale from renderScale, to minimumRenderScale, to hold targetFps
+    double minimumRenderScale = kMinRenderScale;
     uint32_t targetFps = 60;
     /// Meshes draw a coarser version of themselves while it strays at most this many pixels; 0: always the original.
     /// The coarser versions are made as meshes load, so turning it on needs a restart.
-    uint32_t meshDetailError = 0;
+    double meshDetailError = 0.0;
     uint32_t maxTextureSize = 0;          ///< longer side of material textures; 0: full size
     bool softSunShadows = true;           ///< the sun's shadow edges widen with distance, from its angular size
     // Off unless a project or player asks for them; nothing is allocated, compiled in or recorded for one that is off.
@@ -57,7 +58,7 @@ struct RendererQualitySettings {
     bool operator==(const RendererQualitySettings&) const = default;
 };
 
-enum class QualitySettingKind : uint8_t { Toggle, Count, PowerOfTwo, Scale };
+enum class QualitySettingKind : uint8_t { Toggle, Count, PowerOfTwo, Scale }; ///< Scale: any number in the range
 
 /// One setting's description: files, the editor, scripts and the resolver all go through this table.
 struct QualitySettingInfo {
@@ -146,6 +147,8 @@ nlohmann::json GraphicsConfigToJson(const GraphicsConfig& config);
 std::vector<std::string> ValidateGraphicsConfig(const GraphicsConfig& config);
 /// MaterialProgramKind bits the allowed renderers draw with: what cooking ships.
 uint32_t MaterialProgramsFor(const GraphicsConfig& config);
+/// Whether any allowed renderer draws simpler mesh versions (meshDetailError) in any profile: what a package prepares.
+bool DrawsMeshLevels(const GraphicsConfig& config);
 
 /// What a player chose, kept in the game's user data.
 struct UserGraphicsSettings {

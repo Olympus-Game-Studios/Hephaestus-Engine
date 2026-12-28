@@ -43,6 +43,7 @@ constexpr CapabilityName kCapabilityNames[] = {
     {RendererCapability::MaterialGraph, "material graphs"},
     {RendererCapability::CustomShaderGlsl, "custom GLSL"},
     {RendererCapability::EnvironmentReflection, "environment reflection"},
+    {RendererCapability::EmissiveLight, "light from glowing surfaces"},
     {RendererCapability::Refraction, "refraction"},
     {RendererCapability::MultiplyBlend, "multiply blending"},
     {RendererCapability::BakedLightmap, "baked lightmaps"},
@@ -94,6 +95,8 @@ std::deque<MaterialExtensionDescriptor>& ExtensionRegistry()
     static std::deque<MaterialExtensionDescriptor> registry = {
         {kStandardEnvironmentReflection, 1, 1, Bits(RendererCapability::EnvironmentReflection), 0, 0, 0,
          ExtensionFallback::Ignore, "Scales the environment light the surface reflects (Standard's probes and sky)."},
+        {kStandardEmissiveLight, 1, 1, Bits(RendererCapability::EmissiveLight), 0, 0, 0, ExtensionFallback::Ignore,
+         "Places a soft light at each mesh that glows with the material."},
         {kHephaestusRefraction, 1, 1, Bits(RendererCapability::Refraction), 0, 0, 0, ExtensionFallback::Ignore,
          "Reserved refraction amount; no renderer reads it yet."},
     };
@@ -130,9 +133,10 @@ RendererProfile MakeStandardProfile()
                           RendererCapability::ObjectPosition, RendererCapability::MaterialGraph,
                           RendererCapability::CustomShaderGlsl, RendererCapability::EnvironmentReflection,
                           RendererCapability::MultiplyBlend, RendererCapability::BakedLightmap,
-                          RendererCapability::TextureLayers, RendererCapability::VertexDeform);
+                          RendererCapability::TextureLayers, RendererCapability::VertexDeform,
+                          RendererCapability::EmissiveLight);
     for (size_t op = 0; op <= size_t(GraphOp::Extension); ++op) p.graphOps |= uint64_t(1) << op;
-    p.extensions = {{kStandardEnvironmentReflection, 1, 1}};
+    p.extensions = {{kStandardEnvironmentReflection, 1, 1}, {kStandardEmissiveLight, 1, 1}};
     // VulkanDevice refuses to create a device without these.
     p.requiredDevice =
         uint32_t(DeviceCapability::SamplerAnisotropy) | uint32_t(DeviceCapability::SampledImageArrayDynamicIndexing);

@@ -10,7 +10,7 @@ Surface evaluateSurfaceCoverage(vec3 N) {
     surface.textureAlpha = 1.0;
     if (material.useAlbedoTexture != 0u) {
         uint index = material.albedoTextureIndex % MAX_TEXTURE_SLOTS;
-        vec4 texColor = texture(materialTextures[index], surface.texCoord);
+        vec4 texColor = texture(materialTextures[index], surface.texCoord, ubo.mipBias);
         surface.albedo = texColor.rgb * material.albedo * fragColor;
         surface.textureAlpha = texColor.a;
     }
@@ -29,19 +29,19 @@ void evaluateSurfaceShading(inout Surface surface) {
     vec2 texCoord = surface.texCoord;
     if (material.useNormalTexture != 0u) {
         uint index = material.normalTextureIndex % MAX_TEXTURE_SLOTS;
-        vec3 tangentNormal = texture(materialTextures[index], texCoord).rgb * 2.0 - 1.0;
+        vec3 tangentNormal = texture(materialTextures[index], texCoord, ubo.mipBias).rgb * 2.0 - 1.0;
         surface.normal = perturbNormal(surface.normal, fragWorldPos, texCoord, tangentNormal);
     }
     if (material.useRoughnessTexture != 0u) {
         uint index = material.roughnessTextureIndex % MAX_TEXTURE_SLOTS;
-        surface.roughness *= texture(materialTextures[index], texCoord)[material.textureChannels & 3u];
+        surface.roughness *= texture(materialTextures[index], texCoord, ubo.mipBias)[material.textureChannels & 3u];
     }
     if (material.useAoTexture != 0u) {
         uint index = material.aoTextureIndex % MAX_TEXTURE_SLOTS;
-        surface.ao *= texture(materialTextures[index], texCoord)[(material.textureChannels >> 4) & 3u];
+        surface.ao *= texture(materialTextures[index], texCoord, ubo.mipBias)[(material.textureChannels >> 4) & 3u];
     }
     if (material.useMetallicTexture != 0u) {
         uint index = material.metallicTextureIndex % MAX_TEXTURE_SLOTS;
-        surface.metallic *= texture(materialTextures[index], texCoord)[(material.textureChannels >> 2) & 3u];
+        surface.metallic *= texture(materialTextures[index], texCoord, ubo.mipBias)[(material.textureChannels >> 2) & 3u];
     }
 }

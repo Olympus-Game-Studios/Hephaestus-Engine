@@ -57,6 +57,7 @@ int main() {
     request.startupScene = "assets/scenes/Main.hpscene";
     request.configuration = BuildConfiguration::Release;
     request.validateFirst = false;
+    request.prepareMeshLevels = false; // the player here is a stand-in file
 
     auto builder = std::make_shared<CountingBuilder>();
     BuildService service(builder);

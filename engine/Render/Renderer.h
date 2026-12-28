@@ -53,7 +53,9 @@ enum class ProjectionMode {
 enum class ViewShadingMode {
     Lit = 0,
     Unlit = 1,
-    Wireframe = 2
+    Wireframe = 2,
+    Levels = 3,    ///< which simplified version each mesh draws, and which ones have surface detail
+    LightCost = 4  ///< how many point, spot and area lights each pixel evaluates
 };
 
 /**
@@ -333,6 +335,10 @@ const std::vector<RendererRegistration>& RegisteredRenderers();
 std::unique_ptr<Renderer> CreateRenderer(std::string_view id = {});
 /// Call before VulkanSwapchain::Init for the renderer that will draw into the target.
 void PrepareRendererTarget(std::string_view id, const VulkanDevice& device, VulkanSwapchain& target);
+/// Draws with the session's profile and the player's choices from now on, and saves the choices where the session keeps
+/// them. Returns what only takes effect after a restart (setting keys, "renderer"); `messages` are for the log.
+std::vector<std::string> ApplyGraphicsChoice(const GraphicsSession& session, Renderer& renderer,
+                                             std::vector<std::string>& messages);
 /// The device as renderer selection sees it.
 DeviceProfile DescribeDevice(const VulkanDevice& device);
 

@@ -16,11 +16,14 @@ namespace Hephaestus {
 /// texture layers, multiply blending and a 512-entry texture array, and version 4 longer layers (stretch, highlight
 /// alphas) and lights that add to baked light; older programs still draw materials that use none of them, and address
 /// only the first kOldMaterialTextureSlots textures. Version 5 adds camera-following probe grids, traced and
-/// screen-space reflections; version 4 programs draw as before, without those.
-inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 5;
+/// screen-space reflections; version 4 programs draw as before, without those. Version 6 adds area lights, surface
+/// detail and the texture mip bias of upscaled views; version 5 programs draw without those.
+inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 6;
 inline constexpr std::uint32_t kOldestMaterialShaderInterfaceVersion = 1;
 /// The first version whose programs evaluate lightmaps, layers and multiply blending as they are laid out now.
 inline constexpr std::uint32_t kLayeredMaterialShaderInterfaceVersion = 4;
+/// The first version whose programs read MaterialUBO::surfaceDetail; to older ones that word is another field.
+inline constexpr std::uint32_t kSurfaceDetailInterfaceVersion = 6;
 /// Texture array size programs before that version were compiled with.
 inline constexpr std::uint32_t kOldMaterialTextureSlots = 128;
 

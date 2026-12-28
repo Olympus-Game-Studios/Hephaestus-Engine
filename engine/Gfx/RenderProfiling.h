@@ -53,12 +53,16 @@ struct FrameSample {
     uint64_t vmaBudgetBytes = 0;   ///< what the driver lets the process use of device-local memory, as VMA estimates it
     uint32_t pointLights = 0;      ///< lights the main view is lit by
     uint32_t spotLights = 0;
-    uint32_t lightsDropped = 0;    ///< enabled point and spot lights beyond the renderer's or the setting's limit
+    uint32_t areaLights = 0;
+    uint32_t emissiveLights = 0;   ///< glowing objects lighting their surroundings
+    uint32_t emissiveReads = 0;    ///< records read again for them this frame
+    uint32_t lightsDropped = 0;    ///< enabled local lights beyond the renderer's or the setting's limit
     uint32_t meshesReduced = 0;    ///< drawn by the main view at a coarser level (meshDetailError)
     uint64_t trianglesSaved = 0;   ///< by those levels
     uint32_t sceneWidth = 0;       ///< what the scene was drawn at, before upscaling
     uint32_t sceneHeight = 0;
     uint32_t localShadowTiles = 0; ///< spot and point light shadow views
+    uint32_t localShadowTilesCached = 0; ///< of them, kept from an earlier frame instead of drawn
     uint64_t uploadBytes = 0;      ///< per-frame scene data written for the GPU: camera, lighting, material, bone uniforms
     // Shared render scene synchronization that preceded this frame (host side, before RenderFrame).
     float sceneSyncMs = -1.0f;     ///< negative when the frame had no render scene

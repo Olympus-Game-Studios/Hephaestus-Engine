@@ -29,6 +29,12 @@ MaterialInspector::MaterialInspector(EditorContext* ctx, entt::entity entity, QW
     m_emissiveStrength = new NumericPropertyEditor(tr("Glow Strength"), this);
     m_emissiveStrength->setRange(0.0, 1000.0);
     m_emissiveStrength->setSingleStep(0.1);
+    m_emissiveLight = new NumericPropertyEditor(tr("Lights Surroundings"), this);
+    m_emissiveLight->setRange(0.0, 100.0);
+    m_emissiveLight->setSingleStep(0.1);
+    m_emissiveLight->setToolTip(tr("How much the glow lights nearby surfaces: 0 only glows, 1 lights about as bright as "
+                                   "it looks. The light is placed at each object using this material and reaches about "
+                                   "four times its size."));
     m_metallic = new NumericPropertyEditor(tr("Metallic"), this);
     m_roughness = new NumericPropertyEditor(tr("Roughness"), this);
     m_opacity = new NumericPropertyEditor(tr("Opacity"), this);
@@ -39,7 +45,8 @@ MaterialInspector::MaterialInspector(EditorContext* ctx, entt::entity entity, QW
     }
     struct Row { QWidget* editor; const char* property; };
     for (const Row& row : {Row{m_albedo, "Material.albedo"}, Row{m_emissive, "Material.emissive"},
-                           Row{m_emissiveStrength, "Material.emissiveStrength"}, Row{m_metallic, "Material.metallic"},
+                           Row{m_emissiveStrength, "Material.emissiveStrength"}, Row{m_emissiveLight, "Material.emissiveLight"},
+                           Row{m_metallic, "Material.metallic"},
                            Row{m_roughness, "Material.roughness"}, Row{m_opacity, "Material.opacity"}}) {
         AttachKeyDiamond(row.editor, subject, row.property);
         layout->addWidget(row.editor);
@@ -91,6 +98,7 @@ MaterialInspector::MaterialInspector(EditorContext* ctx, entt::entity entity, QW
         connect(editor, &NumericPropertyEditor::editingFinished, this, [this]() { EndEdit(); });
     };
     number(m_emissiveStrength, &MaterialComponent::emissiveStrength);
+    number(m_emissiveLight, &MaterialComponent::emissiveLight);
     number(m_metallic, &MaterialComponent::metallic);
     number(m_roughness, &MaterialComponent::roughness);
     number(m_opacity, &MaterialComponent::opacity);
@@ -109,10 +117,11 @@ void MaterialInspector::Refresh()
     const bool mixed = Targets().size() > 1;
     m_updating = true;
     const QSignalBlocker b1(m_emissiveStrength), b2(m_metallic), b3(m_roughness), b4(m_opacity), b5(m_ao), b6(m_specular),
-        b7(m_reflection);
+        b7(m_reflection), b8(m_emissiveLight);
     m_albedo->setLinearRgb(m.albedo, mixed);
     m_emissive->setLinearRgb(m.emissive, mixed);
     m_emissiveStrength->setValue(m.emissiveStrength);
+    m_emissiveLight->setValue(m.emissiveLight);
     m_metallic->setValue(m.metallic);
     m_roughness->setValue(m.roughness);
     m_opacity->setValue(m.opacity);

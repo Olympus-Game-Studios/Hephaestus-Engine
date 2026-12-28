@@ -79,6 +79,7 @@ bool LegacyPack(const MaterialComponent* values, const CompiledMaterialShader* p
     matUBO.roughness = mat.roughness;
     matUBO.ao = mat.ao;
     matUBO.emissiveStrength = mat.emissiveStrength;
+    matUBO.emissiveLight = mat.emissiveLight;
     auto texture = [&](bool use, const std::string& path, bool linear, uint32_t& useOut, uint32_t& slotOut) {
         if (use && !path.empty()) {
             slotOut = textures.Slot(path, linear);
@@ -250,6 +251,7 @@ void LegacyEquivalence(const fs::path& repo, const std::vector<fs::path>& extraF
         m.ao = unit(random);
         m.emissive = Vec3(unit(random), unit(random), unit(random));
         m.emissiveStrength = coin(random) ? 0.0f : unit(random) * 5.0f;
+        m.emissiveLight = coin(random) ? 0.0f : std::max(unit(random), 0.0f);
         m.reflectionStrength = coin(random) ? 1.0f : unit(random);
         m.specular = unit(random);
         m.opacity = unit(random);
@@ -480,7 +482,7 @@ void LightmapLayersAndOldPrograms()
     CHECK(CompileStandardMaterial(&lit, nullptr, slots, out, 0, &blocks));
     const uint32_t lightmap = slots.slots.at({"textures/lightmap.png", false}), a = slots.slots.at({"textures/a.png", false}),
                    b = slots.slots.at({"textures/b.png", false});
-    CHECK(out.lightmapTextureIndex == lightmap && out.reserved == 0);
+    CHECK(out.lightmapTextureIndex == lightmap && out.surfaceDetail == 0);
     CHECK(out.textureChannels & kStandardUnlit);
     CHECK(out.layerCount == 2 && out.layerBase != 0 && blocks.BlockSize(out.layerBase) == 2 * kStandardLayerVec4s);
     const auto* packed = blocks.Data() + out.layerBase;

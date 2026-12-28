@@ -41,6 +41,7 @@ Json MaterialToJson(const MaterialComponent& material)
         {"ao", material.ao},
         {"emissive", Vec3Json(material.emissive)},
         {"emissiveStrength", material.emissiveStrength},
+        {"emissiveLight", material.emissiveLight},
         {"reflectionStrength", material.reflectionStrength},
         {"specular", material.specular},
         {"opacity", material.opacity},
@@ -126,6 +127,8 @@ bool ApplyMaterialProperties(MaterialComponent& material, const Json& properties
             if (!requireNumber(material.ao, 0.0f, 1.0f)) return false;
         } else if (name == "emissiveStrength") {
             if (!requireNumber(material.emissiveStrength, 0.0f, 1.0e6f)) return false;
+        } else if (name == "emissiveLight") {
+            if (!requireNumber(material.emissiveLight, 0.0f, 100.0f)) return false;
         } else if (name == "reflectionStrength") {
             if (!requireNumber(material.reflectionStrength, 0.0f, 1.0f)) return false;
         } else if (name == "specular") {

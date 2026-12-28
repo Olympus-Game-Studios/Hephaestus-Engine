@@ -51,11 +51,11 @@ bool SkipControlDown(const InputSystem& input)
 }
 
 // Input follows the cinematic from the last frame: held while one blocks it; a skip control pressed skips it.
-void HandleCinematicInput(Scene& scene, InputSystem& input)
+void HandleCinematicInput(Scene& scene, InputSystem& input, bool menuOpen)
 {
     CinematicState* state = GetCinematicState(scene);
-    input.SetGameplaySuppressed(state && state->blockInput);
-    if (!state) return;
+    input.SetGameplaySuppressed((state && state->blockInput) || menuOpen);
+    if (!state || menuOpen) return;
     const bool down = SkipControlDown(input);
     if (down && !state->skipHeld && state->skippable && scene.GetRegistry().valid(state->owner)) {
         if (auto* timeline = scene.GetRegistry().try_get<TimelineComponent>(state->owner)) Timeline::Skip(*timeline);
@@ -77,7 +77,7 @@ bool RunSimulationStep(const SimulationStepContext& context, float realDt)
     }
     float dt = scaled();
 
-    if (context.input) HandleCinematicInput(scene, *context.input);
+    if (context.input) HandleCinematicInput(scene, *context.input, context.menuOpen);
     if (context.audio) {
         UpdateSceneAudioSources(scene, *context.audio);
     }
@@ -116,7 +116,8 @@ bool RunSimulationStep(const SimulationStepContext& context, float realDt)
     // Timelines after physics so their keyed transforms win this frame, and before animation so a clip key
     // starts its clip this frame.
     // A hitch (a long load on one frame) holds timelines rather than jumping over what they would have shown; a
-    // cinematic whose music leads follows the music instead.
+    // cinematic whose music leads follows the music instead, except in a fixed-step run, where only game time counts
+    // (so a capture or export shows the same frame every run).
     constexpr float kMaxTimelineStep = 0.1f;
     Timeline::Tick(scene, std::min(dt, kMaxTimelineStep), [&](Entity target, const std::string& function) {
         if (context.lua && context.lua->CallEntityFunction(function, target, {})) return;
@@ -124,7 +125,7 @@ bool RunSimulationStep(const SimulationStepContext& context, float realDt)
             context.pluginScripts->CallEntityFunction(static_cast<uint32_t>(target), function, {},
                                                       LuaScriptSlot::Gameplay);
         }
-    }, context.audio);
+    }, context.audio, !context.fixedStep);
     // A cinematic that ended or was skipped may continue in, or hand over to, another scene.
     if (CinematicState* state = GetCinematicState(scene); state && !state->requestScene.empty()) {
         const std::string path = std::move(state->requestScene);

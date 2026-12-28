@@ -647,6 +647,22 @@ void CollectTitles(const AnimationAsset& asset, double time, std::vector<ActiveT
     if (ActiveShot(asset, time, shot, local, hold) && shot != &asset) CollectTitles(*shot, local, out);
 }
 
+void CollectUpcomingTitles(const AnimationAsset& asset, double time, double window, std::vector<ActiveTitle>& out)
+{
+    // shortcut: the sequence's own titles only, not those inside shots; warm shots' titles if they stall too.
+    for (const AnimationTrack& track : asset.tracks) {
+        if (track.muted) continue;
+        for (const TitleSection& s : track.titles) {
+            if (s.muted || s.text.empty() || s.time <= time || s.time - time > window) continue;
+            ActiveTitle t = TitleTemplate(s.style);
+            t.text = s.text;
+            if (s.size > 0.0f) t.size = s.size;
+            t.opacity = 0.0f;
+            out.push_back(std::move(t));
+        }
+    }
+}
+
 } // namespace Hephaestus::SequencePlayer
 
 namespace Hephaestus {

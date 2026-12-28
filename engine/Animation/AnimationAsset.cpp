@@ -251,7 +251,10 @@ Json TrackToJson(const AnimationTrack& t)
     }
     case AnimationTrackKind::Motion: {
         const MotionSettings& m = t.motion;
-        const char* kind = m.kind == MotionKind::LookAt ? "lookAt" : m.kind == MotionKind::Orbit ? "orbit" : "followPath";
+        const char* kind = m.kind == MotionKind::LookAt ? "lookAt"
+                         : m.kind == MotionKind::Orbit  ? "orbit"
+                         : m.kind == MotionKind::Chase  ? "chase"
+                                                        : "followPath";
         out["motion"] = {{"kind", kind}, {"target", m.target}, {"orient", m.orient}, {"bank", m.bank}, {"lookAhead", m.lookAhead},
                          {"offset", m.offset}, {"loop", m.loop}, {"world", m.world}, {"radius", m.radius}, {"height", m.height}};
         if (!t.curves[0].Empty()) out["progress"] = CurveToJson(t.curves[0]);
@@ -366,7 +369,10 @@ bool TrackFromJson(const Json& in, AnimationTrack& t, std::string& error)
     case AnimationTrackKind::Motion: {
         const Json m = in.value("motion", Json::object());
         const std::string kind = m.value("kind", std::string("followPath"));
-        t.motion.kind = kind == "lookAt" ? MotionKind::LookAt : kind == "orbit" ? MotionKind::Orbit : MotionKind::FollowPath;
+        t.motion.kind = kind == "lookAt" ? MotionKind::LookAt
+                      : kind == "orbit"  ? MotionKind::Orbit
+                      : kind == "chase"  ? MotionKind::Chase
+                                         : MotionKind::FollowPath;
         t.motion.target = m.value("target", 0u);
         t.motion.orient = m.value("orient", true);
         t.motion.bank = m.value("bank", 0.0f);

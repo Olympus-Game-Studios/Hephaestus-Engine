@@ -25,6 +25,7 @@ private:
     ColorPropertyEditor* m_albedo = nullptr;
     ColorPropertyEditor* m_emissive = nullptr;
     NumericPropertyEditor* m_emissiveStrength = nullptr;
+    NumericPropertyEditor* m_emissiveLight = nullptr;
     NumericPropertyEditor* m_metallic = nullptr;
     NumericPropertyEditor* m_roughness = nullptr;
     NumericPropertyEditor* m_opacity = nullptr;

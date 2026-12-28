@@ -340,6 +340,7 @@ void CaptureMaterial(const MaterialComponent& material, JsonValue& data) {
     data.objectValue["ao"] = MakeNumber(material.ao);
     data.objectValue["emissive"] = MakeVec3(material.emissive);
     data.objectValue["emissiveStrength"] = MakeNumber(material.emissiveStrength);
+    data.objectValue["emissiveLight"] = MakeNumber(material.emissiveLight);
     data.objectValue["reflectionStrength"] = MakeNumber(material.reflectionStrength);
     data.objectValue["specular"] = MakeNumber(material.specular);
     data.objectValue["opacity"] = MakeNumber(material.opacity);
@@ -395,6 +396,9 @@ void ApplyMaterial(MaterialComponent& material, const JsonValue& data) {
     }
     if (const JsonValue* emissiveValue = data.Find("emissive")) {
         ParseVec3(*emissiveValue, material.emissive);
+    }
+    if (const JsonValue* lightValue = data.Find("emissiveLight"); lightValue && lightValue->IsNumber()) {
+        material.emissiveLight = static_cast<float>(lightValue->AsNumber());
     }
     if (const JsonValue* emissiveStrengthValue = data.Find("emissiveStrength")) {
         if (emissiveStrengthValue->IsNumber()) {
@@ -507,6 +511,8 @@ void CaptureLight(const LightComponent& light, JsonValue& data) {
     data.objectValue["color"] = MakeVec3(light.color);
     data.objectValue["intensity"] = MakeNumber(light.intensity);
     data.objectValue["range"] = MakeNumber(light.range);
+    data.objectValue["areaWidth"] = MakeNumber(light.areaWidth);
+    data.objectValue["areaHeight"] = MakeNumber(light.areaHeight);
     data.objectValue["innerConeAngle"] = MakeNumber(light.innerConeAngle);
     data.objectValue["outerConeAngle"] = MakeNumber(light.outerConeAngle);
     data.objectValue["direction"] = MakeVec3(light.direction);
@@ -520,6 +526,7 @@ void CaptureLight(const LightComponent& light, JsonValue& data) {
     data.objectValue["shadowMaxDistance"] = MakeNumber(light.shadowMaxDistance);
     data.objectValue["sunAngularDiameter"] = MakeNumber(light.sunAngularDiameter);
     data.objectValue["rayTracedShadows"] = MakeBool(light.rayTracedShadows);
+    data.objectValue["shadowPriority"] = MakeNumber(static_cast<int>(light.shadowPriority));
 }
 
 void ApplyLight(LightComponent& light, const JsonValue& data) {
@@ -547,6 +554,8 @@ void ApplyLight(LightComponent& light, const JsonValue& data) {
             light.range = static_cast<float>(rangeValue->AsNumber());
         }
     }
+    if (const JsonValue* w = data.Find("areaWidth"); w && w->IsNumber()) light.areaWidth = std::max(0.01f, static_cast<float>(w->AsNumber()));
+    if (const JsonValue* h = data.Find("areaHeight"); h && h->IsNumber()) light.areaHeight = std::max(0.01f, static_cast<float>(h->AsNumber()));
     if (const JsonValue* innerValue = data.Find("innerConeAngle")) {
         if (innerValue->IsNumber()) {
             light.innerConeAngle = static_cast<float>(innerValue->AsNumber());
@@ -603,6 +612,10 @@ void ApplyLight(LightComponent& light, const JsonValue& data) {
     }
     if (const JsonValue* rayTracedValue = data.Find("rayTracedShadows")) {
         light.rayTracedShadows = ParseBoolLike(*rayTracedValue, light.rayTracedShadows);
+    }
+    if (const JsonValue* priorityValue = data.Find("shadowPriority"); priorityValue && priorityValue->IsNumber()) {
+        light.shadowPriority = static_cast<LightComponent::ShadowPriority>(
+            std::clamp(static_cast<int>(priorityValue->AsNumber()), -1, 2));
     }
 }
 
@@ -1894,6 +1907,7 @@ std::string LightTypeToString(LightType type) {
     switch (type) {
         case LightType::Directional: return "Directional";
         case LightType::Spot: return "Spot";
+        case LightType::Area: return "Area";
         default: return "Point";
     }
 }
@@ -1901,6 +1915,7 @@ std::string LightTypeToString(LightType type) {
 LightType ParseLightType(const std::string& str) {
     if (str == "Directional") return LightType::Directional;
     if (str == "Spot") return LightType::Spot;
+    if (str == "Area") return LightType::Area;
     return LightType::Point;
 }
 

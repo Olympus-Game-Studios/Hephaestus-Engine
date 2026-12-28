@@ -221,6 +221,27 @@ bool EvaluateMotion(Scene& scene, Entity object, Entity target, const AnimationT
         out.rotation = Facing(scene, object, vnorm(d), worldUp, 0.0f, currentRotation);
         return true;
     }
+    case MotionKind::Chase: {
+        // Ride with the target: the offset is in its own frame (+X forward, Y up, Z across), so the camera stays
+        // behind and above it through every turn; look at it (lookAhead metres in front of it).
+        const Mat4 frame = scene.GetWorldTransform(target);
+        const float* f = frame.m;
+        const Vec3 forward = vnorm(Vec3(f[0], f[1], f[2]));
+        const Vec3 up = vnorm(Vec3(f[4], f[5], f[6]));
+        const Vec3 across = vnorm(Vec3(f[8], f[9], f[10]));
+        const Vec3 centre(f[12], f[13], f[14]);
+        const Vec3 position = vadd(centre, vadd(vscale(forward, offset.x), vadd(vscale(up, offset.y), vscale(across, offset.z))));
+        out.setsPosition = true;
+        out.position = ToParentPoint(scene, object, position);
+        const Vec3 aim = vsub(vadd(centre, vscale(forward, m.lookAhead)), position);
+        if (vlen(aim) > 1e-5f) {
+            // bank 0 keeps the horizon level; 1 rolls with the target.
+            const Vec3 lean = vnorm(vadd(vscale(worldUp, 1.0f - std::clamp(m.bank, 0.0f, 1.0f)), vscale(up, std::clamp(m.bank, 0.0f, 1.0f))));
+            out.setsRotation = true;
+            out.rotation = Facing(scene, object, vnorm(aim), vlen(lean) > 1e-5f ? lean : worldUp, 0.0f, currentRotation);
+        }
+        return true;
+    }
     case MotionKind::Orbit: {
         const Vec3 centre = vadd(WorldPosition(scene, target), offset);
         const float angle = (track.curves[0].Empty() ? 0.0f : track.curves[0].Evaluate(time)) / kRadToDeg;

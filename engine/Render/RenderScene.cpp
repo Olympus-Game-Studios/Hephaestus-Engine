@@ -34,12 +34,12 @@ Mat4 LocalMatrix(const Vec3& position, const Vec3& rotation, const Vec3& scale)
     return local.GetLocalMatrix();
 }
 
-Vec3 LightDirection(const TransformComponent& transform)
+Vec3 LightAxis(const TransformComponent& transform, const Vec3& local)
 {
     Mat4 rotation = Mat4::RotationZ(transform.rotation.z);
     rotation = Mat4::Multiply(Mat4::RotationY(transform.rotation.y), rotation);
     rotation = Mat4::Multiply(Mat4::RotationX(transform.rotation.x), rotation);
-    return vnorm(Mat4::TransformDirection(rotation, Vec3(0, 0, -1)));
+    return vnorm(Mat4::TransformDirection(rotation, local));
 }
 
 bool SameParts(const std::vector<size_t>& parts, const MeshRendererComponent& mesh)
@@ -770,18 +770,19 @@ void RenderScene::syncOthers(Scene& scene)
 
     m_lights.clear();
     m_stats.tracedLights = 0;
+    m_stats.areaLights = 0;
     for (entt::entity entity : registry.view<LightComponent>()) {
         RenderLight& out = m_lights.emplace_back();
         out.entity = entity;
         out.entityId = static_cast<uint32_t>(entity);
         out.light = registry.get<LightComponent>(entity);
         m_stats.tracedLights += out.light.rayTracedShadows ? 1 : 0;
+        m_stats.areaLights += out.light.type == LightType::Area ? 1 : 0;
         if (const auto* transform = registry.try_get<TransformComponent>(entity)) {
             out.hasTransform = true;
             out.position = transform->position;
-            if (out.light.type == LightType::Directional || out.light.type == LightType::Spot) {
-                out.direction = LightDirection(*transform);
-            }
+            if (out.light.type != LightType::Point) out.direction = LightAxis(*transform, Vec3(0, 0, -1));
+            if (out.light.type == LightType::Area) out.right = LightAxis(*transform, Vec3(1, 0, 0));
             out.world = resolveWorld(static_cast<uint32_t>(entt::to_entity(entity)), 0)->world;
         } else {
             out.world = Mat4::Identity();

@@ -270,6 +270,9 @@ UniversalMaterial LowerMaterial(const MaterialComponent& m, std::vector<std::str
     if (m.reflectionStrength != 1.0f) {
         out.extensions.push_back({kStandardEnvironmentReflection, 1, false, {{"strength", m.reflectionStrength}}});
     }
+    if (m.emissiveLight > 0.0f) {
+        out.extensions.push_back({kStandardEmissiveLight, 1, false, {{"strength", m.emissiveLight}}});
+    }
     if (m.refraction != 0.0f) {
         out.extensions.push_back({kHephaestusRefraction, 1, false, {{"value", m.refraction}}});
         Note(diagnostics, "refraction is reserved: kept as an extension, no renderer reads it");

@@ -134,6 +134,7 @@ bool ParseMaterialAsset(json root, MaterialAssetDocument& out, std::string& erro
     read.Number("ao", m.ao);
     read.Color("emissive", m.emissive);
     read.Number("emissiveStrength", m.emissiveStrength);
+    read.Number("emissiveLight", m.emissiveLight);
     read.Number("reflectionStrength", m.reflectionStrength);
     read.Number("specular", m.specular);
     read.Number("opacity", m.opacity);
@@ -207,7 +208,7 @@ bool IsMaterialAssetKey(const std::string& key)
 {
     static const char* const kKeys[] = {
         "name", "formatVersion", "graph", "extensions", "compatibility", "albedo", "metallic", "roughness", "ao", "emissive",
-        "emissiveStrength", "reflectionStrength", "specular", "opacity", "opacityMask", "refraction", "blendMode",
+        "emissiveStrength", "emissiveLight", "reflectionStrength", "specular", "opacity", "opacityMask", "refraction", "blendMode",
         "useAlbedoTexture", "albedoTexturePath", "useNormalTexture", "normalTexturePath", "useRoughnessTexture",
         "roughnessTexturePath", "useMetallicTexture", "metallicTexturePath", "useAoTexture", "aoTexturePath",
         "useLightmap", "lightmapTexturePath", "layers", "deform", "roughnessChannel", "metallicChannel", "aoChannel", "useWorldAlignedTexture", "worldTextureScale"};
@@ -224,6 +225,11 @@ void StoreMaterialAssetValues(const MaterialComponent& material, const std::stri
     root["ao"] = material.ao;
     root["emissive"] = {material.emissive.x, material.emissive.y, material.emissive.z};
     root["emissiveStrength"] = material.emissiveStrength;
+    if (material.emissiveLight > 0.0f) {
+        root["emissiveLight"] = material.emissiveLight;
+    } else {
+        root.erase("emissiveLight");
+    }
     root["specular"] = material.specular;
     root["opacity"] = material.opacity;
     root["opacityMask"] = material.opacityMask;

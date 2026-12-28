@@ -24,7 +24,7 @@ enum class MaterialCoverage : uint8_t;
 
 /// Raised whenever the same UniversalMaterial would compile to different data. Compiled data is never stored
 /// outside the running renderer, so a new version only needs every entry rebuilt, which a renderer start does.
-inline constexpr uint32_t kStandardMaterialCompilerVersion = 3;
+inline constexpr uint32_t kStandardMaterialCompilerVersion = 4;
 
 /// One material as the Standard shaders read it (shaders/triangle.frag, material_common.glsl). The layout is part of
 /// kMaterialShaderInterfaceVersion: compiled Material Graph programs read it too.
@@ -36,7 +36,7 @@ struct alignas(16) MaterialUBO {
     float metallicPadding1;
     float metallicPadding2;
     Vec3 emissive;
-    float emissivePadding;
+    float emissiveLight;      // how much the glow lights nearby surfaces (EmissiveLights.h); no shader reads it
     float roughness;
     float ao;
     float emissiveStrength;
@@ -62,7 +62,7 @@ struct alignas(16) MaterialUBO {
     uint32_t graphParameterBase; // first vec4 of the material's graph parameter block (binding 9); 0: none
     uint32_t deformBase;      // first of the vertex deformation's two vec4s (triangle.vert); 0: none
     uint32_t graphTextureSlots[16]; // shaders/triangle.frag graphTextureSlots, read by compiled material graphs
-    uint32_t reserved;            // stays 0: programs of the Foundations branch read a layer count here
+    uint32_t surfaceDetail;       // bits below; the material alone leaves it 0, the draw list fills it per mesh
     uint32_t lightmapTextureIndex; // 0 (the default texture's slot): no lightmap
     uint32_t layerCount;
     uint32_t layerBase;           // first vec4 of the layers (kStandardLayerVec4s each) in the parameter blocks
@@ -78,6 +78,11 @@ static_assert(offsetof(MaterialUBO, layerBase) == 220 && sizeof(MaterialUBO) == 
 /// Bit of MaterialUBO::textureChannels: no dynamic light reaches the surface (layers, a lightmap, additive or multiply
 /// blending), so triangle.frag draws it with unlitColor.
 inline constexpr uint32_t kStandardUnlit = 0x100;
+
+/// MaterialUBO::surfaceDetail: the low 16 bits hold the slot of the mesh's detail normals (DetailBake.h).
+inline constexpr uint32_t kSurfaceDetailNormals = 0x10000; ///< draw with the map's normals (a simpler version is drawn)
+inline constexpr uint32_t kSurfaceDetailBaked = 0x20000;   ///< the mesh has surface detail (the Levels view)
+inline constexpr uint32_t kSurfaceDetailLevelShift = 18;   ///< the version drawn, 3 bits (the Levels view)
 
 /// Vec4s a texture layer takes in the parameter blocks (shaders/material_layers.glsl).
 inline constexpr uint32_t kStandardLayerVec4s = 10;

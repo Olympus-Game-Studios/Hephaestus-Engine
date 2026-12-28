@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -11,5 +12,9 @@ bool LoadHdrImageRgba(const std::string& path, std::vector<float>& outPixels, in
 
 /// Whether a file extension (".hdr", ".EXR", ...) is one LoadHdrImageRgba reads.
 bool IsHdrImageExtension(std::string extension);
+
+/// A float as a 16-bit half (round to nearest even). Values past the largest half (65504), such as an HDRI's sun,
+/// become 65504 rather than infinity, so they stay the brightest finite value when filtered.
+uint16_t FloatToHalf(float value);
 
 } // namespace Hephaestus

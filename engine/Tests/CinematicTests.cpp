@@ -368,6 +368,13 @@ bool TestTitles()
     out.clear();
     SequencePlayer::CollectTitles(seq, 4.5, out);
     ok &= Check(out.size() == 1 && Near(out[0].opacity, 0.5), "a title fades out");
+    out.clear();
+    SequencePlayer::CollectUpcomingTitles(seq, 0.5, 8.0, out);
+    ok &= Check(out.size() == 1 && Near(out[0].opacity, 0.0) && out[0].style == TitleStyle::LowerThird,
+                "a title about to show is warmed invisibly");
+    out.clear();
+    SequencePlayer::CollectUpcomingTitles(seq, 1.5, 8.0, out);
+    ok &= Check(out.empty(), "a title already showing is not warmed again");
 
     // The overlay draws bars for the letterbox and the text, over the game's UI.
     CinematicState state;

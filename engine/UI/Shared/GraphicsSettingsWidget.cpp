@@ -296,6 +296,14 @@ void GraphicsSettingsWidget::RebuildSettings()
             toggle->setChecked(value != 0.0);
             connect(toggle, &QCheckBox::toggled, this, [store](bool on) { store(on ? 1.0 : 0.0); });
             editor = toggle;
+        } else if (std::string_view(info.key) == "upscaler") {
+            auto* names = new QComboBox(m_settings);
+            for (int i = int(info.minimum); i <= int(info.maximum); ++i) {
+                names->addItem(QString::fromLatin1(UpscalerName(Upscaler(i))));
+            }
+            names->setCurrentIndex(int(value));
+            connect(names, &QComboBox::currentIndexChanged, this, [store](int chosen) { store(chosen); });
+            editor = names;
         } else if (info.kind == QualitySettingKind::Scale) {
             auto* spin = new QDoubleSpinBox(m_settings);
             spin->setRange(info.minimum, info.maximum);

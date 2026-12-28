@@ -208,6 +208,7 @@ struct UniversalMaterial {
 
 /// Extensions lowering produces from Standard fields.
 inline constexpr const char* kStandardEnvironmentReflection = "standard.environmentReflection"; ///< {"strength"}
+inline constexpr const char* kStandardEmissiveLight = "standard.emissiveLight"; ///< {"strength"}
 inline constexpr const char* kHephaestusRefraction = "hephaestus.refraction"; ///< {"value"}: reserved, unused
 /// Renderer-specific capability: a graph node whose body is Standard GLSL (a plugin node), compiled into the material's
 /// Standard program; no other renderer can evaluate it.

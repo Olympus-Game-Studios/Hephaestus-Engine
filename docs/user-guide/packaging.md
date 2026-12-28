@@ -44,11 +44,12 @@ MyGame/
 ├── assets/                  Your scenes, scripts, materials, textures and so on
 ├── shaders/                 Compiled shaders
 ├── Plugins/                 Content from your enabled plugins
+├── .hephaestus/ddc/         Prepared simpler versions of your models
 ├── build_manifest.json      What went into this build
 └── ThirdPartyNotices.txt    Licences for the libraries the game uses
 ```
 
-Ship the whole folder. Players run `MyGame.exe`. You can set a custom icon with **Application Icon** under **Edit > Settings > Project Settings > Build**.
+Ship the whole folder. Players run `MyGame.exe`. While packaging, the build prepares the simpler versions of every model (see [Simpler versions of big models](content-browser.md#simpler-versions-of-big-models)) by running the packaged game once; it reuses the ones the editor already made, and its report is `MyGame_mesh_levels.log` beside the package. You can set a custom icon with **Application Icon** under **Edit > Settings > Project Settings > Build**.
 
 Your game writes its log and crash dumps to `%LOCALAPPDATA%\MyGame\` rather than its own folder, so it works fine from read only places like a Steam install. If players report a crash, that's where to ask them to look.
 
@@ -71,6 +72,14 @@ Hephaestus is **source available**, not open source. This is just a friendly sum
 Packaging copies `ThirdPartyNotices.txt` into your game automatically, which covers the open source libraries Hephaestus uses. Keep it with your game.
 
 
-## Upscaling
+## Graphics settings and upscaling
 
-The player's graphics.ini (next to the quality tier) can also say `upscaling = <mode>` and `target_fps = <n>`. Modes: `Native` (full size, as before), `NativeAA` (full size with temporal anti-aliasing), `Quality`, `Balanced` and `Performance` (the scene drawn at 67%, 58% or 50% of each side and upscaled over frames), and `Dynamic` (between 50% and full size, holding the target frame rate). `upscaler = <name>` picks what makes the full-size picture: `Engine` (the engine's own temporal upscaler, the default), `FSR1` (AMD FSR 1: spatial, sharp and cheap, without temporal anti-aliasing; only when the scene is drawn smaller) or `FSR3` (AMD FSR 3.1: temporal, also as native anti-aliasing with `NativeAA`). FSR 3.1 needs AMD's `amd_fidelityfx_vk.dll`, which Windows packages ship beside the game; where it cannot run the engine's upscaler is used and the log says so. Game menus set it with Lua `Graphics.setUpscaling(mode, targetFps, upscaler)`, which saves it; `Graphics.getUpscaling()` returns the mode, the target, the current scale, the drawn size, the upscaler in use and whether FSR 3.1 is available (hide it when not). `--upscaling <mode>` and `--upscaler <name>` override them for one run (benchmarks). For measurements and offline renders the player also takes `--lod-error <pixels>` (automatic decimation's threshold; 0 draws original geometry), `--no-batching`, `--capture <seconds> <png>` and `--export <dir>` with `--export-fps` and `--export-supersample` (every frame as a PNG; run `--help` for the list). Upscaling applies in Play and in packaged games, not in the editor's own viewport. A camera with a physical lens can turn on **Depth of Field** and **Motion Blur** in the Inspector.
+**Project defaults.** **Project Settings > Graphics** sets what a new player starts with, for each quality profile and renderer: see [Graphics settings](graphics-settings.md). Everything draws at native resolution unless you choose otherwise. In the editor, the viewport's quality menu has **Resolution in Play** and **Upscaler in Play** to preview any combination in Play; an upscaler this machine cannot run is greyed out with the reason.
+
+**Players.** Every packaged game has a graphics screen: bind an input action named `GraphicsSettings` (or call Lua `Graphics.openSettings()` from a menu button) and players can change visual quality, resolution, upscaler and the dynamic resolution target and minimum with keyboard, mouse or gamepad. Only upscalers the machine can run are offered. Each change takes effect at once and is saved to the player's `graphics.json`, over the project's defaults.
+
+**Upscalers.** `Engine` is the engine's own, and works with Temporal accumulation. `FSR1` (AMD FSR 1) is spatial, sharp and cheap, and only acts when the scene is drawn smaller. `FSR3` (AMD FSR 3.1) is temporal and can also be used at native resolution as anti-aliasing. FSR 3.1 needs AMD's `amd_fidelityfx_vk.dll`, which Windows packages ship beside the game; where it cannot run, the engine's upscaler is used and the log says so. While the scene is drawn smaller, textures are sampled at the sharpness of the full-size picture. Upscaling applies in Play and in packaged games, not in the editor's own viewport.
+
+**For one run** (benchmarks and offline renders) the player takes `--upscaling <mode>`, `--upscaler <name>`, `--lod-error <pixels>` (how far a simpler version of a model may stray; 0 draws original geometry), `--capture <seconds> <png>` and `--export <dir>` with `--export-fps` and `--export-supersample` (every frame as a PNG). `--help` lists them all.
+
+A camera with a physical lens can turn on **Depth of Field** and **Motion Blur** in the Inspector.

@@ -68,7 +68,7 @@ void DrawCinematicOverlay(const CinematicState& state, UIRenderer& renderer, UIV
     }
     // Titles are laid out on a 1080-line picture, so they keep their size and place at any resolution.
     const float scale = picture.height / 1080.0f;
-    for (const ActiveTitle& title : state.titles) {
+    for (const auto* list : {&state.titles, &state.warmTitles}) for (const ActiveTitle& title : *list) {
         std::string text = title.speaker.empty() ? title.text : title.speaker + ": " + title.text;
         const float points = title.size * scale;
         const int lines = 1 + static_cast<int>(std::count(text.begin(), text.end(), '\n'));

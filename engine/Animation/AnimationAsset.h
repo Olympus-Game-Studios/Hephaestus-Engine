@@ -38,8 +38,9 @@ enum class AnimationTrackKind {
 
 /// What a Motion track does. FollowPath moves the object along the path object's points by curves[0] (progress,
 /// 0 at the first point, 1 at the last); LookAt turns it to face another object; Orbit circles another object at
-/// curves[0] degrees around it.
-enum class MotionKind { FollowPath, LookAt, Orbit };
+/// curves[0] degrees around it; Chase is a camera rig that rides with another object (a ship), placed by offset in
+/// that object's own frame (behind, above, beside) and looking at it, leaning with it by bank.
+enum class MotionKind { FollowPath, LookAt, Orbit, Chase };
 
 struct MotionSettings {
     MotionKind kind = MotionKind::FollowPath;
@@ -47,7 +48,7 @@ struct MotionSettings {
     bool orient = true;      ///< face the way it travels (FollowPath) or the centre (Orbit)
     float bank = 0.0f;       ///< 0..1: how far it leans into turns, from its speed and the turn (FollowPath)
     float lookAhead = 0.0f;  ///< progress ahead it faces (0.05 looks 5% of the path ahead; FollowPath)
-    std::array<float, 3> offset{0.0f, 0.0f, 0.0f}; ///< along, up, across the path; or added to the target
+    std::array<float, 3> offset{0.0f, 0.0f, 0.0f}; ///< along, up, across the path (or the chased object); or added to the target
     bool loop = false;       ///< progress past 1 starts the path again
     bool world = true;       ///< world space; off uses the path's own points as the object's local position
     float radius = 5.0f;     ///< Orbit

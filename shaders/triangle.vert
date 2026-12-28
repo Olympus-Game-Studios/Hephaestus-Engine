@@ -70,6 +70,9 @@ layout(location = 3) out vec2 fragTexCoord;
 layout(location = 4) out vec4 fragLightSpacePos;
 layout(location = 5) flat out vec3 fragObjectPos;
 layout(location = 6) out vec2 fragLightmapUV;
+layout(location = 7) flat out mat3 fragNormalMatrix; // surface detail maps hold object-space normals
+
+layout(constant_id = 1) const bool EXTENDED_LIGHTING = false; // as triangle.frag has it
 
 void main() {
     mat4 model = pc.layer * instanceRows.rows[currentInstanceRow()].model;
@@ -87,4 +90,5 @@ void main() {
     fragColor = inColor;
     fragTexCoord = inTexCoord;
     fragLightmapUV = inLightmapUV;
+    if (EXTENDED_LIGHTING) fragNormalMatrix = normalMatrix;
 }

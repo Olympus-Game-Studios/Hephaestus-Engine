@@ -44,5 +44,16 @@ int main() {
     ok &= Check(!Hephaestus::LoadHdrImageRgba((file.parent_path() / "no_such_file.exr").string(), pixels, width, height),
                 "a missing file fails");
     std::filesystem::remove(file);
+
+    using Hephaestus::FloatToHalf;
+    ok &= Check(FloatToHalf(1.0f) == 0x3C00 && FloatToHalf(0.5f) == 0x3800 && FloatToHalf(-2.0f) == 0xC000 &&
+                    FloatToHalf(0.0f) == 0 && FloatToHalf(65504.0f) == 0x7BFF,
+                "halves of ordinary values");
+    ok &= Check(FloatToHalf(1.0f + 1.0f / 1024.0f) == 0x3C01 && FloatToHalf(1.0f + 1.0f / 2048.0f) == 0x3C00 &&
+                    FloatToHalf(1.0f + 3.0f / 2048.0f) == 0x3C02,
+                "halves round to nearest, ties to even");
+    ok &= Check(FloatToHalf(1.0e6f) == 0x7BFF && FloatToHalf(INFINITY) == 0x7C00 && FloatToHalf(std::ldexp(1.0f, -24)) == 0x0001 &&
+                    FloatToHalf(std::ldexp(1.0f, -26)) == 0,
+                "a sun past the half range stays finite; subnormals and underflow");
     return ok ? 0 : 1;
 }

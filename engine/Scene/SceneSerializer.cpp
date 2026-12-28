@@ -519,6 +519,8 @@ const char* LightTypeToString(LightType type)
         return "Directional";
     case LightType::Spot:
         return "Spot";
+    case LightType::Area:
+        return "Area";
     case LightType::Point:
     default:
         return "Point";
@@ -785,6 +787,9 @@ static LightType ParseLightType(const JsonValue& value, std::string& errorOut)
     }
     if (typeStr == "Spot") {
         return LightType::Spot;
+    }
+    if (typeStr == "Area") {
+        return LightType::Area;
     }
     if (typeStr == "Point") {
         return LightType::Point;
@@ -1385,7 +1390,8 @@ static bool DeserializeSceneText(Scene& scene, std::string_view contents, const 
                 }
             }
             for (auto [key, field] : {std::pair{"specular", &material.specular}, std::pair{"opacity", &material.opacity},
-                                      std::pair{"opacityMask", &material.opacityMask}}) {
+                                      std::pair{"opacityMask", &material.opacityMask},
+                                      std::pair{"emissiveLight", &material.emissiveLight}}) {
                 if (const JsonValue* value = materialObj->Find(key); value && value->IsNumber()) {
                     *field = static_cast<float>(value->AsNumber());
                 }
@@ -1505,6 +1511,10 @@ static bool DeserializeSceneText(Scene& scene, std::string_view contents, const 
                     light.range = static_cast<float>(rangeValue->AsNumber());
                 }
             }
+            if (const JsonValue* size = lightObj->Find("areaSize"); size && size->IsArray() && size->AsArray().size() == 2) {
+                light.areaWidth = std::max(0.01f, static_cast<float>(size->AsArray()[0].AsNumber()));
+                light.areaHeight = std::max(0.01f, static_cast<float>(size->AsArray()[1].AsNumber()));
+            }
             if (const JsonValue* attenuation = lightObj->Find("attenuation")) {
                 if (attenuation->IsObject()) {
                     if (const JsonValue* constantValue = attenuation->Find("constant")) {
@@ -1592,6 +1602,12 @@ static bool DeserializeSceneText(Scene& scene, std::string_view contents, const 
                     if (const JsonValue* rayTracedValue = shadowObj->Find("rayTraced")) {
                         if (rayTracedValue->IsBool()) {
                             light.rayTracedShadows = rayTracedValue->AsBool();
+                        }
+                    }
+                    if (const JsonValue* priorityValue = shadowObj->Find("priority")) {
+                        if (priorityValue->IsNumber()) {
+                            light.shadowPriority = static_cast<LightComponent::ShadowPriority>(
+                                std::clamp(static_cast<int>(priorityValue->AsNumber()), -1, 2));
                         }
                     }
                 }
@@ -2518,6 +2534,7 @@ std::string SceneSerializer::SerializeToString() const
             oss << "          \"ao\": " << FormatFloat(material->ao) << ",\n";
             oss << "          \"emissive\": " << FormatVec3(material->emissive) << ",\n";
             oss << "          \"emissiveStrength\": " << FormatFloat(material->emissiveStrength) << ",\n";
+          oss << "          \"emissiveLight\": " << FormatFloat(material->emissiveLight) << ",\n";
             oss << "          \"reflectionStrength\": " << FormatFloat(material->reflectionStrength) << ",\n";
             oss << "          \"specular\": " << FormatFloat(material->specular) << ",\n";
             oss << "          \"opacity\": " << FormatFloat(material->opacity) << ",\n";
@@ -2573,6 +2590,7 @@ std::string SceneSerializer::SerializeToString() const
             oss << "          \"color\": " << FormatVec3(light->color) << ",\n";
             oss << "          \"intensity\": " << FormatFloat(light->intensity) << ",\n";
             oss << "          \"range\": " << FormatFloat(light->range) << ",\n";
+          oss << "          \"areaSize\": [" << FormatFloat(light->areaWidth) << ", " << FormatFloat(light->areaHeight) << "],\n";
             oss << "          \"attenuation\": {\n";
             oss << "            \"constant\": " << FormatFloat(light->constant) << ",\n";
             oss << "            \"linear\": " << FormatFloat(light->linear) << ",\n";
@@ -2593,7 +2611,8 @@ std::string SceneSerializer::SerializeToString() const
             oss << "            \"extent\": " << FormatFloat(light->shadowExtent) << ",\n";
             oss << "            \"maxDistance\": " << FormatFloat(light->shadowMaxDistance) << ",\n";
             oss << "            \"sunSize\": " << FormatFloat(light->sunAngularDiameter) << ",\n";
-            oss << "            \"rayTraced\": " << (light->rayTracedShadows ? "true" : "false") << "\n";
+            oss << "            \"rayTraced\": " << (light->rayTracedShadows ? "true" : "false") << ",\n";
+            oss << "            \"priority\": " << static_cast<int>(light->shadowPriority) << "\n";
             oss << "          }\n";
             oss << "        }";
             componentBlocks.push_back(oss.str());

@@ -14,6 +14,7 @@ layout(location = 3) in vec2 fragTexCoord;
 layout(location = 4) in vec4 fragLightSpacePos;
 layout(location = 5) flat in vec3 fragObjectPos;
 layout(location = 6) in vec2 fragLightmapUV;
+layout(location = 7) flat in mat3 fragNormalMatrix; // written only while EXTENDED_LIGHTING
 
 layout(location = 0) out vec4 outColor;
 
@@ -21,8 +22,9 @@ layout(std140, set = 0, binding = 0) uniform UBO {
     mat4 view;
     mat4 proj;
     vec3 viewPos;
-    float shadingMode; // 0 = Lit, 1 = Unlit (Wireframe uses polygon mode)
+    float shadingMode; // 0 = Lit, 1 = Unlit, 2 = Levels view, 3 = Light cost view (Wireframe uses polygon mode)
     float time;        // seconds since the renderer started, for material graphs
+    float mipBias;     // material textures: log2(drawn / output size) while upscaling, so they keep output-size detail
 } ubo;
 
 // Material properties (set via push constants or additional descriptor sets)
@@ -60,7 +62,8 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     uint graphParameterBase;  // offset 136: first vec4 of the material's graph parameter block (materialParameters)
     uint deformBase;          // offset 140: the vertex deformation's first vec4 (triangle.vert); 0: none
     uvec4 graphTextureSlots[4]; // offset 144: texture slots a compiled material graph samples
-    uint reserved;            // offset 208: 0
+    uint surfaceDetail;       // offset 208: bits 0-15 the mesh's detail normals slot, 16 draw with them, 17 has surface
+                              // detail, 18-20 the version drawn (the Levels view)
     uint lightmapTextureIndex; // offset 212: baked lighting at the second UV set; 0: none
     uint layerCount;          // offset 216
     uint layerBase;           // offset 220: the layers' first vec4 in materialParameters
@@ -84,9 +87,10 @@ layout(set = 0, binding = 5) uniform sampler2D environmentMap;
 struct GridLight {
     vec4 positionRange;   // xyz, range
     vec4 colorIntensity;  // rgb, intensity
-    vec4 directionInner;  // spot: xyz direction, w inner cone (full aperture)
-    vec4 attenuation;     // xyz constant/linear/quadratic, w outer cone (spot)
-    vec4 shadow;          // x, y, w as pointShadowParams / spotShadowParams; z = 0 point, 1 point adding to baked light, 2 spot
+    vec4 directionInner;  // spot: xyz direction, w inner cone (full aperture); area: xyz facing, w half height
+    vec4 attenuation;     // xyz constant/linear/quadratic, w outer cone (spot); area: xyz right axis, w half width
+    vec4 shadow;          // x, y, w as pointShadowParams / spotShadowParams; z = 0 point, 0.75 a glowing object's point,
+                          // 1 point adding to baked light, 2 spot, 3 area
 };
 layout(std430, set = 0, binding = 11) readonly buffer GridLights { GridLight gridLights[]; };
 layout(std430, set = 0, binding = 12) readonly buffer GridCells {
@@ -98,6 +102,7 @@ layout(std430, set = 0, binding = 12) readonly buffer GridCells {
 #include "material_common.glsl"
 
 #define LAYER_ENVIRONMENT_UVS
+#define LAYER_MIP_BIAS ubo.mipBias
 #include "material_layers.glsl"
 #define CASCADE_SET 2
 #define CASCADE_SAMPLING
@@ -123,8 +128,9 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Ind
 // Standard Performance: shadow maps filtered with four gathers instead of blocker search and rotated taps. One compiled
 // program serves both Standard renderers; the pipeline sets this (VulkanPipeline::fastShadows).
 layout(constant_id = 0) const bool FAST_SHADOWS = false;
-// Camera-following probe grids, traced shadows, traced reflections and screen-space reflections. False when none of them is on, so the
-// driver removes their code (VulkanPipeline::extendedLighting).
+// Camera-following probe grids, traced shadows, traced reflections, screen-space reflections, area lights, surface detail
+// and the editor's Levels and Light cost views. False when none of them is on, so the driver removes their code
+// (VulkanPipeline::extendedLighting).
 layout(constant_id = 1) const bool EXTENDED_LIGHTING = false;
 
 // ═══════════════════════════════════════════════════════════════
@@ -643,9 +649,73 @@ vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
     return vec4(additive ? color * opacity : color, opacity);
 }
 
+// A glowing rectangle, by representative points: diffuse from the panel's point nearest the surface, specular from the
+// point nearest the reflected view ray, so a panel lights softly and shows as a shape in glossy surfaces.
+vec3 areaLight(GridLight light, vec3 N, vec3 V, vec3 albedo, float metallic, float roughness, vec3 F0) {
+    vec3 center = light.positionRange.xyz;
+    vec3 facing = light.directionInner.xyz;
+    vec3 right = light.attenuation.xyz;
+    vec3 up = cross(facing, right);
+    vec2 halfSize = vec2(light.attenuation.w, light.directionInner.w);
+    float range = light.positionRange.w - length(halfSize); // the grid's range reaches past the panel's corners
+    vec3 offset = fragWorldPos - center;
+    if (dot(offset, facing) <= 0.0) return vec3(0.0); // behind the panel
+    vec2 at = clamp(vec2(dot(offset, right), dot(offset, up)), -halfSize, halfSize);
+    vec3 nearest = center + right * at.x + up * at.y;
+    vec3 toNearest = nearest - fragWorldPos;
+    float distance = length(toNearest);
+    if (distance > range) return vec3(0.0);
+    vec3 Ld = toNearest / max(distance, 1e-4);
+    vec3 R = reflect(-V, N);
+    vec3 glint = nearest;
+    float along = dot(R, facing);
+    if (along < -1e-4) {
+        vec3 hit = fragWorldPos + R * (dot(center - fragWorldPos, facing) / along) - center;
+        at = clamp(vec2(dot(hit, right), dot(hit, up)), -halfSize, halfSize);
+        glint = center + right * at.x + up * at.y;
+    }
+    vec3 Ls = normalize(glint - fragWorldPos);
+    float emission = max(dot(facing, -Ld), 0.0); // a panel is brightest straight on
+    vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.w * dynamicFalloff(distance, range) * emission *
+                    spotShadow(vec4(light.shadow.xy, range, light.shadow.w), center);
+    vec3 H = normalize(V + Ls);
+    float NdotLs = max(dot(N, Ls), 0.0);
+    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
+    vec3 specular = DistributionGGX(N, H, roughness) * GeometrySmith(N, V, Ls, roughness) * F /
+                    (4.0 * max(dot(N, V), 0.0) * NdotLs + 0.0001);
+    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
+    return (kD * albedo / PI * max(dot(N, Ld), 0.0) + specular * NdotLs) * radiance;
+}
+
+// The editor's Levels view (which version each mesh draws; blue: it has surface detail) and Light cost view (how many
+// point, spot and area lights a pixel evaluates: 0 dark blue, 4 blue, 8 green, 12 yellow, 16 and more red).
+vec3 inspectionView(vec3 N, vec3 V) {
+    if (ubo.shadingMode > 2.5) {
+        const vec3 heat[5] = vec3[5](vec3(0.05, 0.05, 0.3), vec3(0.1, 0.4, 1.0), vec3(0.2, 0.85, 0.3), vec3(1.0, 0.9, 0.2),
+                                     vec3(1.0, 0.15, 0.1));
+        float t = min(float(lightGridCell().y) / 4.0, 4.0);
+        int band = min(int(t), 3);
+        return mix(heat[band], heat[band + 1], t - float(band)) * (0.5 + 0.5 * abs(dot(N, V)));
+    }
+    const vec3 palette[5] = vec3[5](vec3(0.55), vec3(0.25, 0.75, 0.3), vec3(0.85, 0.8, 0.2), vec3(0.95, 0.5, 0.15),
+                                    vec3(0.9, 0.2, 0.2));
+    vec3 tint = palette[min((material.surfaceDetail >> 18) & 7u, 4u)];
+    if ((material.surfaceDetail & 0x20000u) != 0u) tint = mix(tint, vec3(0.3, 0.5, 1.0), 0.35);
+    return tint * (0.35 + 0.65 * abs(dot(N, V)));
+}
+
 void main() {
     vec3 N = normalize(fragNormal);
+    if (EXTENDED_LIGHTING && (material.surfaceDetail & 0x10000u) != 0u) {
+        // Surface detail: a simpler version draws with the original's normals, baked over the second UV set.
+        vec4 detail = texture(materialTextures[(material.surfaceDetail & 0xFFFFu) % MAX_TEXTURE_SLOTS], fragLightmapUV);
+        if (detail.a > 0.5) N = normalize(fragNormalMatrix * (detail.xyz * 2.0 - 1.0));
+    }
     vec3 V = normalize(ubo.viewPos - fragWorldPos);
+    if (EXTENDED_LIGHTING && ubo.shadingMode > 1.5) {
+        outColor = vec4(inspectionView(N, V), 1.0);
+        return;
+    }
 
     Surface surface = evaluateSurfaceCoverage(N);
     vec3 albedo = surface.albedo;
@@ -697,6 +767,10 @@ void main() {
     uvec2 gridCell = lightGridCell();
     for (uint k = 0u; k < gridCell.y; ++k) {
         GridLight light = gridLights[gridCells[gridCell.x + k]];
+        if (EXTENDED_LIGHTING && light.shadow.z > 2.5) {
+            Lo += areaLight(light, N, V, albedo, metallic, roughness, F0);
+            continue;
+        }
         vec3 lightPos = light.positionRange.xyz;
         float range = light.positionRange.w;
         vec3 L = lightPos - fragWorldPos;

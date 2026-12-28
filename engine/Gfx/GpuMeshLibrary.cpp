@@ -3,12 +3,15 @@
 #include "RenderProfiling.h"
 #include "VulkanDevice.h"
 #include "../Assets/MeshLod.h"
+#include "../Assets/MeshSettings.h"
 #include "../Scene/Components.h"
 
 #include <meshoptimizer.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <iostream>
 
 namespace Hephaestus {
 
@@ -29,6 +32,24 @@ void WeldVertices(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices)
     vertices = std::move(kept);
 }
 
+// Culling relies on it, whoever built the MeshData.
+AABB VertexBounds(const std::vector<Vertex>& vertices)
+{
+    AABB box = EmptyAabb();
+    for (const Vertex& v : vertices) ExpandAabb(box, Vec3(v.pos[0], v.pos[1], v.pos[2]));
+    return box;
+}
+
+void LogLevels(const std::string& name, size_t indexCount, const std::vector<MeshLodLevel>& lods, bool cached,
+               std::chrono::steady_clock::time_point start)
+{
+    if (lods.empty()) return;
+    std::cout << "[MeshLod] " << name << ": " << indexCount / 3 << " triangles, levels";
+    for (const MeshLodLevel& lod : lods) std::cout << ' ' << lod.indexCount / 3;
+    std::cout << (cached ? " (cached, " : " (built, ")
+              << std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - start).count() << " ms)\n";
+}
+
 } // namespace
 
 void GpuMeshLibrary::Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks)
@@ -40,6 +61,7 @@ void GpuMeshLibrary::Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks)
 
 void GpuMeshLibrary::Shutdown()
 {
+    stopPreparations();
     if (m_device) {
         for (MeshGPU& mesh : m_meshes) {
             mesh.Destroy(m_device->allocator);
@@ -91,6 +113,177 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
         return MeshRendererComponent::InvalidMesh;
     }
 
+    const std::filesystem::path model = modelPath(sourcePath);
+    if (m_makeLevels && m_background && m_derivedDataWritable && !model.empty()) {
+        // The original at once; its levels and detail follow from the worker.
+        PreparedMesh original;
+        original.data = data;
+        original.indices = data.indices;
+        const size_t handle = AddMesh(uploadStatic(name, std::move(original), sourcePath, imported));
+        queuePreparation(handle, name, data, model);
+        return handle;
+    }
+    PreparedMesh prepared;
+    if (m_makeLevels) {
+        prepared = prepare(name, data, model, m_derivedData, m_derivedDataWritable);
+    } else {
+        prepared.data = data;
+        prepared.indices = data.indices;
+    }
+    return AddMesh(uploadStatic(name, std::move(prepared), sourcePath, imported));
+}
+
+void GpuMeshLibrary::ReplaceStaticMesh(size_t handle, const MeshData& data)
+{
+    if (!m_device || !m_makeLevels || handle >= m_meshes.size() || data.vertices.empty() || data.indices.empty()) return;
+    const MeshGPU& slot = m_meshes[handle];
+    if (slot.skinned) return;
+    const std::filesystem::path model = modelPath(slot.sourcePath);
+    if (m_background && m_derivedDataWritable && !model.empty()) {
+        queuePreparation(handle, slot.name, data, model); // the current geometry stays until it is ready
+        return;
+    }
+    replace(handle, prepare(slot.name, data, model, m_derivedData, m_derivedDataWritable));
+}
+
+void GpuMeshLibrary::replace(size_t handle, PreparedMesh prepared)
+{
+    ScopedRenderCost uploadCost(Costs().meshUploads);
+    MeshGPU& slot = m_meshes[handle];
+    MeshGPU fresh = uploadStatic(slot.name, std::move(prepared), slot.sourcePath, slot.imported);
+    fresh.sourceKey = slot.sourceKey;
+    fresh.previewLod = slot.previewLod;
+    retire(std::move(slot));
+    m_meshes[handle] = std::move(fresh);
+    if (m_hooks.added) m_hooks.added(m_meshes[handle]);
+    ++m_boundsRevision;
+}
+
+void GpuMeshLibrary::SetDerivedDataRoot(const std::filesystem::path& root, bool writable)
+{
+    if (root == m_derivedRoot && writable == m_derivedDataWritable) return;
+    stopPreparations(); // the worker reads the cache
+    m_derivedRoot = root;
+    m_derivedDataWritable = writable;
+    m_derivedData.SetRoot(root);
+}
+
+std::filesystem::path GpuMeshLibrary::modelPath(const std::filesystem::path& sourcePath) const
+{
+    if (sourcePath.empty() || sourcePath.generic_string().rfind("builtin://", 0) == 0) return {};
+    return sourcePath.is_relative() && !m_derivedRoot.empty() ? m_derivedRoot / sourcePath : sourcePath;
+}
+
+GpuMeshLibrary::PreparedMesh GpuMeshLibrary::prepare(const std::string& name, const MeshData& input,
+                                                     const std::filesystem::path& model, DerivedDataCache& cache,
+                                                     bool writable, const std::atomic<bool>* cancelled)
+{
+    PreparedMesh out;
+    out.data = input;
+    // The model's Optimise settings (.hpmesh): its automatic levels and whether they keep its surface detail.
+    MeshLodSettings settings = model.empty() ? MeshLodSettings{} : MeshSettings::LoadLodSettings(model);
+    // Surface detail (automatic unless the model says otherwise) may give the mesh its own second UV set (derived
+    // data, the same every time); it is uploaded so.
+    if (!model.empty() && settings.enabled && settings.detail != MeshLodSettings::SurfaceDetail::Off &&
+        input.indices.size() / 3 >= settings.minTriangles) {
+        std::string error;
+        out.hasDetail = PrepareSurfaceDetail(out.data, settings, &cache, writable, out.detail, error, &out.choice);
+        if (!out.hasDetail) {
+            out.data = input;
+            if (!error.empty()) std::cout << "[SurfaceDetail] " << name << ": " << error << "; drawn without it\n";
+        }
+    }
+    // Coarser levels follow the original's indices in the same buffer: the original stays at offset 0.
+    out.indices = out.data.indices;
+    if (cancelled && cancelled->load()) return out;
+    const auto start = std::chrono::steady_clock::now();
+    MeshLodSource source = MeshLodSource::None;
+    out.lods = GetMeshLods(out.data, out.indices, settings, &cache, writable, &source);
+    out.lodsFromCache = source == MeshLodSource::Cache;
+    LogLevels(name, out.data.indices.size(), out.lods, out.lodsFromCache, start);
+    if (source == MeshLodSource::Built && cache.HasRoot() && !writable) {
+        std::cout << "[MeshLod] " << name << ": levels were not prepared when the game was built; built them now\n";
+    }
+    return out;
+}
+
+void GpuMeshLibrary::queuePreparation(size_t handle, const std::string& name, const MeshData& input,
+                                      const std::filesystem::path& model)
+{
+    cancelPreparation(handle);
+    Job job{handle, m_nextJobToken++, name, input, model, std::make_shared<std::atomic<bool>>(false)};
+    m_jobTokens[handle] = {job.token, job.cancelled};
+    {
+        std::lock_guard lock(m_jobMutex);
+        m_jobs.push_back(std::move(job));
+    }
+    if (!m_worker.joinable()) {
+        // One worker: jobs share the derived-data cache's files, and the editor keeps its other cores.
+        m_worker = std::thread([this] {
+            for (;;) {
+                Job job;
+                {
+                    std::unique_lock lock(m_jobMutex);
+                    m_jobWake.wait(lock, [this] { return m_stopWorker || !m_jobs.empty(); });
+                    if (m_stopWorker) return;
+                    job = std::move(m_jobs.front());
+                    m_jobs.pop_front();
+                }
+                if (job.cancelled->load()) continue;
+                PreparedMesh prepared = prepare(job.name, job.input, job.model, m_derivedData, true, job.cancelled.get());
+                if (job.cancelled->load()) continue;
+                std::lock_guard lock(m_jobMutex);
+                m_results.emplace_back(std::move(job), std::move(prepared));
+            }
+        });
+    }
+    m_jobWake.notify_one();
+}
+
+void GpuMeshLibrary::cancelPreparation(size_t handle)
+{
+    const auto it = m_jobTokens.find(handle);
+    if (it == m_jobTokens.end()) return;
+    it->second.second->store(true);
+    m_jobTokens.erase(it);
+}
+
+void GpuMeshLibrary::pollPreparations()
+{
+    if (m_jobTokens.empty()) return;
+    std::vector<std::pair<Job, PreparedMesh>> results;
+    {
+        std::lock_guard lock(m_jobMutex);
+        results.swap(m_results);
+    }
+    for (auto& [job, prepared] : results) {
+        const auto it = m_jobTokens.find(job.handle);
+        if (it == m_jobTokens.end() || it->second.first != job.token) continue; // replaced or invalidated meanwhile
+        m_jobTokens.erase(it);
+        replace(job.handle, std::move(prepared));
+    }
+}
+
+void GpuMeshLibrary::stopPreparations()
+{
+    for (auto& [handle, job] : m_jobTokens) job.second->store(true);
+    m_jobTokens.clear();
+    if (!m_worker.joinable()) return;
+    {
+        std::lock_guard lock(m_jobMutex);
+        m_stopWorker = true;
+        m_jobs.clear();
+    }
+    m_jobWake.notify_all();
+    m_worker.join();
+    m_stopWorker = false;
+    m_results.clear();
+}
+
+MeshGPU GpuMeshLibrary::uploadStatic(const std::string& name, PreparedMesh prepared, const std::filesystem::path& sourcePath,
+                                     bool imported)
+{
+    const MeshData& data = prepared.data;
     VmaAllocator allocator = m_device->allocator;
     VkDevice device = m_device->device;
 
@@ -100,13 +293,21 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
     mesh.sourceKey = sourcePath.generic_string();
     mesh.indexCount = static_cast<uint32_t>(data.indices.size());
     mesh.submeshes = data.submeshes;
-    mesh.bounds = data.bounds;
+    mesh.bounds = VertexBounds(data.vertices);
     mesh.imported = imported;
+    if (prepared.hasDetail) {
+        mesh.detailNormals = prepared.detail.normals.string();
+        m_surfaceDetail = true;
+        mesh.detailMapBytes = prepared.choice.mapBytes;
+    }
+    mesh.detailResolution = prepared.choice.resolution;
+    mesh.detailShadingShare = prepared.choice.shadingShare;
+    mesh.detailReason = std::move(prepared.choice.reason);
+    mesh.lods = std::move(prepared.lods);
+    mesh.lodsFromCache = prepared.lodsFromCache;
     copyCpuTriangles(mesh, data);
-    // Coarser levels follow the original's indices in the same buffer: the original stays at offset 0.
-    std::vector<uint32_t> indices = data.indices;
-    if (m_makeLevels) mesh.lods = BuildMeshLods(data, indices);
-    std::vector<Vertex> vertices = data.vertices;
+    std::vector<uint32_t>& indices = prepared.indices;
+    std::vector<Vertex>& vertices = prepared.data.vertices;
     WeldVertices(vertices, indices);
     mesh.vertexCount = static_cast<uint32_t>(vertices.size());
 
@@ -164,7 +365,7 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
     stagingVB.Destroy(allocator);
     stagingIB.Destroy(allocator);
 
-    return AddMesh(std::move(mesh));
+    return mesh;
 }
 
 void GpuMeshLibrary::retire(MeshGPU&& mesh)
@@ -245,14 +446,25 @@ size_t GpuMeshLibrary::AddSkinnedMesh(const std::string& name, const std::vector
     }
     std::vector<SkinnedVertex> vertices = sourceVertices;
     std::vector<uint32_t> indices = sourceIndices;
+    MeshGPU mesh{};
+    // Characters get levels too, simplified where they stay rigid; joints keep their geometry.
+    if (m_makeLevels && imported && !modelPath(sourcePath).empty()) {
+        const auto start = std::chrono::steady_clock::now();
+        MeshLodSettings settings;
+        settings.skinned = true;
+        MeshLodSource source = MeshLodSource::None;
+        mesh.lods = GetMeshLods(SkinnedLodInput(sourceVertices, sourceIndices, submeshes), indices, settings,
+                                &m_derivedData, m_derivedDataWritable, &source);
+        mesh.lodsFromCache = source == MeshLodSource::Cache;
+        LogLevels(name + " (skinned)", sourceIndices.size(), mesh.lods, mesh.lodsFromCache, start);
+    }
     WeldVertices(vertices, indices);
 
-    MeshGPU mesh{};
     mesh.name = name;
     mesh.sourcePath = sourcePath;
     mesh.sourceKey = sourcePath.generic_string();
     mesh.vertexCount = static_cast<uint32_t>(vertices.size());
-    mesh.indexCount = static_cast<uint32_t>(indices.size());
+    mesh.indexCount = static_cast<uint32_t>(sourceIndices.size());
     mesh.submeshes = submeshes;
     mesh.bounds = bounds;
     mesh.imported = imported;
@@ -344,6 +556,7 @@ void GpuMeshLibrary::InvalidateMesh(const std::string& sourceKey)
         return;
     }
     const size_t handle = it->second;
+    cancelPreparation(handle);
     for (auto lookup = m_lookup.begin(); lookup != m_lookup.end();) {
         if (lookup->second == handle) {
             lookup = m_lookup.erase(lookup);
@@ -370,6 +583,7 @@ void GpuMeshLibrary::BeginFrame(uint64_t frameSerial, uint64_t framesInFlight)
         }
         retired.mesh.Destroy(m_device->allocator);
     });
+    pollPreparations();
 }
 
 bool GpuMeshLibrary::MeshBounds(size_t meshHandle, RenderMeshBounds& out) const

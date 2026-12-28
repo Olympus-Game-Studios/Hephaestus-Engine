@@ -122,6 +122,7 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
     out.roughness = s.roughness;
     out.ao = s.occlusion;
     out.emissiveStrength = s.emissionIntensity;
+    out.emissiveLight = ExtensionNumber(m, kStandardEmissiveLight, "strength", 0.0f);
     auto texture = [&](const std::optional<MaterialTexture>& map, uint32_t& use, uint32_t& slot) {
         if (!map) return;
         slot = slotOf(map->path, map->colorSpace == MaterialColorSpace::Linear);

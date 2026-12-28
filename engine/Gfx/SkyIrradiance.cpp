@@ -1,6 +1,8 @@
 #include "SkyIrradiance.h"
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace Hephaestus {
 
@@ -55,6 +57,27 @@ IrradianceSH ProjectEquirectIrradianceSH(const float* rgba, uint32_t width, uint
     IrradianceSH sh{};
     if (!rgba || width == 0 || height == 0) {
         return sh;
+    }
+    // Order-2 SH is smooth over many texels, so a large map is box-reduced first: it keeps its energy and its sun,
+    // and an 8k sky takes a fiftieth of the time (it was a second of the first frame).
+    constexpr uint32_t kMaxWidth = 1024;
+    std::vector<float> reduced;
+    if (width > kMaxWidth) {
+        const uint32_t f = (width + kMaxWidth - 1) / kMaxWidth;
+        const uint32_t w = width / f, h = std::max(1u, height / f);
+        reduced.assign(static_cast<size_t>(w) * h * 4, 0.0f);
+        for (uint32_t y = 0; y < std::min(height, h * f); ++y) {
+            const float* src = rgba + static_cast<size_t>(y) * width * 4;
+            float* dst = reduced.data() + static_cast<size_t>(y / f) * w * 4;
+            for (uint32_t x = 0; x < w * f; ++x) {
+                for (int c = 0; c < 4; ++c) dst[(x / f) * 4 + c] += src[x * 4 + c];
+            }
+        }
+        const float scale = 1.0f / static_cast<float>(f * f);
+        for (float& v : reduced) v *= scale;
+        rgba = reduced.data();
+        width = w;
+        height = h;
     }
 
     size_t brightest = 0;

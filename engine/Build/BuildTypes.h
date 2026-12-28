@@ -56,6 +56,7 @@ struct BuildRequest {
     BuildAction action = BuildAction::Package;
     bool validateFirst = true;
     bool createZip = false;
+    bool prepareMeshLevels = true;  // run the staged game's --cook-mesh-lods (off only for tests with a stand-in player)
     bool reportUnusedAssets = false;
     bool incremental = true;
     bool clean = false;

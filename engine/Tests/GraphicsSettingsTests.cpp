@@ -264,6 +264,19 @@ void Imports(const fs::path& root)
     load(R"({"rendering":{"quality":"Low"}})");
     CHECK(GraphicsConfigToJson(config) == saved && config.defaultProfile == "medium");
 
+    // An older project's resolution defaults, in every profile. Native and the other defaults import nothing.
+    fs::remove(project / ".hephaestus" / "graphics.json");
+    load(R"({"rendering":{"upscaling":"Quality","upscaler":"FSR3","targetFps":"90","meshDetail":"Balanced","physicsEnabled":true}})");
+    CHECK(!config.importedFrom.empty() && config.defaultProfile == "high");
+    for (const char* name : {"low", "ultra"}) {
+        const RendererQualitySettings s = tier(name);
+        CHECK(s.renderScale == 0.667 && s.upscaler == Upscaler::Fsr3 && s.targetFps == 90 && s.meshDetailError == 1.0);
+        CHECK(DrawsMeshLevels(config) && !DrawsMeshLevels({}));
+        CHECK(!s.dynamicResolution && s.minimumRenderScale == kMinRenderScale);
+    }
+    load(R"({"rendering":{"upscaling":"Native","upscaler":"Engine","targetFps":"60","dynamicMin":"50","dynamicMax":"100"}})");
+    CHECK(config.importedFrom.empty() && tier("high") == RendererQualitySettings{});
+
     // New projects: ray-traced GI in High and Ultra of Standard Fidelity, off elsewhere, and nothing temporal.
     config = NewProjectGraphicsConfig();
     CHECK(ValidateGraphicsConfig(config).empty());
@@ -302,6 +315,19 @@ void Imports(const fs::path& root)
         const RendererQualitySettings s = ResolveQuality({}, StandardRendererProfile(), profile, user, messages);
         CHECK(s.renderScale == 0.58 && s.temporal && s.upscaler == Upscaler::Fsr1 && s.targetFps == 90);
     }
+    messages.clear();
+    // Dynamic resolution's limits: the old upper one is the scale it starts from, and means nothing in another mode.
+    std::ofstream(ini, std::ios::trunc) << "upscaling = Dynamic\ndynamic_min = 67\ndynamic_max = 85\n";
+    fs::remove(path);
+    user = {};
+    CHECK(ImportLegacyUserGraphics(path, ini.string(), user, error));
+    RendererQualitySettings limits = ResolveQuality({}, StandardRendererProfile(), "high", user, messages);
+    CHECK(limits.dynamicResolution && limits.minimumRenderScale == 0.67 && limits.renderScale == 0.85);
+    std::ofstream(ini, std::ios::trunc) << "upscaling = Native\ndynamic_min = 50\ndynamic_max = 85\n";
+    fs::remove(path);
+    user = {};
+    CHECK(!ImportLegacyUserGraphics(path, ini.string(), user, error) && user.always.empty());
+    CHECK(messages.empty());
     std::ofstream(ini, std::ios::trunc) << "quality = Low\nupscaling = Native\nupscaler = Engine\ntarget_fps = 60\n";
     fs::remove(path);
     user = {};

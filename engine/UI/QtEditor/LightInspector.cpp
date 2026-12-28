@@ -36,7 +36,19 @@ void LightInspector::buildUI()
     m_type->addItem(tr("Directional"), static_cast<int>(LightType::Directional));
     m_type->addItem(tr("Point"), static_cast<int>(LightType::Point));
     m_type->addItem(tr("Spot"), static_cast<int>(LightType::Spot));
+    m_type->addItem(tr("Area"), static_cast<int>(LightType::Area));
     m_color = new ColorPropertyEditor(tr("Color"), general);
+    m_areaWidth = new NumericPropertyEditor(tr("Width"), general);
+    m_areaWidth->setRange(0.01, 1000.0);
+    m_areaWidth->setDecimals(2);
+    m_areaWidth->setSingleStep(0.1);
+    m_areaWidth->setSuffix(tr(" m"));
+    m_areaWidth->setToolTip(tr("The glowing rectangle's size along the light's X; it lights the side its -Z faces."));
+    m_areaHeight = new NumericPropertyEditor(tr("Height"), general);
+    m_areaHeight->setRange(0.01, 1000.0);
+    m_areaHeight->setDecimals(2);
+    m_areaHeight->setSingleStep(0.1);
+    m_areaHeight->setSuffix(tr(" m"));
     m_intensity = new NumericPropertyEditor(tr("Intensity"), general);
     m_intensity->setRange(0.0, 100000.0);
     m_intensity->setDecimals(3);
@@ -69,6 +81,8 @@ void LightInspector::buildUI()
     generalLayout->addWidget(m_color);
     generalLayout->addWidget(m_intensity);
     generalLayout->addWidget(m_range);
+    generalLayout->addWidget(m_areaWidth);
+    generalLayout->addWidget(m_areaHeight);
     generalLayout->addWidget(m_innerCone);
     generalLayout->addWidget(m_outerCone);
     mainLayout->addWidget(general);
@@ -80,6 +94,14 @@ void LightInspector::buildUI()
     m_rayTracedShadows = new BoolPropertyEditor(tr("Ray-Traced Shadows"), m_shadowGroup);
     m_rayTracedShadows->setToolTip(tr("Trace this light's shadow on GPUs with hardware ray tracing. Other GPUs use "
                                       "shadow maps. Animated characters do not cast ray-traced shadows."));
+    m_shadowPriority = new EnumPropertyEditor(tr("Priority"), m_shadowGroup);
+    m_shadowPriority->addItem(tr("Automatic"), static_cast<int>(LightComponent::ShadowPriority::Automatic));
+    m_shadowPriority->addItem(tr("High"), static_cast<int>(LightComponent::ShadowPriority::High));
+    m_shadowPriority->addItem(tr("Low"), static_cast<int>(LightComponent::ShadowPriority::Low));
+    m_shadowPriority->addItem(tr("Always"), static_cast<int>(LightComponent::ShadowPriority::Always));
+    m_shadowPriority->setToolTip(tr("Only so many lights get shadows at once (more at higher quality). Automatic gives "
+                                    "them to the lights that add most to what the camera sees; High and Low lean that "
+                                    "way, and Always keeps this light's shadow whenever it reaches the view."));
     m_shadowBias = new NumericPropertyEditor(tr("Bias"), m_shadowGroup);
     m_shadowBias->setRange(0.0, 0.1);
     m_shadowBias->setDecimals(4);
@@ -117,6 +139,7 @@ void LightInspector::buildUI()
     m_shadowExtent->setSingleStep(50.0);
     shadowLayout->addWidget(m_castShadows);
     shadowLayout->addWidget(m_rayTracedShadows);
+    shadowLayout->addWidget(m_shadowPriority);
     shadowLayout->addWidget(m_shadowAutoFit);
     shadowLayout->addWidget(m_shadowBias);
     shadowLayout->addWidget(m_shadowNormalBias);
@@ -188,6 +211,23 @@ void LightInspector::connectSignals()
         ForEachTarget<LightComponent>([&](LightComponent& lc, entt::entity) { lc.rayTracedShadows = v; });
         EndEdit();
     });
+    connect(m_areaWidth, &NumericPropertyEditor::valueEdited, this, [this](double v) {
+        BeginEdit("Edit light");
+        ForEachTarget<LightComponent>([&](LightComponent& lc, entt::entity) { lc.areaWidth = static_cast<float>(v); });
+        EndEdit();
+    });
+    connect(m_areaHeight, &NumericPropertyEditor::valueEdited, this, [this](double v) {
+        BeginEdit("Edit light");
+        ForEachTarget<LightComponent>([&](LightComponent& lc, entt::entity) { lc.areaHeight = static_cast<float>(v); });
+        EndEdit();
+    });
+    connect(m_shadowPriority, &EnumPropertyEditor::valueEdited, this, [this](int data) {
+        BeginEdit("Edit light");
+        ForEachTarget<LightComponent>([&](LightComponent& lc, entt::entity) {
+            lc.shadowPriority = static_cast<LightComponent::ShadowPriority>(data);
+        });
+        EndEdit();
+    });
     connect(m_shadowAutoFit, &BoolPropertyEditor::valueEdited, this, [this](bool v) {
         BeginEdit("Edit light");
         ForEachTarget<LightComponent>([&](LightComponent& lc, entt::entity) { lc.shadowAutoFit = v; });
@@ -226,7 +266,7 @@ void LightInspector::Refresh()
     EndEdit();
     MixedBool enabled, shadows, autoFit, rayTraced;
     MixedScalar intensity, range, inner, outer, bias, nBias, strength, sunSize, dist, extent, maxDist;
-    MixedScalar typeMix;
+    MixedScalar typeMix, priorityMix, areaW, areaH;
     MixedVec3Axes colorMix;
     VisitTargets<LightComponent>([&](LightComponent& lc, entt::entity) {
         AccumulateBool(enabled, lc.enabled);
@@ -245,6 +285,9 @@ void LightInspector::Refresh()
         AccumulateScalar(extent, lc.shadowExtent);
         AccumulateScalar(maxDist, lc.shadowMaxDistance);
         AccumulateScalar(typeMix, static_cast<double>(static_cast<int>(lc.type)));
+        AccumulateScalar(priorityMix, static_cast<double>(static_cast<int>(lc.shadowPriority)));
+        AccumulateScalar(areaW, lc.areaWidth);
+        AccumulateScalar(areaH, lc.areaHeight);
         AccumulateScalar(colorMix.x, lc.color.x);
         AccumulateScalar(colorMix.y, lc.color.y);
         AccumulateScalar(colorMix.z, lc.color.z);
@@ -263,6 +306,9 @@ void LightInspector::Refresh()
     m_castShadows->setFromMixed(shadows);
     m_shadowAutoFit->setFromMixed(autoFit);
     m_rayTracedShadows->setFromMixed(rayTraced);
+    m_shadowPriority->setFromMixed(priorityMix.mixed, static_cast<int>(priorityMix.value));
+    m_areaWidth->setFromMixed(areaW);
+    m_areaHeight->setFromMixed(areaH);
     m_shadowBias->setFromMixed(bias);
     m_shadowNormalBias->setFromMixed(nBias);
     m_shadowStrength->setFromMixed(strength);
@@ -282,7 +328,10 @@ void LightInspector::updateTypeVisibility()
     int data = 0;
     const bool hasType = TryReadCombo(m_type->combo(), data);
     const LightType type = hasType ? static_cast<LightType>(data) : LightType::Point;
-    const bool pointOrSpot = !hasType || type == LightType::Point || type == LightType::Spot;
+    const bool pointOrSpot = !hasType || type == LightType::Point || type == LightType::Spot || type == LightType::Area;
+    const bool area = !hasType || type == LightType::Area;
+    m_areaWidth->setVisible(area);
+    m_areaHeight->setVisible(area);
     const bool spot = !hasType || type == LightType::Spot;
     const bool directional = !hasType || type == LightType::Directional;
     m_range->setVisible(pointOrSpot);

@@ -47,6 +47,8 @@ public:
     /// Lua resolves script paths and receives cross-language calls.
     void SetLuaEngine(LuaScriptEngine* lua) { m_Lua = lua; }
     void SetInputSystem(Hephaestus::InputSystem* input) { m_Input = input; }
+    /// What graphicsOpenSettings does: the packaged game opens its graphics settings screen.
+    void SetOpenGraphicsSettingsCallback(std::function<void()> callback) { m_OpenGraphicsSettings = std::move(callback); }
 
     /// GPU upload for meshes game modules create (the renderer's dynamic mesh slots).
     struct MeshSink {
@@ -137,6 +139,7 @@ private:
     HPScriptHostAPI m_Api{};
     LuaScriptEngine* m_Lua = nullptr;
     Hephaestus::InputSystem* m_Input = nullptr;
+    std::function<void()> m_OpenGraphicsSettings;
     Scene* m_Scene = nullptr;
     float m_DeltaTime = 0.0f;
     std::shared_ptr<bool> m_Alive = std::make_shared<bool>(true);

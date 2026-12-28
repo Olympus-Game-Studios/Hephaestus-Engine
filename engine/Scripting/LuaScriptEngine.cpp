@@ -1725,6 +1725,7 @@ void LuaScriptEngine::RegisterGraphicsBindings() {
                                 {"isRayTracingAvailable", Lua_Graphics_isRayTracingAvailable},
                                 {"setUpscaling", Lua_Graphics_setUpscaling},
                                 {"getUpscaling", Lua_Graphics_getUpscaling},
+                                {"openSettings", Lua_Graphics_openSettings},
                                 {nullptr, nullptr}};
     luaL_setfuncs(m_State, quality, 0);
     lua_setglobal(m_State, "Graphics");
@@ -1762,19 +1763,8 @@ int LuaScriptEngine::Lua_Graphics_getMaxTextureSize(lua_State* L) {
 int LuaScriptEngine::applyGraphicsChoice(lua_State* L) {
     lua_newtable(L);
     if (!m_Graphics || !m_FrameRenderer) return 1;
-    Hephaestus::GraphicsRequest& request = m_Graphics->request;
     std::vector<std::string> messages;
-    Hephaestus::RendererQualitySettings wanted = Hephaestus::ResolveQuality(
-        request.config, m_FrameRenderer->Profile(), m_Graphics->profile, request.user, messages);
-    Hephaestus::ApplyQualityOverrides(wanted, request.settingOverrides, messages);
-    m_FrameRenderer->SetQuality(wanted);
-    std::vector<std::string> restart = Hephaestus::QualityChangesNeedingRestart(m_FrameRenderer->GetQuality(), wanted);
-    const Hephaestus::GraphicsSelection next = Hephaestus::ResolveGraphics(request);
-    if (next.renderer && next.renderer->id != m_FrameRenderer->Profile().id) restart.push_back("renderer");
-    if (!m_Graphics->userPath.empty()) {
-        std::string error;
-        if (!Hephaestus::SaveUserGraphicsSettings(m_Graphics->userPath, request.user, error)) messages.push_back(error);
-    }
+    const std::vector<std::string> restart = Hephaestus::ApplyGraphicsChoice(*m_Graphics, *m_FrameRenderer, messages);
     for (const std::string& message : messages) {
         Hephaestus::EngineLog::Write(Hephaestus::EngineLogLevel::Warning, message, "Graphics");
     }
@@ -2001,6 +1991,19 @@ int LuaScriptEngine::Lua_Graphics_setUpscaling(lua_State* L) {
         engine->applyGraphicsChoice(L);
     }
     lua_pushboolean(L, applied);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_openSettings(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const bool open = engine && engine->m_OpenGraphicsSettingsCallback;
+    if (open) engine->m_OpenGraphicsSettingsCallback();
+    lua_pushboolean(L, open ? 1 : 0);
     return 1;
 #else
     (void)L;

@@ -44,6 +44,8 @@
 #include "TemporalResolve.h"
 #include "FsrUpscaler.h"
 #include "LightGrid.h"
+#include "EmissiveLights.h"
+#include "LocalShadowTiles.h"
 #include "MotionVectors.h"
 #include "PostEffects.h"
 #include "RenderProfiling.h"
@@ -347,7 +349,7 @@ private:
     // Per-frame helpers
     void updateCameraUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera,
                          const FrameRenderConfig& config);
-    void updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera);
+    void updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera, bool playing);
     /// The ray-traced scene, brought up to date: only records the last synchronization changed are read again, unless
     /// something happened that can change any of them.
     Hephaestus::ProbeTraceScene& traceScene(const RenderScene& scene);
@@ -387,6 +389,12 @@ private:
     uint64_t m_gridLightsVersion = 0, m_gridCellsVersion = 0;
     bool growLightGrid(uint32_t imageIndex, VkDeviceSize lights, VkDeviceSize cells);
     void writeLightGrid(uint32_t imageIndex, struct LightingUBO& lighting);
+    LightView lightView(const RenderCamera& camera) const;
+    /// The lights of glowing meshes, up to date with the scene (empty until a material that lights its surroundings is
+    /// drawn, so other scenes never look for them).
+    const std::vector<GridLight>& glowingLights(const RenderScene& scene, bool playing);
+    EmissiveLights m_emissiveLights;
+    bool m_materialsGlow = false; ///< a material with MaterialUBO::emissiveLight has been compiled
     /// The cascades of the first enabled, shadow-casting directional light for this camera (m_shadowCascadeVP), or
     /// false when there is none. Computed once per frame, before draw lists are prepared, so culling and drawing
     /// use the same matrices.
@@ -397,7 +405,7 @@ private:
     Vec3 m_shadowLightDirection;
     float m_shadowNormalBias = 0.0f;
     bool m_hasShadowCascades = false;
-    struct { uint32_t points = 0, spots = 0, dropped = 0; } m_lightCounts; // the main view's, for diagnostics
+    struct { uint32_t points = 0, spots = 0, areas = 0, glowing = 0, dropped = 0; } m_lightCounts; // the main view's, for diagnostics
     // The cascade matrices and splits the lighting uniforms hold (what the shaders sample with), set by
     // updateLightingUBO. Receiver-based cascade culling needs them to equal the matrices the cascades are drawn with.
     Mat4 m_sampledCascadeVP[CSM_CASCADE_COUNT];
@@ -792,7 +800,10 @@ private:
     // Material system helpers
     Hephaestus::MaterialRef resolveMaterialFromPath(const std::string& materialPath);
     Hephaestus::MaterialRef loadMaterialFromPath(const std::string& materialPath);
-    uint32_t ensureMaterialTextureSlot(const std::string& rawPath, bool linear = false);
+    /// decoded: the file's pixels when they are already there; null: read here.
+    uint32_t ensureMaterialTextureSlot(const std::string& rawPath, bool linear = false, const DecodedImage* decoded = nullptr);
+    std::filesystem::path resolveTexturePath(const std::string& rawPath) const; ///< empty: no such file
+    void loadSceneTextures(const RenderScene& scene); ///< those of m_preparationRecords
     void updateEnvironmentReflectionDescriptor(uint32_t imageIndex);
     Hephaestus::MaterialRef resolveMaterialForSlot(const RenderScene& scene, const RenderObject& object, int slot);
     void prepareEnvironment(const RenderScene* scene, const FrameRenderConfig& config, uint32_t imageIndex);
@@ -824,10 +835,20 @@ private:
         uint32_t tile = 0;
         int face = -1;  // point light face 0-5, -1 for a spot light
     };
-    std::vector<LocalShadowJob> m_localShadowJobs;  // filled by updateLightingUBO, drawn by recordLocalShadowPass
+    std::vector<LocalShadowJob> m_localShadowJobs;  // filled by updateLightingUBO, one per tile a light uses
+    std::vector<uint32_t> m_localShadowDraws;       // of them, the ones drawn this frame: the others' tiles still hold it
+    VkRenderPass m_localShadowLoadPass = VK_NULL_HANDLE; // m_directionalShadow's, keeping what the atlas holds
+    LocalShadowSlots m_shadowSlots;
+    LocalShadowTileCache m_shadowTiles;
+    bool m_shadowTilesKept = false;                 // some tile outside m_localShadowDraws holds shadows to keep
+    std::vector<uint32_t> m_levelChanges;           // records whose drawn level is another than when last noted
+    void noteLevel(uint32_t slot, size_t part, const MeshGPU& mesh, const MeshLodLevel* level);
+    std::vector<uint8_t> m_notedLevels;             // by record slot * kLevelParts
     bool m_traceShadows = false;    // some light asked for ray-traced shadows this frame (set by updateLightingUBO)
     bool m_lightsTrace = false;     // the scene has had a light set to ray-traced shadows since it opened
-    void noteTracedLights(const RenderScene& scene, bool newScene);
+    bool m_sceneExtends = false;    // it has had area lights or surface detail since, or the editor's inspection views
+    /// Notes what in the scene needs the extended surface shaders; they are rebuilt before the next frame draws.
+    void noteExtendedLighting(const RenderScene& scene, bool newScene, bool inspecting);
     bool recreateSwapchainResources();
     bool m_sunRayTraced = false;    // the sun's shadow is ray traced, so the cascade pass is skipped
     void transitionShadowMapForSampling(VkImage image);
@@ -891,7 +912,7 @@ private:
         std::vector<TranslucentDraw> translucent;
         std::optional<Mat4> viewModelRebase;  // play: view models drawn in the camera's frame (main pass layer 2)
         std::array<BatchRange, CSM_CASCADE_COUNT> cascades;  // one per directional cascade
-        std::vector<BatchRange> localShadows;   // one per m_localShadowJobs entry
+        std::vector<BatchRange> localShadows;   // one per m_localShadowDraws entry
         std::vector<Hephaestus::DrawItem> shadowCasters;  // instances of casters some shadow view kept (rows are slots)
         struct ShadowViewQuery {
             Hephaestus::Frustum frustum;

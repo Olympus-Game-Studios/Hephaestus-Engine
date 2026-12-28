@@ -146,6 +146,7 @@ struct RenderLight {
     /// the entity's own transform without its parents.
     Vec3 position{0.0f, 0.0f, 0.0f};
     Vec3 direction{0.0f, -1.0f, 0.0f};
+    Vec3 right{1.0f, 0.0f, 0.0f};       ///< area lights: local X rotated the same way
     Mat4 world;                         ///< full world transform (editor gizmos and icons)
 };
 
@@ -233,6 +234,7 @@ struct RenderSceneStats {
     uint32_t objects = 0;
     uint32_t lights = 0;
     uint32_t tracedLights = 0;          ///< lights set to ray-traced shadows, disabled ones included
+    uint32_t areaLights = 0;            ///< disabled ones included
     uint32_t transformsTracked = 0;
     uint32_t created = 0;               ///< this sync
     uint32_t destroyed = 0;

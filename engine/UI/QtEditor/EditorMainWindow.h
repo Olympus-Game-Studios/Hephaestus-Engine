@@ -54,6 +54,7 @@
 #include "../../ToolsCommon/EngineSettingsManager.h"
 #include "../../ToolsCommon/ProjectSettingsManager.h"
 #include "../../UI/InspectorSelectionModel.h"
+#include "../../Render/GraphicsSettings.h"
 
 class EditorAssetPipeline;
 
@@ -491,6 +492,10 @@ private:
     QToolButton* m_qualityBtn = nullptr;
     QList<QAction*> m_qualityActions;  // one per quality profile, its id as data
     void updateQualityButton(); // shows the profile in effect
+    void refreshUpscaleMenu();
+    std::pair<RendererQualitySettings, RendererQualitySettings> m_compared; // Compare With Original: before and during
+    QVector<QAction*> m_upscaleModeActions;
+    QVector<QAction*> m_upscalerActions;
     QAction* m_viewModeLitAction = nullptr;
     QAction* m_viewModeUnlitAction = nullptr;
     QAction* m_viewModeWireframeAction = nullptr;

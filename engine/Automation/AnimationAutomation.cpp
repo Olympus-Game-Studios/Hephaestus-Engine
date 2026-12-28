@@ -1140,12 +1140,12 @@ void RegisterAnimationAutomation(AutomationService& service)
         }, true);
 
     RegisterTool(service, "sequence.set_motion",
-        "Motion tracks: add one (slot: the object, kind followPath, lookAt or orbit, target: the slot of the path, "
-        "look-at object or orbit centre; progress or angle keys as [[time, value], ...]), or change one (track): orient, "
+        "Motion tracks: add one (slot: the object, kind followPath, lookAt, orbit or chase, target: the slot of the path, look-at object, orbit centre or chased object; "
+        "progress or angle keys as [[time, value], ...]), or change one (track): orient, "
         "bank, lookAhead, offset [along, up, across], loop, world, radius, height, keys; bake turns it into "
         "position and rotation keys (an entity's Timeline only).",
         ObjectSchema(TargetProperties({{"track", {{"type", "integer"}}}, {"slot", {{"type", "integer"}}},
-                                       {"kind", {{"type", "string"}, {"enum", Json::array({"followPath", "lookAt", "orbit"})}}},
+                                       {"kind", {{"type", "string"}, {"enum", Json::array({"followPath", "lookAt", "orbit", "chase"})}}},
                                        {"target", {{"type", "integer"}}}, {"orient", {{"type", "boolean"}}}, {"bank", {{"type", "number"}}},
                                        {"lookAhead", {{"type", "number"}}}, {"offset", {{"type", "array"}}}, {"loop", {{"type", "boolean"}}},
                                        {"world", {{"type", "boolean"}}}, {"radius", {{"type", "number"}}}, {"height", {{"type", "number"}}},
@@ -1164,7 +1164,7 @@ void RegisterAnimationAutomation(AutomationService& service)
                 t.kind = AnimationTrackKind::Motion;
                 t.slot = arguments.value("slot", 0u);
                 const std::string kind = arguments["kind"].get<std::string>();
-                t.motion.kind = kind == "lookAt" ? MotionKind::LookAt : kind == "orbit" ? MotionKind::Orbit : MotionKind::FollowPath;
+                t.motion.kind = kind == "lookAt" ? MotionKind::LookAt : kind == "orbit" ? MotionKind::Orbit : kind == "chase" ? MotionKind::Chase : MotionKind::FollowPath;
                 asset.tracks.push_back(t);
                 track = static_cast<uint32_t>(asset.tracks.size() - 1);
             } else {

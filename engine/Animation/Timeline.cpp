@@ -262,6 +262,10 @@ bool HasAnySolo(const AnimationAsset& asset)
     return std::any_of(asset.tracks.begin(), asset.tracks.end(), [](const AnimationTrack& t) { return t.solo; });
 }
 
+// Further than this ahead of the picture, a master sound kept playing while a frame was held (a long load): the
+// music is put back with the picture instead of the picture jumping over what it would have shown.
+constexpr double kMasterResyncSeconds = 0.25;
+
 void StopVoice(AudioEngine& audio, TimelineComponent::Voice& voice)
 {
     if (voice.handle) audio.Stop(voice.handle, 0.05f);
@@ -310,7 +314,9 @@ void SyncAudio(const AnimationAsset& asset, TimelineComponent& timeline, AudioEn
                 voice.paused = false;
                 audio.SetVolume(voice.handle, volume);
                 const float cursor = audio.GetCursorSeconds(voice.handle);
-                if (!s.master && cursor >= 0.0f && std::fabs(cursor - expected) > 0.08) audio.Seek(voice.handle, static_cast<float>(expected));
+                if (cursor >= 0.0f && std::fabs(cursor - expected) > (s.master ? kMasterResyncSeconds : 0.08)) {
+                    audio.Seek(voice.handle, static_cast<float>(expected));
+                }
             }
             kept.push_back(voice);
         }
@@ -372,7 +378,7 @@ void ReleaseAll(Scene& scene, AudioEngine* audio)
     scene.GetRegistry().ctx().erase<CinematicState>();
 }
 
-void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngine* audio)
+void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngine* audio, bool audioLeads)
 {
     CinematicState next;
     if (const CinematicState* previous = GetCinematicState(scene)) {
@@ -403,6 +409,7 @@ void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngi
             next.skippable = next.skippable || timeline.skippable;
             next.letterbox = std::max(next.letterbox, asset.letterbox);
             SequencePlayer::CollectTitles(asset, at, next.titles);
+            SequencePlayer::CollectUpcomingTitles(asset, at, 8.0, next.warmTitles);
         };
 
         if (timeline.skipRequested) {
@@ -438,8 +445,14 @@ void Tick(Scene& scene, float dt, const TimelineEventHandler& onEvent, AudioEngi
         timeline.fireStartKeys = false;
         float to = timeline.time + dt * timeline.speed;
         double clock = 0.0;
-        if (audio && timeline.speed == 1.0f && MasterClock(asset, timeline, *audio, clock)) {
-            to = static_cast<float>(std::max<double>(clock, timeline.time)); // the music leads; never back (keys would fire twice)
+        if (audio && audioLeads && timeline.speed == 1.0f && MasterClock(asset, timeline, *audio, clock)) {
+            if (clock - to > kMasterResyncSeconds) {
+                std::cout << "[Cinematic] '" << OwnerName(owner) << "' held a frame; music put back " << clock - to
+                          << " s to the picture" << std::endl; // SyncAudio seeks it below
+            } else {
+                next.audioDrift = clock - to; // where the music is against where the picture's own clock would be
+                to = static_cast<float>(std::max<double>(clock, timeline.time)); // the music leads; never back (keys would fire twice)
+            }
         }
         bool finished = false;
         if (to >= duration) {

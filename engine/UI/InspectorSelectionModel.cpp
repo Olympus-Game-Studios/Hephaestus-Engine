@@ -389,6 +389,7 @@ std::string ComponentEntityName(const entt::registry& reg, entt::entity entity, 
         switch (reg.get<LightComponent>(entity).type) {
         case LightType::Directional: return "Directional Light";
         case LightType::Spot: return "Spot Light";
+        case LightType::Area: return "Area Light";
         default: return "Point Light";
         }
     }

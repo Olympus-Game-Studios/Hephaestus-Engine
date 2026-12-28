@@ -120,6 +120,7 @@ void EveryMaterialFieldIsCompared()
     using Change = void (*)(MaterialComponent&);
     const Change changes[] = {
         [](MaterialComponent& m) { m.albedo.x = 0.5f; }, [](MaterialComponent& m) { m.refraction = 1.0f; },
+        [](MaterialComponent& m) { m.emissiveLight = 1.0f; },
         [](MaterialComponent& m) { m.blendMode = MaterialBlendMode::Masked; }, [](MaterialComponent& m) { m.aoChannel = 2; },
         [](MaterialComponent& m) { m.worldTextureScale = 2.0f; }, [](MaterialComponent& m) { m.useAlbedoTexture = true; },
         [](MaterialComponent& m) { m.useWorldAlignedTexture = true; }, [](MaterialComponent& m) { m.albedoTexturePath = "a"; },

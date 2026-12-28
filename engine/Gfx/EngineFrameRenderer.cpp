@@ -48,9 +48,10 @@ struct alignas(16) UniformBufferObject {
     Mat4 view;
     Mat4 proj;
     Vec3 viewPos;
-    float shadingMode; // 0 = Lit, 1 = Unlit
+    float shadingMode; // 0 = Lit, 1 = Unlit, 2 = Levels view, 3 = Light cost view
     float time;        // seconds since the renderer started (material graph Time)
-    float timePadding[3];
+    float mipBias;     // material textures: log2(drawn / output size) while upscaling
+    float padding[2];
 };
 
 // MaterialUBO: StandardMaterialCompiler.h
@@ -407,7 +408,7 @@ void EngineFrameRenderer::beginPicture()
                 --m_dynamicCooldown; // the last change has not reached the measured frames yet
             } else if (gpu && gpu->gpuFrameMs > 0.0f) {
                 m_dynamicScale = NextRenderScale(m_dynamicScale, gpu->gpuFrameMs, static_cast<float>(m_quality.targetFps),
-                                                 static_cast<float>(kMinRenderScale),
+                                                 static_cast<float>(std::min(m_quality.minimumRenderScale, m_quality.renderScale)),
                                                  static_cast<float>(m_quality.renderScale));
                 m_dynamicCooldown = 6;
             }
@@ -460,7 +461,7 @@ uint32_t EngineFrameRenderer::rayReflectionMode() const
 
 bool EngineFrameRenderer::extendedLightingWanted() const
 {
-    return rayReflectionMode() != 0 || m_quality.screenSpaceReflections ||
+    return rayReflectionMode() != 0 || m_quality.screenSpaceReflections || m_sceneExtends ||
            (m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing && (m_quality.dynamicGi != 0 || m_lightsTrace));
 }
 
@@ -478,7 +479,8 @@ EngineFrameRenderer::RenderTargets EngineFrameRenderer::neededTargets(const Rend
             if (!light.light.enabled || !light.light.castShadows) continue;
             if (light.light.type == LightType::Directional) sun = true;
             if (light.light.type == LightType::Point && m_quality.shadowedPointLights > 0) local = true;
-            if (light.light.type == LightType::Spot && m_quality.shadowedSpotLights > 0) local = true;
+            const bool cone = light.light.type == LightType::Spot || light.light.type == LightType::Area;
+            if (cone && m_quality.shadowedSpotLights > 0) local = true;
         }
         for (const RenderProbeVolume& volume : scene->ProbeVolumes()) {
             probeSun |= sun && volume.volume.enabled && !volume.volume.bakePath.empty();
@@ -534,6 +536,7 @@ void EngineFrameRenderer::updateRenderTargets(const RenderScene* scene, bool exa
     }
     if (needed.localTile != m_targets.localTile) {
         destroyShadowTarget(m_localShadow);
+        m_shadowTiles.Clear();
         if (shadowPass && needed.localTile &&
             !createShadowTarget(m_localShadow, needed.localTile * kLocalShadowColumns, needed.localTile * kLocalShadowRows)) {
             std::cerr << "[EngineFrameRenderer] Warning: Failed to create point/spot shadow atlas (those lights will be unshadowed)\n";
@@ -968,10 +971,12 @@ template <typename F> void EngineFrameRenderer::forEachCameraView(F&& visit)
     }
 }
 
-void EngineFrameRenderer::noteTracedLights(const RenderScene& scene, bool newScene)
+void EngineFrameRenderer::noteExtendedLighting(const RenderScene& scene, bool newScene, bool inspecting)
 {
-    // Stays on until another scene opens, so a light that toggles does not rebuild pipelines each time.
+    // These stay on until another scene opens, so a light that toggles does not rebuild pipelines each time.
     m_lightsTrace = scene.Stats().tracedLights > 0 || (m_lightsTrace && !newScene);
+    m_sceneExtends = scene.Stats().areaLights > 0 || inspecting ||
+                     (m_quality.meshDetailError > 0 && m_meshes.HasSurfaceDetail()) || (m_sceneExtends && !newScene);
     if (m_pipeline && (m_pipeline->constants.extendedLighting != VK_FALSE) != extendedLightingWanted()) {
         m_swapchainDirty = true; // every surface pipeline is rebuilt before the next frame draws
     }
@@ -1105,7 +1110,10 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     RenderCommandCounters& counters = CommandCounters();
     counters = {};
     
-    if (scene) noteTracedLights(*scene, scene->Stats().fullRebuild);
+    if (scene) {
+        noteExtendedLighting(*scene, scene->Stats().fullRebuild,
+                             config.shadingMode == ViewShadingMode::Levels || config.shadingMode == ViewShadingMode::LightCost);
+    }
     if (m_swapchainDirty && !recreateSwapchainResources()) return false;
     // The editor's overlays test against full-size, unjittered depth, so only Play and games draw smaller.
     const bool scaled = config.isPlaying && !(config.isEditorMode && (config.renderOutlines || config.renderGizmo));
@@ -1227,7 +1235,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         updateCameraUBO(imageIndex, scene, request.camera, cameraViewConfig(config));
     });
     if (scene) {
-        updateLightingUBO(imageIndex, scene, camera);
+        updateLightingUBO(imageIndex, scene, camera, config.isPlaying);
     }
     m_hasShadowCascades = scene && computeShadowCascades(*scene, camera);
 
@@ -1366,7 +1374,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     }
     uint32_t shadowDraws = counters.draws - drawsBeforeShadows;
     uint64_t shadowTriangles = counters.indexedTriangles - trianglesBeforeShadows;
-    if (config.renderShadows && m_localShadow.IsValid() && !m_localShadowJobs.empty()) {
+    if (config.renderShadows && m_localShadow.IsValid() && !m_localShadowDraws.empty()) {
         const uint32_t drawsBefore = counters.draws;
         const uint64_t trianglesBefore = counters.indexedTriangles;
         const auto shadowStart = ProfileClock::now();
@@ -1648,7 +1656,13 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     sample.pointLights = m_lightCounts.points;
     sample.spotLights = m_lightCounts.spots;
     sample.lightsDropped = m_lightCounts.dropped;
-    sample.localShadowTiles = static_cast<uint32_t>(m_localShadowJobs.size());
+    if (config.renderShadows && m_localShadow.IsValid()) {
+        sample.localShadowTiles = static_cast<uint32_t>(m_localShadowJobs.size());
+        sample.localShadowTilesCached = static_cast<uint32_t>(m_localShadowJobs.size() - m_localShadowDraws.size());
+    }
+    sample.areaLights = m_lightCounts.areas;
+    sample.emissiveLights = m_lightCounts.glowing;
+    sample.emissiveReads = m_materialsGlow ? m_emissiveLights.LastRead() : 0;
     sample.sceneWidth = SceneExtent().width;
     sample.sceneHeight = SceneExtent().height;
     sample.meshesReduced = m_drawLists.meshesReduced;
@@ -2049,6 +2063,7 @@ bool EngineFrameRenderer::createSkinnedMainPipelines()
     stages[1].module = frag;
     stages[1].pName = "main";
     stages[1].pSpecializationInfo = m_pipeline->SurfaceSpecialization();
+    stages[0].pSpecializationInfo = stages[1].pSpecializationInfo;
 
     auto binding = SkinnedVertex::getBindingDescription();
     auto attribs = SkinnedVertex::getAttributeDescriptions();
@@ -3210,9 +3225,9 @@ void EngineFrameRenderer::writeLightGrid(uint32_t imageIndex, LightingUBO& light
     for (const GridLight& light : m_gridLights) {
         const Vec4& at = light.positionRange;
         const Vec4& toward = light.directionInner;
-        m_gridBounds.push_back(light.shadow.z > 1.5f ? SpotLightBounds(Vec3(at.x, at.y, at.z), Vec3(toward.x, toward.y, toward.z),
-                                                                       at.w, light.attenuation.w)
-                                                     : at);
+        m_gridBounds.push_back(light.shadow.z == kGridSpot ? SpotLightBounds(Vec3(at.x, at.y, at.z), Vec3(toward.x, toward.y, toward.z),
+                                                                           at.w, light.attenuation.w)
+                                                         : at);
     }
     if (!same(m_gridLights, m_lastGridLights)) {
         m_lastGridLights = m_gridLights;
@@ -3232,7 +3247,7 @@ void EngineFrameRenderer::writeLightGrid(uint32_t imageIndex, LightingUBO& light
         const bool grown = growLightGrid(imageIndex, lightBytes, cellBytes);
         writeInstanceDescriptors(imageIndex);
         if (!grown) {
-            std::cerr << "[EngineFrameRenderer] The light grid could not grow: no point or spot lights this frame\n";
+            std::cerr << "[EngineFrameRenderer] The light grid could not grow: no local lights this frame\n";
             return;
         }
     }
@@ -3655,10 +3670,11 @@ bool EngineFrameRenderer::createShadowResources()
     VkSubpassDependency dependencies[2]{};
     dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     dependencies[0].dstSubpass = 0;
-    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     dependencies[0].dstStageMask = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    dependencies[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    dependencies[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    // The local atlas's pass (below) also reads what earlier frames left in it.
+    dependencies[0].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     dependencies[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
     
     dependencies[1].srcSubpass = 0;
@@ -3679,6 +3695,13 @@ bool EngineFrameRenderer::createShadowResources()
     renderPassInfo.pDependencies = dependencies;
     
     if (vkCreateRenderPass(device, &renderPassInfo, nullptr, &m_directionalShadow.renderPass) != VK_SUCCESS) {
+        std::cerr << "[ShadowMap] Failed to create render pass\n";
+        return false;
+    }
+    // The same pass keeping what the map holds: point and spot shadow tiles that did not change are not drawn again.
+    depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    depthAttachment.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (vkCreateRenderPass(device, &renderPassInfo, nullptr, &m_localShadowLoadPass) != VK_SUCCESS) {
         std::cerr << "[ShadowMap] Failed to create render pass\n";
         return false;
     }
@@ -4195,8 +4218,14 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderScene
     }
     m_view.drawnProjection = ubo.proj;
     // Wireframe still uses Lit/Unlit shading branch; polygon mode is selected per draw.
-    ubo.shadingMode = (config.shadingMode == ViewShadingMode::Unlit) ? 1.0f : 0.0f;
+    ubo.shadingMode = config.shadingMode == ViewShadingMode::Unlit       ? 1.0f
+                      : config.shadingMode == ViewShadingMode::Levels    ? 2.0f
+                      : config.shadingMode == ViewShadingMode::LightCost ? 3.0f
+                                                                         : 0.0f;
     ubo.time = static_cast<float>(m_shaderTime);
+    if (picture.scene.width < m_swapchain->extent.width) {
+        ubo.mipBias = std::log2(static_cast<float>(picture.scene.width) / static_cast<float>(safeWidth));
+    }
     
     void* mapped = nullptr;
     vmaMapMemory(m_device->allocator, m_uniformBuffers[imageIndex].allocation, &mapped);
@@ -4205,7 +4234,53 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderScene
     vmaUnmapMemory(m_device->allocator, m_uniformBuffers[imageIndex].allocation);
 }
 
-void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera)
+LightView EngineFrameRenderer::lightView(const RenderCamera& camera) const
+{
+    constexpr float kDegrees = 3.14159265f / 180.0f;
+    const float yaw = camera.yawDeg * kDegrees, pitch = camera.pitchDeg * kDegrees;
+    LightView view;
+    view.position = Vec3(camera.positionX, camera.positionY, camera.positionZ);
+    view.forward = Vec3(std::cos(pitch) * std::cos(yaw), std::sin(pitch), std::cos(pitch) * std::sin(yaw));
+    if (camera.projectionMode != ProjectionMode::Orthographic) {
+        // Half the diagonal, so lights in the corners of a wide view still count.
+        const float aspect = static_cast<float>(std::max(m_swapchain->extent.width, 1u)) /
+                             static_cast<float>(std::max(m_swapchain->extent.height, 1u));
+        const float halfFovY = (camera.fovDeg > 0.1f ? camera.fovDeg : 60.0f) * 0.5f * kDegrees;
+        view.halfFov = std::atan(std::tan(halfFovY) * std::sqrt(1.0f + aspect * aspect));
+    }
+    return view;
+}
+
+const std::vector<GridLight>& EngineFrameRenderer::glowingLights(const RenderScene& scene, bool playing)
+{
+    static const std::vector<GridLight> none;
+    if (!m_materialsGlow) return none;
+    // The stamp without the retries for textures that did not load: they change no glow.
+    const uint64_t materials = m_materialCache.Epoch() + m_materialCache.GetTotals().materialInvalidations;
+    m_emissiveLights.Update(
+        scene, {scene.SceneIdentity(), scene.Generation(), materials, playing}, m_meshes.MeshBoundsRevision(),
+        [&](const RenderObject& object) {
+            EmissiveLights::Glow glow;
+            const int slots = static_cast<int>(m_materialSource.SlotCount(object));
+            for (int slot = 0; slot < slots && glow.intensity <= 0.0f; ++slot) {
+                const auto& material =
+                    *reinterpret_cast<const MaterialUBO*>(m_materialRegistry.Data(resolvedMaterial(scene, object, slot).entry));
+                if (std::max({material.emissive.x, material.emissive.y, material.emissive.z}) <= 0.0f) continue;
+                glow.color = material.emissive;
+                glow.intensity = material.emissiveStrength * material.emissiveLight;
+            }
+            if (glow.intensity <= 0.0f) return glow;
+            for (const size_t handle : object.meshParts) {
+                Hephaestus::RenderMeshBounds bounds;
+                if (m_meshes.MeshBounds(handle, bounds)) ExpandAabb(glow.bounds, bounds.bounds);
+            }
+            return glow;
+        });
+    return m_emissiveLights.Lights();
+}
+
+void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera,
+                                            bool playing)
 {
     LightingUBO lightUBO{};
     
@@ -4233,48 +4308,46 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
     m_traceShadows = false;
     m_sunRayTraced = false;
     const bool canTrace = m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing;
-    uint32_t nextShadowTile = 0;
-    uint32_t shadowedPoints = 0;
-    uint32_t shadowedSpots = 0;
     // A scene with more lights than a setting allows keeps the nearest ones. Standard Fidelity at the full limits
-    // keeps the first in scene order instead, as it always has.
-    std::vector<const RenderLight*> chosen[2][2]; // [spot][casters]; empty: no selection needed
-    bool limited[2][2] = {};
+    // keeps the first in scene order instead, as it always has. Area lights count as spot lights.
+    std::vector<const RenderLight*> chosen[2]; // [spot]; empty: no selection needed
+    bool limited[2] = {};
     if (scene) {
-        const auto choose = [&](LightType type, bool casters, uint32_t limit, uint32_t full) {
-            auto& list = chosen[type == LightType::Spot][casters];
+        const LightView view = lightView(camera);
+        for (const bool spot : {false, true}) {
+            auto& list = chosen[spot];
+            std::vector<const RenderLight*> casters;
             for (const RenderLight& light : scene->Lights()) {
-                if (light.light.type != type || !light.light.enabled || (casters && !light.light.castShadows)) continue;
-                if (casters && canTrace && light.light.rayTracedShadows) continue;
+                const LightType type = light.light.type;
+                if (!light.light.enabled || type == LightType::Directional || (type != LightType::Point) != spot) continue;
                 list.push_back(&light);
             }
-            if (list.size() <= limit || (limit == full && !m_features.nearestLights)) return;
-            const Vec3 eye{camera.positionX, camera.positionY, camera.positionZ};
-            const auto distance = [&](const RenderLight* light) {
-                const Vec3 d = vsub(light->position, eye);
-                return vdot(d, d);
-            };
-            std::stable_sort(list.begin(), list.end(),
-                             [&](const RenderLight* a, const RenderLight* b) { return distance(a) < distance(b); });
-            list.resize(limit);
-            std::sort(list.begin(), list.end()); // by address: keeps() searches it
-            limited[type == LightType::Spot][casters] = true;
-        };
-        choose(LightType::Point, false, m_quality.localLights, kMaxLocalLights);
-        choose(LightType::Spot, false, m_quality.localLights, kMaxLocalLights);
-        choose(LightType::Point, true, m_quality.shadowedPointLights, 4);
-        choose(LightType::Spot, true, m_quality.shadowedSpotLights, 8);
+            if (list.size() > m_quality.localLights && (m_quality.localLights != kMaxLocalLights || m_features.nearestLights)) {
+                const auto distance = [&](const RenderLight* light) {
+                    const Vec3 d = vsub(light->position, view.position);
+                    return vdot(d, d);
+                };
+                std::stable_sort(list.begin(), list.end(),
+                                 [&](const RenderLight* a, const RenderLight* b) { return distance(a) < distance(b); });
+                list.resize(m_quality.localLights);
+                std::sort(list.begin(), list.end()); // by address: keeps() searches it
+                limited[spot] = true;
+            }
+            for (const RenderLight* light : list) {
+                if (light->light.castShadows && !(canTrace && light->light.rayTracedShadows)) casters.push_back(light);
+            }
+            m_shadowSlots.Assign(!spot, casters, spot ? m_quality.shadowedSpotLights : m_quality.shadowedPointLights, view);
+        }
     }
-    const auto keeps = [&](const RenderLight& light, bool casters) {
-        const bool spot = light.light.type == LightType::Spot;
-        const auto& list = chosen[spot][casters];
-        return !limited[spot][casters] || std::binary_search(list.begin(), list.end(), &light);
+    const auto keeps = [&](const RenderLight& light) {
+        const bool spot = light.light.type != LightType::Point;
+        return !limited[spot] || std::binary_search(chosen[spot].begin(), chosen[spot].end(), &light);
     };
     constexpr float kLocalShadowNear = 0.05f;
-    auto addShadowTile = [&](const Vec3& pos, const Vec3& forward, const Vec3& up, float fovY, float range, int face) {
+    auto addShadowTile = [&](uint32_t tile, const Vec3& pos, const Vec3& forward, const Vec3& up, float fovY, float range,
+                             int face) {
         const Mat4 view = Mat4::LookAt(pos, vadd(pos, forward), up);
         const Mat4 proj = Mat4::Perspective(fovY, 1.0f, kLocalShadowNear, std::max(range, kLocalShadowNear * 2.0f));
-        const uint32_t tile = nextShadowTile++;
         lightUBO.localShadowViewProj[tile] = Mat4::Multiply(proj, view);
         m_localShadowJobs.push_back({lightUBO.localShadowViewProj[tile], pos, range, tile, face});
     };
@@ -4303,6 +4376,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
         // older Material Graph programs read.
         uint32_t points = 0;
         uint32_t spots = 0;
+        uint32_t areas = 0;
         const auto addGridLight = [&](const LightComponent& light, const Vec3& at, const Vec3& toward, const Vec4& shadow,
                                       float kind) {
             m_gridLights.push_back({Vec4(at.x, at.y, at.z, light.range),
@@ -4310,6 +4384,20 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                                     Vec4(toward.x, toward.y, toward.z, light.innerConeAngle),
                                     Vec4(light.constant, light.linear, light.quadratic, light.outerConeAngle),
                                     Vec4(shadow.x, shadow.y, kind, shadow.w)});
+        };
+        // A light's shadow through one tile, over a square cone (spot and area lights).
+        const auto coneShadow = [&](const RenderLight& renderLight, float fovY) {
+            const LightComponent& light = renderLight.light;
+            if (light.castShadows && canTrace && light.rayTracedShadows) {
+                m_traceShadows = true;
+                return Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
+            }
+            const int tile = light.castShadows && m_localShadow.IsValid() ? m_shadowSlots.Tile(renderLight) : -1;
+            if (tile < 0) return Vec4(-1.0f, 0.0f, 0.0f, 0.0f);
+            const Vec3& toward = renderLight.direction;
+            const Vec3 up = std::fabs(toward.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
+            addShadowTile(static_cast<uint32_t>(tile), renderLight.position, toward, up, fovY, light.range, -1);
+            return Vec4(static_cast<float>(tile), light.shadowStrength, light.range, std::tan(fovY * 0.5f));
         };
 
         for (const RenderLight& renderLight : scene->Lights()) {
@@ -4402,22 +4490,20 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                     lightUBO.dirShadowParams = Vec4(light.shadowBias, light.shadowStrength,
                                                     cascadeTexelSize, 1.0f);
                 }
-            } else if (light.type == LightType::Point && points < kMaxLocalLights && keeps(renderLight, false)) {
+            } else if (light.type == LightType::Point && points < kMaxLocalLights && keeps(renderLight)) {
                 Vec4 shadow(-1.0f, 0.0f, 0.0f, 0.0f);
                 if (light.castShadows && canTrace && light.rayTracedShadows) {
                     shadow = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
                     m_traceShadows = true;
-                } else if (light.castShadows && m_localShadow.IsValid() && shadowedPoints < m_quality.shadowedPointLights &&
-                           keeps(renderLight, true)) {
-                    const float base = static_cast<float>(nextShadowTile);
+                } else if (const int base = light.castShadows && m_localShadow.IsValid() ? m_shadowSlots.Tile(renderLight) : -1;
+                           base >= 0) {
                     const Vec3 faces[6] = {Vec3(1, 0, 0), Vec3(-1, 0, 0), Vec3(0, 1, 0),
                                            Vec3(0, -1, 0), Vec3(0, 0, 1), Vec3(0, 0, -1)};
                     for (int f = 0; f < 6; ++f) {
                         const Vec3 up = (f == 2 || f == 3) ? Vec3(0, 0, 1) : Vec3(0, 1, 0);
-                        addShadowTile(lightPos, faces[f], up, 1.5707963f, light.range, f);
+                        addShadowTile(static_cast<uint32_t>(base + f), lightPos, faces[f], up, 1.5707963f, light.range, f);
                     }
-                    shadow = Vec4(base, light.shadowStrength, light.range, 1.0f);
-                    ++shadowedPoints;
+                    shadow = Vec4(static_cast<float>(base), light.shadowStrength, light.range, 1.0f);
                 }
                 if (points < kUniformLights) {
                     lightUBO.pointLightPositions[points] = {lightPos.x, lightPos.y, lightPos.z, light.range};
@@ -4427,22 +4513,10 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                     lightUBO.pointShadowParams[points] = shadow;
                 }
                 ++points;
-                addGridLight(light, lightPos, lightDir, shadow, light.addsToBakedLight ? 1.0f : 0.0f);
-            } else if (light.type == LightType::Spot && spots < kMaxLocalLights && keeps(renderLight, false)) {
-                Vec4 shadow(-1.0f, 0.0f, 0.0f, 0.0f);
-                if (light.castShadows && canTrace && light.rayTracedShadows) {
-                    shadow = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
-                    m_traceShadows = true;
-                } else if (light.castShadows && m_localShadow.IsValid() && shadowedSpots < m_quality.shadowedSpotLights &&
-                           keeps(renderLight, true)) {
-                    // outerConeAngle is the full aperture; pad it so filtering at the cone edge stays in the tile.
-                    const float fovY = std::min(light.outerConeAngle + 0.1f, 2.8f);
-                    const Vec3 up = std::fabs(lightDir.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
-                    const float tile = static_cast<float>(nextShadowTile);
-                    addShadowTile(lightPos, lightDir, up, fovY, light.range, -1);
-                    shadow = Vec4(tile, light.shadowStrength, light.range, std::tan(fovY * 0.5f));
-                    ++shadowedSpots;
-                }
+                addGridLight(light, lightPos, lightDir, shadow, light.addsToBakedLight ? kGridBaked : kGridPoint);
+            } else if (light.type == LightType::Spot && spots + areas < kMaxLocalLights && keeps(renderLight)) {
+                // outerConeAngle is the full aperture; pad it so filtering at the cone edge stays in the tile.
+                const Vec4 shadow = coneShadow(renderLight, std::min(light.outerConeAngle + 0.1f, 2.8f));
                 if (spots < kUniformLights) {
                     lightUBO.spotLightPositions[spots] = {lightPos.x, lightPos.y, lightPos.z, light.range};
                     lightUBO.spotLightDirections[spots] = {lightDir.x, lightDir.y, lightDir.z, light.innerConeAngle};
@@ -4452,19 +4526,50 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                     lightUBO.spotShadowParams[spots] = shadow;
                 }
                 ++spots;
-                addGridLight(light, lightPos, lightDir, shadow, 2.0f);
+                addGridLight(light, lightPos, lightDir, shadow, kGridSpot);
+            } else if (light.type == LightType::Area && spots + areas < kMaxLocalLights && keeps(renderLight)) {
+                // Only in the grid: the probes see the uniforms' points and spots. Its shadow is a spot shadow from the
+                // panel's middle over the half-space it lights.
+                addGridLight(light, lightPos, lightDir, coneShadow(renderLight, 2.8f), kGridArea);
+                GridLight& area = m_gridLights.back();
+                const float halfWidth = std::max(light.areaWidth, 0.01f) * 0.5f, halfHeight = std::max(light.areaHeight, 0.01f) * 0.5f;
+                area.positionRange.w += std::sqrt(halfWidth * halfWidth + halfHeight * halfHeight); // reach from a corner
+                area.directionInner.w = halfHeight;
+                area.attenuation = Vec4(renderLight.right.x, renderLight.right.y, renderLight.right.z, halfWidth);
+                ++areas;
             }
         }
         // Points before spots, the order the shaders have always added them up in.
         std::stable_partition(m_gridLights.begin(), m_gridLights.end(),
-                              [](const GridLight& light) { return light.shadow.z < 1.5f; });
+                              [](const GridLight& light) { return light.shadow.z < kGridSpot; });
+
+        // Glowing meshes: the nearest when there are more than the setting allows.
+        const std::vector<GridLight>& glows = glowingLights(*scene, playing);
+        const size_t firstGlow = m_gridLights.size();
+        for (const GridLight& glow : glows) {
+            if (glow.positionRange.w > 0.0f) m_gridLights.push_back(glow);
+        }
+        uint32_t glowing = static_cast<uint32_t>(m_gridLights.size() - firstGlow), glowsDropped = 0;
+        if (glowing > m_quality.localLights) {
+            const auto distance = [&](const GridLight& light) {
+                const Vec3 d(light.positionRange.x - camera.positionX, light.positionRange.y - camera.positionY,
+                             light.positionRange.z - camera.positionZ);
+                return vdot(d, d);
+            };
+            std::nth_element(m_gridLights.begin() + firstGlow, m_gridLights.begin() + firstGlow + m_quality.localLights,
+                             m_gridLights.end(),
+                             [&](const GridLight& a, const GridLight& b) { return distance(a) < distance(b); });
+            glowsDropped = glowing - m_quality.localLights;
+            glowing = m_quality.localLights;
+            m_gridLights.resize(firstGlow + glowing);
+        }
 
         lightUBO.pointLightCount = static_cast<int>(std::min(points, kUniformLights));
         lightUBO.spotLightCount = static_cast<int>(std::min(spots, kUniformLights));
         const auto enabled = std::count_if(scene->Lights().begin(), scene->Lights().end(), [](const RenderLight& light) {
             return light.light.enabled && light.light.type != LightType::Directional;
         });
-        m_lightCounts = {points, spots, static_cast<uint32_t>(enabled) - points - spots};
+        m_lightCounts = {points, spots, areas, glowing, static_cast<uint32_t>(enabled) - points - spots - areas + glowsDropped};
     }
     writeLightGrid(imageIndex, lightUBO);
     lightUBO.oldLightTiles[0] =
@@ -4624,6 +4729,15 @@ const MeshLodLevel* EngineFrameRenderer::chooseLevel(const RenderObject& object,
     return chosen == 0 ? nullptr : &mesh.lods[chosen - 1];
 }
 
+void EngineFrameRenderer::noteLevel(uint32_t slot, size_t part, const MeshGPU& mesh, const MeshLodLevel* level)
+{
+    if (mesh.lods.empty() || m_quality.meshDetailError <= 0 || !m_localShadow.IsValid()) return;
+    const size_t key = slot * kLevelParts + std::min(part, kLevelParts - 1);
+    if (key >= m_notedLevels.size()) m_notedLevels.resize(key + kLevelParts, 0);
+    const uint8_t drawn = level ? static_cast<uint8_t>(level - mesh.lods.data() + 1) : 0;
+    if (std::exchange(m_notedLevels[key], drawn) != drawn) m_levelChanges.push_back(slot);
+}
+
 void EngineFrameRenderer::collectShadowCasters(const RenderScene& scene, const FrameRenderConfig& config)
 {
     FrameDrawLists& lists = m_drawLists;
@@ -4663,6 +4777,7 @@ void EngineFrameRenderer::collectShadowCasters(const RenderScene& scene, const F
             if (mesh.indexCount == 0 || mesh.vertexBuffer.buffer == VK_NULL_HANDLE) continue;
             // The level the main view draws, so a surface is never shadowed by another version of itself.
             const MeshLodLevel* level = drawnLevel(*object, part, mesh, false);
+            noteLevel(object->id.index, part, mesh, level);
             const uint32_t firstIndex = level ? level->indexOffset : 0;
             const uint32_t indexCount = level ? level->indexCount : mesh.indexCount;
             VkDescriptorSet boneSet = resolveSkinnedBoneSet(*object, mesh);
@@ -4833,6 +4948,9 @@ void EngineFrameRenderer::destroyShadowResources()
     DestroyPipeline(m_device->device, m_directionalShadow.pipeline);
     DestroyPipelineLayout(m_device->device, m_directionalShadow.pipelineLayout);
     if (m_directionalShadow.renderPass) vkDestroyRenderPass(m_device->device, m_directionalShadow.renderPass, nullptr);
+    if (m_localShadowLoadPass) vkDestroyRenderPass(m_device->device, m_localShadowLoadPass, nullptr);
+    m_localShadowLoadPass = VK_NULL_HANDLE;
+    m_shadowTiles.Clear();
     if (m_directionalShadow.sampler) vkDestroySampler(m_device->device, m_directionalShadow.sampler, nullptr);
     m_directionalShadow = ShadowMap{};
 }
@@ -4871,17 +4989,19 @@ void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t im
 {
     if (!scene) return;
     const uint32_t tile = m_localShadow.resolution;
+    // Tiles whose shadows did not change keep what an earlier frame drew into them.
+    const bool keeps = m_shadowTilesKept;
     VkClearValue clear{};
     clear.depthStencil = {1.0f, 0};
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    begin.renderPass = m_directionalShadow.renderPass;
+    begin.renderPass = keeps ? m_localShadowLoadPass : m_directionalShadow.renderPass;
     begin.framebuffer = m_localShadow.framebuffer;
     begin.renderArea.extent = {tile * kLocalShadowColumns, tile * kLocalShadowRows};
-    begin.clearValueCount = 1;
+    begin.clearValueCount = keeps ? 0 : 1;
     begin.pClearValues = &clear;
     vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-    for (size_t jobIndex = 0; jobIndex < m_localShadowJobs.size(); ++jobIndex) {
-        const LocalShadowJob& job = m_localShadowJobs[jobIndex];
+    for (size_t draw = 0; draw < m_localShadowDraws.size(); ++draw) {
+        const LocalShadowJob& job = m_localShadowJobs[m_localShadowDraws[draw]];
         const uint32_t x = (job.tile % kLocalShadowColumns) * tile;
         const uint32_t y = (job.tile / kLocalShadowColumns) * tile;
         const VkViewport viewport{static_cast<float>(x), static_cast<float>(y), static_cast<float>(tile),
@@ -4889,8 +5009,13 @@ void EngineFrameRenderer::recordLocalShadowPass(VkCommandBuffer cmd, uint32_t im
         const VkRect2D scissor{{static_cast<int32_t>(x), static_cast<int32_t>(y)}, {tile, tile}};
         vkCmdSetViewport(cmd, 0, 1, &viewport);
         vkCmdSetScissor(cmd, 0, 1, &scissor);
-        if (jobIndex < m_drawLists.localShadows.size()) {
-            drawShadowBatches(cmd, imageIndex, job.viewProj, m_drawLists.localShadows[jobIndex]);
+        if (keeps) {
+            const VkClearAttachment depth{VK_IMAGE_ASPECT_DEPTH_BIT, 0, clear};
+            const VkClearRect rect{scissor, 0, 1};
+            vkCmdClearAttachments(cmd, 1, &depth, 1, &rect);
+        }
+        if (draw < m_drawLists.localShadows.size()) {
+            drawShadowBatches(cmd, imageIndex, job.viewProj, m_drawLists.localShadows[draw]);
         }
     }
     vkCmdEndRenderPass(cmd);
@@ -5089,7 +5214,7 @@ std::string EngineFrameRenderer::programMaterialName(const GraphProgram* program
 double EngineFrameRenderer::PrepareScene(const RenderScene& scene, bool playing)
 {
     if (m_initialized) {
-        noteTracedLights(scene, true);
+        noteExtendedLighting(scene, true, false);
         if (m_swapchainDirty && !recreateSwapchainResources()) return 0.0; // the next frame tries again
         updateRenderTargets(&scene, true); // releases what only the previous scene used
     }
@@ -5114,6 +5239,7 @@ double EngineFrameRenderer::preparePipelines(const RenderScene* scene, bool scen
             // below check this scene's files again.
             m_materialPathChecks.clear();
             m_meshDefaultMaterials.clear();
+            loadSceneTextures(*scene);
         }
         const RenderObject* previous = nullptr;
         for (const RenderObject* object : m_preparationRecords) {
@@ -5336,13 +5462,134 @@ void EngineFrameRenderer::markTexturesInUse()
     }
 }
 
-uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPath, bool linear)
+namespace {
+
+std::string MaterialTextureKey(const std::string& path, bool linear)
+{
+    return std::filesystem::path(path).lexically_normal().generic_string() + (linear ? "|linear" : "");
+}
+
+/// Every texture a material's own values name, as CompileStandardMaterial asks for it: fn(path, linear).
+template <typename Fn>
+void ForEachMaterialTexture(const MaterialComponent& material, Fn&& fn)
+{
+    const auto map = [&](bool use, const std::string& path, bool linear) {
+        if (use && !path.empty()) fn(path, linear);
+    };
+    map(material.useAlbedoTexture, material.albedoTexturePath, false);
+    map(material.useNormalTexture, material.normalTexturePath, true);
+    map(material.useRoughnessTexture, material.roughnessTexturePath, true);
+    map(material.useMetallicTexture, material.metallicTexturePath, true);
+    map(material.useAoTexture, material.aoTexturePath, true);
+    map(material.useLightmap, material.lightmapTexturePath, false);
+    for (const MaterialLayer& layer : material.layers) {
+        for (const std::string& frame : layer.frames) map(true, frame, false);
+    }
+}
+
+} // namespace
+
+std::filesystem::path EngineFrameRenderer::resolveTexturePath(const std::string& rawPath) const
+{
+    namespace fs = std::filesystem;
+    const fs::path normalizedInput = fs::path(rawPath).lexically_normal();
+    // Resolve path relative to project root
+    std::vector<fs::path> candidates;
+    candidates.push_back(normalizedInput);
+    if (!m_projectRoot.empty()) {
+        fs::path pr(m_projectRoot);
+        candidates.push_back((pr / normalizedInput).lexically_normal());
+        // Strip leading "assets/" if present and try under assets root
+        std::string normalizedKey = normalizedInput.generic_string();
+        bool startsWithAssets = (normalizedKey.rfind("assets/", 0) == 0 || normalizedKey.rfind("assets\\", 0) == 0);
+        if (!startsWithAssets) {
+            candidates.push_back((pr / "assets" / normalizedInput).lexically_normal());
+        }
+    }
+
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec)) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+void EngineFrameRenderer::loadSceneTextures(const RenderScene& scene)
+{
+    // A scene's first textures, decoded on every core together and uploaded one by one: a few at a time, so their
+    // decoded pixels never pile up in memory.
+    struct Pending {
+        std::string path;
+        std::string file;
+        bool linear = false;
+        DecodedImage image;
+        bool decoded = false;
+    };
+    std::vector<Pending> pending;
+    std::unordered_set<std::string> seen;
+    std::unordered_set<const MaterialComponent*> materials;
+    const RenderObject* previous = nullptr;
+    for (const RenderObject* object : m_preparationRecords) {
+        if (!object->Has(kRenderHasMesh)) continue;
+        if (previous && !previous->material && !object->material && previous->meshAsset == object->meshAsset &&
+            previous->materialPaths == object->materialPaths && previous->submeshCount == object->submeshCount) {
+            continue; // neighbours that resolve the same way
+        }
+        previous = object;
+        const size_t slots = m_materialSource.SlotCount(*object);
+        for (size_t slot = 0; slot < slots; ++slot) {
+            const Hephaestus::MaterialRef material = resolveMaterialForSlot(scene, *object, static_cast<int>(slot));
+            if (!material.values || !materials.insert(material.values).second) continue;
+            ForEachMaterialTexture(*material.values, [&](const std::string& path, bool linear) {
+                std::string key = MaterialTextureKey(path, linear);
+                if (m_materialTextureLookup.count(key) || !seen.insert(std::move(key)).second) return;
+                std::string file = resolveTexturePath(path).string();
+                if (!file.empty()) pending.push_back({path, std::move(file), linear});
+            });
+        }
+    }
+    if (pending.size() < 2) return;
+    const size_t room = kMaxMaterialTextureSlots - m_materialTextureSlots.size();
+    if (pending.size() > room) pending.resize(room);
+    const size_t cores = std::max(1u, std::thread::hardware_concurrency());
+    for (size_t first = 0; first < pending.size(); first += cores) {
+        const size_t count = std::min(cores, pending.size() - first);
+        std::atomic<size_t> next{0};
+        const auto work = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < count;) {
+                Pending& texture = pending[first + i];
+                try {
+                    texture.decoded = VulkanTexture::DecodeFile(texture.file, m_maxMaterialTextureSize, texture.image);
+                } catch (const std::exception&) {
+                    texture.decoded = false; // loaded, and reported, one by one below
+                }
+            }
+        };
+        std::vector<std::thread> workers;
+        for (size_t t = 1; t < count; ++t) {
+            try {
+                workers.emplace_back(work);
+            } catch (const std::system_error&) {
+                break; // fewer threads
+            }
+        }
+        work();
+        for (std::thread& worker : workers) worker.join();
+        for (size_t i = first; i < first + count; ++i) {
+            ensureMaterialTextureSlot(pending[i].path, pending[i].linear, pending[i].decoded ? &pending[i].image : nullptr);
+            pending[i].image = {};
+        }
+    }
+}
+
+uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPath, bool linear, const DecodedImage* decoded)
 {
     if (rawPath.empty()) return m_defaultMaterialTextureSlot;
 
     namespace fs = std::filesystem;
-    fs::path normalizedInput = fs::path(rawPath).lexically_normal();
-    std::string key = normalizedInput.generic_string() + (linear ? "|linear" : "");
+    const std::string key = MaterialTextureKey(rawPath, linear);
 
     // Check if already loaded
     auto existingIt = m_materialTextureLookup.find(key);
@@ -5370,29 +5617,7 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
         }
     }
 
-    // Resolve path relative to project root
-    std::vector<fs::path> candidates;
-    candidates.push_back(normalizedInput);
-    if (!m_projectRoot.empty()) {
-        fs::path pr(m_projectRoot);
-        candidates.push_back((pr / normalizedInput).lexically_normal());
-        // Strip leading "assets/" if present and try under assets root
-        std::string normalizedKey = normalizedInput.generic_string();
-        bool startsWithAssets = (normalizedKey.rfind("assets/", 0) == 0 || normalizedKey.rfind("assets\\", 0) == 0);
-        if (!startsWithAssets) {
-            candidates.push_back((pr / "assets" / normalizedInput).lexically_normal());
-        }
-    }
-
-    fs::path resolvedPath;
-    for (const auto& candidate : candidates) {
-        std::error_code ec;
-        if (fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec)) {
-            resolvedPath = candidate;
-            break;
-        }
-    }
-
+    const fs::path resolvedPath = resolveTexturePath(rawPath);
     if (resolvedPath.empty()) {
         static int texFailCount = 0;
         if (texFailCount < 10) {
@@ -5405,10 +5630,13 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
     // Load texture
     MaterialTextureSlot newSlot;
     try {
-        if (!newSlot.texture.LoadFromFile(m_device->allocator, m_device->device,
-                                           m_device->physicalDevice, m_device->commandPool,
-                                           m_device->graphicsQueue, resolvedPath.string(), true, !linear,
-                                           m_maxMaterialTextureSize)) {
+        const bool loaded =
+            decoded ? newSlot.texture.LoadFromDecoded(m_device->allocator, m_device->device, m_device->physicalDevice,
+                                                      m_device->commandPool, m_device->graphicsQueue, *decoded, true, !linear)
+                    : newSlot.texture.LoadFromFile(m_device->allocator, m_device->device, m_device->physicalDevice,
+                                                   m_device->commandPool, m_device->graphicsQueue, resolvedPath.string(),
+                                                   true, !linear, m_maxMaterialTextureSize);
+        if (!loaded) {
             std::cerr << "[EngineFrameRenderer] Failed to load texture: " << resolvedPath << "\n";
             return m_defaultMaterialTextureSlot;
         }
@@ -5658,6 +5886,7 @@ bool EngineFrameRenderer::buildMaterialData(const Hephaestus::MaterialRef& ref, 
     const bool complete = CompileStandardMaterial(universal, program ? &program->compiled : nullptr, m_textureSlots, out,
                                                   program ? program->parameterBase : 0u, &m_parameterBlocks);
     takeMaterialBlocks(out);
+    m_materialsGlow |= out.emissiveLight > 0.0f;
     return complete;
 }
 
@@ -6095,6 +6324,35 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
             return own && own->universal && !own->universal->requirements.rendererSpecific.empty();
         };
 
+        // A mesh with surface detail (DetailBake.h) draws its simpler versions with its original's normals, and the Levels
+        // view colours what is drawn: a copy of the material's entry that says so.
+        const bool levelsView = config.shadingMode == ViewShadingMode::Levels;
+        std::unordered_map<uint64_t, uint32_t> detailEntries;
+        const auto detailEntry = [&](const ResolvedMaterial& resolved, const MeshGPU& mesh, const MeshLodLevel* level) {
+            const bool detail = !mesh.detailNormals.empty() && (level || levelsView);
+            if (!detail && !levelsView) return resolved.entry;
+            const MaterialShaderProgram* own = resolved.program ? materialShaderProgram(resolved.id) : nullptr;
+            if (own && own->compiled.interfaceVersion < kSurfaceDetailInterfaceVersion) return resolved.entry;
+            uint32_t bits = levelsView && level
+                                ? static_cast<uint32_t>(level - mesh.lods.data() + 1) << kSurfaceDetailLevelShift : 0u;
+            if (detail) {
+                const uint32_t normals = ensureMaterialTextureSlot(mesh.detailNormals, true);
+                if (normals != m_defaultMaterialTextureSlot) {
+                    bits |= normals | kSurfaceDetailBaked | (level ? kSurfaceDetailNormals : 0u);
+                }
+            }
+            if (bits == 0) return resolved.entry;
+            const auto [known, added] = detailEntries.try_emplace(uint64_t(resolved.entry) << 32 | bits, 0u);
+            if (added) {
+                MaterialUBO data;
+                std::memcpy(&data, m_materialRegistry.Data(resolved.entry), sizeof(data));
+                data.surfaceDetail = bits;
+                known->second = m_materialRegistry.Acquire(&data);
+                m_transientMaterialEntries.push_back(known->second);
+            }
+            return known->second;
+        };
+
         // The current view's draws of one record: opaque and masked surfaces into lists.items, translucent ones into
         // lists.translucent. False when it has nothing to draw.
         auto addRecord = [&](const RenderObject& object, int depthLayer, bool wireframe, bool mainView) {
@@ -6157,6 +6415,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 }
 
                 const MeshLodLevel* level = drawnLevel(object, part, mesh, mainView);
+                if (mainView) noteLevel(object.id.index, part, mesh, level);
                 if (level && mainView) {
                     ++lists.meshesReduced;
                     lists.trianglesSaved += (mesh.indexCount - level->indexCount) / 3;
@@ -6185,8 +6444,9 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 };
 
                 // Translucent submeshes of unskinned meshes are drawn after every opaque surface.
-                auto addSurface = [&](const ResolvedMaterial& resolved, uint32_t offset, uint32_t count) {
+                auto addSurface = [&](ResolvedMaterial resolved, uint32_t offset, uint32_t count) {
                     if (count == 0) return;
+                    resolved.entry = detailEntry(resolved, mesh, level);
                     const uint32_t blendMode = entryBlendMode(resolved.entry);
                     if (IsStandardTranslucent(blendMode) && !skinned && translucentPipelines) {
                         const Mat4 drawn = depthLayer == kViewModelLayer ? Mat4::Multiply(*viewModelRebase, object.model)
@@ -6437,7 +6697,26 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
         // Each view queries its own light volume; the main camera's visibility is never used here. ──
         const bool directionalShadow = config.renderShadows && m_directionalShadow.IsValid() && !m_sunRayTraced &&
                                        m_hasShadowCascades;
-        const bool localShadows = config.renderShadows && m_localShadow.IsValid() && !m_localShadowJobs.empty();
+        m_localShadowDraws.clear();
+        if (config.renderShadows && m_localShadow.IsValid() && !m_localShadowJobs.empty()) {
+            m_shadowTiles.Update(*scene,
+                                 {scene->SceneIdentity(), scene->Generation(), m_meshes.MeshBoundsRevision(),
+                                  m_materialCache.Stamp(), config.isPlaying, config.editorHiddenEntities,
+                                  config.editorIsolatedEntities},
+                                 m_levelChanges);
+            m_levelChanges.clear();
+            for (uint32_t j = 0; j < m_localShadowJobs.size(); ++j) {
+                const LocalShadowJob& job = m_localShadowJobs[j];
+                if (m_shadowTiles.Keeps(job.tile, job.viewProj)) continue;
+                m_shadowTiles.Drop(job.tile);
+                m_localShadowDraws.push_back(j);
+            }
+            m_shadowTilesKept = m_shadowTiles.Any();
+        } else if (!m_levelChanges.empty()) {
+            m_shadowTiles.Clear(); // nobody tells the tiles about these
+            m_levelChanges.clear();
+        }
+        const bool localShadows = !m_localShadowDraws.empty();
         if (directionalShadow || localShadows) {
             // Bounds from a sync that predates the current mesh library may be stale: cull nothing this frame.
             lists.shadowMode = scene->SyncedMeshBoundsRevision() == m_meshes.MeshBoundsRevision() ? m_shadowCullingMode
@@ -6481,9 +6760,9 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 lists.hasDirectionalShadow = true;
             }
             if (localShadows) {
-                lists.localShadows.resize(m_localShadowJobs.size()); // sized once: queries point into it
-                for (size_t j = 0; j < m_localShadowJobs.size(); ++j) {
-                    const LocalShadowJob& job = m_localShadowJobs[j];
+                lists.localShadows.resize(m_localShadowDraws.size()); // sized once: queries point into it
+                for (size_t j = 0; j < m_localShadowDraws.size(); ++j) {
+                    const LocalShadowJob& job = m_localShadowJobs[m_localShadowDraws[j]];
                     auto& query = lists.shadowQueries.emplace_back();
                     query.frustum = Frustum::FromViewProjection(Mat4::Identity(), job.viewProj);
                     query.range = {job.lightPos, job.range};
@@ -6547,6 +6826,12 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 lists.shadowBatchMs += view.batchMs;
             }
             lists.shadowViews = static_cast<uint32_t>(viewCount);
+            // Each drawn tile remembers its casters; the sets are the last ones, after the cascades'.
+            for (size_t j = 0; j < m_localShadowDraws.size(); ++j) {
+                const LocalShadowJob& job = m_localShadowJobs[m_localShadowDraws[j]];
+                m_shadowTiles.Drawn(job.tile, job.viewProj, {job.lightPos, job.range},
+                                    lists.shadowViewSets[viewCount - m_localShadowDraws.size() + j]);
+            }
         }
 
         // ── Probe GI sun map: static geometry under the world transform ──
@@ -6719,6 +7004,7 @@ void EngineFrameRenderer::uploadDrawLists(const RenderScene* scene, uint32_t ima
     if (rowCount > buffers.rowCapacity || streamCount > buffers.streamCapacity) {
         // Rows or stream entries would be read out of bounds: draw no scene geometry this frame, and say so.
         lists.streamOverflow = streamCount;
+        m_shadowTiles.Clear(); // drawn without them
         lists.main = lists.probeSun = lists.id = lists.outline = BatchRange{};
         forEachCameraView([&](const CameraViewRequest&, CameraViewTarget&) {
             lists.main = BatchRange{};

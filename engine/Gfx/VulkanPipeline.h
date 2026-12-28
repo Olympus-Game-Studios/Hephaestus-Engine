@@ -50,7 +50,8 @@ struct VulkanPipeline {
     /// triangle.frag's specialization constants, set before Init for every surface pipeline.
     struct SurfaceConstants {
         VkBool32 fastShadows = VK_FALSE;      ///< FAST_SHADOWS (Standard Performance)
-        VkBool32 extendedLighting = VK_FALSE; ///< EXTENDED_LIGHTING: camera-following GI, traced shadows, traced and screen-space reflections
+        VkBool32 extendedLighting = VK_FALSE; ///< EXTENDED_LIGHTING: camera-following GI, traced shadows, traced and screen-space reflections, area lights,
+                                              ///< surface detail, the editor's Levels and Light cost views
     } constants;
 
     // extraSetLayouts follow the pipeline's own set 0 layout.
@@ -72,7 +73,7 @@ struct VulkanPipeline {
         return pipelineWireframe != VK_NULL_HANDLE;
     }
 
-    /// The specialization every surface fragment stage uses; valid as long as this object.
+    /// The specialization every surface vertex and fragment stage uses; valid as long as this object.
     const VkSpecializationInfo* SurfaceSpecialization() const { return &m_specialization; }
 
 private:

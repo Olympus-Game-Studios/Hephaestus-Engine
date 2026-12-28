@@ -147,6 +147,7 @@ std::string Differences(const MaterialComponent& a, const MaterialComponent& b)
     f("ao", a.ao == b.ao);
     f("emissive", v(a.emissive, b.emissive));
     f("emissiveStrength", a.emissiveStrength == b.emissiveStrength);
+    f("emissiveLight", a.emissiveLight == b.emissiveLight);
     f("reflectionStrength", a.reflectionStrength == b.reflectionStrength);
     f("specular", a.specular == b.specular);
     f("opacity", a.opacity == b.opacity);
@@ -539,6 +540,7 @@ MaterialComponent RaiseToStandard(const UniversalMaterial& u)
     if (const MaterialExtension* e = u.FindExtension(kStandardEnvironmentReflection)) {
         m.reflectionStrength = e->values.at("strength").get<float>();
     }
+    if (const MaterialExtension* e = u.FindExtension(kStandardEmissiveLight)) m.emissiveLight = e->values.at("strength").get<float>();
     if (const MaterialExtension* e = u.FindExtension(kHephaestusRefraction)) m.refraction = e->values.at("value").get<float>();
     return m;
 }
@@ -629,6 +631,14 @@ void LoweringCanonicalValues()
     CHECK(!LowerMaterial(glow).requirements.Has(MaterialFeature::Emission));
     glow.emissiveStrength = 2.0f;
     CHECK(LowerMaterial(glow).requirements.Has(MaterialFeature::Emission));
+    // How much it lights its surroundings: stored only when it does, and it reaches the renderer as an extension.
+    json glowing = json::object();
+    StoreMaterialAssetValues(glow, "Glow", glowing);
+    CHECK(!glowing.contains("emissiveLight") && !LowerMaterial(glow).FindExtension(kStandardEmissiveLight));
+    glow.emissiveLight = 1.5f;
+    StoreMaterialAssetValues(glow, "Glow", glowing);
+    CHECK(Differences(Parse(glowing).material, glow).empty() && Parse(glowing).warnings.empty());
+    CHECK(LowerMaterial(glow).FindExtension(kStandardEmissiveLight)->values.at("strength").get<float>() == 1.5f);
     notes.clear();
     MaterialComponent cut;
     cut.opacity = 0.2f;

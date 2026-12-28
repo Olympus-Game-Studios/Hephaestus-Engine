@@ -12,11 +12,14 @@ namespace Hephaestus {
 struct GridLight {
     Vec4 positionRange;
     Vec4 colorIntensity;
-    Vec4 directionInner; // spot: direction, inner cone (full aperture)
-    Vec4 attenuation;    // constant, linear, quadratic; spot: outer cone
-    Vec4 shadow;         // x = tile, -1 unshadowed or -2 ray traced, y = strength, w = tan(half fov); z = 0 point, 1 point that adds to baked light, 2 spot
+    Vec4 directionInner; // spot: direction, inner cone (full aperture); area: facing, half height
+    Vec4 attenuation;    // constant, linear, quadratic; spot: outer cone; area: right axis, half width
+    Vec4 shadow;         // x = tile, -1 unshadowed or -2 ray traced, y = strength, w = tan(half fov); z = one of the kinds below
 };
 static_assert(sizeof(GridLight) == 80);
+// GridLight::shadow.z: a point light, a glowing object's (EmissiveLights.h), a point light that adds to baked light, a spot
+// light, an area light.
+inline constexpr float kGridPoint = 0.0f, kGridGlow = 0.75f, kGridBaked = 1.0f, kGridSpot = 2.0f, kGridArea = 3.0f;
 
 // A sphere (xyz = centre, w = radius) that holds everything a spot light reaches; outerAngle is the full aperture.
 Vec4 SpotLightBounds(const Vec3& position, const Vec3& direction, float range, float outerAngle);

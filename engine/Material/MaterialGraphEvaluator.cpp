@@ -522,10 +522,12 @@ bool EvaluateGraph(const Graph& graph, MaterialComponent& outMaterial, std::stri
     };
 
     const float emissiveStrength = outMaterial.emissiveStrength;
+    const float emissiveLight = outMaterial.emissiveLight;
     const float reflectionStrength = outMaterial.reflectionStrength;
     const MaterialBlendMode blendMode = outMaterial.blendMode;
     outMaterial = MaterialComponent();
     outMaterial.emissiveStrength = emissiveStrength;
+    outMaterial.emissiveLight = emissiveLight;
     outMaterial.reflectionStrength = reflectionStrength;
     outMaterial.blendMode = blendMode;
 
@@ -877,6 +879,7 @@ std::string DescribeRenderedDifferences(const MaterialComponent& a, const Materi
     num("ao", a.ao, b.ao);
     vec("emissive", a.emissive, b.emissive);
     num("emissiveStrength", a.emissiveStrength, b.emissiveStrength);
+    num("emissiveLight", a.emissiveLight, b.emissiveLight);
     num("reflectionStrength", a.reflectionStrength, b.reflectionStrength);
     num("specular", a.specular, b.specular);
     num("opacity", a.opacity, b.opacity);

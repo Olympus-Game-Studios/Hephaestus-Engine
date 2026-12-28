@@ -238,7 +238,10 @@ QString SequencerLayout::TrackName(const AnimationTrack& track) const
     case AnimationTrackKind::Title: name = tr("Titles"); break;
     case AnimationTrackKind::Shots: name = tr("Shots"); break;
     case AnimationTrackKind::Motion:
-        name = track.motion.kind == MotionKind::LookAt ? tr("Look At") : track.motion.kind == MotionKind::Orbit ? tr("Orbit") : tr("Follow Path");
+        name = track.motion.kind == MotionKind::LookAt  ? tr("Look At")
+             : track.motion.kind == MotionKind::Orbit   ? tr("Orbit")
+             : track.motion.kind == MotionKind::Chase   ? tr("Chase")
+                                                        : tr("Follow Path");
         break;
     default:
         if (const AnimatableProperty* p = AnimatablePropertyRegistry::Instance().Find(track.property)) {

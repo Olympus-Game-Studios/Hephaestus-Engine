@@ -7,6 +7,7 @@
 
 #include "CharacterAsset.h"
 #include "SkeletalModelImporter.h"
+#include "MeshAsset.h"
 #include "../Animation/AnimationClip.h"
 #include "../Animation/Skeleton.h"
 
@@ -83,6 +84,10 @@ public:
                            const std::string& socketName,
                            CharacterSocket& outSocket,
                            std::string& outError);
+
+    /// What UploadVisual gives the renderer for each part (the build's cook prepares the same parts' levels).
+    static std::vector<SkinnedVertex> GpuVertices(const SkinnedMeshPart& part);
+    static std::vector<MeshData::Submesh> GpuSubmeshes(const SkinnedMeshPart& part, int slotBase);
 
     /// Calls fn with the skinned meshes of a loaded character; false when it is not loaded.
     static bool VisitSkinnedMeshes(const std::string& portableCharacterPath,

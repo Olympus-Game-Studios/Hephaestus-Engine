@@ -222,6 +222,9 @@ public:
     std::vector<std::string> ReloadGraphicsSettings();
     /// Draws with another quality profile until the editor closes ("" returns to the project's default). Nothing is saved.
     std::vector<std::string> PreviewQualityProfile(const std::string& profile);
+    /// Draws with these settings (GraphicsSettings.h keys) over every profile until the editor closes, in Play too.
+    /// Nothing is saved.
+    void PreviewGraphicsOverrides(const nlohmann::json& settings);
     /// The quality profile in effect.
     const std::string& QualityProfile() const { return m_graphics.profile; }
     /// The device as renderer selection sees it; no name before the viewport exists.
@@ -261,6 +264,11 @@ public:
         m_motionTrailLines = std::move(lines);
         m_motionTrailPoints = std::move(points);
     }
+    /// Lets the editor take a left-button drag in the viewport when the gizmo does not (the motion trail's key dots):
+    /// phase 0 press (true takes the drag), 1 move, 2 release; swapchain pixels, the view-projection and the pointer ray.
+    std::function<bool(int phase, float x, float y, float width, float height, const Mat4& viewProj, const Vec3& rayOrigin,
+                       const Vec3& rayDirection)>
+        viewportDrag;
     /// Evaluate construction shapes now, so automation sees up-to-date geometry and collision.
     void UpdateConstruction();
 
@@ -475,6 +483,7 @@ private:
     // Project root directory for mesh path resolution (set by EditorMainWindow)
     std::string m_projectRoot;
     Hephaestus::GraphicsSession m_graphics;              // the open project's
+    nlohmann::json m_previewOverrides = nlohmann::json::object();
     Hephaestus::GraphicsSession m_playGraphics;          // the same for the game running in Play
     Hephaestus::RendererQualitySettings m_editorQuality; // restored when Play stops
     std::string m_assetRoot;
@@ -529,6 +538,7 @@ private:
 
     // Gizmo interaction state
     bool m_gizmoDragging = false;
+    bool m_viewportDragOwned = false; // viewportDrag took the left-button drag
     int m_gizmoActiveAxis = -1;
     /** Per-entity world matrices at gizmo drag start (multi-select). */
     std::vector<std::pair<entt::entity, Mat4>> m_gizmoDragEntityWorldStart;
