@@ -826,6 +826,9 @@ private:
     };
     std::vector<LocalShadowJob> m_localShadowJobs;  // filled by updateLightingUBO, drawn by recordLocalShadowPass
     bool m_traceShadows = false;    // some light asked for ray-traced shadows this frame (set by updateLightingUBO)
+    bool m_lightsTrace = false;     // the scene has had a light set to ray-traced shadows since it opened
+    void noteTracedLights(const RenderScene& scene, bool newScene);
+    bool recreateSwapchainResources();
     bool m_sunRayTraced = false;    // the sun's shadow is ray traced, so the cascade pass is skipped
     void transitionShadowMapForSampling(VkImage image);
     void recordLocalShadowPass(VkCommandBuffer cmd, uint32_t imageIndex, const RenderScene* scene, const FrameRenderConfig& config);

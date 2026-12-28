@@ -231,9 +231,13 @@ void ComponentAddAndRemove()
 
     e.AddComponent<LightComponent>(LightComponent::CreatePoint());
     renderScene.Synchronize(scene);
-    CHECK(renderScene.Lights().size() == 1);
+    CHECK(renderScene.Lights().size() == 1 && renderScene.Stats().tracedLights == 0);
+    e.GetComponent<LightComponent>().rayTracedShadows = true;
+    renderScene.Synchronize(scene);
+    CHECK(renderScene.Stats().tracedLights == 1);
     e.RemoveComponent<LightComponent>();
     renderScene.Synchronize(scene);
+    CHECK(renderScene.Stats().tracedLights == 0);
     CHECK(renderScene.Lights().empty());
 }
 

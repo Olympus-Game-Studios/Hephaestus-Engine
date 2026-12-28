@@ -769,11 +769,13 @@ void RenderScene::syncOthers(Scene& scene)
     auto& registry = scene.GetRegistry();
 
     m_lights.clear();
+    m_stats.tracedLights = 0;
     for (entt::entity entity : registry.view<LightComponent>()) {
         RenderLight& out = m_lights.emplace_back();
         out.entity = entity;
         out.entityId = static_cast<uint32_t>(entity);
         out.light = registry.get<LightComponent>(entity);
+        m_stats.tracedLights += out.light.rayTracedShadows ? 1 : 0;
         if (const auto* transform = registry.try_get<TransformComponent>(entity)) {
             out.hasTransform = true;
             out.position = transform->position;

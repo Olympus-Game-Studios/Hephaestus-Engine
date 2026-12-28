@@ -461,7 +461,7 @@ uint32_t EngineFrameRenderer::rayReflectionMode() const
 bool EngineFrameRenderer::extendedLightingWanted() const
 {
     return rayReflectionMode() != 0 || m_quality.screenSpaceReflections ||
-           (m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing && m_quality.dynamicGi != 0);
+           (m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing && (m_quality.dynamicGi != 0 || m_lightsTrace));
 }
 
 Cell EngineFrameRenderer::probeGridCounts() const
@@ -968,6 +968,124 @@ template <typename F> void EngineFrameRenderer::forEachCameraView(F&& visit)
     }
 }
 
+void EngineFrameRenderer::noteTracedLights(const RenderScene& scene, bool newScene)
+{
+    // Stays on until another scene opens, so a light that toggles does not rebuild pipelines each time.
+    m_lightsTrace = scene.Stats().tracedLights > 0 || (m_lightsTrace && !newScene);
+    if (m_pipeline && (m_pipeline->constants.extendedLighting != VK_FALSE) != extendedLightingWanted()) {
+        m_swapchainDirty = true; // every surface pipeline is rebuilt before the next frame draws
+    }
+}
+
+bool EngineFrameRenderer::recreateSwapchainResources()
+{
+    vkDeviceWaitIdle(m_device->device);
+    finishCapture();
+    if (m_capture.requested || !m_capture.pixels.empty()) {
+        m_capture.requested = false;
+        m_capture.pixels.clear();
+        m_capture.error = "ViewportUnavailable: swapchain was recreated before capture";
+    }
+
+    const size_t previousImageCount = m_commandBuffers.size();
+    const bool recreateSkyboxDescriptors =
+        previousImageCount != m_swapchain->images.size();
+
+    cleanupSwapchainResources();
+
+    if (!createPipeline() ||
+        !createSyncObjects() ||
+        !createCommandBuffers() ||
+        !createUniformBuffers()) {
+        std::cerr << "[EngineFrameRenderer] Failed to recreate core swapchain resources\n";
+        return false;
+    }
+
+    if (recreateSkyboxDescriptors) {
+        m_skybox.Cleanup(m_device->allocator, m_device->device);
+        m_lastSkyboxPath.clear();
+        if (!createSkyboxResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate skybox resources\n";
+        }
+    } else if (m_skybox.initialized) {
+        m_skybox.Recreate(m_device->device, m_swapchain->renderPass, m_swapchain->extent);
+    }
+
+    if (!createDescriptorSets()) {
+        std::cerr << "[EngineFrameRenderer] Failed to recreate descriptor sets\n";
+        return false;
+    }
+    if (!createToneMapResources()) {
+        std::cerr << "[EngineFrameRenderer] Failed to recreate tone map resources\n";
+        return false;
+    }
+    if (!m_probeGI.CreateSwapchainResources(m_swapchain->renderPass, VulkanSwapchain::kSceneSubpass,
+                                            m_pipeline->descriptorSetLayout,
+                                            static_cast<uint32_t>(m_swapchain->images.size()))) {
+        std::cerr << "[EngineFrameRenderer] Failed to recreate probe GI resources\n";
+        return false;
+    }
+    if (!createSkinnedMainPipelines()) {
+        std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate skinned mesh pipelines\n";
+    }
+    if (m_directionalShadow.pipeline && !createMaskedShadowPipeline()) {
+        std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate masked shadow pipeline\n";
+    }
+    if (!createRenderTargetPipeline()) {
+        std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate the render target pipeline\n";
+    }
+    for (auto& pending : m_pendingTextureSlotUpdates) {
+        for (uint32_t slotIndex = 0;
+             slotIndex < static_cast<uint32_t>(m_materialTextureSlots.size());
+             ++slotIndex) {
+            if (m_materialTextureSlots[slotIndex].valid) {
+                pending.push_back(slotIndex);
+            }
+        }
+    }
+
+    if (m_editorOverlays) {
+        if (!createGridResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate grid resources\n";
+        }
+        if (!createDebugOverlayResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate debug overlay resources\n";
+        }
+        if (!createOutlineResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate outline resources\n";
+        } else if (!createSkinnedOutlinePipeline()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate the skinned outline pipeline\n";
+        }
+        if (!createIdPickerResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate ID picker resources\n";
+        } else if (!createSkinnedIdPipelines()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate skinned ID pipelines\n";
+        }
+        if (!createGizmoResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate gizmo resources\n";
+        }
+        if (!createLightGizmoResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate light gizmo resources\n";
+        }
+        if (!createBillboardResources()) {
+            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate billboard resources\n";
+        }
+    }
+
+    // Recreate the runtime HUI overlay for the new swapchain (the old
+    // pipeline/vertex buffers were destroyed in cleanupSwapchainResources).
+    if (m_uiOverlay) {
+        m_uiOverlay->OnSwapchainRecreated(m_swapchain->renderPass,
+                                          VulkanSwapchain::kOverlaySubpass, m_swapchain->format,
+                                          m_swapchain->extent,
+                                          static_cast<uint32_t>(m_swapchain->images.size()));
+    }
+
+    m_currentFrame = 0;
+    m_swapchainDirty = false;
+    return true;
+}
+
 bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCamera& camera, 
                                        const FrameRenderConfig& config, float deltaTime)
 {
@@ -986,113 +1104,8 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     RenderCommandCounters& counters = CommandCounters();
     counters = {};
     
-    // Handle pending resize
-    if (m_swapchainDirty) {
-        vkDeviceWaitIdle(m_device->device);
-        finishCapture();
-        if (m_capture.requested || !m_capture.pixels.empty()) {
-            m_capture.requested = false;
-            m_capture.pixels.clear();
-            m_capture.error = "ViewportUnavailable: swapchain was recreated before capture";
-        }
-
-        const size_t previousImageCount = m_commandBuffers.size();
-        const bool recreateSkyboxDescriptors =
-            previousImageCount != m_swapchain->images.size();
-
-        cleanupSwapchainResources();
-
-        if (!createPipeline() ||
-            !createSyncObjects() ||
-            !createCommandBuffers() ||
-            !createUniformBuffers()) {
-            std::cerr << "[EngineFrameRenderer] Failed to recreate core swapchain resources\n";
-            return false;
-        }
-
-        if (recreateSkyboxDescriptors) {
-            m_skybox.Cleanup(m_device->allocator, m_device->device);
-            m_lastSkyboxPath.clear();
-            if (!createSkyboxResources()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate skybox resources\n";
-            }
-        } else if (m_skybox.initialized) {
-            m_skybox.Recreate(m_device->device, m_swapchain->renderPass, m_swapchain->extent);
-        }
-
-        if (!createDescriptorSets()) {
-            std::cerr << "[EngineFrameRenderer] Failed to recreate descriptor sets\n";
-            return false;
-        }
-        if (!createToneMapResources()) {
-            std::cerr << "[EngineFrameRenderer] Failed to recreate tone map resources\n";
-            return false;
-        }
-        if (!m_probeGI.CreateSwapchainResources(m_swapchain->renderPass, VulkanSwapchain::kSceneSubpass,
-                                                m_pipeline->descriptorSetLayout,
-                                                static_cast<uint32_t>(m_swapchain->images.size()))) {
-            std::cerr << "[EngineFrameRenderer] Failed to recreate probe GI resources\n";
-            return false;
-        }
-        if (!createSkinnedMainPipelines()) {
-            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate skinned mesh pipelines\n";
-        }
-        if (m_directionalShadow.pipeline && !createMaskedShadowPipeline()) {
-            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate masked shadow pipeline\n";
-        }
-        if (!createRenderTargetPipeline()) {
-            std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate the render target pipeline\n";
-        }
-        for (auto& pending : m_pendingTextureSlotUpdates) {
-            for (uint32_t slotIndex = 0;
-                 slotIndex < static_cast<uint32_t>(m_materialTextureSlots.size());
-                 ++slotIndex) {
-                if (m_materialTextureSlots[slotIndex].valid) {
-                    pending.push_back(slotIndex);
-                }
-            }
-        }
-
-        if (m_editorOverlays) {
-            if (!createGridResources()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate grid resources\n";
-            }
-            if (!createDebugOverlayResources()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate debug overlay resources\n";
-            }
-            if (!createOutlineResources()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate outline resources\n";
-            } else if (!createSkinnedOutlinePipeline()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate the skinned outline pipeline\n";
-            }
-            if (!createIdPickerResources()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate ID picker resources\n";
-            } else if (!createSkinnedIdPipelines()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate skinned ID pipelines\n";
-            }
-            if (!createGizmoResources()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate gizmo resources\n";
-            }
-            if (!createLightGizmoResources()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate light gizmo resources\n";
-            }
-            if (!createBillboardResources()) {
-                std::cerr << "[EngineFrameRenderer] Warning: Failed to recreate billboard resources\n";
-            }
-        }
-
-        // Recreate the runtime HUI overlay for the new swapchain (the old
-        // pipeline/vertex buffers were destroyed in cleanupSwapchainResources).
-        if (m_uiOverlay) {
-            m_uiOverlay->OnSwapchainRecreated(m_swapchain->renderPass,
-                                              VulkanSwapchain::kOverlaySubpass, m_swapchain->format,
-                                              m_swapchain->extent,
-                                              static_cast<uint32_t>(m_swapchain->images.size()));
-        }
-
-        m_currentFrame = 0;
-        m_swapchainDirty = false;
-    }
+    if (scene) noteTracedLights(*scene, scene->Stats().fullRebuild);
+    if (m_swapchainDirty && !recreateSwapchainResources()) return false;
     // The editor's overlays test against full-size, unjittered depth, so only Play and games draw smaller.
     const bool scaled = config.isPlaying && !(config.isEditorMode && (config.renderOutlines || config.renderGizmo));
     if (std::exchange(m_scaled, scaled) != scaled) {
@@ -5074,7 +5087,11 @@ std::string EngineFrameRenderer::programMaterialName(const GraphProgram* program
 
 double EngineFrameRenderer::PrepareScene(const RenderScene& scene, bool playing)
 {
-    if (m_initialized) updateRenderTargets(&scene, true); // releases what only the previous scene used
+    if (m_initialized) {
+        noteTracedLights(scene, true);
+        if (m_swapchainDirty && !recreateSwapchainResources()) return 0.0; // the next frame tries again
+        updateRenderTargets(&scene, true); // releases what only the previous scene used
+    }
     return preparePipelines(&scene, true, playing);
 }
 

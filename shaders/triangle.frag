@@ -123,7 +123,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Ind
 // Standard Performance: shadow maps filtered with four gathers instead of blocker search and rotated taps. One compiled
 // program serves both Standard renderers; the pipeline sets this (VulkanPipeline::fastShadows).
 layout(constant_id = 0) const bool FAST_SHADOWS = false;
-// Camera-following probe grids, traced reflections and screen-space reflections. False when none of them is on, so the
+// Camera-following probe grids, traced shadows, traced reflections and screen-space reflections. False when none of them is on, so the
 // driver removes their code (VulkanPipeline::extendedLighting).
 layout(constant_id = 1) const bool EXTENDED_LIGHTING = false;
 
@@ -395,7 +395,7 @@ float tracedLocalShadow(vec3 lightPos, float strength) {
 
 float pointShadow(vec4 params, vec3 lightPos) {
 #ifdef RAY_TRACED_SHADOWS
-    if (params.x < -1.5) {
+    if (EXTENDED_LIGHTING && params.x < -1.5) {
         return tracedLocalShadow(lightPos, params.y);
     }
 #endif
@@ -412,7 +412,7 @@ float pointShadow(vec4 params, vec3 lightPos) {
 
 float spotShadow(vec4 params, vec3 lightPos) {
 #ifdef RAY_TRACED_SHADOWS
-    if (params.x < -1.5) {
+    if (EXTENDED_LIGHTING && params.x < -1.5) {
         return tracedLocalShadow(lightPos, params.y);
     }
 #endif
@@ -520,7 +520,7 @@ float sampleDirectionalShadow(vec4 lightSpacePos, vec3 normal, vec3 lightDir) {
         return 1.0;
     }
 #ifdef RAY_TRACED_SHADOWS
-    if (lighting.shadowBiasWorld.w > 0.5) {
+    if (EXTENDED_LIGHTING && lighting.shadowBiasWorld.w > 0.5) {
         return 1.0 - tracedSunOcclusion(lightDir) * lighting.dirShadowParams.y;
     }
 #endif

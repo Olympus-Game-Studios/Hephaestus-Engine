@@ -265,6 +265,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 2026-08-28: `PrefabSystemTests` covering save/load, scene instance round-trip, refresh, apply, revert, create-from-selection, unpack, missing assets, and legacy Blueprint loading.
 
 ### Changed
+- 2026-12-28: Scenes without ray-traced lights no longer pay for the traced-shadow code: surface shaders are built without it until a light in the scene uses ray-traced shadows (up to 7% less main pass time at 4K in light-heavy scenes, same picture). The first light to switch to them during play rebuilds the surface pipelines once.
 - 2026-12-28: The saved Vulkan pipeline cache is one file per game or tool instead of one per GPU for everything on the machine, so a game no longer loads every other project's pipelines when it starts. A file that grows past 64 MB (`HEPHAESTUS_PIPELINE_CACHE_MB`) is started again by the next run, one that did not change is not written again, and files unused for 90 days are removed. Files from the older shared cache are no longer read.
 - 2026-12-28: Imported meshes and characters no longer keep a vertex for every triangle corner on the GPU: equal vertices are merged when the mesh loads. FBX characters take about a fifth of the vertex memory and draw faster in shadows, with the same picture. Source files are not changed.
 - 2026-12-28: Lower GPU memory use: device memory is reserved in blocks of at most 64 MB instead of 256 MB, so less of it sits unused.

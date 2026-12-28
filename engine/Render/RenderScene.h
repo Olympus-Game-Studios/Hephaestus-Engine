@@ -232,6 +232,7 @@ struct RenderSceneStats {
     uint32_t lastFullRebuildObjects = 0;
     uint32_t objects = 0;
     uint32_t lights = 0;
+    uint32_t tracedLights = 0;          ///< lights set to ray-traced shadows, disabled ones included
     uint32_t transformsTracked = 0;
     uint32_t created = 0;               ///< this sync
     uint32_t destroyed = 0;

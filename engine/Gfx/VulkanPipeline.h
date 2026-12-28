@@ -50,7 +50,7 @@ struct VulkanPipeline {
     /// triangle.frag's specialization constants, set before Init for every surface pipeline.
     struct SurfaceConstants {
         VkBool32 fastShadows = VK_FALSE;      ///< FAST_SHADOWS (Standard Performance)
-        VkBool32 extendedLighting = VK_FALSE; ///< EXTENDED_LIGHTING: camera-following GI, traced and screen-space reflections
+        VkBool32 extendedLighting = VK_FALSE; ///< EXTENDED_LIGHTING: camera-following GI, traced shadows, traced and screen-space reflections
     } constants;
 
     // extraSetLayouts follow the pipeline's own set 0 layout.
