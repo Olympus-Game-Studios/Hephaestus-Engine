@@ -11,3 +11,12 @@
 	path = extern/tinyusdz
 	url = https://github.com/Olympus-Game-Studios/LightUSD.git
 	branch = hephaestus/internal-reference-fix
+[submodule "extern/meshoptimizer"]
+	path = extern/meshoptimizer
+	url = https://github.com/zeux/meshoptimizer
+[submodule "extern/FidelityFX-SDK"]
+	path = extern/FidelityFX-SDK
+	url = https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+[submodule "extern/xatlas"]
+	path = extern/xatlas
+	url = https://github.com/jpcy/xatlas.git

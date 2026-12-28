@@ -1,4 +1,5 @@
 #include "ProjectCreationService.h"
+#include "../Render/GraphicsSettings.h"
 
 #include "JsonUtils.h"
 #include "PathUtils.h"
@@ -228,6 +229,12 @@ bool ProjectCreationService::CreateBlankProject(const QString& parentDir,
         return false;
     }
     JsonUtils::WriteJsonObject(projectDir.filePath(QStringLiteral(".hephaestus/project.heproject")), root);
+
+    // Without the file the project would draw like one from before these settings existed.
+    std::string graphicsError;
+    if (!Hephaestus::SaveGraphicsConfig(projectDirPath.toStdString(), Hephaestus::NewProjectGraphicsConfig(), graphicsError)) {
+        qWarning("Project created with the default graphics settings: %s", graphicsError.c_str());
+    }
 
     if (hasHdri) {
         ProjectSettingsManager settings(projectDirPath);

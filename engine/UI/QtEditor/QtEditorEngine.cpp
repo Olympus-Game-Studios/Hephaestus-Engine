@@ -580,7 +580,16 @@ GraphicsSelection QtEditorEngine::resolveProjectGraphics()
     const std::string root = m_projectRoot.empty() ? AssetManager::GetInstance().GetProjectRoot() : m_projectRoot;
     std::string damage;
     LoadGraphicsConfig(root, request.config, damage);
+    std::string imported;
+    if (!request.config.importedFrom.empty()) { // read once: from here on graphics.json is the project's choice
+        std::string error;
+        imported = SaveGraphicsConfig(root, request.config, error)
+                       ? "Graphics settings imported from " + request.config.importedFrom + " into " + kGraphicsConfigFile +
+                             ". They draw as before; Project Settings > Graphics changes them."
+                       : "Graphics settings imported from " + request.config.importedFrom + " are used but not saved: " + error;
+    }
     AddEnvironmentOverrides(request);
+    if (request.profileOverride.empty()) request.profileOverride = m_previewProfile;
     GraphicsSelection selection = ResolveGraphics(request);
     if (!selection.renderer) {
         const std::string error = selection.error;
@@ -594,9 +603,17 @@ GraphicsSelection QtEditorEngine::resolveProjectGraphics()
         selection.settings = ResolveQuality(request.config, *selection.renderer, selection.profile,
                                             nlohmann::json::object(), selection.messages);
     }
-    if (!damage.empty()) selection.messages.insert(selection.messages.begin(), damage);
+    for (const std::string& first : {imported, damage}) {
+        if (!first.empty()) selection.messages.insert(selection.messages.begin(), first);
+    }
     m_graphics.profile = selection.profile;
     return selection;
+}
+
+std::vector<std::string> QtEditorEngine::PreviewQualityProfile(const std::string& profile)
+{
+    m_previewProfile = profile;
+    return ReloadGraphicsSettings();
 }
 
 std::vector<std::string> QtEditorEngine::ReloadGraphicsSettings()
@@ -2490,6 +2507,7 @@ void QtEditorEngine::renderFrame()
     m_renderConfig.renderShadows = viewportSettings.showShadows
         && (m_camera.projectionMode != Hephaestus::ProjectionMode::Orthographic);
     m_renderConfig.renderSkybox = viewportSettings.showSkybox;
+    m_renderConfig.renderGIProbes = viewportSettings.showGIProbes;
     m_renderConfig.renderBillboards = viewportSettings.showLightBillboards && !m_playModeManager.ShouldSuppressEditorInteraction();
 
     // Viewport shading mode (Lit / Unlit / Wireframe)

@@ -89,6 +89,7 @@
 #include "../../Scene/SceneAuthoring.h"
 #include "../../Gfx/VulkanSwapchain.h"
 #include "../../Gfx/GpuMeshLibrary.h"
+#include "../../Gfx/FrameStatsJson.h"
 #include "../../Scripting/ScriptComponent.h"
 #include "../../Scripting/LuaScriptComponent.h"
 #include "../../Scripting/ScriptLanguageRegistry.h"
@@ -722,6 +723,12 @@ public:
             swapchain && swapchain->extent.width && swapchain->extent.height;
         return {{"available", available}, {"width", available ? swapchain->extent.width : 0u},
                 {"height", available ? swapchain->extent.height : 0u}};
+    }
+
+    Automation::Json GetRenderStats() const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? Automation::Json(FrameStatsJson(*renderer)) : Automation::Json::object();
     }
 
     Automation::Json GetViewportCamera() const override
@@ -1391,6 +1398,7 @@ void EditorMainWindow::SetupAutomation()
     Automation::RegisterConstructionAutomation(*m_automationService);
     Automation::RegisterRuntimeCapture(*m_automationService);
     Automation::RegisterRendererDiagnostics(*m_automationService);
+    Automation::RegisterRenderStats(*m_automationService);
     Automation::RegisterBuildAutomation(*m_automationService);
     Automation::RegisterTestAutomation(*m_automationService);
     m_firstPartyContext = std::make_unique<FirstPartyContext>(this);
@@ -3496,6 +3504,31 @@ void EditorMainWindow::setupCentralWidget()
         });
     }
 
+    m_qualityBtn = new QToolButton(m_viewportToolbar);
+    m_qualityBtn->setAutoRaise(true);
+    m_qualityBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_qualityBtn->setPopupMode(QToolButton::InstantPopup);
+    m_qualityBtn->setToolTip(tr("Quality profile previewed in the viewport for this session. The project's default and "
+                                "what each profile turns on are in Project Settings > Graphics."));
+    {
+        auto* qualityMenu = new QMenu(m_qualityBtn);
+        auto* qualityGroup = new QActionGroup(qualityMenu);
+        qualityGroup->setExclusive(true);
+        for (const char* profile : kQualityProfiles) {
+            QString label = QString::fromLatin1(profile);
+            label[0] = label[0].toUpper();
+            QAction* action = qualityMenu->addAction(label);
+            action->setCheckable(true);
+            action->setData(QString::fromLatin1(profile));
+            qualityGroup->addAction(action);
+            m_qualityActions.push_back(action);
+            connect(action, &QAction::triggered, this, [this, profile]() { applyGraphicsSettings(profile); });
+        }
+        m_qualityBtn->setMenu(qualityMenu);
+    }
+    tbLayout->addWidget(m_qualityBtn);
+    updateQualityButton();
+
     auto makeSep = [this]() {
         auto* sep = new QFrame(m_viewportToolbar);
         sep->setObjectName("VPToolbarSep");
@@ -3643,10 +3676,12 @@ void EditorMainWindow::setupCentralWidget()
 
         m_overlayFpsLabel       = new QLabel(tr("FPS 0.0"), statsFrame);
         m_overlayDrawCallsLabel = new QLabel(tr("Draw 0"),  statsFrame);
+        m_overlayGpuLabel       = new QLabel(tr("GPU --"),  statsFrame);
         m_overlayRamLabel       = new QLabel(tr("RAM --"),  statsFrame);
         m_overlaySceneLabel     = new QLabel(tr("Entities 0 | Meshes 0 | Lights 0 | Tris 0"), statsFrame);
         statsLayout->addWidget(m_overlayFpsLabel);
         statsLayout->addWidget(m_overlayDrawCallsLabel);
+        statsLayout->addWidget(m_overlayGpuLabel);
         statsLayout->addWidget(m_overlayRamLabel);
         statsLayout->addWidget(m_overlaySceneLabel);
         oLayout->addWidget(statsFrame);
@@ -3994,6 +4029,7 @@ void EditorMainWindow::setupViewportRenderingToggles()
     addToggle(tr("Selection Outline"), vs.showSelectionOutline);
     addToggle(tr("Skybox"), vs.showSkybox);
     addToggle(tr("Light Billboards"), vs.showLightBillboards);
+    addToggle(tr("GI Probes"), vs.showGIProbes);
     QAction* statsAction = viewportMenu->addAction(tr("Statistics"));
     statsAction->setCheckable(true);
     statsAction->setChecked(m_viewStatsBtn && m_viewStatsBtn->isChecked());
@@ -4202,6 +4238,22 @@ void EditorMainWindow::onFrameRendered(float dt)
                     }
                 }
                 m_overlayDrawCallsLabel->setText(text);
+            }
+            updateQualityButton(); // Lua and the first viewport change it too
+            if (m_overlayGpuLabel) {
+                QString tip;
+                if (gpuSample && gpuSample->gpuFrameMs >= 0.0f) {
+                    m_overlayGpuLabel->setText(QString("GPU %1 ms").arg(gpuSample->gpuFrameMs, 0, 'f', 2));
+                    for (size_t pass = 0; pass < kGpuPassCount; ++pass) {
+                        if (gpuSample->gpuPassMs[pass] < 0.0f) continue;
+                        if (!tip.isEmpty()) tip += QLatin1Char('\n');
+                        tip += QString("%1 %2 ms").arg(QString::fromLatin1(GpuPassName(static_cast<GpuPass>(pass))))
+                                   .arg(gpuSample->gpuPassMs[pass], 0, 'f', 2);
+                    }
+                } else {
+                    m_overlayGpuLabel->setText(tr("GPU --"));
+                }
+                m_overlayGpuLabel->setToolTip(tip);
             }
             if (m_overlayRamLabel) m_overlayRamLabel->setText(ramUsage);
             if (m_overlaySceneLabel && m_engine) {
@@ -6556,7 +6608,6 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
             }
         }
     }
-
     if (m_assetPipeline) {
         m_assetPipeline->Initialize(m_projectContext->GetProjectRootDir());
     }
@@ -7230,10 +7281,11 @@ void EditorMainWindow::onDuplicateEntity()
     }
 }
 
-void EditorMainWindow::applyGraphicsSettings()
+void EditorMainWindow::applyGraphicsSettings(const char* previewProfile)
 {
     if (!m_engine) return;
-    const std::vector<std::string> notes = m_engine->ReloadGraphicsSettings();
+    const std::vector<std::string> notes = m_engine->PreviewQualityProfile(previewProfile);
+    updateQualityButton();
     if (notes.empty()) return;
     QStringList lines;
     for (const std::string& note : notes) lines.push_back(QString::fromStdString(note));
@@ -9722,6 +9774,18 @@ bool EditorMainWindow::runPrefabApply(entt::entity entity, const std::string& co
     refreshDetailsPanel();
     statusBar()->showMessage(tr("Applied changes to prefab"), 3000);
     return true;
+}
+
+void EditorMainWindow::updateQualityButton()
+{
+    if (!m_qualityBtn) return;
+    const QString profile = m_engine ? QString::fromStdString(m_engine->QualityProfile()) : QString();
+    m_qualityBtn->setText(tr("Quality"));
+    for (QAction* action : m_qualityActions) {
+        const bool current = action->data().toString() == profile;
+        action->setChecked(current);
+        if (current) m_qualityBtn->setText(action->text());
+    }
 }
 
 } // namespace QtEditor

@@ -54,7 +54,7 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
 
     constexpr uint32_t kTextureArraySize = kMaxMaterialTextureSlots;
 
-    // Create descriptor set layout with 10 bindings:
+    // Create descriptor set layout with 11 bindings:
     // - binding 0: UBO (view/proj matrices + camera position)
     // - binding 1: Material UBO
     // - binding 2: Lighting UBO
@@ -65,7 +65,8 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     // - binding 7: Instance rows (storage buffer, shaders/instance_common.glsl)
     // - binding 8: Instance stream (storage buffer)
     // - binding 9: Material Graph parameter blocks (storage buffer, read by compiled graphs: shaders/triangle.frag)
-    VkDescriptorSetLayoutBinding bindings[10] = {};
+    // - binding 10: the view's previous HDR frame (screen-space reflections; a placeholder while they are off)
+    VkDescriptorSetLayoutBinding bindings[11] = {};
     
     // Binding 0: Camera/View UBO
     bindings[0].binding = 0;
@@ -122,8 +123,13 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     bindings[9].descriptorCount = 1;
     bindings[9].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    bindings[10].binding = 10;
+    bindings[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[10].descriptorCount = 1;
+    bindings[10].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    setInfo.bindingCount = 10;
+    setInfo.bindingCount = 11;
     setInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &descriptorSetLayout) != VK_SUCCESS)
         throw std::runtime_error("Failed to create descriptor set layout");

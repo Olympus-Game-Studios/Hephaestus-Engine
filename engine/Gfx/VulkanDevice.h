@@ -43,6 +43,8 @@ public:
     };
     /** True when VK_KHR_ray_query, acceleration structures and buffer device addresses are enabled. */
     bool SupportsRayQuery() const { return m_rayQuery; }
+    // One line for logs and benchmark reports: GPU, driver, Vulkan version, ray queries and device-local memory.
+    std::string DescribeCapabilities() const;
     bool SupportsStorageImageExtendedFormats() const { return m_storageImageExtendedFormats; }
     const RayTracingFunctions& RayTracing() const { return m_rayTracing; }
 

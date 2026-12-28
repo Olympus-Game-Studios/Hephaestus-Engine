@@ -30,6 +30,7 @@ public:
     bool IsPlaying() const;
 
 private:
+    friend class VideoTeardown;
     struct Impl;
     std::unique_ptr<Impl> m_Impl;
     std::string m_ImageId;

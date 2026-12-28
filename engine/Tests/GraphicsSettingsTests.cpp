@@ -218,6 +218,77 @@ void PlayerSettings(const fs::path& root)
     std::ofstream(path, std::ios::trunc) << "{";
     CHECK(LoadUserGraphicsSettings(path, error).profile.empty() && !error.empty());
 }
+
+void Imports(const fs::path& root)
+{
+    // A project from the engine whose visual quality was one tier: what each tier drew, on both renderers' terms.
+    const fs::path project = root / "older";
+    const fs::path stored = project / ".hephaestus" / "project_settings.json";
+    fs::create_directories(stored.parent_path());
+    GraphicsConfig config;
+    std::string error;
+    std::vector<std::string> messages;
+    const auto load = [&](const char* text) {
+        std::ofstream(stored, std::ios::trunc) << text;
+        CHECK(LoadGraphicsConfig(project.string(), config, error) && error.empty());
+    };
+    for (const char* unknown : {"{}", "[]", "{ nope", R"({"rendering":{"quality":"Epic"}})", R"({"rendering":{"quality":3}})",
+                                R"({"rendering":[]})"}) {
+        load(unknown);
+        CHECK(config.importedFrom.empty() && config.defaultProfile == "high" && config.profiles.empty());
+    }
+    load(R"({"rendering":{"quality":" MEDIUM "}})");
+    CHECK(config.defaultProfile == "medium" && !config.importedFrom.empty() && ValidateGraphicsConfig(config).empty());
+    CHECK(!fs::exists(project / kGraphicsConfigFile)); // reading changes nothing on disk
+    const auto tier = [&](const char* profile) {
+        return ResolveQuality(config, StandardRendererProfile(), profile, json::object(), messages);
+    };
+    for (const char* profile : {"low", "medium", "high", "ultra"}) {
+        const RendererQualitySettings s = tier(profile);
+        const std::string name = profile;
+        const bool traced = name == "high" || name == "ultra";
+        CHECK(s.temporal && s.renderScale == 1.0 && s.rayTracing == traced);
+        CHECK(s.dynamicGi == (name == "ultra" ? 2 : traced ? 1 : 0) && s.rayTracedReflections == s.dynamicGi);
+        CHECK(s.softSunShadows == (name != "low") && s.screenSpaceReflections == (name != "low"));
+        CHECK((s.shadowedPointLights == 0 && s.shadowedSpotLights == 0) == (name == "low"));
+        CHECK(s.sunShadowCascades == 4 && s.sunShadowResolution == RendererQualitySettings{}.sunShadowResolution);
+    }
+    CHECK(messages.empty());
+
+    // Saved once, the file wins over whatever the old setting says later.
+    CHECK(SaveGraphicsConfig(project.string(), config, error));
+    const json saved = GraphicsConfigToJson(config);
+    load(R"({"rendering":{"quality":"Low"}})");
+    CHECK(GraphicsConfigToJson(config) == saved && config.defaultProfile == "medium");
+
+    // New projects: ray-traced GI in High and Ultra of Standard Fidelity, off elsewhere, and nothing temporal.
+    config = NewProjectGraphicsConfig();
+    CHECK(ValidateGraphicsConfig(config).empty());
+    CHECK(tier("high").dynamicGi == 1 && tier("ultra").dynamicGi == 2 && tier("medium").dynamicGi == 0);
+    CHECK(!tier("high").temporal && tier("high").rayTracedReflections == 0);
+    CHECK(ResolveQuality(config, StandardPerformanceRendererProfile(), "high", json::object(), messages).dynamicGi == 0);
+
+    // The player's old graphics.ini.
+    const fs::path ini = root / "player" / "graphics.ini";
+    const std::string path = (root / "player" / "Saved" / "graphics.json").string();
+    UserGraphicsSettings user;
+    CHECK(!ImportLegacyUserGraphics(path, ini.string(), user, error) && error.empty());
+    fs::create_directories(ini.parent_path());
+    std::ofstream(ini) << "[Graphics]\nquality = Epic\n";
+    CHECK(!ImportLegacyUserGraphics(path, ini.string(), user, error) && !fs::exists(path));
+    std::ofstream(ini, std::ios::trunc) << "[Graphics]\nqualityHint = Ultra\n quality=low \r\n";
+    // Could not be saved (a file is where its folder goes): used now, tried again next time.
+    std::ofstream(root / "player" / "Saved") << "in the way";
+    CHECK(ImportLegacyUserGraphics(path, ini.string(), user, error) && user.profile == "low" && !error.empty());
+    fs::remove(root / "player" / "Saved");
+    user = {};
+    error.clear();
+    CHECK(ImportLegacyUserGraphics(path, ini.string(), user, error) && user.profile == "low" && error.empty());
+    CHECK(fs::exists(ini) && LoadUserGraphicsSettings(path, error).profile == "low");
+    CHECK(SaveUserGraphicsSettings(path, {"", "ultra", json::object()}, error));
+    user = LoadUserGraphicsSettings(path, error);
+    CHECK(!ImportLegacyUserGraphics(path, ini.string(), user, error) && user.profile == "ultra");
+}
 } // namespace
 
 int main()
@@ -232,6 +303,7 @@ int main()
     Selection();
     CookingTargets();
     PlayerSettings(root);
+    Imports(root);
     fs::remove_all(root, ec);
     if (g_failures) {
         std::cerr << g_failures << " failure(s)\n";

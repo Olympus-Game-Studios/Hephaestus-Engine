@@ -405,7 +405,7 @@ void AnimationAndSkinning()
     renderScene.Synchronize(scene);
     const RenderObject* object = renderScene.FindByEntity(e);
     CHECK(object && object->Has(Hephaestus::kRenderCharacter) && !object->pose);
-    CHECK(object && !object->RayTraceEligible() && !object->ProbeStatic());
+    CHECK(object && object->RayTraceEligible() && !object->ProbeStatic());
 
     character.runtimeReady = true;
     character.bonePalette.assign(3, Mat4::Identity());

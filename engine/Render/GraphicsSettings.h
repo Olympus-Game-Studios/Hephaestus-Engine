@@ -34,6 +34,12 @@ struct RendererQualitySettings {
     bool filmEffects = true;              ///< vignette, grain and scanlines
     double renderScale = 1.0;             ///< of the target's size; below 1 the image is upsampled (bilinear)
     uint32_t maxTextureSize = 0;          ///< longer side of material textures; 0: full size
+    bool softSunShadows = true;           ///< the sun's shadow edges widen with distance, from its angular size
+    // Off unless a project or player asks for them; nothing is allocated, compiled in or recorded for one that is off.
+    bool temporal = false;                ///< accumulates frames: steadies noisy shadows and reflections
+    uint32_t dynamicGi = 0;               ///< camera-following probe grids, ray traced: 1 24x12x24 probes, 2 32x16x32
+    uint32_t rayTracedReflections = 0;    ///< 1 mirrors, 2 glossy surfaces too
+    bool screenSpaceReflections = false;  ///< from the previous frame, where reflections are not ray traced
     bool operator==(const RendererQualitySettings&) const = default;
 };
 
@@ -84,13 +90,20 @@ struct GraphicsConfig {
     uint32_t requiredDevice = 0;                ///< DeviceCapability bits the project cannot run without
     std::map<std::string, QualityProfileConfig> profiles;
     std::map<std::string, nlohmann::json> rendererSettings; ///< overrides per renderer, in every profile
+    std::string importedFrom;                   ///< set when an older engine's settings were read; see LoadGraphicsConfig
 };
 
 inline constexpr const char* kGraphicsConfigFile = ".hephaestus/graphics.json";
 
 /// Reads a project's or package's configuration. True with the defaults when it has no file; false with `error` when
 /// the file is unreadable or has the wrong shape (config is then the defaults).
+/// A project without the file that stored one visual quality tier (rendering.quality in project_settings.json) gets
+/// profiles that draw what those tiers drew, and importedFrom says so. Only saving makes that permanent; the file, once
+/// there, always wins, and the old setting is left alone.
 bool LoadGraphicsConfig(const std::string& root, GraphicsConfig& config, std::string& error);
+/// What a new project starts with: the defaults, with ray-traced global illumination in High and Ultra on devices that
+/// can. Existing projects keep what they had.
+GraphicsConfig NewProjectGraphicsConfig();
 /// Writes it, keeping keys this version does not know.
 bool SaveGraphicsConfig(const std::string& root, const GraphicsConfig& config, std::string& error);
 bool GraphicsConfigFromJson(const nlohmann::json& document, GraphicsConfig& config, std::string& error);
@@ -108,6 +121,12 @@ struct UserGraphicsSettings {
 };
 /// A missing or damaged file is an empty choice (damage is reported in `error`).
 UserGraphicsSettings LoadUserGraphicsSettings(const std::string& path, std::string& error);
+/// Once, for a player of a game made with an older engine: when `path` does not exist and the graphics.ini at `legacyIni`
+/// holds a quality tier, `settings` becomes that choice and is saved to `path`. The ini is never changed, and never read
+/// again once `path` exists. True when a choice was imported; `error` when it could not be saved (it is tried again next
+/// time).
+bool ImportLegacyUserGraphics(const std::string& path, const std::string& legacyIni, UserGraphicsSettings& settings,
+                              std::string& error);
 bool SaveUserGraphicsSettings(const std::string& path, const UserGraphicsSettings& settings, std::string& error);
 
 enum class RendererChoice : uint8_t { ProjectDefault, QualityProfile, UserSettings, Override };

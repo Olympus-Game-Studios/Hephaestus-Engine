@@ -463,6 +463,11 @@ local wait = Graphics.setRenderer("standard")
 assert(#wait == 1 and wait[1] == "renderer" and Graphics.getRenderer() == "standard.performance")
 assert(not pcall(Graphics.setRenderer, "spectra.realtime"))
 assert(not pcall(Graphics.setQualityProfile, "epic"))
+assert(Graphics.getQuality() == "Custom" and not pcall(Graphics.setQuality, "Epic") and not pcall(Graphics.setQuality, "Custom"))
+Graphics.setQuality(" medium ")
+assert(Graphics.getQuality() == "Medium" and Graphics.getQualityProfile() == "medium")
+assert(Graphics.isRayTracingAvailable() == false)
+Graphics.setQualityProfile("custom")
 assert(not pcall(Graphics.setQualitySetting, "bloom", 1))
 )lua"), "Graphics quality options work from scripts");
         std::string error;

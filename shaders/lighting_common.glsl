@@ -34,6 +34,10 @@ layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingU
     // Lights that can reach each tile of the view: bit i point light i, bit 16 + i spot light i (EngineFrameRenderer).
     vec4 lightTileScale;           // xy = tiles per pixel
     uvec4 lightTiles[LIGHT_TILES_X * LIGHT_TILES_Y / 4];
+    vec4 rayReflectionParams;      // x = 0 off, 1 mirror, 2 glossy; y = mirror roughness cutoff; z = glossy cutoff; w = frame number
+    mat4 previousViewProj;         // camera of the previous temporal result (screen-space reflections)
+    vec4 ssrParams;                // x = 1 when screen-space reflections run, y = near plane, z = far plane
+    vec4 ssrHistoryScale;          // xy = the part of the previous temporal result that was drawn
 } lighting;
 
 // Calculate light attenuation for point lights

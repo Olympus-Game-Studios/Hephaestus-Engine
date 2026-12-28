@@ -44,6 +44,7 @@
 #include "../Core/IniFile.h"
 #include "../Core/Math.h"
 #include "../Input/InputSystem.h"
+#include "../Gfx/EngineFrameRenderer.h"
 #include <iostream>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -1175,8 +1176,8 @@ void LuaScriptEngine::RegisterBindings() {
     RegisterUtilityBindings();
     RegisterExposeBindings();
     RegisterApplicationBindings();
-    RegisterCameraBindings();
     RegisterGraphicsBindings();
+    RegisterCameraBindings();
     RegisterPhysicsBindings();
     RegisterCharacterBindings();
     RegisterAudioBindings();
@@ -1645,6 +1646,10 @@ void LuaScriptEngine::RegisterGraphicsBindings() {
                                 {"setQualityProfile", Lua_Graphics_setQualityProfile},
                                 {"getQualitySettings", Lua_Graphics_getQualitySettings},
                                 {"setQualitySetting", Lua_Graphics_setQualitySetting},
+                                // Names from before renderers could be chosen: "Low" to "Ultra" for the quality profiles.
+                                {"getQuality", Lua_Graphics_getQuality},
+                                {"setQuality", Lua_Graphics_setQuality},
+                                {"isRayTracingAvailable", Lua_Graphics_isRayTracingAvailable},
                                 {nullptr, nullptr}};
     luaL_setfuncs(m_State, quality, 0);
     lua_setglobal(m_State, "Graphics");
@@ -1875,6 +1880,65 @@ int LuaScriptEngine::Lua_Graphics_setScopeLens(lua_State* L) {
 #endif
     return 0;
 }
+
+int LuaScriptEngine::Lua_Graphics_getQuality(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine || !engine->m_Graphics) {
+        lua_pushnil(L);
+        return 1;
+    }
+    std::string name = engine->m_Graphics->profile;
+    if (!name.empty()) name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
+    lua_pushstring(L, name.c_str());
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_isRayTracingAvailable(lua_State* L) {
+#if LUA_AVAILABLE
+    // On this device, with the renderer in use.
+    LuaScriptEngine* engine = GetInstance();
+    bool available = engine && engine->m_Graphics && engine->m_FrameRenderer &&
+                     (engine->m_Graphics->device.capabilities & uint32_t(Hephaestus::DeviceCapability::RayQuery)) != 0;
+    if (available) {
+        const auto& missing = engine->m_FrameRenderer->Profile().unsupportedSettings;
+        available = std::find(missing.begin(), missing.end(), "rayTracing") == missing.end();
+    }
+    lua_pushboolean(L, available);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setQuality(lua_State* L) {
+#if LUA_AVAILABLE
+    std::string name = luaL_checkstring(L, 1);
+    std::erase_if(name, [](unsigned char c) { return std::isspace(c) != 0; });
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!Hephaestus::IsQualityProfile(name) || name == Hephaestus::kCustomQualityProfile) {
+        return luaL_error(L, "Graphics.setQuality: unknown quality '%s' (use Low, Medium, High or Ultra)", lua_tostring(L, 1));
+    }
+    LuaScriptEngine* engine = GetInstance();
+    const bool applied = engine && engine->m_Graphics && engine->m_FrameRenderer;
+    if (applied) {
+        engine->m_Graphics->profile = engine->m_Graphics->request.user.profile = name;
+        engine->applyGraphicsChoice(L);
+    }
+    lua_pushboolean(L, applied);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
 
 void LuaScriptEngine::RegisterCameraBindings() {
 #if LUA_AVAILABLE

@@ -41,8 +41,17 @@ There are five profiles: **Low**, **Medium**, **High**, **Ultra** and **Custom**
 | How many point lights, and as many spot lights, light the scene | `localLights` |
 | Probe lighting, reflections, ray tracing | `globalIllumination`, `reflections`, `rayTracing` |
 | Bloom; vignette, grain and scanlines | `bloom`, `filmEffects` |
+| Sun shadow edges that widen with distance | `softSunShadows` |
+| Temporal accumulation: blends frames to steady noisy shadows and reflections | `temporal` |
+| Ray-traced bounce light around the camera, no probe volume needed (0 off, 1 standard, 2 denser) | `dynamicGi` |
+| Ray-traced reflections (0 off, 1 mirror-like surfaces, 2 glossy ones too) | `rayTracedReflections` |
+| Reflections of what is on screen, where they are not ray traced | `screenSpaceReflections` |
 | Render scale: 0.5 draws at half the width and height and stretches the picture | `renderScale` |
 | Largest material texture (0 is full size) | `maxTextureSize` |
+
+The last four lighting features are off in every built-in profile, apart from `dynamicGi` in High and Ultra of projects made with this version. `dynamicGi` and `rayTracedReflections` need Standard Fidelity and a GPU with ray tracing, and do nothing elsewhere. Temporal accumulation is never turned on for you: without it the game draws every frame from scratch at the resolution you chose. With it, fast-moving objects can leave faint trails.
+
+A project made when there was one **Default Visual Quality** opens with profiles that look the way it did. The editor saves them to `graphics.json` and tells you.
 
 Everything changes live except turning **ray tracing** on, which waits for a restart. The editor always draws at full size, so check render scale in a packaged game. Material Graph nodes that read the screen position see the smaller picture when the render scale is below 1.
 

@@ -229,8 +229,13 @@ size_t GpuMeshLibrary::AddSkinnedMesh(const std::string& name, const std::vector
     mesh.skinned = true;
     mesh.boneCount = static_cast<uint32_t>(std::min(bonePalette.size(), static_cast<size_t>(128)));
 
+    // Ray tracing poses the vertices in a compute pass and shares the indices.
+    const VkBufferUsageFlags rayTracingUsage = m_device->SupportsRayQuery()
+        ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+              VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+        : 0;
     const VkDeviceSize vbSize = sizeof(SkinnedVertex) * vertices.size();
-    mesh.vertexBuffer.Create(m_device->allocator, vbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    mesh.vertexBuffer.Create(m_device->allocator, vbSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | rayTracingUsage,
                              VMA_MEMORY_USAGE_CPU_TO_GPU);
     void* mapped = nullptr;
     if (vmaMapMemory(m_device->allocator, mesh.vertexBuffer.allocation, &mapped) == VK_SUCCESS) {
@@ -240,7 +245,7 @@ size_t GpuMeshLibrary::AddSkinnedMesh(const std::string& name, const std::vector
     }
 
     const VkDeviceSize ibSize = sizeof(uint32_t) * indices.size();
-    mesh.indexBuffer.Create(m_device->allocator, ibSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+    mesh.indexBuffer.Create(m_device->allocator, ibSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | rayTracingUsage,
                             VMA_MEMORY_USAGE_CPU_TO_GPU);
     if (vmaMapMemory(m_device->allocator, mesh.indexBuffer.allocation, &mapped) == VK_SUCCESS) {
         std::memcpy(mapped, indices.data(), static_cast<size_t>(ibSize));

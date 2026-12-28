@@ -129,11 +129,11 @@ struct RenderObject {
     /// Never camera-culled.
     bool RayTraceEligible() const {
         return Has(kRenderVisible) && Has(kRenderHasMesh) && !Has(kRenderHideInGame) && !Has(kRenderViewModel) &&
-               !Has(kRenderCharacter) && !Has(kRenderToTarget);
+               !Has(kRenderToTarget);
     }
     /// Static geometry that probe baking and the probe sun map use.
     bool ProbeStatic() const {
-        return RayTraceEligible() && !Has(kRenderCharacterController) && !Has(kRenderDynamicBody);
+        return RayTraceEligible() && !Has(kRenderCharacter) && !Has(kRenderCharacterController) && !Has(kRenderDynamicBody);
     }
 };
 
@@ -269,6 +269,9 @@ public:
     size_t SlotCount() const { return m_slots.size(); }
     /// Spatial index over the mesh records, current as of the last Synchronize.
     const RenderSpatialIndex& Spatial() const { return m_spatial; }
+    /// The synchronized Scene and its load or play generation: views that keep history drop it when either changes.
+    uint64_t SceneIdentity() const { return m_sourceIdentity; }
+    uint64_t Generation() const { return m_sourceGeneration; }
     /// Mesh-bounds revision the last Synchronize used (0 without a source). A renderer whose mesh library has moved
     /// on since then must not cull with these bounds.
     uint64_t SyncedMeshBoundsRevision() const { return m_meshBoundsRevision; }

@@ -19,6 +19,7 @@ enum class GpuPass : uint8_t {
     ProbeGI,
     OutlineMask,     ///< editor: selected meshes' depth (only when something is outlined)
     MainScene,
+    Temporal,        ///< temporal accumulation, or keeping the frame for screen-space reflections (only when they run)
     Bloom,
     ToneMap,
     Overlays,        ///< editor grid, billboards, outlines, gizmos and runtime HUI
@@ -45,6 +46,11 @@ struct FrameSample {
     uint32_t accelerationStructureBuilds = 0;
     uint64_t indexedTriangles = 0; ///< triangles submitted by indexed draws, all passes and instances
     uint64_t vmaBytes = 0;         ///< bytes VMA has allocated from device memory at the end of the frame
+    uint64_t vmaBudgetBytes = 0;   ///< what the driver lets the process use of device-local memory, as VMA estimates it
+    uint32_t pointLights = 0;      ///< lights the main view is lit by
+    uint32_t spotLights = 0;
+    uint32_t lightsDropped = 0;    ///< enabled point and spot lights beyond the renderer's or the setting's limit
+    uint32_t localShadowTiles = 0; ///< spot and point light shadow views
     uint64_t uploadBytes = 0;      ///< per-frame scene data written for the GPU: camera, lighting, material, bone uniforms
     // Shared render scene synchronization that preceded this frame (host side, before RenderFrame).
     float sceneSyncMs = -1.0f;     ///< negative when the frame had no render scene

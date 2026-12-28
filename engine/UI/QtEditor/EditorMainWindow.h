@@ -339,7 +339,7 @@ private:
     void writeRecoverySnapshot();
     int autosaveIntervalSeconds() const;
     void applyPlayPhysicsSetting();
-    void applyGraphicsSettings();
+    void applyGraphicsSettings(const char* previewProfile = ""); // "": the project's default
     void loadEditorViewState();
     void saveEditorViewState();
     void hideSelectedInEditor();
@@ -485,6 +485,9 @@ private:
     QFrame* m_overlayBottomLeft = nullptr;
     QComboBox* m_viewPerspectiveCombo = nullptr;
     QToolButton* m_viewModeBtn = nullptr;
+    QToolButton* m_qualityBtn = nullptr;
+    QList<QAction*> m_qualityActions;  // one per quality profile, its id as data
+    void updateQualityButton(); // shows the profile in effect
     QAction* m_viewModeLitAction = nullptr;
     QAction* m_viewModeUnlitAction = nullptr;
     QAction* m_viewModeWireframeAction = nullptr;
@@ -492,6 +495,7 @@ private:
     QToolButton* m_viewStatsBtn = nullptr;
     QLabel* m_overlayFpsLabel = nullptr;
     QLabel* m_overlayDrawCallsLabel = nullptr;
+    QLabel* m_overlayGpuLabel = nullptr;
     QLabel* m_overlayRamLabel = nullptr;
     QLabel* m_overlaySceneLabel = nullptr;
 

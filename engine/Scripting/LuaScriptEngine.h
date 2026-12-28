@@ -660,6 +660,9 @@ private:
 
     static int Lua_Application_quit(lua_State* L);
     static int Lua_Application_isDevelopment(lua_State* L);
+    static int Lua_Graphics_getQuality(lua_State* L);
+    static int Lua_Graphics_setQuality(lua_State* L);
+    static int Lua_Graphics_isRayTracingAvailable(lua_State* L);
 
     static int Lua_Camera_setActive(lua_State* L);
     static int Lua_Camera_isActive(lua_State* L);

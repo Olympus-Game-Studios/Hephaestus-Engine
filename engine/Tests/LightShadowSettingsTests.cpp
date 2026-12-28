@@ -28,6 +28,8 @@ int main() {
 
     pass &= Check(Near(LightComponent().sunAngularDiameter, 1.0f), "a new light has a 1 degree sun");
     pass &= Check(!LightComponent().rayTracedShadows, "a new light uses shadow maps");
+    pass &= Check(Near(LightComponent().shadowStrength, 1.0f),
+                  "a new light's shadows block all of its light; sky light and GI fill them in");
 
     {
         Scene scene("RoundTrip");
@@ -75,7 +77,19 @@ int main() {
             pass &= Check(Near(light.sunAngularDiameter, 1.0f) && Near(light.shadowMaxDistance, 200.0f) &&
                               !light.rayTracedShadows,
                           "a scene without a sun size or ray-traced flag keeps the defaults");
+            pass &= Check(Near(light.shadowStrength, 0.7f), "a stored light without a shadow strength keeps the old default");
         }
+        PrefabComponentEntry entry;
+        entry.type = "Light";
+        entry.data.type = JsonValue::Type::Object;
+        Entity fromPrefab = loaded.CreateEntity("FromPrefab");
+        pass &= Check(PrefabComponentIO::ApplyEntry(fromPrefab, entry) &&
+                          Near(fromPrefab.GetComponent<LightComponent>().shadowStrength, 0.7f),
+                      "and so does one in a prefab");
+        Entity added = loaded.CreateEntity("Added");
+        pass &= Check(PrefabComponentIO::ApplyComponentJson(added, "Light", entry.data, true) &&
+                          Near(added.GetComponent<LightComponent>().shadowStrength, 1.0f),
+                      "a light added now without one is a new light");
     }
 
     if (pass) {

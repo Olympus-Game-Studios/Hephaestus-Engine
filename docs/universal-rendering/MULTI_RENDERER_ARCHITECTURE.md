@@ -81,13 +81,17 @@ A setting the renderer does not provide is turned off with a message.
 | `localLights`, `globalIllumination` | lighting quality | live |
 | `reflections` | reflection quality | live |
 | `rayTracing` | lighting quality | off live, **on after a restart** (shaders and device structures are chosen at start) |
+| `softSunShadows` | shadow quality | live |
+| `temporal` | temporal accumulation (history images exist only while on) | live |
+| `dynamicGi`, `rayTracedReflections` | lighting and reflection quality, Standard Fidelity with ray tracing | live |
+| `screenSpaceReflections` | reflection quality | live |
 | `bloom`, `filmEffects` | post processing | live |
 | `renderScale` | resolution policy and upscaling | live |
 | `maxTextureSize` | resource budget | live, reloads textures |
 
 `QualityChangesNeedingRestart` names what waits. The editor, Lua and the documentation all report it.
 
-**Render scale and upscaling.** Below 1 the scene is drawn in the top left part of the full-size targets, and the tone map stretches it with bilinear filtering. UI is drawn at full resolution. The engine had no upscaler before this milestone, and no temporal or vendor upscaler was added. Render scale lowers shading cost, not target memory. The editor always draws at 1, because its overlays test against the scene's depth.
+**Render scale and upscaling.** Below 1 the scene is drawn in the top left part of the full-size targets, and the tone map stretches it with bilinear filtering. UI is drawn at full resolution. The engine had no upscaler before this milestone, and no temporal or vendor upscaler was added. (Temporal accumulation, added since, blends frames at the scaled resolution; it does not upscale.) Render scale lowers shading cost, not target memory. The editor always draws at 1, because its overlays test against the scene's depth.
 
 ## Selection at startup
 

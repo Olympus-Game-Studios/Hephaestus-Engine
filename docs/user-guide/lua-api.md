@@ -162,6 +162,8 @@ If the script's entity has a Camera component, these move that entity instead.
 | `Graphics.getRenderers()` | The renderers this game supports: a list of `id`, `name`, `available` (it runs on this PC) and `reason` (why not). |
 | `Graphics.setRenderer(id)` | Saves the player's renderer for the next start; `""` returns to the game's own choice. An error for a renderer the game doesn't support. Returns the changes that wait for a restart. |
 | `Graphics.getQualityProfile()` / `Graphics.setQualityProfile(name)` | The quality profile: `"low"`, `"medium"`, `"high"`, `"ultra"` or `"custom"`. Setting one applies it at once and saves it for the next start. Returns a list of what waits for a restart (`"rayTracing"`, `"renderer"`), empty when everything is applied. |
+| `Graphics.getQuality()` / `Graphics.setQuality(name)` | The same profile by its older names: `"Low"`, `"Medium"`, `"High"` or `"Ultra"` (`"Custom"` when the player changed a setting). Setting returns `true` when it was applied. |
+| `Graphics.isRayTracingAvailable()` | `true` when this PC and the renderer in use can ray trace. |
 | `Graphics.getQualitySettings()` | A table of every quality setting in use. The names are in [Renderers and graphics quality](graphics-settings.md#quality-profiles). |
 | `Graphics.setQualitySetting(name, value)` | Changes one setting, keeps the others as they are, and switches to the custom profile. Values outside a setting's range are clamped. Returns what waits for a restart. Changing shadow sizes or texture size pauses for a moment, so call it from a settings menu. |
 

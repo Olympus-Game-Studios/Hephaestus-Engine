@@ -109,7 +109,8 @@ bool IsShaderCompilerSource(const std::filesystem::path& relative) {
 
 // Shaders only a renderer with hardware ray tracing loads.
 bool IsRayTracedShader(const std::filesystem::path& relative) {
-    return relative == "triangle_rt.frag.spv" || relative == "probe_trace.comp.spv";
+    return relative == "triangle_rt.frag.spv" || relative == "probe_trace.comp.spv" || relative == "cascade_trace.comp.spv" ||
+           relative == "cascade_update.comp.spv" || relative == "skin_vertices.comp.spv";
 }
 
 bool CopyTree(const std::filesystem::path& source,
@@ -599,6 +600,13 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         return fail();
     }
 #endif
+    // Settings read from an older engine's project file are only in memory; that file does not ship.
+    if (!graphics.importedFrom.empty() &&
+        !Hephaestus::SaveGraphicsConfig(content.string(), graphics, graphicsError)) {
+        Problem(result, ProblemSeverity::Error, "PACKAGE_SETTINGS_COPY_FAILED", "Could not write graphics.json",
+                graphicsError);
+        return fail();
+    }
     for (const char* name : {"physics_layers.json", "graphics.json"}) {
         const auto source = request.projectRoot / ".hephaestus" / name;
         if (!std::filesystem::exists(source)) continue;

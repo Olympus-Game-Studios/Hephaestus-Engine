@@ -276,7 +276,7 @@ void VulkanSwapchain::createFrameResources(VkImageLayout colorFinalLayout)
     // ── Depth format and image ─────────────────────────────────────────
     depthFormat = findDepthFormat(physicalDevice);
     createImage2D(device, allocator, extent.width, extent.height, depthFormat,
-                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, // the temporal resolve
                   depthImage, depthAllocation);
     depthImageView = createImageView(device, depthImage, depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT);
 

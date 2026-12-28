@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include <vulkan/vulkan.h>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -46,8 +47,11 @@ struct VulkanPipeline {
     VulkanPipeline(const VulkanPipeline&) = delete; // m_specialization points into this object
     VulkanPipeline& operator=(const VulkanPipeline&) = delete;
     bool ownsDescriptorSetLayout = true;
-    /// Set before Init: every surface pipeline uses triangle.frag's FAST_SHADOWS (Standard Performance).
-    VkBool32 fastShadows = VK_FALSE;
+    /// triangle.frag's specialization constants, set before Init for every surface pipeline.
+    struct SurfaceConstants {
+        VkBool32 fastShadows = VK_FALSE;      ///< FAST_SHADOWS (Standard Performance)
+        VkBool32 extendedLighting = VK_FALSE; ///< EXTENDED_LIGHTING: camera-following GI, traced and screen-space reflections
+    } constants;
 
     // extraSetLayouts follow the pipeline's own set 0 layout.
     void Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool enableWireframe = false,
@@ -72,8 +76,10 @@ struct VulkanPipeline {
     const VkSpecializationInfo* SurfaceSpecialization() const { return &m_specialization; }
 
 private:
-    VkSpecializationMapEntry m_fastShadowsEntry{0, 0, sizeof(VkBool32)}; // triangle.frag constant_id 0
-    VkSpecializationInfo m_specialization{1, &m_fastShadowsEntry, sizeof(VkBool32), &fastShadows};
+    VkSpecializationMapEntry m_constantEntries[2] = {
+        {0, offsetof(SurfaceConstants, fastShadows), sizeof(VkBool32)},
+        {1, offsetof(SurfaceConstants, extendedLighting), sizeof(VkBool32)}};
+    VkSpecializationInfo m_specialization{2, m_constantEntries, sizeof(SurfaceConstants), &constants};
     bool buildSurfacePipelines(VkShaderModule fragShader, bool wireframe, SurfacePipelines& out);
     VkShaderModule createShaderModule(const std::vector<char>& code);
     std::vector<char> m_vertexCode;

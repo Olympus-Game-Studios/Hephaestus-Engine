@@ -1,4 +1,5 @@
 #include "Build/PackageStager.h"
+#include "Render/GraphicsSettings.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -225,6 +226,14 @@ int main(int argc, char** argv) {
         Write(project / ".hephaestus" / "graphics.json", R"({"defaultRenderer":"canvas"})");
         ok &= Check(!stager.stage(rasterOnly, artifacts).success, "a renderer that is not available is not packaged");
         fs::remove(project / ".hephaestus" / "graphics.json");
+        Write(project / ".hephaestus" / "project_settings.json", R"({"rendering":{"quality":"Low"}})");
+        ok &= Check(stager.stage(rasterOnly, artifacts).success, "a project from an older engine is packaged");
+        Hephaestus::GraphicsConfig shipped;
+        std::string error;
+        ok &= Check(Hephaestus::LoadGraphicsConfig(rasterContent.string(), shipped, error) &&
+                        shipped.defaultProfile == "low" && !fs::exists(project / ".hephaestus" / "graphics.json"),
+                    "its visual quality ships in the package's graphics settings");
+        fs::remove(project / ".hephaestus" / "project_settings.json");
     }
     ok &= Check(!fs::exists(content / ".hephaestus" / "private.json"),
                 "other .hephaestus editor state is excluded");

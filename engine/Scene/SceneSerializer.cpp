@@ -1443,6 +1443,7 @@ static bool DeserializeSceneText(Scene& scene, std::string_view contents, const 
                 return false;
             }
             LightComponent light;
+            light.shadowStrength = LightComponent::kUnstoredShadowStrength;
             std::string lightError;
             if (const JsonValue* typeValue = lightObj->Find("type")) {
                 light.type = ParseLightType(*typeValue, lightError);

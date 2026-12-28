@@ -15,6 +15,8 @@
 
 #include <atomic>
 #include <filesystem>
+#include <mutex>
+#include <thread>
 #endif
 
 namespace Hephaestus {
@@ -78,6 +80,30 @@ struct VideoPlayer::Impl {
         if (mfStarted) MFShutdown();
         if (comStarted) CoUninitialize();
     }
+};
+
+// Shutting a media engine down takes around 200 ms, so players whose objects live in the multithreaded apartment
+// are released on a worker instead of stalling the frame that ends a video. The last worker is joined before the
+// next starts (it has had a whole video to finish) and at exit.
+class VideoTeardown {
+public:
+    static void Post(std::unique_ptr<VideoPlayer::Impl> impl) {
+        static VideoTeardown instance;
+        std::lock_guard<std::mutex> lock(instance.m_Mutex);
+        if (instance.m_Worker.joinable()) instance.m_Worker.join();
+        instance.m_Worker = std::thread([impl = std::move(impl)]() mutable {
+            const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+            impl.reset();
+            if (com) CoUninitialize();
+        });
+    }
+    ~VideoTeardown() {
+        if (m_Worker.joinable()) m_Worker.join();
+    }
+
+private:
+    std::mutex m_Mutex;
+    std::thread m_Worker;
 };
 
 VideoPlayer::VideoPlayer() = default;
@@ -187,6 +213,12 @@ void VideoPlayer::Stop() {
     m_Frames = 0;
     if (!m_ImageId.empty()) HephaestusUI::UIDynamicImages::Instance().Remove(m_ImageId);
     m_ImageId.clear();
+    if (m_Impl && m_Impl->comStarted) {
+        // This thread joined the multithreaded apartment for the player, so its objects can be released elsewhere.
+        m_Impl->comStarted = false;
+        VideoTeardown::Post(std::move(m_Impl));
+        CoUninitialize();
+    }
     m_Impl.reset();
 }
 

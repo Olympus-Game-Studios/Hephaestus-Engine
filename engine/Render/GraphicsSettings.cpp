@@ -2,10 +2,12 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <system_error>
 
 namespace Hephaestus {
@@ -39,7 +41,7 @@ constexpr QualitySettingInfo kSettings[] = {
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(globalIllumination), HE_TOGGLE(globalIllumination)},
     {"reflections", "Reflections", "Environment reflections on surfaces.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(reflections), HE_TOGGLE(reflections)},
-    {"rayTracing", "Hardware ray tracing", "Ray-traced sun and probe visibility where the device supports it.",
+    {"rayTracing", "Hardware ray tracing", "Ray-traced shadows of the lights that ask for them, and probe light, where the device supports it.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(rayTracing), HE_TOGGLE(rayTracing)},
     {"bloom", "Bloom", "Glow around bright pixels, where the scene enables it.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(bloom), HE_TOGGLE(bloom)},
@@ -49,6 +51,16 @@ constexpr QualitySettingInfo kSettings[] = {
      QualitySettingKind::Scale, 0.5, 1.0, false, HE_GET(renderScale), HE_SET(renderScale, double)},
     {"maxTextureSize", "Maximum texture size", "Longer side of material textures; 0 keeps them at full size.",
      QualitySettingKind::PowerOfTwo, 64, 16384, true, HE_GET(maxTextureSize), HE_SET(maxTextureSize, uint32_t)},
+    {"softSunShadows", "Soft sun shadows", "Shadow edges widen with the distance to what casts them; off uses one width.",
+     QualitySettingKind::Toggle, 0, 1, false, HE_GET(softSunShadows), HE_TOGGLE(softSunShadows)},
+    {"temporal", "Temporal accumulation", "Blends frames to steady noisy shadows and reflections; moving things can leave faint trails.",
+     QualitySettingKind::Toggle, 0, 1, false, HE_GET(temporal), HE_TOGGLE(temporal)},
+    {"dynamicGi", "Dynamic global illumination", "Ray-traced bounce light around the camera, without placed probes: 0 off, 1 standard, 2 denser. Needs hardware ray tracing.",
+     QualitySettingKind::Count, 0, 2, false, HE_GET(dynamicGi), HE_SET(dynamicGi, uint32_t)},
+    {"rayTracedReflections", "Ray-traced reflections", "0 off, 1 mirror-like surfaces, 2 glossy surfaces too. Needs hardware ray tracing.",
+     QualitySettingKind::Count, 0, 2, false, HE_GET(rayTracedReflections), HE_SET(rayTracedReflections, uint32_t)},
+    {"screenSpaceReflections", "Screen-space reflections", "Reflections of what is on screen, where they are not ray traced.",
+     QualitySettingKind::Toggle, 0, 1, false, HE_GET(screenSpaceReflections), HE_TOGGLE(screenSpaceReflections)},
 };
 #undef HE_GET
 #undef HE_SET
@@ -116,6 +128,54 @@ bool ReadString(const json& document, const char* key, std::string& out, std::st
         return false;
     }
     out = it->get<std::string>();
+    return true;
+}
+
+/// "low" to "ultra" from an older engine's tier name, whatever its case and spacing; empty for anything else.
+std::string LegacyTier(std::string_view text)
+{
+    std::string name;
+    for (const char c : text) {
+        if (!std::isspace(static_cast<unsigned char>(c))) name += char(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return IsQualityProfile(name) && name != kCustomQualityProfile ? name : std::string();
+}
+
+/// What an older engine drew with at a tier. Its High and Ultra lit as Medium without hardware ray tracing, which is
+/// what these settings do there: screen-space reflections stand in for traced ones.
+RendererQualitySettings LegacyTierQuality(const std::string& tier)
+{
+    RendererQualitySettings s; // no tier changed shadow map sizes, light counts or textures
+    s.temporal = true;
+    s.rayTracing = tier == "high" || tier == "ultra";
+    s.screenSpaceReflections = tier != "low";
+    s.softSunShadows = tier != "low";
+    s.dynamicGi = s.rayTracedReflections = tier == "ultra" ? 2 : tier == "high" ? 1 : 0;
+    if (tier == "low") s.shadowedPointLights = s.shadowedSpotLights = 0;
+    return s;
+}
+
+bool ImportLegacyProjectQuality(const std::string& root, GraphicsConfig& config)
+{
+    const char* const file = ".hephaestus/project_settings.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(std::filesystem::path(root) / file, ec)) return false;
+    const json document = json::parse(ReadText(std::filesystem::path(root) / file), nullptr, false);
+    const json stored = document.is_object() ? document.value("rendering", json::object()) : json::object();
+    const auto quality = stored.is_object() ? stored.find("quality") : stored.end();
+    const std::string tier =
+        stored.is_object() && quality != stored.end() && quality->is_string() ? LegacyTier(quality->get<std::string>()) : "";
+    if (tier.empty()) return false;
+    config.defaultProfile = tier;
+    for (const char* profile : {"low", "medium", "high", "ultra"}) {
+        const RendererQualitySettings drew = LegacyTierQuality(profile);
+        const RendererQualitySettings now = BuiltInQuality(StandardRendererProfile(), profile);
+        const json wanted = QualityToJson(drew);
+        for (const QualitySettingInfo& info : kSettings) {
+            if (info.get(drew) != info.get(now)) config.profiles[profile].settings[info.key] = wanted[info.key];
+        }
+    }
+    config.importedFrom = std::string(file) + " (visual quality " + quality->get<std::string>() + ")";
     return true;
 }
 } // namespace
@@ -334,12 +394,24 @@ bool LoadGraphicsConfig(const std::string& root, GraphicsConfig& config, std::st
     config = {};
     const std::filesystem::path path = std::filesystem::path(root) / kGraphicsConfigFile;
     std::error_code ec;
-    if (root.empty() || !std::filesystem::exists(path, ec)) return true;
+    if (root.empty()) return true;
+    if (!std::filesystem::exists(path, ec)) {
+        ImportLegacyProjectQuality(root, config);
+        return true;
+    }
     const json document = json::parse(ReadText(path), nullptr, false);
     std::string why = "it is not valid JSON";
     if (!document.is_discarded() && GraphicsConfigFromJson(document, config, why)) return true;
     error = path.string() + " cannot be used: " + why + ". Correct it, or delete it to use the defaults.";
     return false;
+}
+
+GraphicsConfig NewProjectGraphicsConfig()
+{
+    GraphicsConfig config;
+    config.profiles["high"].settings["dynamicGi"] = 1;
+    config.profiles["ultra"].settings["dynamicGi"] = 2;
+    return config;
 }
 
 bool SaveGraphicsConfig(const std::string& root, const GraphicsConfig& config, std::string& error)
@@ -352,6 +424,7 @@ bool SaveGraphicsConfig(const std::string& root, const GraphicsConfig& config, s
         if (existing.is_object()) document = existing;
     }
     document.update(GraphicsConfigToJson(config));
+    if (!config.importedFrom.empty()) document["importedFrom"] = config.importedFrom;
     return WriteText(path, document.dump(2) + "\n", error);
 }
 
@@ -418,9 +491,29 @@ UserGraphicsSettings LoadUserGraphicsSettings(const std::string& path, std::stri
     return {};
 }
 
+bool ImportLegacyUserGraphics(const std::string& path, const std::string& legacyIni, UserGraphicsSettings& settings,
+                              std::string& error)
+{
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) || ec || !std::filesystem::exists(legacyIni, ec)) return false;
+    std::ifstream in(legacyIni);
+    std::string line, tier;
+    while (tier.empty() && std::getline(in, line)) {
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos) continue;
+        std::string key = line.substr(0, equals);
+        std::erase_if(key, [](unsigned char c) { return std::isspace(c) != 0; });
+        if (key == "quality") tier = LegacyTier(std::string_view(line).substr(equals + 1));
+    }
+    if (tier.empty()) return false;
+    settings.profile = tier;
+    SaveUserGraphicsSettings(path, settings, error);
+    return true;
+}
+
 bool SaveUserGraphicsSettings(const std::string& path, const UserGraphicsSettings& settings, std::string& error)
 {
-    json document = json::object();
+    json document = {{"version", 1}};
     if (!settings.renderer.empty()) document["renderer"] = settings.renderer;
     if (!settings.profile.empty()) document["profile"] = settings.profile;
     if (!settings.custom.empty()) document["custom"] = settings.custom;

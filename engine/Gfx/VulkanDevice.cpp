@@ -5,6 +5,7 @@
 #include "Core/AppPaths.h"
 #include "RenderProfiling.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -315,6 +316,11 @@ void VulkanDevice::createLogicalDevice() {
     m_rayQuery = vulkan12.bufferDeviceAddress && accelFeatures.accelerationStructure && rayQueryFeatures.rayQuery;
   }
 
+  // Lets a ray-tracing GPU run the path every other GPU takes (testing the fallbacks).
+  if (const char* off = std::getenv("HEPHAESTUS_DISABLE_RAY_TRACING"); off && off[0] != '\0' && off[0] != '0') {
+    m_rayQuery = false;
+  }
+
   VkPhysicalDeviceRayQueryFeaturesKHR enableRayQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
   enableRayQuery.rayQuery = VK_TRUE;
   VkPhysicalDeviceAccelerationStructureFeaturesKHR enableAccel{
@@ -364,6 +370,29 @@ void VulkanDevice::createLogicalDevice() {
 
   vkGetDeviceQueue(device, graphicsFamily, 0, &graphicsQueue);
   vkGetDeviceQueue(device, presentFamily, 0, &presentQueue);
+}
+
+std::string VulkanDevice::DescribeCapabilities() const {
+  if (!physicalDevice) return "no GPU";
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(physicalDevice, &props);
+  VkPhysicalDeviceMemoryProperties memory{};
+  vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
+  uint64_t deviceLocal = 0;
+  for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
+    if (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) deviceLocal += memory.memoryHeaps[heap].size;
+  }
+  std::string text = props.deviceName;
+  text += ", driver 0x";
+  char driver[16];
+  std::snprintf(driver, sizeof(driver), "%08X", props.driverVersion);
+  text += driver;
+  text += ", Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
+          std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) + "." +
+          std::to_string(VK_API_VERSION_PATCH(props.apiVersion));
+  text += m_rayQuery ? ", ray queries" : ", no ray queries";
+  text += ", " + std::to_string(deviceLocal / (1024ull * 1024ull)) + " MB device-local";
+  return text;
 }
 
 void VulkanDevice::createAllocator() {

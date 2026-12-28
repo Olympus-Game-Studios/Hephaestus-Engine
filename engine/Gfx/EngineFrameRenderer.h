@@ -41,6 +41,7 @@
 #include "ProbeBake.h"
 #include "ProbeGI.h"
 #include "StandardMaterialCompiler.h"
+#include "TemporalResolve.h"
 #include "RenderProfiling.h"
 #include "../Assets/CompiledMaterialShader.h"
 #include "../Assets/MeshAsset.h"
@@ -183,6 +184,7 @@ public:
         uint32_t localTile = 0; ///< one tile of the 8x4 spot and point shadow atlas
         bool probeSun = false;
         bool bloom = false;
+        bool history = false;   ///< per view: two HDR images for temporal accumulation or screen-space reflections
         bool operator==(const RenderTargets&) const = default;
     };
     const RenderTargets& AllocatedTargets() const { return m_targets; }
@@ -275,6 +277,17 @@ private:
     void destroyShadowResources();
     void writeShadowDescriptors(size_t imageIndex);
     void writeBloomDescriptor();
+    /// Creates or releases this view's temporal history to match m_targets.history (the GPU must be done with it).
+    void updateHistory();
+    /// Binding 10 of the view's set: its newest history result, or a placeholder.
+    void writeHistoryDescriptor(VkDescriptorSet set);
+    void recordTemporal(VkCommandBuffer cmd, const RenderScene* scene);
+    /// 0 off, 1 mirror, 2 glossy: ray-traced reflections as this device and quality run them.
+    uint32_t rayReflectionMode() const;
+    bool screenSpaceReflectionsWanted() const { return m_quality.screenSpaceReflections && rayReflectionMode() == 0; }
+    /// The surface shaders are built with these terms compiled in only while a setting uses one of them.
+    bool extendedLightingWanted() const;
+    Cell probeGridCounts() const;
     /// LightingUBO::lightTiles: which lights can reach each tile of the view.
     void assignLightTiles(struct LightingUBO& lighting) const;
     bool createBillboardResources();
@@ -304,6 +317,7 @@ private:
     Vec3 m_shadowLightDirection;
     float m_shadowNormalBias = 0.0f;
     bool m_hasShadowCascades = false;
+    struct { uint32_t points = 0, spots = 0, dropped = 0; } m_lightCounts; // the main view's, for diagnostics
     // The cascade matrices and splits the lighting uniforms hold (what the shaders sample with), set by
     // updateLightingUBO. Receiver-based cascade culling needs them to equal the matrices the cascades are drawn with.
     Mat4 m_sampledCascadeVP[CSM_CASCADE_COUNT];
@@ -1005,6 +1019,7 @@ private:
         VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+        VkDescriptorSet historySets[2] = {}; // reading a temporal result instead; written while the history exists
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkSampler sampler = VK_NULL_HANDLE; // linear, clamped: bloom and scene reads
@@ -1012,6 +1027,8 @@ private:
         bool bloomThisFrame = false;
     };
     ToneMap m_toneMap;
+    Hephaestus::TemporalResolve m_temporal;
+    Hephaestus::TemporalHistory m_history; // the view's (swapCameraViewState)
 
     struct Bloom {
         VkImage image = VK_NULL_HANDLE;
@@ -1126,6 +1143,7 @@ private:
         Mat4 projection = Mat4::Identity();
         Vec3 position = Vec3(0, 0, 0);
         Mat4 frame = Mat4::Identity(); // forward/up/right world frame
+        Vec4 cameraDepth = Vec4(0.1f, 1000.0f, 1.0f, 0.0f); // near, far, 1 = perspective
     };
     ViewState m_view; // the main view's, or the camera view's being prepared or recorded
 
@@ -1141,6 +1159,7 @@ private:
         ViewState state;
         Bloom bloom;
         ToneMap toneMap;
+        Hephaestus::TemporalHistory history;
         std::vector<VulkanBuffer> uniformBuffers, lightingBuffers; // per swapchain image
         std::vector<VkDescriptorSet> descriptorSets, skyboxSets;
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;

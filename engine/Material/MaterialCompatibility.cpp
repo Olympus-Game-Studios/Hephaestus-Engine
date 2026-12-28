@@ -150,7 +150,7 @@ RendererProfile MakeStandardPerformanceProfile()
     p.name = "Standard Performance";
     p.aliases.clear();
     p.materialPrograms = uint32_t(MaterialProgramKind::Raster);
-    p.unsupportedSettings = {"rayTracing"};
+    p.unsupportedSettings = {"rayTracing", "dynamicGi", "rayTracedReflections"};
     return p;
 }
 

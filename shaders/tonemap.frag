@@ -2,7 +2,7 @@
 
 layout(input_attachment_index = 0, set = 0, binding = 0) uniform subpassInput sceneColor;
 layout(set = 0, binding = 1) uniform sampler2D bloom;
-layout(set = 0, binding = 2) uniform sampler2D sceneTexture; // the same HDR image, for the scope lens's offset reads
+layout(set = 0, binding = 2) uniform sampler2D sceneTexture; // the same HDR image, or the temporal result
 
 layout(push_constant) uniform ToneMapPush {
     uint outputIsSrgb; // 1 when the swapchain format applies the sRGB encode in hardware
@@ -24,6 +24,7 @@ layout(push_constant) uniform ToneMapPush {
     float lensOpacity;    // fades the whole scope in and out
     float lensReticle;    // 1 draws the reticle
     vec2 sceneScale;      // the part of the scene image that was drawn; below 1 it is upsampled
+    uint sceneIsHistory;  // 1 when sceneTexture is the temporal result, so the input attachment is not the picture
 } pc;
 
 layout(location = 0) out vec4 outColor;
@@ -118,7 +119,7 @@ vec3 scope(vec3 plain, vec2 uv, vec2 p) {
 
 void main() {
     vec2 uv = gl_FragCoord.xy / max(pc.viewportSize, vec2(1.0));
-    vec3 color = grade(pc.sceneScale.x < 1.0 ? sampleScene(uv) : subpassLoad(sceneColor).rgb, uv);
+    vec3 color = grade(pc.sceneScale.x < 1.0 || pc.sceneIsHistory != 0u ? sampleScene(uv) : subpassLoad(sceneColor).rgb, uv);
 
     if (pc.lensRadius > 0.0 && pc.lensOpacity > 0.0) {
         color = scope(color, uv, gl_FragCoord.xy - pc.viewportSize * 0.5);

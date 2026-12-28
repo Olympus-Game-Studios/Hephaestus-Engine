@@ -69,6 +69,8 @@ public:
         return false;
     }
     [[nodiscard]] virtual Json GetViewportState() const { return {{"available", false}}; }
+    // The renderer's last-frame statistics (Gfx/FrameStatsJson.h); empty when the host has no renderer.
+    [[nodiscard]] virtual Json GetRenderStats() const { return Json::object(); }
     [[nodiscard]] virtual Json GetViewportCamera() const { return Json::object(); }
     virtual bool SetViewportCamera(const Json&, std::string& outError)
     {

@@ -121,8 +121,9 @@ struct ToneMapPush {
     float lensOpacity;
     float lensReticle;
     float sceneScale[2];
+    uint32_t sceneIsHistory;
 };
-static_assert(sizeof(ToneMapPush) == 96, "ToneMapPush must match tonemap.frag");
+static_assert(sizeof(ToneMapPush) == 100, "ToneMapPush must match tonemap.frag");
 
 struct BloomPush {
     float sourceTexel[2];
@@ -191,6 +192,10 @@ struct LightingUBO {
     Vec4 spotShadowParams[16];     // x = tile, -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
     Vec4 lightTileScale;           // xy = tiles per pixel
     uint32_t lightTiles[kLightTilesX * kLightTilesY]; // bit i: point light i, bit 16 + i: spot light i
+    Vec4 rayReflectionParams;      // x = 0 off, 1 mirror, 2 glossy; y = mirror roughness cutoff; z = glossy cutoff; w = frame number
+    Mat4 previousViewProj;         // the camera of the view's previous frame (screen-space reflections)
+    Vec4 ssrParams;                // x = 1 when screen-space reflections run, y = near plane, z = far plane
+    Vec4 ssrHistoryScale;          // xy = part of the previous frame's image that was drawn
 };
 
 static bool MeshAllowsHiddenEditorOutline(const RenderObject& object,
@@ -321,6 +326,7 @@ nlohmann::json EngineFrameRenderer::DescribeState(bool detailed) const
                                   {"localShadowTile", m_targets.localTile},
                                   {"probeSunMap", m_targets.probeSun},
                                   {"bloom", m_targets.bloom},
+                                  {"temporalHistory", m_history.Exists()},
                                   {"sceneColorBytesPerPixel", m_swapchain->hdrFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4},
                                   {"sceneWidth", scene.width},
                                   {"sceneHeight", scene.height}};
@@ -357,10 +363,30 @@ void EngineFrameRenderer::SetQuality(const RendererQualitySettings& quality)
     m_quality = quality;
     m_quality.rayTracing = quality.rayTracing && m_rayTracingStarted;
     if (m_editorOverlays) m_quality.renderScale = 1.0;
-    m_probeGI.SetQuality(m_quality.globalIllumination, m_quality.rayTracing);
+    m_probeGI.SetQuality(m_quality.globalIllumination, m_quality.rayTracing, probeGridCounts());
+    if (m_pipeline && (m_pipeline->constants.extendedLighting != VK_FALSE) != extendedLightingWanted()) {
+        m_swapchainDirty = true; // every surface pipeline is rebuilt before the next frame draws
+    }
     // Scripts can cap textures on their own (Graphics.setMaxTextureSize): only a change of this setting replaces that.
     if (m_quality.maxTextureSize != previousTextureSize) SetMaxMaterialTextureSize(m_quality.maxTextureSize);
     m_targetsStale = true;
+}
+
+uint32_t EngineFrameRenderer::rayReflectionMode() const
+{
+    return m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing ? m_quality.rayTracedReflections : 0;
+}
+
+bool EngineFrameRenderer::extendedLightingWanted() const
+{
+    return rayReflectionMode() != 0 || m_quality.screenSpaceReflections ||
+           (m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing && m_quality.dynamicGi != 0);
+}
+
+Cell EngineFrameRenderer::probeGridCounts() const
+{
+    if (m_quality.dynamicGi == 0) return {0, 0, 0};
+    return m_quality.dynamicGi == 1 ? Cell{24, 12, 24} : Cell{32, 16, 32};
 }
 
 EngineFrameRenderer::RenderTargets EngineFrameRenderer::neededTargets(const RenderScene* scene) const
@@ -386,6 +412,7 @@ EngineFrameRenderer::RenderTargets EngineFrameRenderer::neededTargets(const Rend
     }
     needed.probeSun = probeSun && m_quality.globalIllumination;
     needed.bloom = bloom && m_quality.bloom;
+    needed.history = m_quality.temporal || screenSpaceReflectionsWanted();
     return needed;
 }
 
@@ -430,7 +457,9 @@ void EngineFrameRenderer::updateRenderTargets(const RenderScene* scene, bool exa
         }
         writeBloomDescriptor();
     }
+    const bool historyChanged = needed.history != m_targets.history;
     m_targets = needed; // also after a failure: the feature stays off instead of being retried every frame
+    if (historyChanged && m_toneMap.descriptorSet) updateHistory();
 }
 
 bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
@@ -470,7 +499,7 @@ bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
         m_pipelinePrepareThreads = std::max(0, std::atoi(prepare)); // 0: build at first draw, as before A5.1
     }
 
-    m_probeGI.SetQuality(m_quality.globalIllumination, m_quality.rayTracing);
+    m_probeGI.SetQuality(m_quality.globalIllumination, m_quality.rayTracing, probeGridCounts());
     if (!m_probeGI.Init(m_device, m_rayTracingStarted)) {
         std::cerr << "[EngineFrameRenderer] Failed to create probe GI layouts\n";
         return false;
@@ -1092,10 +1121,12 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         });
     }
     prepareEnvironment(scene, config, imageIndex);
+    if (m_history.Exists()) writeHistoryDescriptor(m_descriptorSets[imageIndex]); // its fence was waited on
     {
         Vec3 sunDirection;
         const bool hasSun = scene && FindShadowCastingSun(scene, sunDirection);
-        // Hardware tracing sees every visible, non-skinned mesh, so moving objects block and bounce light too.
+        // Hardware tracing sees every visible mesh, animated ones in this frame's pose, so moving objects and
+        // characters block, bounce and reflect light too.
         auto collectInstances = [&]() {
             std::vector<ProbeTraceInstance> instances;
             for (const RenderObject* object : scene->Objects()) {
@@ -1105,10 +1136,20 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
                 const auto* material = reinterpret_cast<const MaterialUBO*>(
                     m_materialRegistry.Data(resolvedMaterial(*scene, *object, 0).entry));
                 for (size_t meshHandle : object->meshParts) {
-                    if (meshHandle >= m_meshes.Entries().size() || m_meshes.Entries()[meshHandle].skinned) continue;
+                    if (meshHandle >= m_meshes.Entries().size()) continue;
+                    const MeshGPU& mesh = m_meshes.Entries()[meshHandle];
                     ProbeTraceInstance instance;
-                    instance.mesh = &m_meshes.Entries()[meshHandle];
-                    instance.world = object->world;
+                    if (mesh.skinned) {
+                        // The palette the skinned draw uses: the character's live pose, else the mesh's rest pose.
+                        const VkDescriptorSet bones = resolveSkinnedBoneSet(*object, mesh);
+                        const auto palette = m_characterBonePalettes.find(object->id.Key());
+                        const bool live = palette != m_characterBonePalettes.end() &&
+                                          bones == palette->second.sets[m_currentFrame];
+                        instance.bones = live ? palette->second.buffers[m_currentFrame].buffer : mesh.boneBuffer.buffer;
+                        instance.poseKey = (static_cast<uint64_t>(object->id.index) << 32) | meshHandle;
+                    }
+                    instance.mesh = &mesh;
+                    instance.world = object->model;
                     instance.albedo = material->albedo;
                     instance.emissive = vscale(material->emissive, material->emissiveStrength);
                     instances.push_back(instance);
@@ -1117,7 +1158,8 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
             return instances;
         };
         m_probeGI.Prepare(scene, m_projectRoot, imageIndex, m_lightingBuffers[imageIndex].buffer,
-                          hasSun ? &sunDirection : nullptr, scene && m_traceShadows, collectInstances);
+                          hasSun ? &sunDirection : nullptr, scene && (m_traceShadows || rayReflectionMode() != 0),
+                          Vec3(camera.positionX, camera.positionY, camera.positionZ), collectInstances);
     }
 
     // Before the overlay is prepared: it draws the images render targets fill.
@@ -1153,6 +1195,9 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
             completed->gpuPassMs = gpuResult.passMs;
             m_latestGpuFrame = std::max(m_latestGpuFrame, gpuResult.frame);
         }
+    }
+    if (m_uiOverlay && m_uiCommandsSubmitted) {
+        m_uiOverlay->RecordUploads(cmd);
     }
     
     // Record the ID pass only for a pending pick (editor only). Its sole consumer is the
@@ -1492,7 +1537,14 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     vmaGetMemoryProperties(m_device->allocator, &memory);
     VmaBudget budgets[VK_MAX_MEMORY_HEAPS];
     vmaGetHeapBudgets(m_device->allocator, budgets);
-    for (uint32_t heap = 0; heap < memory->memoryHeapCount; ++heap) sample.vmaBytes += budgets[heap].statistics.blockBytes;
+    for (uint32_t heap = 0; heap < memory->memoryHeapCount; ++heap) {
+        sample.vmaBytes += budgets[heap].statistics.blockBytes;
+        if (memory->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) sample.vmaBudgetBytes += budgets[heap].budget;
+    }
+    sample.pointLights = m_lightCounts.points;
+    sample.spotLights = m_lightCounts.spots;
+    sample.lightsDropped = m_lightCounts.dropped;
+    sample.localShadowTiles = static_cast<uint32_t>(m_localShadowJobs.size());
     sample.cpuFrameMs = msSince(frameStart);
     m_lastFrameStats.sample = sample;
     m_frameHistory.Push(sample);
@@ -1536,7 +1588,8 @@ bool EngineFrameRenderer::createPipeline()
 {
     try {
         m_pipeline = std::make_unique<VulkanPipeline>();
-        m_pipeline->fastShadows = m_features.fastShadows ? VK_TRUE : VK_FALSE;
+        m_pipeline->constants = {m_features.fastShadows ? VK_TRUE : VK_FALSE,
+                                 extendedLightingWanted() ? VK_TRUE : VK_FALSE};
         const bool enableWireframe = m_device && m_device->SupportsFillModeNonSolid();
         m_pipeline->Init(m_device->device, m_swapchain->renderPass, m_swapchain->extent, enableWireframe,
                          {m_probeGI.EmptySetLayout(), m_probeGI.SetLayout()}, surfaceFragmentShader());
@@ -2992,7 +3045,7 @@ bool EngineFrameRenderer::createDescriptorSets()
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(imageCount) },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, static_cast<uint32_t>(imageCount) },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(imageCount) },
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(imageCount) * (kTextureArraySize + 3) },
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(imageCount) * (kTextureArraySize + 4) },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<uint32_t>(imageCount) * 3 }  // instance rows, stream, parameters
     };
     
@@ -3102,9 +3155,57 @@ bool EngineFrameRenderer::createDescriptorSets()
         vkUpdateDescriptorSets(m_device->device, 5, descriptorWrites, 0, nullptr);
         writeShadowDescriptors(i);
         writeInstanceDescriptors(static_cast<uint32_t>(i));
+        writeHistoryDescriptor(m_descriptorSets[i]);
     }
     
     return true;
+}
+
+void EngineFrameRenderer::writeHistoryDescriptor(VkDescriptorSet set)
+{
+    const bool history = m_history.HasLastResult();
+    const VkDescriptorImageInfo info{history ? m_temporal.LinearSampler() : m_dummyTexture.sampler,
+                                     history ? m_history.LastResultView() : m_dummyTexture.imageView,
+                                     history ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set;
+    write.dstBinding = 10;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
+}
+
+void EngineFrameRenderer::updateHistory()
+{
+    m_temporal.DestroyHistory(m_history);
+    if (m_targets.history &&
+        ((!m_temporal.Ready() && !m_temporal.Init(m_device)) || !m_temporal.CreateHistory(*m_swapchain, m_history))) {
+        m_temporal.DestroyHistory(m_history);
+        std::cerr << "[EngineFrameRenderer] Warning: Failed to create the temporal history (temporal accumulation and "
+                     "screen-space reflections stay off)\n";
+    }
+    if (m_history.Exists()) {
+        for (uint32_t i = 0; i < 2; ++i) {
+            const VkDescriptorImageInfo hdr{VK_NULL_HANDLE, m_swapchain->hdrImageView,
+                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            const VkDescriptorImageInfo result{m_toneMap.sampler, m_history.ResultView(i), VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET},
+                                              {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+            for (VkWriteDescriptorSet& write : writes) {
+                write.dstSet = m_toneMap.historySets[i];
+                write.descriptorCount = 1;
+            }
+            writes[0].dstBinding = 0;
+            writes[0].descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            writes[0].pImageInfo = &hdr;
+            writes[1].dstBinding = 2;
+            writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[1].pImageInfo = &result;
+            vkUpdateDescriptorSets(m_device->device, 2, writes, 0, nullptr);
+        }
+    }
+    for (VkDescriptorSet set : m_descriptorSets) writeHistoryDescriptor(set); // none may name a released image
 }
 
 void EngineFrameRenderer::writeShadowDescriptors(size_t imageIndex)
@@ -3684,6 +3785,8 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderCamer
     m_view.projection = ubo.proj;
     m_view.position = position;
     m_view.frame = viewFrame;
+    m_view.cameraDepth = Vec4(camera.nearPlane, camera.farPlane,
+                              camera.projectionMode == ProjectionMode::Orthographic ? 0.0f : 1.0f, 0.0f);
     // Wireframe still uses Lit/Unlit shading branch; polygon mode is selected per draw.
     ubo.shadingMode = (config.shadingMode == ViewShadingMode::Unlit) ? 1.0f : 0.0f;
     ubo.time = std::chrono::duration<float>(std::chrono::steady_clock::now() - m_startTime).count();
@@ -3860,7 +3963,9 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                     const float sunHalfAngle = std::clamp(light.sunAngularDiameter, 0.0f, 10.0f) * 0.5f * 0.01745329252f;
                     m_traceShadows |= m_sunRayTraced;
                     lightUBO.shadowBiasWorld = Vec4(std::max(0.0f, light.shadowBias),
-                                                    std::max(0.0f, light.shadowNormalBias), std::tan(sunHalfAngle),
+                                                    std::max(0.0f, light.shadowNormalBias),
+                                                    // 0 filters a fixed width: no search for how far the caster is.
+                                                    m_quality.softSunShadows ? std::tan(sunHalfAngle) : 0.0f,
                                                     m_sunRayTraced ? 1.0f : 0.0f);
                     lightUBO.cascadeSplits = Vec4(splits[1], splits[2], splits[3], splits[4]);
                     lightUBO.cascadeCount = cascades;
@@ -3926,9 +4031,24 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
         
         lightUBO.pointLightCount = pointLightIndex;
         lightUBO.spotLightCount = spotLightIndex;
+        const auto enabled = std::count_if(scene->Lights().begin(), scene->Lights().end(), [](const RenderLight& light) {
+            return light.light.enabled && light.light.type != LightType::Directional;
+        });
+        m_lightCounts = {static_cast<uint32_t>(pointLightIndex), static_cast<uint32_t>(spotLightIndex),
+                         static_cast<uint32_t>(enabled) - static_cast<uint32_t>(pointLightIndex + spotLightIndex)};
     }
+    // The frame number moves the pattern of every noisy term, which only accumulation can average out.
+    lightUBO.rayReflectionParams = Vec4(static_cast<float>(rayReflectionMode()), 0.3f, 0.6f,
+                                        m_quality.temporal ? static_cast<float>(m_frameSerial % 4096u) : 0.0f);
     auto store = [&] {
         assignLightTiles(lightUBO);
+        const bool reflectPrevious = scene && screenSpaceReflectionsWanted() && m_view.cameraDepth.z > 0.5f &&
+                                     m_history.HasLastResult({scene->SceneIdentity(), scene->Generation()});
+        lightUBO.ssrParams = Vec4(reflectPrevious ? 1.0f : 0.0f, m_view.cameraDepth.x, m_view.cameraDepth.y, 0.0f);
+        if (reflectPrevious) {
+            lightUBO.previousViewProj = m_history.LastViewProj();
+            lightUBO.ssrHistoryScale = Vec4(m_history.LastScaleX(), m_history.LastScaleY(), 0.0f, 0.0f);
+        }
         void* mapped = nullptr;
         vmaMapMemory(m_device->allocator, m_lightingBuffers[imageIndex].allocation, &mapped);
         std::memcpy(mapped, &lightUBO, sizeof(lightUBO));
@@ -6229,7 +6349,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
         m_bloom.layoutReady = true;
     }
     renderPassInfo.renderPass =
-        m_toneMap.bloomThisFrame ? m_swapchain->sceneOnlyRenderPass : m_swapchain->renderPass;
+        m_toneMap.bloomThisFrame || m_history.Exists() ? m_swapchain->sceneOnlyRenderPass : m_swapchain->renderPass;
     renderPassInfo.framebuffer = m_swapchain->framebuffers[imageIndex];
     renderPassInfo.renderArea.offset = {0, 0};
     renderPassInfo.renderArea.extent = m_swapchain->extent;
@@ -6439,6 +6559,9 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     }
     if (config.isEditorMode && !config.isPlaying && m_probeGI.Active()) {
         m_probeGI.RecordDebug(cmd, imageIndex, m_descriptorSets[imageIndex]);
+    }
+    if (config.isEditorMode && config.renderGIProbes) {
+        m_probeGI.RecordCascadeDebug(cmd, imageIndex, m_descriptorSets[imageIndex]);
     }
     if (!cameraView) m_gpuTimer.Mark(cmd, GpuPass::MainScene);
     recordToneMap(cmd, scene, imageIndex); // sets the full viewport for itself and the overlays
@@ -6995,6 +7118,7 @@ void EngineFrameRenderer::destroyAllResources()
         m_pipeline->Cleanup();
         m_pipeline.reset();
     }
+    m_temporal.Shutdown();
     m_probeGI.Shutdown();  // after every pipeline layout that uses its set layouts
     m_gpuTimer.Shutdown();
     
@@ -7766,10 +7890,10 @@ bool EngineFrameRenderer::createToneMapResources()
         return false;
     }
 
-    VkDescriptorPoolSize poolSizes[2] = {{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1},
-                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
+    VkDescriptorPoolSize poolSizes[2] = {{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 3},
+                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6}};
     VkDescriptorPoolCreateInfo poolCI{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolCI.maxSets = 1;
+    poolCI.maxSets = 3;
     poolCI.poolSizeCount = 2;
     poolCI.pPoolSizes = poolSizes;
     if (vkCreateDescriptorPool(device, &poolCI, nullptr, &m_toneMap.descriptorPool) != VK_SUCCESS) {
@@ -7779,12 +7903,17 @@ bool EngineFrameRenderer::createToneMapResources()
 
     VkDescriptorSetAllocateInfo allocInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocInfo.descriptorPool = m_toneMap.descriptorPool;
-    allocInfo.descriptorSetCount = 1;
-    allocInfo.pSetLayouts = &m_toneMap.setLayout;
-    if (vkAllocateDescriptorSets(device, &allocInfo, &m_toneMap.descriptorSet) != VK_SUCCESS) {
+    allocInfo.descriptorSetCount = 3;
+    const VkDescriptorSetLayout setLayouts[3] = {m_toneMap.setLayout, m_toneMap.setLayout, m_toneMap.setLayout};
+    allocInfo.pSetLayouts = setLayouts;
+    VkDescriptorSet sets[3] = {};
+    if (vkAllocateDescriptorSets(device, &allocInfo, sets) != VK_SUCCESS) {
         cleanupToneMapResources();
         return false;
     }
+    m_toneMap.descriptorSet = sets[0];
+    m_toneMap.historySets[0] = sets[1];
+    m_toneMap.historySets[1] = sets[2];
 
     VkDescriptorImageInfo hdrInfo{};
     hdrInfo.imageView = m_swapchain->hdrImageView;
@@ -7803,6 +7932,7 @@ bool EngineFrameRenderer::createToneMapResources()
     const VkWriteDescriptorSet writes[2] = {write, sceneWrite};
     vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
     writeBloomDescriptor();
+    updateHistory();
 
     VkPushConstantRange pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ToneMapPush)};
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -7900,6 +8030,8 @@ void EngineFrameRenderer::cleanupToneMapResources()
         m_toneMap.descriptorPool = VK_NULL_HANDLE;
     }
     m_toneMap.descriptorSet = VK_NULL_HANDLE;
+    m_toneMap.historySets[0] = m_toneMap.historySets[1] = VK_NULL_HANDLE;
+    m_temporal.DestroyHistory(m_history);
     if (m_toneMap.setLayout) {
         vkDestroyDescriptorSetLayout(device, m_toneMap.setLayout, nullptr);
         m_toneMap.setLayout = VK_NULL_HANDLE;
@@ -7916,13 +8048,15 @@ void EngineFrameRenderer::writeBloomDescriptor()
     const bool bloom = m_bloom.image != VK_NULL_HANDLE;
     const VkDescriptorImageInfo info{m_toneMap.sampler, bloom ? m_bloom.mipViews[0] : m_dummyTexture.imageView,
                                      bloom ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = m_toneMap.descriptorSet;
-    write.dstBinding = 1;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &info;
-    vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
+    for (VkDescriptorSet set : {m_toneMap.descriptorSet, m_toneMap.historySets[0], m_toneMap.historySets[1]}) {
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = set;
+        write.dstBinding = 1;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &info;
+        vkUpdateDescriptorSets(m_device->device, 1, &write, 0, nullptr);
+    }
 }
 
 bool EngineFrameRenderer::createBloomResources()
@@ -8163,15 +8297,58 @@ void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComp
     }
 }
 
+void EngineFrameRenderer::recordTemporal(VkCommandBuffer cmd, const RenderScene* scene)
+{
+    // Between the scene pass and the pass that resumes it: the scene's colour and depth become readable, and depth
+    // returns to its attachment layout for the overlays.
+    VkImageMemoryBarrier depth{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    depth.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    depth.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    depth.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    depth.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    depth.srcQueueFamilyIndex = depth.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    depth.image = m_swapchain->depthImage;
+    depth.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    if (m_swapchain->depthFormat != VK_FORMAT_D32_SFLOAT) depth.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+    VkMemoryBarrier colour{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    colour.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    colour.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    // Fragment shading too: the pass's own dependency moves the colour image to its read layout before that stage.
+    constexpr VkPipelineStageFlags kDepthTests =
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    vkCmdPipelineBarrier(cmd, kDepthTests | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                  VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &colour, 0, nullptr, 1, &depth);
+
+    TemporalResolve::View view;
+    view.viewProj = Mat4::Multiply(m_view.projection, m_view.view);
+    view.cameraDepth = m_view.cameraDepth;
+    view.sceneExtent = SceneExtent();
+    if (scene) view.scene = {scene->SceneIdentity(), scene->Generation()};
+    view.accumulate = m_quality.temporal;
+    m_temporal.Record(cmd, m_history, view);
+
+    depth.srcAccessMask = 0;
+    depth.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    std::swap(depth.oldLayout, depth.newLayout);
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kDepthTests, 0, 0, nullptr, 0, nullptr, 1, &depth);
+}
+
 void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, const RenderScene* scene, uint32_t imageIndex)
 {
     const EnvironmentComponent* env = scene ? scene->Environment() : nullptr;
     const EnvironmentComponent::PostProcess post = env ? env->post : EnvironmentComponent::PostProcess{};
     vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
-    if (m_toneMap.bloomThisFrame) {
+    if (m_toneMap.bloomThisFrame || m_history.Exists()) {
         vkCmdEndRenderPass(cmd);
-        recordBloom(cmd, post);
-        if (!m_outerSwapchain) m_gpuTimer.Mark(cmd, GpuPass::Bloom);
+        if (m_history.Exists()) {
+            recordTemporal(cmd, scene);
+            if (!m_outerSwapchain) m_gpuTimer.Mark(cmd, GpuPass::Temporal);
+        }
+        if (m_toneMap.bloomThisFrame) {
+            recordBloom(cmd, post);
+            if (!m_outerSwapchain) m_gpuTimer.Mark(cmd, GpuPass::Bloom);
+        }
         VkClearValue clearValues[3]{};
         VkRenderPassBeginInfo resume{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         resume.renderPass = m_swapchain->resumeRenderPass;
@@ -8187,10 +8364,13 @@ void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, const RenderScene* 
     const VkRect2D fullScissor{{0, 0}, m_swapchain->extent};
     vkCmdSetViewport(cmd, 0, 1, &full);
     vkCmdSetScissor(cmd, 0, 1, &fullScissor);
+    const bool resolved = m_quality.temporal && m_history.Exists();
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_toneMap.pipeline);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_toneMap.pipelineLayout,
-                            0, 1, &m_toneMap.descriptorSet, 0, nullptr);
+                            0, 1, resolved ? &m_toneMap.historySets[m_history.LastResultIndex()] : &m_toneMap.descriptorSet,
+                            0, nullptr);
     ToneMapPush push{};
+    push.sceneIsHistory = resolved ? 1u : 0u;
     push.outputIsSrgb = IsSrgbFormat(m_swapchain->format) ? 1u : 0u;
     push.exposure = post.exposure;
     push.contrast = post.contrast;
@@ -9409,6 +9589,7 @@ void EngineFrameRenderer::swapCameraViewState(CameraViewTarget& view)
     std::swap(m_view, view.state);
     std::swap(m_bloom, view.bloom);
     std::swap(m_toneMap, view.toneMap);
+    std::swap(m_history, view.history);
     std::swap(m_uniformBuffers, view.uniformBuffers);
     std::swap(m_lightingBuffers, view.lightingBuffers);
     std::swap(m_descriptorSets, view.descriptorSets);
@@ -9437,7 +9618,8 @@ bool EngineFrameRenderer::ensureCameraViewTarget(CameraViewTarget& view, uint32_
     if (view.frame && view.frame->extent.width == width && view.frame->extent.height == height &&
         view.frame->images.size() == imageCount && view.frame->format == m_swapchain->format &&
         view.frame->hdrFormat == m_swapchain->hdrFormat &&
-        (view.bloom.image != VK_NULL_HANDLE) == (m_bloom.image != VK_NULL_HANDLE)) {
+        (view.bloom.image != VK_NULL_HANDLE) == (m_bloom.image != VK_NULL_HANDLE) &&
+        view.history.Exists() == m_history.Exists()) {
         return true;
     }
     if (view.frame) {
@@ -9498,7 +9680,7 @@ bool EngineFrameRenderer::createCameraViewDescriptorSets(CameraViewTarget& view,
     const VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, imageCount * 3}, // camera, lighting; the skybox's camera
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, imageCount},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, imageCount * (kMaxMaterialTextureSlots + 3 + 1)},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, imageCount * (kMaxMaterialTextureSlots + 4 + 1)},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, imageCount * 3}};
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = imageCount * 2;
@@ -9533,6 +9715,7 @@ void EngineFrameRenderer::writeCameraViewDescriptors(uint32_t imageIndex)
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             writes[i].pBufferInfo = i == 0 ? &camera : &lighting;
         }
+        writeHistoryDescriptor(m_descriptorSets[imageIndex]);
         // Copied from the main view's set every frame, so whatever changed there (textures, grown buffers, shadow
         // maps) can never be missed here.
         const uint32_t bindings[] = {1, 3, 4, 5, 6, 7, 8, 9};

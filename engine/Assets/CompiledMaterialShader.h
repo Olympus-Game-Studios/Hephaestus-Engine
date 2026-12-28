@@ -15,8 +15,9 @@ namespace Hephaestus {
 /// material's parameter block; version 1 programs bake them and still draw unchanged. Version 3 adds baked lightmaps,
 /// texture layers, multiply blending and a 512-entry texture array, and version 4 longer layers (stretch, highlight
 /// alphas) and lights that add to baked light; older programs still draw materials that use none of them, and address
-/// only the first kOldMaterialTextureSlots textures.
-inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 4;
+/// only the first kOldMaterialTextureSlots textures. Version 5 adds camera-following probe grids, traced and
+/// screen-space reflections; version 4 programs draw as before, without those.
+inline constexpr std::uint32_t kMaterialShaderInterfaceVersion = 5;
 inline constexpr std::uint32_t kOldestMaterialShaderInterfaceVersion = 1;
 /// The first version whose programs evaluate lightmaps, layers and multiply blending as they are laid out now.
 inline constexpr std::uint32_t kLayeredMaterialShaderInterfaceVersion = 4;

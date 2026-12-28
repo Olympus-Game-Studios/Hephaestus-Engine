@@ -92,6 +92,7 @@ struct FrameRenderConfig {
     bool renderGizmo = true;
     bool renderBillboards = true;
     bool renderOutlines = true;
+    bool renderGIProbes = false;    // Debug: the finest camera-following GI grid's probes (editor viewport only)
     bool renderGrid = true;         // World grid overlay (editor viewport only)
     bool isEditorMode = false;      // Editor sets true; game / standalone defaults off
     bool isPlaying = false;

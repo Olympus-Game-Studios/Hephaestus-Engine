@@ -1380,6 +1380,10 @@ void DiffJson(const JsonValue& current, const JsonValue& baseline,
 }
 
 void AddOmittedKeys(const std::string& type, JsonValue& data) {
+    if (type == "Light" && data.IsObject()) {
+        data.objectValue.emplace("shadowStrength", MakeNumber(LightComponent::kUnstoredShadowStrength));
+        return;
+    }
     if (type != "Material" || !data.IsObject()) {
         return;
     }

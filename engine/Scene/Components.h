@@ -804,6 +804,9 @@ struct LightComponent {
     bool rayTracedShadows;   // Trace this light's shadow with ray queries on GPUs that support them
     bool addsToBakedLight = false; // Point only, runtime only: also brightens lightmapped and layered surfaces (id Tech 3 dynamic lights)
 
+    /// shadowStrength of a stored light that does not say: the default before it became 1.
+    static constexpr float kUnstoredShadowStrength = 0.7f;
+
     LightComponent()
         : type(LightType::Point)
         , enabled(true)
@@ -820,7 +823,7 @@ struct LightComponent {
         , shadowAutoFit(true)
         , shadowBias(0.002f)
         , shadowNormalBias(0.01f)
-        , shadowStrength(0.7f)
+        , shadowStrength(1.0f)
         , shadowDistance(500.0f)
         , shadowExtent(500.0f)
         , shadowMaxDistance(500.0f)

@@ -220,6 +220,10 @@ public:
     /// Rereads the project's graphics settings and applies what can change while running. Returns what the user should
     /// know: a fallback, a damaged file, or what waits for an editor restart (the renderer itself). Empty: all is applied.
     std::vector<std::string> ReloadGraphicsSettings();
+    /// Draws with another quality profile until the editor closes ("" returns to the project's default). Nothing is saved.
+    std::vector<std::string> PreviewQualityProfile(const std::string& profile);
+    /// The quality profile in effect.
+    const std::string& QualityProfile() const { return m_graphics.profile; }
     /// The device as renderer selection sees it; no name before the viewport exists.
     const Hephaestus::DeviceProfile& GetGraphicsDevice() const { return m_graphics.device; }
     /// Editor composition of the renderer (picking, gizmo, wireframe, material preview), or null.
@@ -559,6 +563,7 @@ private:
     QTimer m_renderTimer;
     QElapsedTimer m_frameTimer;
     float m_lastFrameTime = 0.0f;
+    std::string m_previewProfile; // the quality profile previewed for this session; empty: the project's default
     bool m_renderInProgress = false;
     bool m_reportedFatalRenderError = false;
     bool m_stepping = false;

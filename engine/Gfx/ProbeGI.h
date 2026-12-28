@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ProbeBake.h"
+#include "ProbeCascades.h"
 #include "ProbeRayTracer.h"
 #include "VulkanBuffer.h"
 
@@ -13,6 +14,7 @@
 #include <functional>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 class VulkanDevice;
@@ -34,8 +36,10 @@ public:
     bool InitSunMap(VkRenderPass depthOnlyRenderPass);
     /// Releases it; the device must be idle.
     void ReleaseSunMap();
-    /// Live quality: no volumes at all, or no hardware tracing (volumes then use their bakes).
-    void SetQuality(bool volumes, bool rayTracing) { m_volumesEnabled = volumes; m_tracingEnabled = rayTracing; }
+    /// Live quality: no volumes at all, or no hardware tracing (volumes then use their bakes). cascadeCounts is the size
+    /// of the camera-following probe grids, {0, 0, 0} for none; they need hardware tracing. Turning them on creates
+    /// their pipelines, so call this between frames.
+    void SetQuality(bool volumes, bool rayTracing, const Cell& cascadeCounts);
     void Shutdown();
     void ForgetMesh(VkBuffer vertexBuffer) { m_tracer.ForgetMesh(vertexBuffer); }
 
@@ -50,16 +54,20 @@ public:
 
     // Before command recording for imageIndex: (re)loads the bake, fills the parameters and descriptor sets.
     // collectInstances is called only when the volume traces with hardware ray tracing or traceShadows is set.
+    // camera: where the camera-following probe grids (SetQuality) are centred.
     void Prepare(const RenderScene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
-                 const Vec3* sunDirection, bool traceShadows,
+                 const Vec3* sunDirection, bool traceShadows, const Vec3& camera,
                  const std::function<std::vector<ProbeTraceInstance>()>& collectInstances);
     bool Active() const { return m_active; }
     // When true, DrawSet binds the scene acceleration structure at binding 11 and surfaces use triangle_rt.frag.
     bool HardwareRayTracingAvailable() const { return m_tracerReady; }
     // Whether this frame's scene acceleration structure holds the scene (Prepare collected instances).
     bool SceneTraced() const { return m_sceneTraced; }
-    // Builds the scene acceleration structure Prepare filled; before RecordUpdate and the scene pass.
+    // Builds the scene acceleration structure Prepare filled and updates the camera-following probe grids;
+    // before RecordUpdate and the scene pass.
     void RecordScene(VkCommandBuffer cmd, uint32_t imageIndex);
+    bool CascadesActive() const { return m_cascades.Active(); }
+    uint32_t CascadeProbesTraced() const { return m_cascades.JobCount(); }
     bool UsingHardwareRayTracing() const { return m_active && m_hardware; }
 
     bool HasSunMap() const { return m_active && m_sunValid && !m_hardware; }
@@ -69,6 +77,8 @@ public:
     void BeginTiming(VkCommandBuffer cmd, uint32_t imageIndex);
     void RecordUpdate(VkCommandBuffer cmd, uint32_t imageIndex);
     void RecordDebug(VkCommandBuffer cmd, uint32_t imageIndex, VkDescriptorSet cameraSet);
+    // The finest camera-following grid's probes; switched-off probes draw red.
+    void RecordCascadeDebug(VkCommandBuffer cmd, uint32_t imageIndex, VkDescriptorSet cameraSet);
 
     // GPU time of the last completed sun map + probe update, in milliseconds (negative until known).
     float LastGpuMilliseconds() const { return m_lastGpuMs; }
@@ -78,6 +88,8 @@ private:
     bool createLayouts();
     bool createComputePipeline();
     bool createPlaceholders();
+    bool createDebugPipeline(const std::string& shader, VkPipeline& out);
+    bool cascadesWanted() const;
     bool loadBake(const std::filesystem::path& file, std::string& outError);
     bool createHardwareVolume(const int counts[3], std::string& outError);
     void prepareVolume(const RenderScene* scene, const std::string& projectRoot, uint32_t imageIndex, VkBuffer lightingBuffer,
@@ -85,6 +97,9 @@ private:
     bool createAtlases(const int counts[3]);
     void destroyBake();
     void writeDescriptorSets(uint32_t imageIndex, VkBuffer lightingBuffer);
+    void writeCascadeDescriptors(uint32_t imageIndex);
+    void prepareScene(const RenderScene* scene, uint32_t imageIndex, VkBuffer lightingBuffer, bool traceScene,
+                      const std::function<std::vector<ProbeTraceInstance>()>& collectInstances);
 
     VulkanDevice* m_device = nullptr;
     VkSampler m_atlasSampler = VK_NULL_HANDLE;
@@ -110,6 +125,9 @@ private:
     std::vector<VulkanBuffer> m_paramBuffers;
     VkPipelineLayout m_debugLayout = VK_NULL_HANDLE;
     VkPipeline m_debugPipeline = VK_NULL_HANDLE;
+    VkPipeline m_cascadeDebugPipeline = VK_NULL_HANDLE;
+    VkRenderPass m_debugRenderPass = VK_NULL_HANDLE;
+    uint32_t m_debugSubpass = 0;
     VkQueryPool m_queryPool = VK_NULL_HANDLE;
     std::vector<bool> m_queryWritten;
     float m_timestampPeriodNs = 0.0f;
@@ -140,6 +158,9 @@ private:
     std::mt19937 m_rng{0x5eed};
     ProbeRayTracer m_tracer;
     bool m_tracerReady = false;
+    ProbeCascades m_cascades;
+    Cell m_cascadeCounts{0, 0, 0};
+    std::pair<uint64_t, uint64_t> m_cascadeScene{0, 0};  // scene identity and runtime generation the probes saw
     bool m_sceneTraced = false;
 };
 
