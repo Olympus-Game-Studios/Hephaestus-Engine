@@ -1,6 +1,6 @@
 # Renderer Consolidation: integration design
 
-Status: **approved 2026-12-27.** C0 to C4 are done on `integration/renderer-consolidation`; work is stopped for review before C5. Results, the tracked table and changes to this plan are in the [status document](RENDERER_CONSOLIDATION_STATUS.md). The text below is the design as it was reviewed.
+Status: **approved 2026-12-27.** C0 to C5 are done on `integration/renderer-consolidation`; work is stopped for review before C6. Results, the tracked table and changes to this plan are in the [status document](RENDERER_CONSOLIDATION_STATUS.md). The text below is the design as it was reviewed.
 
 This milestone combines the two development histories into one engine, before Atmosphere and Volumetrics starts. It replaces milestone I0 in the volumetrics plan (not on this branch).
 
