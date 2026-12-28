@@ -2424,6 +2424,19 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_include_directories(PipelineCacheFileTests PRIVATE engine extern)
     add_test(NAME PipelineCacheFile COMMAND PipelineCacheFileTests)
 
+    # Runs the game on the GPU and compares pictures, in small windows for about a minute.
+    if(HEPHAESTUS_BUILD_GAME)
+        add_executable(TemporalMotionTests
+            engine/Tests/TemporalMotionTests.cpp
+        )
+        target_link_libraries(TemporalMotionTests PRIVATE HephaestusRuntime)
+        target_include_directories(TemporalMotionTests PRIVATE engine extern)
+        add_dependencies(TemporalMotionTests HephaestusGame)
+        add_test(NAME TemporalMotion COMMAND TemporalMotionTests $<TARGET_FILE:HephaestusGame>
+                 ${CMAKE_BINARY_DIR}/temporal-motion-test)
+        set_tests_properties(TemporalMotion PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON TIMEOUT 600)
+    endif()
+
     add_executable(DetailBakeTests
         engine/Tests/DetailBakeTests.cpp
     )

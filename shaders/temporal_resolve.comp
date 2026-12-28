@@ -34,15 +34,16 @@ vec3 fresh(vec2 drawn) {
     return textureLod(currentColor, drawn / vec2(textureSize(currentColor, 0)), 0.0).rgb;
 }
 
-// Sharper than one bilinear read, which blurs the history a little more every frame the picture moves.
+// Sharper than one bilinear read, which blurs the history a little more every frame the picture moves. A cubic with
+// tension 0.75: Catmull-Rom's 0.5 still blurred, and trailed behind, slow movement by a part of a pixel.
 vec4 sampleHistory(vec2 at) {
     vec2 size = vec2(textureSize(historyColor, 0));
     vec2 centre = floor(at - 0.5) + 0.5;
     vec2 f = at - centre;
-    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
-    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
-    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
-    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w0 = f * (-0.75 + f * (1.5 - 0.75 * f));
+    vec2 w1 = 1.0 + f * f * (-2.25 + 1.25 * f);
+    vec2 w2 = f * (0.75 + f * (1.5 - 1.25 * f));
+    vec2 w3 = f * f * (-0.75 + 0.75 * f);
     vec2 w12 = w1 + w2;
     vec2 low = vec2(0.5), high = pc.outputs.zw - 0.5;
     vec2 p0 = clamp(centre - 1.0, low, high) / size;
@@ -138,10 +139,13 @@ void main() {
     // A drawn sample near this output pixel counts for more; one further away (upscaling) for less. Reactive
     // surfaces (transparency) lean on the current frame, so they do not smear.
     float offset = length(drawn - (vec2(nearest) + 0.5));
-    // The picture resampled every frame it moves would soften, so moving pixels keep a shorter history.
+    // The picture resampled every frame it moves would soften, so moving pixels keep a shorter history, and the more so
+    // the further between two history pixels they read.
     float weight = pc.params.x * (0.4 + 0.6 * exp(-2.5 * offset * offset));
     float speed = length((uv - previousUV) * vec2(outSize));
     weight = mix(weight, max(weight, 0.2), min(speed, 1.0));
+    vec2 part = fract(previousUV * pc.outputs.zw - 0.5);
+    weight = mix(weight, max(weight, 0.35), min(dot(part * (1.0 - part), vec2(4.0)), 1.0));
     weight = mix(weight, 0.8, clamp(motion.b, 0.0, 1.0));
     // Weighted by brightness, so one bright sample does not flicker.
     float keep = (1.0 - weight) / (1.0 + max(history.r, max(history.g, history.b)));
