@@ -355,9 +355,16 @@ private:
         void* lightsMapped = nullptr;
         void* cellsMapped = nullptr;
         VkDeviceSize lightsBytes = 0, cellsBytes = 0;
+        uint64_t lightsVersion = 0, cellsVersion = 0; ///< what the buffers hold (m_gridLightsVersion, m_gridCellsVersion)
     };
     std::vector<LightGridBuffers> m_lightGrids;
     std::vector<GridLight> m_gridLights; ///< this frame's
+    std::vector<Vec4> m_gridBounds;      ///< their spheres, in the same order
+    // What the versions stand for. Built and uploaded again only when this frame's lights differ, whatever changed them.
+    LightGrid m_lightGrid;
+    std::vector<GridLight> m_lastGridLights;
+    std::vector<Vec4> m_lastGridBounds;
+    uint64_t m_gridLightsVersion = 0, m_gridCellsVersion = 0;
     bool growLightGrid(uint32_t imageIndex, VkDeviceSize lights, VkDeviceSize cells);
     void writeLightGrid(uint32_t imageIndex, struct LightingUBO& lighting);
     /// The cascades of the first enabled, shadow-casting directional light for this camera (m_shadowCascadeVP), or

@@ -3066,15 +3066,16 @@ bool ReplaceMapped(VmaAllocator allocator, VulkanBuffer& buffer, void*& mapped, 
 bool EngineFrameRenderer::growLightGrid(uint32_t imageIndex, VkDeviceSize lights, VkDeviceSize cells)
 {
     LightGridBuffers& grid = m_lightGrids[imageIndex];
-    const auto grow = [&](VulkanBuffer& buffer, void*& mapped, VkDeviceSize& has, VkDeviceSize needed) {
+    const auto grow = [&](VulkanBuffer& buffer, void*& mapped, VkDeviceSize& has, uint64_t& version, VkDeviceSize needed) {
         if (needed <= has) return true;
         const VkDeviceSize bytes = std::max(needed, has * 2);
         if (!ReplaceMapped(m_device->allocator, buffer, mapped, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) return false;
         has = bytes;
+        version = 0; // a new buffer holds nothing
         return true;
     };
-    return grow(grid.lights, grid.lightsMapped, grid.lightsBytes, lights) &&
-           grow(grid.cells, grid.cellsMapped, grid.cellsBytes, cells);
+    return grow(grid.lights, grid.lightsMapped, grid.lightsBytes, grid.lightsVersion, lights) &&
+           grow(grid.cells, grid.cellsMapped, grid.cellsBytes, grid.cellsVersion, cells);
 }
 
 void EngineFrameRenderer::writeLightGrid(uint32_t imageIndex, LightingUBO& lighting)
@@ -3082,8 +3083,27 @@ void EngineFrameRenderer::writeLightGrid(uint32_t imageIndex, LightingUBO& light
     lighting.lightGridMin = Vec4(0.0f, 0.0f, 0.0f, 0.0f);
     lighting.lightGridCells = Vec4(1.0f, 1.0f, 1.0f, 1.0f);
     if (m_gridLights.empty()) return;
-    const LightGrid grid =
-        BuildLightGrid(m_gridLights.data(), sizeof(GridLight), m_gridLights.size(), kGridCellsPerAxis, kGridReferences);
+    const auto same = [](const auto& a, const auto& b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0;
+    };
+    m_gridBounds.clear();
+    for (const GridLight& light : m_gridLights) {
+        const Vec4& at = light.positionRange;
+        const Vec4& toward = light.directionInner;
+        m_gridBounds.push_back(light.shadow.z > 1.5f ? SpotLightBounds(Vec3(at.x, at.y, at.z), Vec3(toward.x, toward.y, toward.z),
+                                                                       at.w, light.attenuation.w)
+                                                     : at);
+    }
+    if (!same(m_gridLights, m_lastGridLights)) {
+        m_lastGridLights = m_gridLights;
+        ++m_gridLightsVersion;
+    }
+    if (!same(m_gridBounds, m_lastGridBounds)) {
+        m_lastGridBounds = m_gridBounds;
+        m_lightGrid.Build(m_gridBounds, kGridCellsPerAxis, kGridReferences);
+        ++m_gridCellsVersion;
+    }
+    const LightGrid& grid = m_lightGrid;
     const VkDeviceSize lightBytes = m_gridLights.size() * sizeof(GridLight);
     const VkDeviceSize cellBytes = grid.cells.size() * sizeof(uint32_t);
     LightGridBuffers& buffers = m_lightGrids[imageIndex];
@@ -3096,11 +3116,18 @@ void EngineFrameRenderer::writeLightGrid(uint32_t imageIndex, LightingUBO& light
             return;
         }
     }
-    std::memcpy(buffers.lightsMapped, m_gridLights.data(), lightBytes);
-    std::memcpy(buffers.cellsMapped, grid.cells.data(), cellBytes);
-    vmaFlushAllocation(m_device->allocator, buffers.lights.allocation, 0, lightBytes);
-    vmaFlushAllocation(m_device->allocator, buffers.cells.allocation, 0, cellBytes);
-    Hephaestus::CountUpload(lightBytes + cellBytes);
+    if (buffers.lightsVersion != m_gridLightsVersion) {
+        std::memcpy(buffers.lightsMapped, m_gridLights.data(), lightBytes);
+        vmaFlushAllocation(m_device->allocator, buffers.lights.allocation, 0, lightBytes);
+        Hephaestus::CountUpload(lightBytes);
+        buffers.lightsVersion = m_gridLightsVersion;
+    }
+    if (buffers.cellsVersion != m_gridCellsVersion) {
+        std::memcpy(buffers.cellsMapped, grid.cells.data(), cellBytes);
+        vmaFlushAllocation(m_device->allocator, buffers.cells.allocation, 0, cellBytes);
+        Hephaestus::CountUpload(cellBytes);
+        buffers.cellsVersion = m_gridCellsVersion;
+    }
     lighting.lightGridMin = Vec4(grid.min.x, grid.min.y, grid.min.z, 1.0f);
     lighting.lightGridCells = Vec4(static_cast<float>(grid.dims[0]), static_cast<float>(grid.dims[1]),
                                    static_cast<float>(grid.dims[2]), grid.cellSize);
