@@ -85,7 +85,6 @@ struct RenderObject {
     uint32_t entityId = UINT32_MAX;     ///< static_cast<uint32_t>(entity): ID buffer value and editor id lists
     uint32_t flags = 0;
     uint32_t renderTarget = 0;          ///< interned MeshRendererComponent::renderTarget (0 = none)
-    std::string name;                   ///< TagComponent, for diagnostics only
 
     Mat4 world;                         ///< entity world transform
     Mat4 previousWorld;                 ///< world at the previous synchronization (== world when not moved)

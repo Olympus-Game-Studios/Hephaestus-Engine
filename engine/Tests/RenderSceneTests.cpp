@@ -95,7 +95,7 @@ void InitialExtraction()
         ++i;
     }
     const RenderObject* objectA = renderScene.FindByEntity(a);
-    CHECK(objectA && objectA->name == "A" && objectA->meshParts.size() == 1 && objectA->meshParts[0] == 3);
+    CHECK(objectA && objectA->meshParts.size() == 1 && objectA->meshParts[0] == 3);
     CHECK(objectA && renderScene.Path(objectA->meshAsset) == "builtin://cube");
     CHECK(objectA && objectA->worldBounds.min.y == 0.5f && objectA->worldBounds.max.y == 1.5f);
     CHECK(objectA && !objectA->historyValid);
@@ -299,11 +299,11 @@ void MotionHistory()
     renderScene.Synchronize(scene);
     CHECK(settled(e));
 
-    // It stops while its name keeps changing.
+    // It stops while its material keeps changing.
     move(e, 10.0f);
     renderScene.Synchronize(scene);
     for (int frame = 0; frame < 3; ++frame) {
-        e.GetComponent<TagComponent>().tag = "Name" + std::to_string(frame);
+        e.GetComponent<MaterialComponent>().roughness = 0.1f * static_cast<float>(frame);
         renderScene.Synchronize(scene);
         CHECK(settled(e));
     }
@@ -718,8 +718,6 @@ void InPlaceWritesAreFound()
         ExpectMatchesFresh(renderScene, scene, what);
     };
     Entity e = entities[7777];
-    e.GetComponent<TagComponent>().tag[0] = 'X';
-    expectChanged(e, "tag character");
     e.GetComponent<MeshRendererComponent>().meshAssetPath[14] = 'Q';
     expectChanged(e, "mesh path character");
     e.GetComponent<MeshRendererComponent>().appliedMaterialPaths[0][17] = 'Q';
@@ -819,7 +817,7 @@ void LargeRandomEditsMatchFreshExtraction()
                 live.erase(std::find(live.begin(), live.end(), static_cast<entt::entity>(target)));
                 break;
             case 5: live.push_back(AddMesh(scene, "Spawned_" + std::to_string(step), Vec3(1, float(k), 0))); break;
-            case 6: target.GetComponent<TagComponent>().tag[1] ^= 1; edited.push_back(target); break;
+            case 6: mesh.castShadows = !mesh.castShadows; edited.push_back(target); break;
             case 7: mesh.visible = !mesh.visible; edited.push_back(target); break;
             case 8: mesh.meshHandle = next() % 6; break;
             case 9:

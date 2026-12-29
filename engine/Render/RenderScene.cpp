@@ -519,8 +519,6 @@ bool RenderScene::contentMatches(const entt::registry& registry, entt::entity en
     for (size_t i = 0; i < object.materialPaths.size(); ++i) {
         if (Path(object.materialPaths[i]) != mesh.appliedMaterialPaths[i]) return false;
     }
-    const auto* tag = registry.try_get<TagComponent>(entity);
-    if (object.name != (tag ? tag->tag : m_paths[0])) return false;
     const auto* material = registry.try_get<MaterialComponent>(entity);
     if (static_cast<bool>(material) != static_cast<bool>(object.material) ||
         (material && *material != *object.material)) {
@@ -635,15 +633,13 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
         RenderObject& object = m_slots[slot];
         order.push_back(slot); // unchanged records are only read below
 
-        // Content: flags, mesh, materials, bounds, name.
+        // Content: flags, mesh, materials, bounds.
         const uint32_t flags = contentSame ? object.flags : ObjectFlags(registry, entity, mesh);
-        const auto* tag = contentSame ? nullptr : registry.try_get<TagComponent>(entity);
-        const std::string& name = tag ? tag->tag : m_paths[0];
         bool contentChanged = !contentSame && (created || object.flags != flags || object.meshHandle != mesh.meshHandle ||
                               object.submeshCount != mesh.submeshCount || !SameAabb(object.localBounds, mesh.localBounds) ||
                               !SameParts(object.meshParts, mesh) || Path(object.meshAsset) != mesh.meshAssetPath ||
                               Path(object.renderTarget) != mesh.renderTarget ||
-                              object.materialPaths.size() != mesh.appliedMaterialPaths.size() || object.name != name);
+                              object.materialPaths.size() != mesh.appliedMaterialPaths.size());
         if (!contentChanged && !contentSame) {
             for (size_t i = 0; i < object.materialPaths.size(); ++i) {
                 if (Path(object.materialPaths[i]) != mesh.appliedMaterialPaths[i]) {
@@ -664,7 +660,6 @@ void RenderScene::syncObjects(Scene& scene, const RenderSceneSyncOptions& option
             for (size_t i = 0; i < mesh.appliedMaterialPaths.size(); ++i) {
                 object.materialPaths[i] = intern(mesh.appliedMaterialPaths[i]);
             }
-            object.name = name;
         }
         if (!contentSame) contentChanged |= syncMaterial(object, registry.try_get<MaterialComponent>(entity));
 
@@ -856,7 +851,6 @@ size_t RenderScene::estimateMemory()
         for (const RenderObject& object : m_slots) {
             m_recordHeapBytes +=
                 object.meshParts.capacity() * sizeof(size_t) + object.materialPaths.capacity() * sizeof(uint32_t);
-            if (object.name.capacity() > 15) m_recordHeapBytes += object.name.capacity();
             if (object.material) m_recordHeapBytes += sizeof(MaterialComponent);
             if (object.pose) m_recordHeapBytes += sizeof(RenderPose) + object.pose->bonePalette.capacity() * sizeof(Mat4);
         }
@@ -895,7 +889,6 @@ std::string RenderScene::CompareWithFreshExtraction(Scene& scene, const RenderSc
             continue;
         }
         if (a.flags != b.flags) report("flags", a.entityId);
-        if (a.name != b.name) report("name", a.entityId);
         if (!SameMat4(a.world, b.world)) report("world", a.entityId);
         if (!SameMat4(a.model, b.model)) report("model", a.entityId);
         if (!SameAabb(a.localBounds, b.localBounds) || !SameAabb(a.worldBounds, b.worldBounds) ||
