@@ -6329,7 +6329,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
         const bool levelsView = config.shadingMode == ViewShadingMode::Levels;
         std::unordered_map<uint64_t, uint32_t> detailEntries;
         const auto detailEntry = [&](const ResolvedMaterial& resolved, const MeshGPU& mesh, const MeshLodLevel* level) {
-            const bool detail = !mesh.detailNormals.empty() && (level || levelsView);
+            const bool detail = !mesh.detailNormals.empty();
             if (!detail && !levelsView) return resolved.entry;
             const MaterialShaderProgram* own = resolved.program ? materialShaderProgram(resolved.id) : nullptr;
             if (own && own->compiled.interfaceVersion < kSurfaceDetailInterfaceVersion) return resolved.entry;
@@ -6415,7 +6415,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 }
 
                 const MeshLodLevel* level = drawnLevel(object, part, mesh, mainView);
-                if (mainView) noteLevel(object.id.index, part, mesh, level);
+                if (mainView && !mesh.lods.empty()) noteLevel(object.id.index, part, mesh, level);
                 if (level && mainView) {
                     ++lists.meshesReduced;
                     lists.trianglesSaved += (mesh.indexCount - level->indexCount) / 3;
@@ -6446,7 +6446,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                 // Translucent submeshes of unskinned meshes are drawn after every opaque surface.
                 auto addSurface = [&](ResolvedMaterial resolved, uint32_t offset, uint32_t count) {
                     if (count == 0) return;
-                    resolved.entry = detailEntry(resolved, mesh, level);
+                    if (level || levelsView) resolved.entry = detailEntry(resolved, mesh, level);
                     const uint32_t blendMode = entryBlendMode(resolved.entry);
                     if (IsStandardTranslucent(blendMode) && !skinned && translucentPipelines) {
                         const Mat4 drawn = depthLayer == kViewModelLayer ? Mat4::Multiply(*viewModelRebase, object.model)
