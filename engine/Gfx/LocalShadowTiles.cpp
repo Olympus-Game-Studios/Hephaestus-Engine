@@ -39,52 +39,78 @@ float LightImportance(const RenderLight& renderLight, const LightView& view)
 }
 
 void LocalShadowSlots::Assign(bool points, const std::vector<const RenderLight*>& candidates, uint32_t limit,
-                              const LightView& view)
+                              const LightView& view, float fade)
 {
     Holder* const first = m_holders.data() + (points ? 0 : kPointLights);
     Holder* const last = first + (points ? kPointLights : kSpotLights);
     limit = std::min(limit, points ? kPointLights : kSpotLights);
-    const auto holderOf = [&](const RenderLight& light) {
-        return std::find_if(first, last, [&](const Holder& holder) { return holder.light == light.entityId; });
+    std::vector<uint32_t>& chosen = m_chosen[!points];
+    std::vector<uint32_t>& bare = m_bare[!points];
+    const auto in = [](const std::vector<uint32_t>& list, uint32_t light) {
+        return std::find(list.begin(), list.end(), light) != list.end();
     };
 
     m_ranked.clear();
-    for (const RenderLight* light : candidates) m_ranked.emplace_back(0.0f, light);
-    if (m_ranked.size() > limit) {
-        for (auto& [importance, light] : m_ranked) {
-            const Holder* holder = holderOf(*light);
-            importance = LightImportance(*light, view) * (holder != last && holder->active ? 1.5f : 1.0f);
-        }
+    const bool contested = candidates.size() > limit;
+    for (const RenderLight* light : candidates) {
+        m_ranked.emplace_back(contested ? LightImportance(*light, view) * (in(chosen, light->entityId) ? 1.5f : 1.0f) : 1.0f,
+                              light);
+    }
+    if (contested) {
         std::stable_sort(m_ranked.begin(), m_ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        m_ranked.resize(limit);
     }
+    const size_t wanted = std::min<size_t>(m_ranked.size(), limit);
+    chosen.clear();
+    for (size_t i = 0; i < wanted; ++i) chosen.push_back(m_ranked[i].second->entityId);
 
-    for (Holder* holder = first; holder != last; ++holder) holder->active = false;
-    // Lights that have tiles first, so a new one never takes them.
-    for (auto& [importance, light] : m_ranked) {
-        if (Holder* holder = holderOf(*light); holder != last) {
-            holder->active = true;
-            light = nullptr;
+    uint32_t held = 0;
+    for (Holder* holder = first; holder != last; ++holder) {
+        if (in(chosen, holder->light)) {
+            holder->strength = std::min(holder->strength + fade, 1.0f);
+        } else {
+            // Nobody sees the shadow of a light that is gone or lights nothing in view: no need to fade it.
+            const bool seen = std::any_of(m_ranked.begin(), m_ranked.end(), [&](const auto& entry) {
+                return entry.second->entityId == holder->light && entry.first > 0.0f;
+            });
+            holder->strength = seen ? holder->strength - fade : 0.0f;
+            if (holder->strength <= 0.0f) *holder = {};
         }
+        held += holder->light != UINT32_MAX;
     }
-    for (const auto& [importance, light] : m_ranked) {
-        if (!light) continue;
+    for (const uint32_t light : chosen) {
+        if (held >= limit) break; // the others wait for the tiles that are fading out
+        if (std::any_of(first, last, [&](const Holder& holder) { return holder.light == light; })) continue;
         Holder* free = std::find_if(first, last, [](const Holder& holder) { return holder.light == UINT32_MAX; });
-        if (free == last) free = std::find_if(first, last, [](const Holder& holder) { return !holder.active; });
-        *free = {light->entityId, true};
+        *free = {light, in(bare, light) ? std::min(fade, 1.0f) : 1.0f};
+        ++held;
     }
+    bare.clear();
+    for (const auto& [importance, light] : m_ranked) {
+        if (importance > 0.0f && !find(*light)) bare.push_back(light->entityId);
+    }
+}
+
+const LocalShadowSlots::Holder* LocalShadowSlots::find(const RenderLight& light) const
+{
+    const bool point = light.light.type == LightType::Point;
+    const auto first = m_holders.begin() + (point ? 0 : kPointLights);
+    const auto last = point ? m_holders.begin() + kPointLights : m_holders.end();
+    const auto holder = std::find_if(first, last, [&](const Holder& h) { return h.light == light.entityId; });
+    return holder == last ? nullptr : &*holder;
 }
 
 int LocalShadowSlots::Tile(const RenderLight& light) const
 {
-    const bool point = light.light.type == LightType::Point;
-    const uint32_t first = point ? 0 : kPointLights, last = point ? kPointLights : kPointLights + kSpotLights;
-    for (uint32_t slot = first; slot < last; ++slot) {
-        if (m_holders[slot].active && m_holders[slot].light == light.entityId) {
-            return static_cast<int>(point ? slot * 6 : kPointLights * 6 + slot - kPointLights);
-        }
-    }
-    return -1;
+    const Holder* holder = find(light);
+    if (!holder) return -1;
+    const uint32_t slot = static_cast<uint32_t>(holder - m_holders.data());
+    return static_cast<int>(slot < kPointLights ? slot * 6 : kPointLights * 6 + slot - kPointLights);
+}
+
+float LocalShadowSlots::Strength(const RenderLight& light) const
+{
+    const Holder* holder = find(light);
+    return holder ? holder->strength : 0.0f;
 }
 
 bool LocalShadowTileCache::reaches(const Tile& tile, const RenderScene& scene) const

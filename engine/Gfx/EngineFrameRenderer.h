@@ -367,7 +367,8 @@ private:
     // Per-frame helpers
     void updateCameraUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera,
                          const FrameRenderConfig& config);
-    void updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera, bool playing);
+    void updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera, bool playing,
+                           float deltaTime);
     /// The ray-traced scene, brought up to date: only records the last synchronization changed are read again, unless
     /// something happened that can change any of them.
     Hephaestus::ProbeTraceScene& traceScene(const RenderScene& scene);

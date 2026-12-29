@@ -1243,7 +1243,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         updateCameraUBO(imageIndex, scene, request.camera, cameraViewConfig(config));
     });
     if (scene) {
-        updateLightingUBO(imageIndex, scene, camera, config.isPlaying);
+        updateLightingUBO(imageIndex, scene, camera, config.isPlaying, deltaTime);
     }
     m_hasShadowCascades = scene && computeShadowCascades(*scene, camera);
 
@@ -4300,7 +4300,7 @@ const std::vector<GridLight>& EngineFrameRenderer::glowingLights(const RenderSce
 }
 
 void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderScene* scene, const RenderCamera& camera,
-                                            bool playing)
+                                            bool playing, float deltaTime)
 {
     LightingUBO lightUBO{};
     
@@ -4356,7 +4356,9 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
             for (const RenderLight* light : list) {
                 if (light->light.castShadows && !(canTrace && light->light.rayTracedShadows)) casters.push_back(light);
             }
-            m_shadowSlots.Assign(!spot, casters, spot ? m_quality.shadowedSpotLights : m_quality.shadowedPointLights, view);
+            constexpr float kShadowFadeSeconds = 0.25f;
+            m_shadowSlots.Assign(!spot, casters, spot ? m_quality.shadowedSpotLights : m_quality.shadowedPointLights, view,
+                                 m_view.cut ? 1.0f : deltaTime / kShadowFadeSeconds);
         }
     }
     const auto keeps = [&](const RenderLight& light) {
@@ -4417,7 +4419,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
             const Vec3& toward = renderLight.direction;
             const Vec3 up = std::fabs(toward.y) > 0.99f ? Vec3(1, 0, 0) : Vec3(0, 1, 0);
             addShadowTile(static_cast<uint32_t>(tile), renderLight.position, toward, up, fovY, light.range, -1);
-            return Vec4(static_cast<float>(tile), light.shadowStrength, light.range, std::tan(fovY * 0.5f));
+            return Vec4(static_cast<float>(tile), light.shadowStrength * m_shadowSlots.Strength(renderLight), light.range,
+                        std::tan(fovY * 0.5f));
         };
 
         for (const RenderLight& renderLight : scene->Lights()) {
@@ -4523,7 +4526,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                         const Vec3 up = (f == 2 || f == 3) ? Vec3(0, 0, 1) : Vec3(0, 1, 0);
                         addShadowTile(static_cast<uint32_t>(base + f), lightPos, faces[f], up, 1.5707963f, light.range, f);
                     }
-                    shadow = Vec4(static_cast<float>(base), light.shadowStrength, light.range, 1.0f);
+                    shadow = Vec4(static_cast<float>(base), light.shadowStrength * m_shadowSlots.Strength(renderLight), light.range,
+                                  1.0f);
                 }
                 if (points < kUniformLights) {
                     lightUBO.pointLightPositions[points] = {lightPos.x, lightPos.y, lightPos.z, light.range};

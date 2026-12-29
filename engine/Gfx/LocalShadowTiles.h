@@ -31,16 +31,25 @@ public:
 
     /// Gives the most important of the candidates (at most limit of them) their tiles. A light that had tiles keeps them
     /// until another is clearly more important, so shadows do not come and go as a camera moves between similar lights.
-    void Assign(bool points, const std::vector<const RenderLight*>& candidates, uint32_t limit, const LightView& view);
+    /// When one does take over, the old shadow fades out before its tiles are handed on and the new one fades in.
+    /// fade: the share of a fade that passes with this call; 1: at once (a camera cut).
+    void Assign(bool points, const std::vector<const RenderLight*>& candidates, uint32_t limit, const LightView& view,
+                float fade = 1.0f);
     /// The light's first tile since the last Assign of its kind; -1: it has none.
     int Tile(const RenderLight& light) const;
+    /// How far that shadow is faded in, 0 to 1.
+    float Strength(const RenderLight& light) const;
 
 private:
     struct Holder {
-        uint32_t light = UINT32_MAX; ///< RenderLight::entityId
-        bool active = false;         ///< chosen by the last Assign
+        uint32_t light = UINT32_MAX; ///< RenderLight::entityId; UINT32_MAX: free
+        float strength = 0.0f;
     };
+    const Holder* find(const RenderLight& light) const;
+
     std::array<Holder, kPointLights + kSpotLights> m_holders;
+    std::vector<uint32_t> m_chosen[2]; ///< [spot]: the lights the last Assign wanted to have tiles
+    std::vector<uint32_t> m_bare[2];   ///< [spot]: those that lit the view without a shadow then
     std::vector<std::pair<float, const RenderLight*>> m_ranked;
 };
 

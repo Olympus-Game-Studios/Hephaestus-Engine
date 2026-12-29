@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -109,6 +110,50 @@ void SlotsAreKept()
     CHECK(tiles() == fewer);
     slots.Assign(true, {}, 4, view(0));
     CHECK(std::count_if(lights.begin(), lights.end(), [&](const RenderLight& l) { return slots.Tile(l) >= 0; }) == 0);
+}
+
+/// More lights than tiles while the camera and the lights move: a shadow in view only ever fades, never blinks.
+void ShadowsFade()
+{
+    constexpr float kFade = 1.0f / 15.0f; // a quarter of a second at 60 frames a second
+    for (const bool points : {true, false}) {
+        const LightType type = points ? LightType::Point : LightType::Spot;
+        const uint32_t limit = points ? 4 : 8;
+        std::vector<RenderLight> lights;
+        for (uint32_t i = 0; i < 20; ++i) lights.push_back(Light(10 + i, type, Vec3(float(i % 10) * 4.0f, 0, i < 10 ? 10.0f : 16.0f)));
+        lights[13].light.shadowPriority = LightComponent::ShadowPriority::Always;
+        std::vector<const RenderLight*> all;
+        for (const RenderLight& light : lights) all.push_back(&light);
+        LocalShadowSlots slots;
+        std::vector<float> before(lights.size(), 0.0f), lit(lights.size(), 0.0f);
+        float largest = 0.0f;
+        int most = 0, handed = 0, fullyShadowed = 0;
+        constexpr int kFrames = 1200;
+        for (int frame = 0; frame < kFrames; ++frame) {
+            const float time = float(frame) / 60.0f;
+            for (size_t i = 0; i < lights.size(); ++i) lights[i].position.y = std::sin(time * 1.3f + float(i));
+            const LightView view{Vec3(18.0f - 18.0f * std::cos(time * 0.8f), 0, 0), Vec3(0, 0, 1), 1.0f};
+            slots.Assign(points, all, limit, view, frame ? kFade : 1.0f);
+            int held = 0;
+            for (size_t i = 0; i < lights.size(); ++i) {
+                const float strength = slots.Strength(lights[i]), seen = LightImportance(lights[i], view);
+                CHECK((strength > 0.0f) == (slots.Tile(lights[i]) >= 0));
+                held += strength > 0.0f;
+                fullyShadowed += strength == 1.0f;
+                handed += strength > 0.0f && before[i] == 0.0f;
+                if (frame && seen > 0.0f && lit[i] > 0.0f) largest = std::max(largest, std::abs(strength - before[i]));
+                before[i] = strength;
+                lit[i] = seen;
+            }
+            most = std::max(most, held);
+        }
+        CHECK(largest <= kFade * 1.001f);
+        CHECK(most == int(limit));
+        CHECK(slots.Strength(lights[13]) == 1.0f);
+        CHECK(handed > int(limit) && fullyShadowed > kFrames * int(limit) * 7 / 10); // it moved on, and is mostly there
+        std::cout << (points ? "point" : "spot") << " shadows over " << kFrames << " moving frames: " << handed
+                  << " times handed on, largest step " << largest << "\n";
+    }
 }
 
 /// What a tile's picture depends on: its casters and how each one looks, in any order.
@@ -318,6 +363,7 @@ int main()
 {
     Importance();
     SlotsAreKept();
+    ShadowsFade();
     KeptTilesAreRight();
     GlowFollowsTheChangeLists();
     std::cout << (g_failures ? "FrameLightsTests FAILED\n" : "FrameLightsTests passed\n");
