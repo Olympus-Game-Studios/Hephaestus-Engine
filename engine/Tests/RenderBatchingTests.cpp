@@ -5,7 +5,7 @@
 //
 // HEPHAESTUS_BATCHING_BENCH=1 prints batch build times for 1k-50k items.
 #include "Render/RenderBatching.h"
-#include "Render/RenderScene.h"
+#include "Scene/SceneSync.h"
 #include "Scene/Components.h"
 #include "Scene/Scene.h"
 
@@ -270,7 +270,7 @@ void TestOrderIndependentOfNumbering()
 void TestRowTracking()
 {
     Scene scene("Rows");
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> entities;
     for (int i = 0; i < 50; ++i) entities.push_back(AddMesh(scene, Vec3(float(i), 0, 0), 0));
     render.Synchronize(scene);
@@ -341,7 +341,7 @@ void TestRandomizedScenes()
 {
     std::mt19937 rng(99);
     Scene scene("Random");
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> live;
     InstanceRowTracker tracker;
     std::vector<RenderInstanceRow> rows;

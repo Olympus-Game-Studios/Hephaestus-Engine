@@ -453,7 +453,7 @@ bool EvaluateOutputPin(const Graph& graph,
 
 } // namespace
 
-bool EvaluateGraph(const Graph& graph, MaterialComponent& outMaterial, std::string& outErrorMessage) {
+bool EvaluateGraph(const Graph& graph, RenderMaterial& outMaterial, std::string& outErrorMessage) {
     const Node* outputNode = nullptr;
     for (const Node& node : graph.GetNodes()) {
         if (node.type == NodeType::MaterialOutput) {
@@ -525,7 +525,7 @@ bool EvaluateGraph(const Graph& graph, MaterialComponent& outMaterial, std::stri
     const float emissiveLight = outMaterial.emissiveLight;
     const float reflectionStrength = outMaterial.reflectionStrength;
     const MaterialBlendMode blendMode = outMaterial.blendMode;
-    outMaterial = MaterialComponent();
+    outMaterial = RenderMaterial();
     outMaterial.emissiveStrength = emissiveStrength;
     outMaterial.emissiveLight = emissiveLight;
     outMaterial.reflectionStrength = reflectionStrength;
@@ -858,7 +858,7 @@ bool GraphNeedsCompiledShader(const Graph& graph) {
            std::find(aligned.begin(), aligned.end(), false) != aligned.end();
 }
 
-std::string DescribeRenderedDifferences(const MaterialComponent& a, const MaterialComponent& b) {
+std::string DescribeRenderedDifferences(const RenderMaterial& a, const RenderMaterial& b) {
     std::string out;
     auto num = [&](const char* name, float x, float y) {
         if (std::abs(x - y) > 1e-5f) out += std::string(" ") + name;

@@ -4,6 +4,7 @@
 #include "Gfx/LocalShadowTiles.h"
 #include "Scene/Components.h"
 #include "Scene/Scene.h"
+#include "Scene/SceneSync.h"
 
 #include <algorithm>
 #include <array>
@@ -48,9 +49,9 @@ Entity AddMesh(Scene& scene, const Vec3& position)
     return entity;
 }
 
-RenderLight Light(uint32_t id, LightType type, const Vec3& at, float intensity = 1.0f, float range = 5.0f)
+RenderLightRecord Light(uint32_t id, LightType type, const Vec3& at, float intensity = 1.0f, float range = 5.0f)
 {
-    RenderLight light;
+    RenderLightRecord light;
     light.entityId = id;
     light.light.type = type;
     light.light.color = Vec3(1, 1, 1);
@@ -63,14 +64,14 @@ RenderLight Light(uint32_t id, LightType type, const Vec3& at, float intensity =
 void Importance()
 {
     const LightView view{Vec3(0, 0, 0), Vec3(0, 0, 1), 0.6f};
-    const auto of = [&](const RenderLight& light) { return LightImportance(light, view); };
+    const auto of = [&](const RenderLightRecord& light) { return LightImportance(light, view); };
     const float near = of(Light(1, LightType::Point, Vec3(0, 0, 10)));
     CHECK(near > 0.0f);
     CHECK(of(Light(1, LightType::Point, Vec3(0, 0, 20))) < near);
     CHECK(of(Light(1, LightType::Point, Vec3(0, 0, 10), 3.0f)) > near);
     CHECK(of(Light(1, LightType::Point, Vec3(0, 0, -20))) == 0.0f); // behind: lights nothing in view
     CHECK(of(Light(1, LightType::Point, Vec3(0, 0, -3))) > near);   // behind, but the camera is in its reach
-    RenderLight low = Light(1, LightType::Area, Vec3(0, 0, 10)), always = Light(2, LightType::Spot, Vec3(0, 0, -20));
+    RenderLightRecord low = Light(1, LightType::Area, Vec3(0, 0, 10)), always = Light(2, LightType::Spot, Vec3(0, 0, -20));
     low.light.shadowPriority = LightComponent::ShadowPriority::Low;
     always.light.shadowPriority = LightComponent::ShadowPriority::Always;
     CHECK(of(low) < near && of(always) > 1e10f);
@@ -78,15 +79,15 @@ void Importance()
 
 void SlotsAreKept()
 {
-    std::vector<RenderLight> lights;
+    std::vector<RenderLightRecord> lights;
     for (uint32_t i = 0; i < 7; ++i) lights.push_back(Light(10 + i, LightType::Point, Vec3(float(i) * 4.0f, 0, 10)));
-    std::vector<const RenderLight*> all;
-    for (const RenderLight& light : lights) all.push_back(&light);
+    std::vector<const RenderLightRecord*> all;
+    for (const RenderLightRecord& light : lights) all.push_back(&light);
     LocalShadowSlots slots;
     const auto view = [](float x) { return LightView{Vec3(x, 0, 0), Vec3(0, 0, 1), 1.5f}; };
     const auto tiles = [&] {
         std::vector<int> out;
-        for (const RenderLight& light : lights) out.push_back(slots.Tile(light));
+        for (const RenderLightRecord& light : lights) out.push_back(slots.Tile(light));
         return out;
     };
     slots.Assign(true, all, 4, view(0));
@@ -104,12 +105,12 @@ void SlotsAreKept()
     slots.Assign(true, all, 2, view(24));
     const std::vector<int> fewer = tiles();
     CHECK(std::count(fewer.begin(), fewer.end(), -1) == 5);
-    const RenderLight spot = Light(99, LightType::Spot, Vec3(0, 0, 5)), area = Light(98, LightType::Area, Vec3(0, 0, 5));
+    const RenderLightRecord spot = Light(99, LightType::Spot, Vec3(0, 0, 5)), area = Light(98, LightType::Area, Vec3(0, 0, 5));
     slots.Assign(false, {&spot, &area}, 8, view(0));
     CHECK(slots.Tile(spot) >= 24 && slots.Tile(area) >= 24 && slots.Tile(spot) != slots.Tile(area));
     CHECK(tiles() == fewer);
     slots.Assign(true, {}, 4, view(0));
-    CHECK(std::count_if(lights.begin(), lights.end(), [&](const RenderLight& l) { return slots.Tile(l) >= 0; }) == 0);
+    CHECK(std::count_if(lights.begin(), lights.end(), [&](const RenderLightRecord& l) { return slots.Tile(l) >= 0; }) == 0);
 }
 
 /// More lights than tiles while the camera and the lights move: a shadow in view only ever fades, never blinks.
@@ -119,11 +120,11 @@ void ShadowsFade()
     for (const bool points : {true, false}) {
         const LightType type = points ? LightType::Point : LightType::Spot;
         const uint32_t limit = points ? 4 : 8;
-        std::vector<RenderLight> lights;
+        std::vector<RenderLightRecord> lights;
         for (uint32_t i = 0; i < 20; ++i) lights.push_back(Light(10 + i, type, Vec3(float(i % 10) * 4.0f, 0, i < 10 ? 10.0f : 16.0f)));
         lights[13].light.shadowPriority = LightComponent::ShadowPriority::Always;
-        std::vector<const RenderLight*> all;
-        for (const RenderLight& light : lights) all.push_back(&light);
+        std::vector<const RenderLightRecord*> all;
+        for (const RenderLightRecord& light : lights) all.push_back(&light);
         LocalShadowSlots slots;
         std::vector<float> before(lights.size(), 0.0f), lit(lights.size(), 0.0f);
         float largest = 0.0f;
@@ -180,7 +181,7 @@ void KeptTilesAreRight()
     Scene scene("Tiles");
     std::vector<Entity> entities;
     for (int i = 0; i < 120; ++i) entities.push_back(AddMesh(scene, Vec3(place(random), place(random) * 0.2f, place(random))));
-    RenderScene render;
+    SceneSync render;
     LocalShadowTileCache cache;
     struct View {
         Vec3 at;
@@ -280,7 +281,7 @@ void GlowFollowsTheChangeLists()
         glow.bounds = AABB(Vec3(-0.5f, -0.5f, -0.5f), Vec3(0.5f, 0.5f, 0.5f));
         return glow;
     };
-    RenderScene render;
+    SceneSync render;
     EmissiveLights lights;
     EmissiveLights::Sources sources{1, 1, 1, false};
     const auto sorted = [](std::vector<GridLight> list) {
@@ -343,7 +344,7 @@ void GlowFollowsTheChangeLists()
     material.emissive = Vec3(0, 1, 0);
     material.emissiveStrength = 3.0f;
     material.emissiveLight = 0.5f;
-    RenderScene single;
+    SceneSync single;
     single.Synchronize(one, {false, &meshes});
     EmissiveLights lit;
     lit.Update(single, sources, 1, resolve);

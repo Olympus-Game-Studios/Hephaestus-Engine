@@ -70,6 +70,7 @@
 #include "../../Core/EditorContext.h"
 #include "../../Core/EngineLog.h"
 #include "../../Core/ProjectContext.h"
+#include "../../Scene/SceneSync.h"
 #include "../../Scene/SceneSerializer.h"
 #include "../../Scene/SceneLifecycleTrace.h"
 #include "../../Scene/PrefabSerializer.h"
@@ -228,6 +229,13 @@ namespace Hephaestus {
 namespace QtEditor {
 
 namespace {
+
+ProbeBakeGeometry ProbeBakeGeometryOf(RendererEditorFeatures& renderer, Scene& scene)
+{
+    SceneSync records;
+    records.Synchronize(scene);
+    return renderer.CollectProbeBakeGeometry(records);
+}
 
 /// What ships of imported sources: Leave Out Imported Sources, and the Runtime Files that always ship (project-relative
 /// files or folders ending in /, separated by ; or new lines).
@@ -993,6 +1001,10 @@ public:
             return false;
         }
         m_owner->m_engine->StartPlayMode();
+        if (!m_owner->m_engine->IsPlaying()) {
+            outError = "Play Mode did not start";
+            return false;
+        }
         return true;
     }
 
@@ -4127,6 +4139,7 @@ bool EditorMainWindow::initializeEngine()
             this, &EditorMainWindow::onPresentationTargetChanged);
     connect(m_engine.get(), &QtEditorEngine::playStateChanged,
             this, [this](bool playing, bool paused) {
+        if (m_automationBackend) m_automationBackend->UpdatePlayState(m_engine->GetPlayState());
         if (m_debuggerPanel && !LuaDebugger::Instance().IsPaused()) m_debuggerPanel->ShowRunning(playing);
         if (m_playAction)  m_playAction->setChecked(playing);
         if (m_pauseAction) {
@@ -8830,7 +8843,7 @@ void EditorMainWindow::rebuildComponentInspectors()
                 auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr;
                 if (!ctx || !ctx->HasActiveScene() || !m_engine->GetRendererEditorFeatures()) return 0;
                 return ProbeBakeGeometrySignature(
-                    m_engine->GetRendererEditorFeatures()->CollectProbeBakeGeometry(*ctx->GetActiveScene()));
+                    ProbeBakeGeometryOf(*m_engine->GetRendererEditorFeatures(), *ctx->GetActiveScene()));
             });
         }
 
@@ -9111,7 +9124,7 @@ void EditorMainWindow::bakeProbeVolumes(const std::vector<entt::entity>& volumes
     const fs::path scenePath(ctx->GetScenePath());
     QApplication::setOverrideCursor(Qt::WaitCursor);
     const auto started = std::chrono::steady_clock::now();
-    const ProbeBakeGeometry geometry = m_engine->GetRendererEditorFeatures()->CollectProbeBakeGeometry(*scene);
+    const ProbeBakeGeometry geometry = ProbeBakeGeometryOf(*m_engine->GetRendererEditorFeatures(), *scene);
     EditorUndoManager::PushSnapshot(ctx, "Bake Probes");
     size_t probes = 0, moved = 0;
     QString failure;

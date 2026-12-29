@@ -25,6 +25,7 @@
 #include "../../Gfx/VulkanPipeline.h"
 #include "../../Gfx/GpuMeshLibrary.h"
 #include "../../Gfx/VulkanGizmo.h"
+#include "../HephaestusUI/Rendering/HUIOverlay.h"
 #include "../../Gfx/Vertex.h"
 #include "../../Scene/ActiveCameraSync.h"
 #include "../../Scene/Scene.h"
@@ -687,6 +688,7 @@ bool QtEditorEngine::createSwapchain()
         
         // Initialize the frame renderer
         m_frameRenderer = Hephaestus::CreateRenderer(selection.renderer->id);
+        Hephaestus::HephaestusUI::AttachHUIOverlay(*m_frameRenderer);
         if (!m_frameRenderer->Init({m_device.get(), m_swapchain.get(), /*editorOverlays=*/true,
                                     /*assetChangeChecks=*/true, selection.settings})) {
             throw std::runtime_error("Failed to initialize frame renderer");
@@ -2074,7 +2076,7 @@ void QtEditorEngine::FocusOnSelection()
         // Try to get bounds from mesh
         auto* meshRenderer = scene->GetRegistry().try_get<MeshRendererComponent>(selected);
         if (meshRenderer && transform) {
-            AABB bounds = meshRenderer->GetWorldBounds(*transform);
+            AABB bounds = meshRenderer->GetWorldBounds(transform->GetLocalMatrix());
             // Calculate center and radius
             focusX = (bounds.min.x + bounds.max.x) * 0.5f;
             focusY = (bounds.min.y + bounds.max.y) * 0.5f;
@@ -2878,7 +2880,7 @@ void QtEditorEngine::renderFrame()
     
     // A Play window has no Qt overlay, so the game UI is drawn by the renderer, as in a packaged game.
     if (IsPresentingToPlayWindow() && !m_playModeManager.IsEditor()) {
-        m_frameRenderer->SubmitHUICommands(GetRuntimeUIDrawCommands());
+        Hephaestus::HephaestusUI::SubmitHUICommands(*m_frameRenderer, GetRuntimeUIDrawCommands());
     }
 
     // The selected camera's view framed in the lower right (always view 0, so its target keeps its size), then the
@@ -3557,7 +3559,7 @@ void QtEditorEngine::RebuildSceneMeshes()
         if (!renderer.visible || !renderer.HasValidMesh()) {
             continue;
         }
-        AABB worldBounds = renderer.GetWorldBounds(transform);
+        AABB worldBounds = renderer.GetWorldBounds(transform.GetLocalMatrix());
         if (!hasBounds) {
             sceneBounds = worldBounds;
             hasBounds = true;

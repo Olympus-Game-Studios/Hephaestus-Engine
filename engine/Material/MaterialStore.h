@@ -11,7 +11,7 @@
 #include <functional>
 #include <vector>
 
-struct MaterialComponent;
+struct RenderMaterial;
 
 namespace Hephaestus {
 
@@ -21,7 +21,7 @@ enum class MaterialKind : uint8_t {
     Asset,          ///< a `.hematerial` file (MaterialAssetLibrary); keeps its id when the file is reloaded
     Instance,       ///< derived from a parent material; no producer yet (A4.3 adds parent plus typed overrides)
     Runtime,        ///< created by engine or game code (the renderer's built-in materials)
-    ObjectOverride, ///< an entity's own MaterialComponent, as copied into a render scene record
+    ObjectOverride, ///< an entity's own RenderMaterial, as copied into a render scene record
     Preview,        ///< transient editor preview; no producer yet (previews draw an entity in a preview scene)
 };
 
@@ -44,7 +44,7 @@ struct MaterialIdHash {
 /// A material as a renderer resolves it: its identity (none for transient per-draw values) and its current values.
 struct MaterialRef {
     MaterialId id;
-    const MaterialComponent* values = nullptr; ///< null: the default material
+    const RenderMaterial* values = nullptr; ///< null: the default material
     /// Its universal semantics when the owner keeps them (assets, built-ins); null: lowered from values when a
     /// renderer compiles it (a record's own copy, transient values).
     const UniversalMaterial* universal = nullptr;
@@ -59,14 +59,14 @@ struct MaterialRef {
  */
 class MaterialStore {
 public:
-    MaterialId Create(MaterialKind kind, const MaterialComponent* values, MaterialId parent = {});
+    MaterialId Create(MaterialKind kind, const RenderMaterial* values, MaterialId parent = {});
     /// The id and every copy of it become invalid. Unknown or already destroyed ids are ignored.
     void Destroy(MaterialId id);
     /// The values changed (or moved to values): advances the revision.
-    void Changed(MaterialId id, const MaterialComponent* values);
+    void Changed(MaterialId id, const RenderMaterial* values);
 
     bool IsValid(MaterialId id) const;
-    const MaterialComponent* Values(MaterialId id) const; ///< null when the id is invalid
+    const RenderMaterial* Values(MaterialId id) const; ///< null when the id is invalid
     uint64_t Revision(MaterialId id) const;                ///< 0 when the id is invalid
     MaterialKind Kind(MaterialId id) const;                ///< MaterialKind::Runtime when the id is invalid
     MaterialId Parent(MaterialId id) const;
@@ -75,7 +75,7 @@ public:
 
 private:
     struct Entry {
-        const MaterialComponent* values = nullptr;
+        const RenderMaterial* values = nullptr;
         uint64_t revision = 0;
         MaterialId parent;
         uint32_t generation = 0; ///< current generation; the entry is live while live is set

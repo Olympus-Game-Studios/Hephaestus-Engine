@@ -24,7 +24,7 @@ public:
         MaterialId id;
         std::filesystem::path path; ///< resolved file
         std::string name;
-        MaterialComponent values;
+        RenderMaterial values;
         std::filesystem::file_time_type fileTime{};
         /// The compiled graph beside it (`<name>.hemshader`), a derived product whose change also reloads the asset.
         std::filesystem::file_time_type shaderTime{};

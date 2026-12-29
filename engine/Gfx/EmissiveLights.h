@@ -10,7 +10,7 @@
 namespace Hephaestus {
 
 /**
- * The soft lights of meshes whose material glows and lights its surroundings (MaterialComponent::emissiveLight): one at
+ * The soft lights of meshes whose material glows and lights its surroundings (RenderMaterial::emissiveLight): one at
  * the middle of each such mesh, coloured by the glow and reaching four times the mesh's radius. No shadow: the glow is
  * spread over the mesh, so its light is soft anyway. Kept from frame to frame and brought up to date from the render
  * scene's change lists; the whole scene is read again only when a material changed for every record at once.

@@ -2,6 +2,7 @@
 #include "ProbeGpuUtil.h"
 #include "RenderProfiling.h"
 
+#include "ShaderBinaries.h"
 #include "VulkanDevice.h"
 #include "../Assets/MeshAsset.h"
 
@@ -13,7 +14,6 @@ namespace Hephaestus {
 
 namespace {
 
-using ProbeGpu::LoadShader;
 
 enum Binding : uint32_t {
     kParams = 0,
@@ -117,7 +117,7 @@ bool ProbeRayTracer::Init(VulkanDevice* device) {
     pl.pSetLayouts = &m_setLayout;
     if (vkCreatePipelineLayout(device->device, &pl, nullptr, &m_pipelineLayout) != VK_SUCCESS) return false;
 
-    VkShaderModule module = LoadShader(device->device, "probe_trace.comp.spv");
+    VkShaderModule module = LoadShaderModule(device->device, "probe_trace.comp.spv");
     if (!module) return false;
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -142,7 +142,7 @@ bool ProbeRayTracer::initSkinning() {
     pl.pushConstantRangeCount = 1;
     pl.pPushConstantRanges = &push;
     if (vkCreatePipelineLayout(m_device->device, &pl, nullptr, &m_skinPipelineLayout) != VK_SUCCESS) return false;
-    VkShaderModule module = LoadShader(m_device->device, "skin_vertices.comp.spv");
+    VkShaderModule module = LoadShaderModule(m_device->device, "skin_vertices.comp.spv");
     if (!module) return false;
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,

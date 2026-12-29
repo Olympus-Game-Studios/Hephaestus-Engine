@@ -1,10 +1,10 @@
 #pragma once
 
 // The one reader and writer of `.hematerial` material assets: file format, format versions, default values (those
-// of MaterialComponent), type checks and diagnostics. The editor, the renderers, automation and tools read material
+// of RenderMaterial), type checks and diagnostics. The editor, the renderers, automation and tools read material
 // files only through it (docs/universal-rendering/UNIVERSAL_MATERIALS_A4.md).
 
-#include "../Scene/Components.h"
+#include "../Gfx/RenderTypes.h"
 
 #include <nlohmann/json.hpp>
 
@@ -20,7 +20,7 @@ inline constexpr int kMaterialAssetFormatVersion = 1;
 
 struct MaterialAssetDocument {
     std::string name;           ///< "name", or the file stem
-    MaterialComponent material; ///< the surface values; MaterialComponent's defaults for keys that are absent
+    RenderMaterial material; ///< the surface values; RenderMaterial's defaults for keys that are absent
     int formatVersion = 1;
     /// The file as read, unknown keys and the node graph included, so a resave keeps what this build does not edit.
     nlohmann::json root = nlohmann::json::object();
@@ -42,7 +42,7 @@ bool ReadMaterialAsset(const std::filesystem::path& path, MaterialAssetDocument&
 bool IsMaterialAssetKey(const std::string& key);
 
 /// Writes name and every surface value into root, keeping its other keys. Texture paths are written as portable keys.
-void StoreMaterialAssetValues(const MaterialComponent& material, const std::string& name, nlohmann::json& root);
+void StoreMaterialAssetValues(const RenderMaterial& material, const std::string& name, nlohmann::json& root);
 /// Writes root (two-space indented, trailing newline) to path.
 bool WriteMaterialAssetFile(const std::filesystem::path& path, const nlohmann::json& root, std::string& error);
 

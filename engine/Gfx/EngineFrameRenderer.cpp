@@ -13,9 +13,10 @@
 #include "VulkanPipeline.h"
 #include "Vertex.h"
 #include "../Assets/MeshAsset.h"
-#include "../Scene/Components.h"
 #include "../Render/RenderScene.h"
-#include "../UI/HephaestusUI/Rendering/VulkanHUIRenderer.h"
+#include "CameraFrame.h"
+#include "ShaderBinaries.h"
+#include "../Core/AppPaths.h"
 #include "RenderTargets.h"
 #include "Screenshots.h"
 
@@ -76,34 +77,6 @@ struct MaskedShadowPushConstants {
     float worldTextureScale;
 };
 static_assert(sizeof(MaskedShadowPushConstants) == 128);
-
-static VkShaderModule LoadSpvModule(VkDevice device, const std::string& name) {
-    const std::string candidates[] = {
-        "shaders/" + name,
-        "../shaders/" + name,
-        "build/Release/shaders/" + name,
-        "../build/Release/shaders/" + name
-    };
-    for (const auto& path : candidates) {
-        std::ifstream file(path, std::ios::ate | std::ios::binary);
-        if (!file.is_open()) continue;
-        const size_t fileSize = static_cast<size_t>(file.tellg());
-        std::vector<char> code(fileSize);
-        file.seekg(0);
-        file.read(code.data(), static_cast<std::streamsize>(fileSize));
-        file.close();
-        VkShaderModuleCreateInfo createInfo{};
-        createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-        createInfo.codeSize = code.size();
-        createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-        VkShaderModule module = VK_NULL_HANDLE;
-        if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &module) != VK_SUCCESS) {
-            return VK_NULL_HANDLE;
-        }
-        return module;
-    }
-    return VK_NULL_HANDLE;
-}
 
 struct ToneMapPush {
     uint32_t outputIsSrgb;
@@ -240,27 +213,17 @@ static bool IsEditorEntityVisible(uint32_t entityId,
            ContainsEntityId(config.editorIsolatedEntities, entityId);
 }
 
-constexpr const char* kEditorCameraMeshKey = ".engine/meshes/Camera.glb";
-constexpr float kEditorCameraMeshScale = 0.3f; // Camera.glb is about a metre long
-
-// Cameras that show the built-in camera mesh in the editor, posed by their view (the mesh's lens is +X). Cameras
-// made before this carry the mesh as their own hidden-in-game MeshRenderer and are left to draw it themselves.
+// Cameras that show the built-in camera mesh in the editor (the mesh's lens is +X).
 static std::vector<std::pair<uint32_t, Mat4>> EditorCameraMeshes(const RenderScene& scene, const FrameRenderConfig& config)
 {
     std::vector<std::pair<uint32_t, Mat4>> out;
     if (!config.isEditorMode || config.isPlaying || !config.renderBillboards) {
         return out;
     }
-    for (const RenderCameraEntity& camera : scene.Cameras()) {
-        if (!camera.camera.showEditorMesh || !IsEditorEntityVisible(camera.entityId, config) ||
-            camera.hasOwnEditorMesh || !camera.viewValid) {
-            continue;
+    for (const RenderCameraRecord& camera : scene.Cameras()) {
+        if (camera.editorMesh && IsEditorEntityVisible(camera.entityId, config)) {
+            out.emplace_back(camera.entityId, camera.editorMeshModel);
         }
-        const ActiveCameraView& cameraView = camera.view;
-        const Mat4 frame = Hephaestus::MakeCameraViewFrame(cameraView.position, cameraView.yawRadians,
-                                                           cameraView.pitchRadians, cameraView.rollRadians);
-        out.emplace_back(camera.entityId, Mat4::Multiply(frame, Mat4::Scale(Vec3(kEditorCameraMeshScale, kEditorCameraMeshScale,
-                                                                                kEditorCameraMeshScale))));
     }
     return out;
 }
@@ -476,17 +439,17 @@ EngineFrameRenderer::RenderTargets EngineFrameRenderer::neededTargets(const Rend
     // Shadow maps, the probe sun map and bloom exist only while the scene uses them.
     bool sun = false, local = false, probeSun = false, bloom = false;
     if (scene) {
-        for (const RenderLight& light : scene->Lights()) {
+        for (const RenderLightRecord& light : scene->Lights()) {
             if (!light.light.enabled || !light.light.castShadows) continue;
             if (light.light.type == LightType::Directional) sun = true;
             if (light.light.type == LightType::Point && m_quality.shadowedPointLights > 0) local = true;
             const bool cone = light.light.type == LightType::Spot || light.light.type == LightType::Area;
             if (cone && m_quality.shadowedSpotLights > 0) local = true;
         }
-        for (const RenderProbeVolume& volume : scene->ProbeVolumes()) {
+        for (const RenderProbeVolumeRecord& volume : scene->ProbeVolumes()) {
             probeSun |= sun && volume.volume.enabled && !volume.volume.bakePath.empty();
         }
-        const EnvironmentComponent* environment = scene->Environment();
+        const RenderEnvironment* environment = scene->Environment();
         bloom = environment && environment->post.bloomIntensity > 0.0f;
     }
     RenderTargets needed;
@@ -506,9 +469,9 @@ EngineFrameRenderer::RenderTargets EngineFrameRenderer::neededTargets(const Rend
     bool motionBlur = false;
     if (m_scaled && scene) {
         // Every camera's lens, not only the active one's: a cut to another shot must not wait for the GPU.
-        for (const RenderCameraEntity& camera : scene->Cameras()) {
-            needed.post |= camera.camera.depthOfField || camera.camera.motionBlur;
-            motionBlur |= camera.camera.motionBlur;
+        for (const RenderCameraRecord& camera : scene->Cameras()) {
+            needed.post |= camera.lens.depthOfField || camera.lens.motionBlur;
+            motionBlur |= camera.lens.motionBlur;
         }
     }
     needed.motion = accumulate || needed.fsr == FsrMode::Fsr3 || motionBlur;
@@ -747,7 +710,7 @@ bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
 
     // Create the runtime HUI overlay backend (used by packaged games; dormant
     // in the editor where Qt paints the HUI overlay).
-    if (!createUIResources()) {
+    if (m_uiOverlay && !createUIResources()) {
         std::cerr << "[EngineFrameRenderer] Warning: Failed to create HUI overlay resources (runtime UI will be disabled)\n";
     }
     
@@ -915,30 +878,24 @@ void EngineFrameRenderer::SetProjectRoot(const std::string& root)
     }
 }
 
-void EngineFrameRenderer::SubmitHUICommands(
-    const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands)
+IOverlayRenderer* EngineFrameRenderer::SetOverlayRenderer(std::unique_ptr<IOverlayRenderer> overlay)
 {
-    if (!m_uiOverlay) {
-        return;
+    if (m_uiOverlay) {
+        if (m_device) vkDeviceWaitIdle(m_device->device);
+        m_uiOverlay->Shutdown();
     }
-    m_uiCommands = &commands;
-    m_uiCommandsSubmitted = true;
-    m_uiOverlay->SetViewportSize({static_cast<float>(m_swapchain->extent.width),
-                                  static_cast<float>(m_swapchain->extent.height)});
-    m_uiOverlay->SetDrawCommands(commands);
-}
-
-bool EngineFrameRenderer::HasHUIOverlay() const
-{
-    return m_uiOverlay != nullptr;
+    m_uiOverlay = std::move(overlay);
+    if (m_uiOverlay && m_initialized && !createUIResources()) {
+        std::cerr << "[EngineFrameRenderer] Warning: Failed to create overlay resources (runtime UI will be disabled)\n";
+    }
+    return m_uiOverlay.get();
 }
 
 bool EngineFrameRenderer::createUIResources()
 {
-    if (!m_device || !m_swapchain) {
+    if (!m_device || !m_swapchain || !m_uiOverlay) {
         return false;
     }
-    m_uiOverlay = std::make_unique<Hephaestus::HephaestusUI::VulkanHUIRenderer>();
     const bool ok = m_uiOverlay->Init(m_device, m_swapchain->renderPass,
                                       VulkanSwapchain::kOverlaySubpass, m_swapchain->format,
                                       m_swapchain->extent,
@@ -953,7 +910,7 @@ bool EngineFrameRenderer::createUIResources()
 
 void EngineFrameRenderer::recordHUIOverlay(VkCommandBuffer cmd, uint32_t imageIndex)
 {
-    if (!m_uiOverlay || !m_uiCommandsSubmitted) {
+    if (!m_uiOverlay || !m_uiOverlay->HasDrawCommands()) {
         return;
     }
     m_uiOverlay->RecordDraw(cmd, imageIndex);
@@ -1211,7 +1168,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     m_frameMaterialOverrides.clear();
     if (scene) {
         for (const auto& [entityId, program] : m_materialShaderOverrides) {
-            const RenderObject* object = scene->FindByEntity(static_cast<entt::entity>(entityId));
+            const RenderObject* object = scene->FindByHostId(entityId);
             // The override is this renderer's consumer of the record's identity: created here on first use.
             const Hephaestus::MaterialId id = object ? scene->RequestMaterialId(object->id) : Hephaestus::MaterialId{};
             if (id) {
@@ -1228,7 +1185,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
                 ++applied;
                 continue;
             }
-            if (const RenderObject* object = scene->FindByEntity(static_cast<entt::entity>(applied->first))) {
+            if (const RenderObject* object = scene->FindByHostId(applied->first)) {
                 m_materialCache.InvalidateRecord(object->id.index);
             }
             applied = m_appliedOverrideVersions.erase(applied);
@@ -1288,7 +1245,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
 
     // Prepare the runtime HUI overlay geometry/uploads (queue work is allowed
     // here; the command buffer has not been recorded yet).
-    if (m_uiOverlay && m_uiCommandsSubmitted) {
+    if (m_uiOverlay && m_uiOverlay->HasDrawCommands()) {
         m_uiOverlay->PrepareFrame();
     }
 
@@ -1316,7 +1273,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
             m_latestGpuFrame = std::max(m_latestGpuFrame, gpuResult.frame);
         }
     }
-    if (m_uiOverlay && m_uiCommandsSubmitted) {
+    if (m_uiOverlay && m_uiOverlay->HasDrawCommands()) {
         m_uiOverlay->RecordUploads(cmd);
     }
     
@@ -1458,8 +1415,6 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     if (m_uiOverlay) {
         m_uiOverlay->ClearDrawCommands();
     }
-    m_uiCommands = nullptr;
-    m_uiCommandsSubmitted = false;
 
     // Submit
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -2065,8 +2020,8 @@ bool EngineFrameRenderer::createSkinnedMainPipelines()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "triangle_skinned.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, surfaceFragmentShader());
+    VkShaderModule vert = LoadShaderModule(m_device->device, "triangle_skinned.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, surfaceFragmentShader());
     if (!vert || !frag) {
         std::cerr << "[EngineFrameRenderer] Failed to load skinned triangle shaders\n";
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
@@ -2203,8 +2158,8 @@ bool EngineFrameRenderer::createSkinnedShadowPipeline()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "shadowmap_skinned.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "shadowmap.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "shadowmap_skinned.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "shadowmap.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
         if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2322,8 +2277,8 @@ bool EngineFrameRenderer::createMaskedShadowPipeline()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "shadowmap_masked.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "shadowmap_masked.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "shadowmap_masked.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "shadowmap_masked.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
         if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2498,8 +2453,8 @@ bool EngineFrameRenderer::createRenderTargetPipeline()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "render_target.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "render_target.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "render_target.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "render_target.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
         if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -2855,7 +2810,7 @@ bool EngineFrameRenderer::createSkinnedOutlinePipeline()
     }
     DestroyPipeline(m_device->device, m_skinned.outlineMaskPipeline);
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "shadowmap_skinned.vert.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "shadowmap_skinned.vert.spv");
     if (!vert) {
         return false;
     }
@@ -2936,8 +2891,8 @@ bool EngineFrameRenderer::createSkinnedIdPipelines()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(m_device->device, "entityid_skinned.vert.spv");
-    VkShaderModule frag = LoadSpvModule(m_device->device, "entityid.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "entityid_skinned.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "entityid.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(m_device->device, vert, nullptr);
         if (frag) vkDestroyShaderModule(m_device->device, frag, nullptr);
@@ -3745,39 +3700,8 @@ bool EngineFrameRenderer::createShadowResources()
         return false;
     }
     
-    // Load shadow shaders - try multiple paths for compatibility
-    auto loadShader = [device](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) continue;
-            size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), fileSize);
-            file.close();
-            
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            
-            VkShaderModule shaderModule;
-            if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-                return VK_NULL_HANDLE;
-            }
-            return shaderModule;
-        }
-        return VK_NULL_HANDLE;
-    };
-    
-    VkShaderModule vertShader = loadShader("shadowmap.vert.spv");
-    VkShaderModule fragShader = loadShader("shadowmap.frag.spv");
+    VkShaderModule vertShader = LoadShaderModule(device, "shadowmap.vert.spv");
+    VkShaderModule fragShader = LoadShaderModule(device, "shadowmap.frag.spv");
     
     if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
         std::cerr << "[ShadowMap] Failed to load shadow shaders\n";
@@ -3901,21 +3825,10 @@ bool EngineFrameRenderer::createBillboardResources()
     size_t imageCount = m_swapchain->images.size();
 
     // ── 1. Load icon textures ────────────────────────────────────────────
+    const std::filesystem::path iconDirectory = RuntimeResourceRoot() / "editor" / "assets" / "billboards";
     auto loadTex = [&](VulkanTexture& tex, const std::string& filename) -> bool {
-        const std::string candidates[] = {
-            "editor/assets/billboards/" + filename,
-            "../editor/assets/billboards/" + filename,
-            "build/Release/editor/assets/billboards/" + filename,
-            "../build/Release/editor/assets/billboards/" + filename
-        };
-        for (const auto& path : candidates) {
-            if (tex.LoadFromFile(m_device->allocator, device, m_device->physicalDevice,
-                                 m_device->commandPool, m_device->graphicsQueue, path, false)) {
-                std::cout << "[Billboard] Loaded texture: " << path << "\n";
-                return true;
-            }
-        }
-        return false;
+        return tex.LoadFromFile(m_device->allocator, device, m_device->physicalDevice, m_device->commandPool,
+                                m_device->graphicsQueue, (iconDirectory / filename).string(), false);
     };
 
     constexpr size_t kIconCount = static_cast<size_t>(Hephaestus::EditorIcon::Count);
@@ -4036,32 +3949,8 @@ bool EngineFrameRenderer::createBillboardResources()
 
     // ── 6. Create billboard ID pipeline for entity picking ───────────────
     if (m_idPicker.initialized) {
-        // Load billboard_id shaders
-        auto loadShader = [device](const std::string& name) -> VkShaderModule {
-            const std::string candidates[] = {
-                "shaders/" + name, "../shaders/" + name,
-                "build/Release/shaders/" + name, "../build/Release/shaders/" + name
-            };
-            for (const auto& path : candidates) {
-                std::ifstream file(path, std::ios::ate | std::ios::binary);
-                if (!file.is_open()) continue;
-                size_t sz = static_cast<size_t>(file.tellg());
-                std::vector<char> code(sz);
-                file.seekg(0);
-                file.read(code.data(), sz);
-                file.close();
-                VkShaderModuleCreateInfo ci{};
-                ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-                ci.codeSize = code.size();
-                ci.pCode = reinterpret_cast<const uint32_t*>(code.data());
-                VkShaderModule sm;
-                if (Hephaestus::CreateShaderModuleCounted(device, &ci, nullptr, &sm) == VK_SUCCESS) return sm;
-            }
-            return VK_NULL_HANDLE;
-        };
-
-        VkShaderModule vertSM = loadShader("billboard_id.vert.spv");
-        VkShaderModule fragSM = loadShader("billboard_id.frag.spv");
+        VkShaderModule vertSM = LoadShaderModule(device, "billboard_id.vert.spv");
+        VkShaderModule fragSM = LoadShaderModule(device, "billboard_id.frag.spv");
 
         if (vertSM && fragSM) {
             VkPipelineShaderStageCreateInfo stages[2]{};
@@ -4216,8 +4105,8 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderScene
     if (scene) {
         key.scene = scene->SceneIdentity();
         key.generation = scene->Generation();
-        if (config.isPlaying && scene->ActiveCamera()) {
-            key.camera = static_cast<uint32_t>(scene->ActiveCamera()->view.entity);
+        if (config.isPlaying && scene->ViewCamera()) {
+            key.camera = scene->ViewCamera()->id;
         }
     }
     key.position = position;
@@ -4331,30 +4220,30 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
     const bool canTrace = m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing;
     // A scene with more lights than a setting allows keeps the nearest ones. Standard Fidelity at the full limits
     // keeps the first in scene order instead, as it always has. Area lights count as spot lights.
-    std::vector<const RenderLight*> chosen[2]; // [spot]; empty: no selection needed
+    std::vector<const RenderLightRecord*> chosen[2]; // [spot]; empty: no selection needed
     bool limited[2] = {};
     if (scene) {
         const LightView view = lightView(camera);
         for (const bool spot : {false, true}) {
             auto& list = chosen[spot];
-            std::vector<const RenderLight*> casters;
-            for (const RenderLight& light : scene->Lights()) {
+            std::vector<const RenderLightRecord*> casters;
+            for (const RenderLightRecord& light : scene->Lights()) {
                 const LightType type = light.light.type;
                 if (!light.light.enabled || type == LightType::Directional || (type != LightType::Point) != spot) continue;
                 list.push_back(&light);
             }
             if (list.size() > m_quality.localLights && (m_quality.localLights != kMaxLocalLights || m_features.nearestLights)) {
-                const auto distance = [&](const RenderLight* light) {
+                const auto distance = [&](const RenderLightRecord* light) {
                     const Vec3 d = vsub(light->position, view.position);
                     return vdot(d, d);
                 };
                 std::stable_sort(list.begin(), list.end(),
-                                 [&](const RenderLight* a, const RenderLight* b) { return distance(a) < distance(b); });
+                                 [&](const RenderLightRecord* a, const RenderLightRecord* b) { return distance(a) < distance(b); });
                 list.resize(m_quality.localLights);
                 std::sort(list.begin(), list.end()); // by address: keeps() searches it
                 limited[spot] = true;
             }
-            for (const RenderLight* light : list) {
+            for (const RenderLightRecord* light : list) {
                 if (light->light.castShadows && !(canTrace && light->light.rayTracedShadows)) casters.push_back(light);
             }
             constexpr float kShadowFadeSeconds = 0.25f;
@@ -4362,7 +4251,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                                  m_view.cut ? 1.0f : deltaTime / kShadowFadeSeconds);
         }
     }
-    const auto keeps = [&](const RenderLight& light) {
+    const auto keeps = [&](const RenderLightRecord& light) {
         const bool spot = light.light.type != LightType::Point;
         return !limited[spot] || std::binary_search(chosen[spot].begin(), chosen[spot].end(), &light);
     };
@@ -4377,10 +4266,10 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
 
     // If scene is provided, gather lights from it
     if (scene) {
-        if (const EnvironmentComponent* firstEnvironment = scene->FirstEnvironment()) {
+        if (const RenderEnvironment* firstEnvironment = scene->FirstEnvironment()) {
             const auto& env = *firstEnvironment;
             const bool enableReflections =
-                env.type == EnvironmentComponent::BackgroundType::HDRI &&
+                env.type == RenderEnvironment::BackgroundType::HDRI &&
                 env.useAsIBL &&
                 !env.hdriPath.empty() &&
                 m_skybox.hasHDRI;
@@ -4400,7 +4289,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
         uint32_t points = 0;
         uint32_t spots = 0;
         uint32_t areas = 0;
-        const auto addGridLight = [&](const LightComponent& light, const Vec3& at, const Vec3& toward, const Vec4& shadow,
+        const auto addGridLight = [&](const RenderLight& light, const Vec3& at, const Vec3& toward, const Vec4& shadow,
                                       float kind) {
             m_gridLights.push_back({Vec4(at.x, at.y, at.z, light.range),
                                     Vec4(light.color.x, light.color.y, light.color.z, light.intensity),
@@ -4409,8 +4298,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                                     Vec4(shadow.x, shadow.y, kind, shadow.w)});
         };
         // A light's shadow through one tile, over a square cone (spot and area lights).
-        const auto coneShadow = [&](const RenderLight& renderLight, float fovY) {
-            const LightComponent& light = renderLight.light;
+        const auto coneShadow = [&](const RenderLightRecord& renderLight, float fovY) {
+            const RenderLight& light = renderLight.light;
             if (light.castShadows && canTrace && light.rayTracedShadows) {
                 m_traceShadows = true;
                 return Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
@@ -4424,8 +4313,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                         std::tan(fovY * 0.5f));
         };
 
-        for (const RenderLight& renderLight : scene->Lights()) {
-            const LightComponent& light = renderLight.light;
+        for (const RenderLightRecord& renderLight : scene->Lights()) {
+            const RenderLight& light = renderLight.light;
             
             // Skip disabled lights
             if (!light.enabled) continue;
@@ -4591,7 +4480,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
 
         lightUBO.pointLightCount = static_cast<int>(std::min(points, kUniformLights));
         lightUBO.spotLightCount = static_cast<int>(std::min(spots, kUniformLights));
-        const auto enabled = std::count_if(scene->Lights().begin(), scene->Lights().end(), [](const RenderLight& light) {
+        const auto enabled = std::count_if(scene->Lights().begin(), scene->Lights().end(), [](const RenderLightRecord& light) {
             return light.light.enabled && light.light.type != LightType::Directional;
         });
         m_lightCounts = {points, spots, areas, glowing, static_cast<uint32_t>(enabled) - points - spots - areas + glowsDropped};
@@ -4630,8 +4519,8 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
 bool EngineFrameRenderer::computeShadowCascades(const RenderScene& scene, const RenderCamera& camera)
 {
     if (m_quality.sunShadowCascades == 0) return false;
-    for (const RenderLight& renderLight : scene.Lights()) {
-        const LightComponent& light = renderLight.light;
+    for (const RenderLightRecord& renderLight : scene.Lights()) {
+        const RenderLight& light = renderLight.light;
         if (renderLight.hasTransform && light.type == LightType::Directional && light.castShadows && light.enabled) {
             const Vec3 lightDir = renderLight.direction;
             
@@ -5423,11 +5312,10 @@ const SurfacePipelines* EngineFrameRenderer::materialShaderPipelines(Hephaestus:
     return program.pipelinesFailed ? nullptr : &program.pipelines;
 }
 
-void EngineFrameRenderer::SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader)
+void EngineFrameRenderer::SetMaterialShaderOverride(RenderId entityId, const CompiledMaterialShader* shader)
 {
-    if (entity == entt::null) return;
+    if (entityId == kNoRenderId) return;
     // The entity's record is rebuilt at the next frame, when its binding version differs from the one applied.
-    const uint32_t entityId = static_cast<uint32_t>(entity);
     auto existing = m_materialShaderOverrides.find(entityId);
     if (!shader) {
         if (existing != m_materialShaderOverrides.end()) {
@@ -5500,7 +5388,7 @@ std::string MaterialTextureKey(const std::string& path, Hephaestus::TextureUsage
 
 /// Every texture a material's own values name, as CompileStandardMaterial asks for it: fn(path, usage).
 template <typename Fn>
-void ForEachMaterialTexture(const MaterialComponent& material, Fn&& fn)
+void ForEachMaterialTexture(const RenderMaterial& material, Fn&& fn)
 {
     using enum Hephaestus::TextureUsage;
     const auto map = [&](bool use, const std::string& path, Hephaestus::TextureUsage usage) {
@@ -5911,8 +5799,8 @@ size_t EngineFrameRenderer::RequestSceneResources(const RenderScene& scene, size
             ensureMaterialTextureSlot(path, usage);
         });
     }
-    if (const EnvironmentComponent* sky = scene.Environment();
-        sky && sky->type == EnvironmentComponent::BackgroundType::HDRI && !sky->hdriPath.empty()) {
+    if (const RenderEnvironment* sky = scene.Environment();
+        sky && sky->type == RenderEnvironment::BackgroundType::HDRI && !sky->hdriPath.empty()) {
         const std::string wanted = skyIdentity(sky->hdriPath);
         if (wanted != m_lastSkyboxPath && wanted != m_skyRequested) requestSky(sky->hdriPath);
     }
@@ -6070,9 +5958,9 @@ void EngineFrameRenderer::flushPendingTextureDescriptorUpdates(uint32_t imageInd
 void EngineFrameRenderer::prepareEnvironment(const RenderScene* scene, const FrameRenderConfig& config,
                                              uint32_t imageIndex)
 {
-    const EnvironmentComponent* envComp =
+    const RenderEnvironment* envComp =
         (config.renderSkybox && m_skybox.initialized && scene) ? scene->Environment() : nullptr;
-    if (envComp && envComp->type == EnvironmentComponent::BackgroundType::HDRI &&
+    if (envComp && envComp->type == RenderEnvironment::BackgroundType::HDRI &&
         !envComp->hdriPath.empty()) {
         const std::string wanted = skyIdentity(envComp->hdriPath); // a quality change derives the sky again
         if (wanted != m_lastSkyboxPath) {
@@ -6332,7 +6220,7 @@ void EngineFrameRenderer::resetMaterialRegistry()
     }
 }
 
-Hephaestus::MaterialRef EngineFrameRenderer::builtinMaterial(BuiltinMaterial& builtin, const MaterialComponent& values)
+Hephaestus::MaterialRef EngineFrameRenderer::builtinMaterial(BuiltinMaterial& builtin, const RenderMaterial& values)
 {
     if (!m_materialStore->IsValid(builtin.id)) {
         builtin.id = m_materialStore->Create(Hephaestus::MaterialKind::Runtime, &values);
@@ -6346,8 +6234,8 @@ Hephaestus::MaterialRef EngineFrameRenderer::resolveMaterialForSlot(const Render
                                                                    int slot)
 {
     if (object.Has(kRenderPreviewGhost)) {
-        static const MaterialComponent ghost = [] {
-            MaterialComponent material(Vec3(0.45f, 0.7f, 1.0f));
+        static const RenderMaterial ghost = [] {
+            RenderMaterial material(Vec3(0.45f, 0.7f, 1.0f));
             material.blendMode = MaterialBlendMode::AlphaBlend;
             material.opacity = 0.35f;
             return material;
@@ -6373,7 +6261,7 @@ Hephaestus::MaterialRef EngineFrameRenderer::resolveMaterialForSlot(const Render
             }
         }
     }
-    // 3) Fallback: entity's own MaterialComponent (single material for all submeshes)
+    // 3) Fallback: entity's own RenderMaterial (single material for all submeshes)
     if (object.material) {
         return {object.materialId, object.material.get()};
     }
@@ -6409,8 +6297,8 @@ const std::vector<std::string>& EngineFrameRenderer::meshDefaultMaterials(const 
 
 static bool FindShadowCastingSun(const RenderScene* scene, Vec3& outDirection)
 {
-    for (const RenderLight& renderLight : scene->Lights()) {
-        const LightComponent& light = renderLight.light;
+    for (const RenderLightRecord& renderLight : scene->Lights()) {
+        const RenderLight& light = renderLight.light;
         if (!renderLight.hasTransform || light.type != LightType::Directional || !light.castShadows ||
             !light.enabled) {
             continue;
@@ -6453,10 +6341,10 @@ void EngineFrameRenderer::recordProbeGISunPass(VkCommandBuffer cmd, uint32_t ima
                          &written, 0, nullptr, 0, nullptr);
 }
 
-ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
+ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(const RenderScene& scene)
 {
     ProbeBakeGeometry geometry;
-    std::unordered_map<const MaterialComponent*, uint32_t> materialIndex;
+    std::unordered_map<const RenderMaterial*, uint32_t> materialIndex;
     // Baking reads each material's universal semantics: base colour and emitted radiance.
     auto addMaterial = [&](const Hephaestus::MaterialRef& material) {
         const auto found = materialIndex.find(material.values);
@@ -6477,9 +6365,7 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
         return index;
     };
 
-    RenderScene extracted;
-    extracted.Synchronize(scene);
-    for (const RenderObject* object : extracted.Objects()) {
+    for (const RenderObject* object : scene.Objects()) {
         if (!object->ProbeStatic()) {
             continue;
         }
@@ -6508,11 +6394,11 @@ ProbeBakeGeometry EngineFrameRenderer::CollectProbeBakeGeometry(Scene& scene)
             };
             if (mesh.submeshes.empty()) {
                 addRange(0, static_cast<uint32_t>(mesh.cpuIndices.size()),
-                         addMaterial(resolveMaterialForSlot(extracted, *object, 0)));
+                         addMaterial(resolveMaterialForSlot(scene, *object, 0)));
             } else {
                 for (const auto& submesh : mesh.submeshes) {
                     addRange(submesh.indexOffset, submesh.indexCount,
-                             addMaterial(resolveMaterialForSlot(extracted, *object, submesh.materialSlot)));
+                             addMaterial(resolveMaterialForSlot(scene, *object, submesh.materialSlot)));
                 }
             }
         }
@@ -6622,11 +6508,11 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
 
     if (scene && !m_meshes.Entries().empty()) {
         if (config.isPlaying) {
-            if (const auto& activeCamera = scene->ActiveCamera()) {
+            if (const auto& activeCamera = scene->ViewCamera()) {
                 Mat4 rebase = Mat4::Multiply(m_view.frame, Mat4::Invert(activeCamera->world));
                 lists.viewModelRebase = Mat4::Multiply(
-                    Hephaestus::MakeViewModelFovAdjust(m_view.view, activeCamera->view.fovDegrees,
-                                                       activeCamera->view.viewModelFovDegrees),
+                    Hephaestus::MakeViewModelFovAdjust(m_view.view, activeCamera->fovDegrees,
+                                                       activeCamera->viewModelFovDegrees),
                     rebase);
             } else {
                 // No camera component (a game module driving the view camera): view models are in the view's own frame.
@@ -6848,7 +6734,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
 
         // ── Main pass: opaque and masked surfaces batched, translucent ones sorted back to front ──
         const auto mainStart = Clock::now();
-        const bool cinematic = config.isPlaying && scene->ActiveCamera() && scene->ActiveCamera()->cinematic;
+        const bool cinematic = config.isPlaying && scene->CinematicView();
         for (const RenderObject* objectPtr : scene->Objects()) {
             const RenderObject& object = *objectPtr;
             if (object.Has(kRenderToTarget)) {
@@ -6912,7 +6798,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
         const size_t cameraMeshHandle = m_meshes.GetMeshHandle(kEditorCameraMeshKey);
         if (cameraMeshHandle < m_meshes.Entries().size() && m_meshes.Entries()[cameraMeshHandle].indexCount > 0) {
             const MeshGPU& mesh = m_meshes.Entries()[cameraMeshHandle];
-            static const MaterialComponent cameraMaterial(Vec3(0.6f, 0.6f, 0.7f));
+            static const RenderMaterial cameraMaterial(Vec3(0.6f, 0.6f, 0.7f));
             const VkPipeline pipeline = m_pipeline->GetPipeline(false, wantWireframe);
             if (pipeline != VK_NULL_HANDLE) {
                 for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
@@ -7248,11 +7134,10 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
         // ── Outline mask: selected meshes, and hidden ones the editor still outlines ──
         if (config.isEditorMode && config.renderOutlines && m_outlineRenderer.initialized) {
             // Selecting a parent (a prefab instance root) outlines the meshes under it too.
-            auto isSelected = [&](entt::entity entity) {
-                for (int depth = 0; entity != entt::null && depth < 256; ++depth) {
-                    const uint32_t id = static_cast<uint32_t>(entity);
+            auto isSelected = [&](RenderId id) {
+                for (int depth = 0; id != kNoRenderId && depth < 256; ++depth) {
                     if (id == config.selectedEntity || ContainsEntityId(config.selectedEntities, id)) return true;
-                    entity = scene->ParentOf(entity);
+                    id = scene->ParentOf(id);
                 }
                 return false;
             };
@@ -7274,8 +7159,8 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
             };
             for (const RenderObject* object : scene->Objects()) {
                 if (!object->Has(kRenderHasMesh)) continue;
-                const bool selected = selection && object->Has(kRenderVisible) &&
-                                      isSelected(static_cast<entt::entity>(object->entityId));
+                const bool selected = object->Has(kRenderVisible) &&
+                                      (object->Has(kRenderOutlined) || (selection && isSelected(object->entityId)));
                 if (!selected && !MeshAllowsHiddenEditorOutline(*object, config)) continue;
                 if (!IsEditorEntityVisible(object->entityId, config) || mainViewCulls(*object)) continue;
                 for (size_t handle : object->meshParts) {
@@ -7306,7 +7191,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
             if (selection && cameraMeshHandle < m_meshes.Entries().size()) {
                 const MeshGPU& mesh = m_meshes.Entries()[cameraMeshHandle];
                 for (const auto& [handle, model] : EditorCameraMeshes(*scene, config)) {
-                    if (!isSelected(static_cast<entt::entity>(handle))) continue;
+                    if (!isSelected(handle)) continue;
                     addOutline(mesh, transientRow(model, handle), 0, mesh.indexCount, 0, VK_NULL_HANDLE);
                 }
             }
@@ -7547,12 +7432,12 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
 
     // ── Skybox / Environment background ──────────────────────────────
     if (config.renderSkybox && m_skybox.initialized && scene) {
-        const EnvironmentComponent* envComp = scene->Environment();
+        const RenderEnvironment* envComp = scene->Environment();
         
         if (envComp) {
             Skybox::SkyboxPushConstants pc;
             
-            if (envComp->type == EnvironmentComponent::BackgroundType::HDRI &&
+            if (envComp->type == RenderEnvironment::BackgroundType::HDRI &&
                 !envComp->hdriPath.empty()) {
                 
                 
@@ -7951,7 +7836,7 @@ void EngineFrameRenderer::recordLightGizmos(VkCommandBuffer cmd, uint32_t imageI
 {
     if (!m_lightGizmoInitialized || !scene) return;
 
-    for (const RenderLight& renderLight : scene->Lights()) {
+    for (const RenderLightRecord& renderLight : scene->Lights()) {
         if (!renderLight.hasTransform || renderLight.light.type != LightType::Directional) continue;
 
         bool isSelected = (renderLight.entityId == config.selectedEntity);
@@ -8253,8 +8138,6 @@ void EngineFrameRenderer::destroyAllResources()
         m_uiOverlay->Shutdown();
         m_uiOverlay.reset();
     }
-    m_uiCommands = nullptr;
-    m_uiCommandsSubmitted = false;
     
     // Cleanup outline renderer
     cleanupOutlineResources();
@@ -8506,58 +8389,14 @@ void EngineFrameRenderer::Skybox::CreateDescriptorSetLayout(VkDevice device)
     }
 }
 
-std::vector<char> EngineFrameRenderer::Skybox::ReadShaderFile(const std::string& name)
-{
-    const std::string candidates[] = {
-        "shaders/" + name,
-        "../shaders/" + name,
-        "build/Release/shaders/" + name,
-        "../build/Release/shaders/" + name
-    };
-    for (const auto& path : candidates) {
-        std::ifstream file(path, std::ios::ate | std::ios::binary);
-        if (!file.is_open()) continue;
-        size_t fileSize = static_cast<size_t>(file.tellg());
-        std::vector<char> buffer(fileSize);
-        file.seekg(0);
-        file.read(buffer.data(), fileSize);
-        file.close();
-        return buffer;
-    }
-    return {};
-}
-
-VkShaderModule EngineFrameRenderer::Skybox::CreateShaderModule(VkDevice device, const std::vector<char>& code)
-{
-    if (code.empty()) return VK_NULL_HANDLE;
-
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = code.size();
-    createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-
-    VkShaderModule shaderModule;
-    if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-        return VK_NULL_HANDLE;
-    }
-    return shaderModule;
-}
-
 void EngineFrameRenderer::Skybox::CreatePipeline(VkDevice device, VkRenderPass renderPass, VkExtent2D extent)
 {
-    auto vertCode = ReadShaderFile("skybox.vert.spv");
-    auto fragCode = ReadShaderFile("skybox.frag.spv");
-    if (vertCode.empty() || fragCode.empty()) {
-        std::cerr << "[Skybox] Failed to load skybox shaders\n";
-        return;
-    }
-
-    VkShaderModule vertShader = CreateShaderModule(device, vertCode);
-    VkShaderModule fragShader = CreateShaderModule(device, fragCode);
+    VkShaderModule vertShader = LoadShaderModule(device, "skybox.vert.spv");
+    VkShaderModule fragShader = LoadShaderModule(device, "skybox.frag.spv");
     if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
         if (vertShader) vkDestroyShaderModule(device, vertShader, nullptr);
         if (fragShader) vkDestroyShaderModule(device, fragShader, nullptr);
-        std::cerr << "[Skybox] Failed to create shader modules\n";
+        std::cerr << "[Skybox] Failed to load skybox shaders\n";
         return;
     }
 
@@ -8785,39 +8624,8 @@ void EngineFrameRenderer::EditorGrid::Init(VkDevice device, VkRenderPass renderP
         return;
     }
     
-    // Load shaders
-    auto loadShader = [device](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) continue;
-            size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), fileSize);
-            file.close();
-            
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            
-            VkShaderModule shaderModule;
-            if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-                return VK_NULL_HANDLE;
-            }
-            return shaderModule;
-        }
-        return VK_NULL_HANDLE;
-    };
-    
-    VkShaderModule vertShader = loadShader("grid.vert.spv");
-    VkShaderModule fragShader = loadShader("grid.frag.spv");
+    VkShaderModule vertShader = LoadShaderModule(device, "grid.vert.spv");
+    VkShaderModule fragShader = LoadShaderModule(device, "grid.frag.spv");
     
     if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
         std::cerr << "[EditorGrid] Failed to load grid shaders\n";
@@ -9123,8 +8931,8 @@ bool EngineFrameRenderer::createToneMapResources()
         return false;
     }
 
-    VkShaderModule vert = LoadSpvModule(device, "tonemap.vert.spv");
-    VkShaderModule frag = LoadSpvModule(device, "tonemap.frag.spv");
+    VkShaderModule vert = LoadShaderModule(device, "tonemap.vert.spv");
+    VkShaderModule frag = LoadShaderModule(device, "tonemap.frag.spv");
     if (!vert || !frag) {
         std::cerr << "[EngineFrameRenderer] Missing tonemap.vert.spv or tonemap.frag.spv\n";
         if (vert) vkDestroyShaderModule(device, vert, nullptr);
@@ -9354,7 +9162,7 @@ bool EngineFrameRenderer::createBloomResources()
         cleanupBloomResources();
         return false;
     }
-    VkShaderModule module = LoadSpvModule(device, "bloom.comp.spv");
+    VkShaderModule module = LoadShaderModule(device, "bloom.comp.spv");
     if (!module) {
         std::cerr << "[EngineFrameRenderer] Missing bloom.comp.spv\n";
         cleanupBloomResources();
@@ -9415,11 +9223,11 @@ bool EngineFrameRenderer::bloomEnabled(const RenderScene* scene)
     if (!m_quality.bloom || !m_bloom.pipeline || !m_swapchain->sceneOnlyRenderPass || !scene) {
         return false;
     }
-    const EnvironmentComponent* env = scene->Environment();
+    const RenderEnvironment* env = scene->Environment();
     return env && env->post.bloomIntensity > 0.0f;
 }
 
-void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const EnvironmentComponent::PostProcess& post)
+void EngineFrameRenderer::recordBloom(VkCommandBuffer cmd, const RenderEnvironment::PostProcess& post)
 {
     const uint32_t mips = static_cast<uint32_t>(m_bloom.mipSizes.size());
     const VkImageSubresourceRange allMips{VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
@@ -9556,13 +9364,9 @@ EngineFrameRenderer::ShownPicture EngineFrameRenderer::recordPicture(VkCommandBu
         }
         mark(GpuPass::Upscaling);
     }
-    if (main && m_post.Exists() && scene && scene->ActiveCamera()) {
-        const auto& cameras = scene->Cameras();
-        const auto active = std::find_if(cameras.begin(), cameras.end(), [&](const RenderCameraEntity& camera) {
-            return camera.entity == scene->ActiveCamera()->view.entity;
-        });
-        if (active != cameras.end() && (active->camera.depthOfField || active->camera.motionBlur)) {
-            const CameraComponent& lens = active->camera;
+    if (main && m_post.Exists() && scene && scene->ViewCamera() && scene->ViewCamera()->lens) {
+        const RenderLens& lens = *scene->ViewCamera()->lens;
+        if (lens.depthOfField || lens.motionBlur) {
             const float height = static_cast<float>(shown.extent.height);
             const float focal = std::max(0.001f, lens.focalLengthMm / 1000.0f);
             PostEffects::Settings settings;
@@ -9591,8 +9395,8 @@ EngineFrameRenderer::ShownPicture EngineFrameRenderer::recordPicture(VkCommandBu
 
 void EngineFrameRenderer::recordToneMap(VkCommandBuffer cmd, const RenderScene* scene, uint32_t imageIndex)
 {
-    const EnvironmentComponent* env = scene ? scene->Environment() : nullptr;
-    const EnvironmentComponent::PostProcess post = env ? env->post : EnvironmentComponent::PostProcess{};
+    const RenderEnvironment* env = scene ? scene->Environment() : nullptr;
+    const RenderEnvironment::PostProcess post = env ? env->post : RenderEnvironment::PostProcess{};
     vkCmdNextSubpass(cmd, VK_SUBPASS_CONTENTS_INLINE);
     ShownPicture shown{m_toneMap.descriptorSet, SceneExtent()};
     if (splitsScenePass()) {
@@ -9663,36 +9467,8 @@ bool EngineFrameRenderer::createDebugOverlayResources()
         return false;
     }
 
-    auto loadShader = [this](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) {
-                continue;
-            }
-            const size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), static_cast<std::streamsize>(fileSize));
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            VkShaderModule module = VK_NULL_HANDLE;
-            if (Hephaestus::CreateShaderModuleCounted(m_device->device, &createInfo, nullptr, &module) == VK_SUCCESS) {
-                return module;
-            }
-        }
-        return VK_NULL_HANDLE;
-    };
-
-    VkShaderModule vert = loadShader("gizmo.vert.spv");
-    VkShaderModule frag = loadShader("gizmo.frag.spv");
+    VkShaderModule vert = LoadShaderModule(m_device->device, "gizmo.vert.spv");
+    VkShaderModule frag = LoadShaderModule(m_device->device, "gizmo.frag.spv");
     if (!vert || !frag) {
         if (vert) {
             vkDestroyShaderModule(m_device->device, vert, nullptr);
@@ -9978,8 +9754,8 @@ bool EngineFrameRenderer::createOutlineResources()
                               const VkPipelineVertexInputStateCreateInfo& input,
                               const VkPipelineDepthStencilStateCreateInfo& depth,
                               const VkPipelineColorBlendStateCreateInfo& blend, VkPipeline& out) {
-        VkShaderModule vert = LoadSpvModule(device, vertName);
-        VkShaderModule frag = LoadSpvModule(device, fragName);
+        VkShaderModule vert = LoadShaderModule(device, vertName);
+        VkShaderModule frag = LoadShaderModule(device, fragName);
         VkResult result = VK_ERROR_INITIALIZATION_FAILED;
         if (vert && frag) {
             VkPipelineShaderStageCreateInfo stages[2]{};
@@ -10362,39 +10138,8 @@ bool EngineFrameRenderer::createIdPickerResources()
         return false;
     }
     
-    // Load shaders
-    auto loadShader = [device](const std::string& name) -> VkShaderModule {
-        const std::string candidates[] = {
-            "shaders/" + name,
-            "../shaders/" + name,
-            "build/Release/shaders/" + name,
-            "../build/Release/shaders/" + name
-        };
-        for (const auto& path : candidates) {
-            std::ifstream file(path, std::ios::ate | std::ios::binary);
-            if (!file.is_open()) continue;
-            size_t fileSize = static_cast<size_t>(file.tellg());
-            std::vector<char> code(fileSize);
-            file.seekg(0);
-            file.read(code.data(), fileSize);
-            file.close();
-            
-            VkShaderModuleCreateInfo createInfo{};
-            createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-            createInfo.codeSize = code.size();
-            createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-            
-            VkShaderModule shaderModule;
-            if (Hephaestus::CreateShaderModuleCounted(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-                return VK_NULL_HANDLE;
-            }
-            return shaderModule;
-        }
-        return VK_NULL_HANDLE;
-    };
-    
-    VkShaderModule vertShader = loadShader("entityid.vert.spv");
-    VkShaderModule fragShader = loadShader("entityid.frag.spv");
+    VkShaderModule vertShader = LoadShaderModule(device, "entityid.vert.spv");
+    VkShaderModule fragShader = LoadShaderModule(device, "entityid.frag.spv");
     
     if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
         std::cerr << "[IdPicker] Failed to load entity ID shaders\n";

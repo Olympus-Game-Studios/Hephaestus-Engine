@@ -224,7 +224,7 @@ const MaterialExtension* UniversalMaterial::FindExtension(const std::string& id)
     return it != extensions.end() ? &*it : nullptr;
 }
 
-UniversalMaterial LowerMaterial(const MaterialComponent& m, std::vector<std::string>* diagnostics)
+UniversalMaterial LowerMaterial(const RenderMaterial& m, std::vector<std::string>* diagnostics)
 {
     UniversalMaterial out;
     UniversalSurface& s = out.surface;

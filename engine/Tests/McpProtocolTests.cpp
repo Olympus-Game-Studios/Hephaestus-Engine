@@ -207,6 +207,13 @@ bool TestModernProtocol(Mcp::McpServer& server, Automation::AutomationService& s
     ok &= Check(response.status == 400 && Body(response)["error"]["code"] == Mcp::InvalidParams,
                 "Host-incompatible tools cannot be called by name");
 
+    Automation::Json playingBody = RequestBody(112, "tools/call", {{"name", "playing.tool"}});
+    response = CallWithPump(server, service, ModernRequest("tools/call", std::move(playingBody), "playing.tool"));
+    json = Body(response);
+    ok &= Check(response.status == 200 && json["result"]["isError"].get<bool>() &&
+                    json["result"]["structuredContent"]["code"] == "PLAY_MODE_REQUIRED",
+                "A known tool outside its play state is a tool error naming the requirement, not an unknown tool");
+
     Automation::Json capabilityBody = RequestBody(12, "tools/call",
                                                    {{"name", "capability.tool"}});
     response = server.Handle(ModernRequest("tools/call", std::move(capabilityBody), "capability.tool"));
@@ -265,6 +272,9 @@ bool TestLegacyProtocol(Mcp::McpServer& server)
     ok &= Check(response.status == 204, "DELETE with valid legacy session terminates it");
     response = server.Handle(terminate);
     ok &= Check(response.status == 405, "DELETE with terminated session follows modern 405 behavior");
+    response = server.Handle(list);
+    ok &= Check(response.status == 404,
+                "A legacy request with an unknown or expired session is 404 so the client starts a new session");
     return ok;
 }
 
@@ -354,6 +364,16 @@ int main()
         return Automation::ToolResult::Success();
     };
     service.Registry().Register(std::move(hidden), error);
+
+    Automation::ToolDefinition playing;
+    playing.name = "playing.tool";
+    playing.description = "Needs active Play Mode.";
+    playing.hostMask = Automation::HostMask::Editor;
+    playing.playRequirement = Automation::PlayRequirement::PlayingOnly;
+    playing.handler = [](Automation::ToolContext&, const Automation::Json&) {
+        return Automation::ToolResult::Success();
+    };
+    service.Registry().Register(std::move(playing), error);
 
     Mcp::SessionConfig config;
     config.serverName = "HephaestusTest";

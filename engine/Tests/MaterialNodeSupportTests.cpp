@@ -46,7 +46,7 @@ bool EvaluateRoughnessThrough(NodeType type, float& outRoughness)
         return false;
     }
 
-    MaterialComponent material;
+    RenderMaterial material;
     std::string error;
     if (!EvaluateGraph(graph, material, error)) {
         return false;
@@ -71,7 +71,7 @@ bool RoughnessValueSurvivesMap()
     if (!graph.CreateLink(constantOut, roughnessPin) || !graph.CreateLink(mapOut, roughnessMapPin)) {
         return Check(false, "roughness graph links");
     }
-    MaterialComponent material;
+    RenderMaterial material;
     std::string error;
     const bool evaluated = EvaluateGraph(graph, material, error);
     return Check(evaluated && material.useRoughnessTexture && material.roughnessTexturePath == "assets/textures/rough.png"

@@ -95,8 +95,8 @@ bool MotionVectorPass::createPipelines(VkFormat depthFormat, VkDescriptorSetLayo
 VkPipeline MotionVectorPass::makePipeline(bool skinned, bool reactive)
 {
     VkDevice device = m_device->device;
-    VkShaderModule vert = ProbeGpu::LoadShader(device, skinned ? "motion_vectors_skinned.vert.spv" : "motion_vectors.vert.spv");
-    VkShaderModule frag = ProbeGpu::LoadShader(device, "motion_vectors.frag.spv");
+    VkShaderModule vert = LoadShaderModule(device, skinned ? "motion_vectors_skinned.vert.spv" : "motion_vectors.vert.spv");
+    VkShaderModule frag = LoadShaderModule(device, "motion_vectors.frag.spv");
     if (!vert || !frag) {
         if (vert) vkDestroyShaderModule(device, vert, nullptr);
         if (frag) vkDestroyShaderModule(device, frag, nullptr);

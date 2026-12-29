@@ -6,7 +6,6 @@
 #include "../Assets/MeshLod.h"
 #include "../Assets/MeshSettings.h"
 #include "../Assets/ModelImporter.h"
-#include "../Scene/Components.h"
 
 #include <meshoptimizer.h>
 
@@ -122,7 +121,7 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
 {
     ScopedRenderCost uploadCost(Costs().meshUploads);
     if (!m_device || data.vertices.empty() || data.indices.empty()) {
-        return MeshRendererComponent::InvalidMesh;
+        return RenderMesh::InvalidMesh;
     }
 
     const std::filesystem::path model = modelPath(sourcePath);
@@ -248,7 +247,7 @@ void GpuMeshLibrary::queueLevels(size_t handle, const std::string& name, const M
 size_t GpuMeshLibrary::RequestStaticMesh(const std::string& key, const std::filesystem::path& file)
 {
     if (const size_t existing = GetMeshHandle(key); existing != SIZE_MAX) return existing;
-    if (!m_device || key.empty()) return MeshRendererComponent::InvalidMesh;
+    if (!m_device || key.empty()) return RenderMesh::InvalidMesh;
     MeshGPU empty{};
     empty.name = empty.sourceKey = key;
     empty.sourcePath = key;
@@ -412,7 +411,7 @@ size_t GpuMeshLibrary::UploadDynamicMesh(size_t handle, const std::string& name,
     ScopedRenderCost uploadCost(Costs().meshUploads);
     if (!m_device || data.vertices.empty() || data.indices.empty()) {
         ReleaseDynamicMesh(handle);
-        return MeshRendererComponent::InvalidMesh;
+        return RenderMesh::InvalidMesh;
     }
     VmaAllocator allocator = m_device->allocator;
     MeshGPU mesh{};

@@ -33,7 +33,8 @@
 #include "VulkanPipeline.h"
 #include "VulkanBuffer.h"
 #include "VulkanTexture.h"
-#include "../Scene/EditorIcons.h"
+#include "EditorIcon.h"
+#include "OverlayRenderer.h"
 #include <array>
 #include "VulkanGizmo.h"
 #include "VulkanLightGizmo.h"
@@ -55,7 +56,7 @@
 #include "../Assets/MeshAsset.h"
 #include "../Core/BackgroundJobs.h"
 #include "../Material/MaterialAssetLibrary.h"
-#include "../Scene/Components.h"
+#include "RenderTypes.h"
 #include "../Core/EditorDebugDraw.h"
 #include "../Render/FramePicture.h"
 #include "../Render/RenderBatching.h"
@@ -64,17 +65,12 @@
 #include "../Render/RenderScene.h"
 #include "../Render/Renderer.h"
 #include "GpuMeshLibrary.h"
-#include "../UI/HephaestusUI/UIRenderer.h"
 
 // Forward declarations
 class VulkanDevice;
 class VulkanSwapchain;
 class VulkanPipeline;
-class Scene;
 
-namespace Hephaestus::HephaestusUI {
-class VulkanHUIRenderer;
-} // namespace Hephaestus::HephaestusUI
 
 namespace Hephaestus {
 
@@ -153,7 +149,8 @@ public:
     std::vector<MaterialTextureInfo> MaterialTextures() const override;
     size_t EnvironmentGpuBytes() const override { return m_skybox.gpuBytes; }
 
-    void SubmitHUICommands(const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands) override;
+    IOverlayRenderer* SetOverlayRenderer(std::unique_ptr<IOverlayRenderer> overlay) override;
+    IOverlayRenderer* GetOverlayRenderer() const override { return m_uiOverlay.get(); }
     /// Every pass reads the render scene; none reads the ECS.
     bool RenderFrame(const RenderScene* scene, const RenderCamera& camera, const FrameRenderConfig& config,
                      float deltaTime) override;
@@ -195,10 +192,10 @@ public:
     /** True when a wireframe graphics pipeline was created (requires fillModeNonSolid). */
     bool SupportsWireframe() const override;
     /// The same program again with other textures keeps its pipelines.
-    void SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader) override;
+    void SetMaterialShaderOverride(RenderId entityId, const CompiledMaterialShader* shader) override;
     // Editor only: packaged games keep no CPU copy. Extracts its own RenderScene from the scene, as an offline
     // consumer.
-    ProbeBakeGeometry CollectProbeBakeGeometry(Scene& scene) override;
+    ProbeBakeGeometry CollectProbeBakeGeometry(const RenderScene& scene) override;
     bool ProbeHardwareRayTracingAvailable() const override { return m_probeGI.HardwareRayTracingAvailable(); }
     void SetCameraViews(std::vector<CameraViewRequest> views) override;
     bool TakeCameraViewPixels(uint64_t id, CameraViewPixels& out) override;
@@ -275,7 +272,6 @@ public:
     /** Most recent frame whose GPU timestamps have been read (0 when none). */
     uint64_t LatestGpuFrame() const { return m_latestGpuFrame; }
     VulkanPipeline* GetPipeline() const { return m_pipeline.get(); }
-    bool HasHUIOverlay() const;
 private:
     // Shadow resources
     struct ShadowMap {
@@ -450,7 +446,7 @@ private:
     bool createBloomResources();
     void cleanupBloomResources();
     bool bloomEnabled(const RenderScene* scene);
-    void recordBloom(VkCommandBuffer cmd, const EnvironmentComponent::PostProcess& post);
+    void recordBloom(VkCommandBuffer cmd, const RenderEnvironment::PostProcess& post);
     bool createOutlineResources();
     bool createOutlineMask();
     void cleanupOutlineResources();
@@ -493,9 +489,7 @@ private:
     VulkanSwapchain* m_swapchain = nullptr;
 
     // Runtime HUI overlay (Vulkan backend for the packaged game UI)
-    std::unique_ptr<Hephaestus::HephaestusUI::VulkanHUIRenderer> m_uiOverlay;
-    const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>* m_uiCommands = nullptr;
-    bool m_uiCommandsSubmitted = false;
+    std::unique_ptr<IOverlayRenderer> m_uiOverlay;
 
     // Owned resources
     std::unique_ptr<VulkanPipeline> m_pipeline;
@@ -770,7 +764,7 @@ private:
     };
     BuiltinMaterial m_ghostMaterial;
     BuiltinMaterial m_cameraMaterial;
-    Hephaestus::MaterialRef builtinMaterial(BuiltinMaterial& builtin, const MaterialComponent& values);
+    Hephaestus::MaterialRef builtinMaterial(BuiltinMaterial& builtin, const RenderMaterial& values);
     using MaterialIdMap = std::unordered_map<Hephaestus::MaterialId, std::unique_ptr<MaterialShaderProgram>,
                                              Hephaestus::MaterialIdHash>;
     MaterialIdMap m_materialShaderPrograms; // asset materials' compiled graphs
@@ -1172,8 +1166,6 @@ private:
         void CreateCubeVertexBuffer(VmaAllocator allocator);
         void CreateDescriptorSetLayout(VkDevice device);
         void CreatePipeline(VkDevice device, VkRenderPass renderPass, VkExtent2D extent);
-        static std::vector<char> ReadShaderFile(const std::string& name);
-        VkShaderModule CreateShaderModule(VkDevice device, const std::vector<char>& code);
     };
     Skybox m_skybox;
     bool createSkyboxResources();

@@ -105,7 +105,7 @@ const nlohmann::json* MaterialAssetDocument::Graph() const
 
 bool ParseMaterialAsset(json root, MaterialAssetDocument& out, std::string& error)
 {
-    out.material = MaterialComponent();
+    out.material = RenderMaterial();
     out.formatVersion = 1;
     out.warnings.clear();
     if (!root.is_object()) {
@@ -126,7 +126,7 @@ bool ParseMaterialAsset(json root, MaterialAssetDocument& out, std::string& erro
     // Version 1 is the only format so far; a version 2 reader migrates its differences here.
 
     const Reader read(root, out.warnings);
-    MaterialComponent& m = out.material;
+    RenderMaterial& m = out.material;
     read.Text("name", out.name);
     read.Color("albedo", m.albedo);
     read.Number("metallic", m.metallic);
@@ -215,7 +215,7 @@ bool IsMaterialAssetKey(const std::string& key)
     return std::any_of(std::begin(kKeys), std::end(kKeys), [&](const char* known) { return key == known; });
 }
 
-void StoreMaterialAssetValues(const MaterialComponent& material, const std::string& name, json& root)
+void StoreMaterialAssetValues(const RenderMaterial& material, const std::string& name, json& root)
 {
     if (!root.is_object()) root = json::object();
     root["name"] = name;

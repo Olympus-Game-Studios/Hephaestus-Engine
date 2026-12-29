@@ -2427,7 +2427,7 @@ private:
         const bool ownShader = m_graph.HasSourceGraph() && !m_graph.IsLegacyMode() && GraphNeedsCompiledShader(m_graph);
         if (!ownShader) {
             if (m_previewShaderHash != 0) {
-                renderer->SetMaterialShaderOverride(m_previewEntity, nullptr);
+                renderer->SetMaterialShaderOverride(static_cast<Hephaestus::RenderId>(m_previewEntity), nullptr);
             }
             m_previewShaderHash = 0;
             m_previewShader = {};
@@ -2446,14 +2446,14 @@ private:
                 (textures != m_previewShader.textures || generated.parameters != m_previewShader.parameters)) {
                 m_previewShader.textures = std::move(textures);
                 m_previewShader.parameters = generated.parameters;
-                renderer->SetMaterialShaderOverride(m_previewEntity, &m_previewShader);
+                renderer->SetMaterialShaderOverride(static_cast<Hephaestus::RenderId>(m_previewEntity), &m_previewShader);
             }
             return;
         }
         m_previewShaderHash = hash;
         const MaterialShaderCompileResult compiled = CompileMaterialShader(generated, FindMaterialShaderSourceDirectory());
         m_previewShader = compiled.ok ? compiled.shader : Hephaestus::CompiledMaterialShader{};
-        renderer->SetMaterialShaderOverride(m_previewEntity, compiled.ok ? &compiled.shader : nullptr);
+        renderer->SetMaterialShaderOverride(static_cast<Hephaestus::RenderId>(m_previewEntity), compiled.ok ? &compiled.shader : nullptr);
     }
 
     std::string previewMeshKey() const {

@@ -20,7 +20,7 @@
 #include "../Gfx/EnvironmentResources.h"
 #include "../Gfx/RenderProfiling.h"
 #include "../Material/MaterialCompatibility.h"
-#include "../UI/HephaestusUI/UIRenderer.h"
+#include "../Gfx/OverlayRenderer.h"
 
 #include <nlohmann/json.hpp>
 
@@ -34,7 +34,6 @@
 class VulkanDevice;
 class VulkanSwapchain;
 class VulkanGizmo;
-class Scene;
 
 namespace Hephaestus {
 
@@ -109,8 +108,8 @@ struct FrameRenderConfig {
     float clearColorG = 0.2f;
     float clearColorB = 0.3f;
     
-    // Selection for outline rendering (entt::entity as uint32_t)
-    uint32_t selectedEntity = static_cast<uint32_t>(-1); // entt::null (primary)
+    // Selection for outline rendering (host ids: entities in the editor)
+    uint32_t selectedEntity = kNoRenderId;     // primary
     std::vector<uint32_t> selectedEntities;               // All selected entities for multi-select outlines
     std::vector<uint32_t> editorHiddenEntities; ///< sorted ascending
     std::vector<uint32_t> editorIsolatedEntities;
@@ -225,11 +224,11 @@ public:
     /// ViewShadingMode::Wireframe can be drawn on this device.
     virtual bool SupportsWireframe() const = 0;
 
-    /// Draws an entity's own material with a compiled graph (Material Editor preview); null removes it.
-    virtual void SetMaterialShaderOverride(entt::entity entity, const CompiledMaterialShader* shader) = 0;
+    /// Draws a record's own material with a compiled graph (Material Editor preview); null removes it.
+    virtual void SetMaterialShaderOverride(RenderId entityId, const CompiledMaterialShader* shader) = 0;
 
-    /// Static, visible triangles in world space for probe baking (extracts its own RenderScene).
-    virtual ProbeBakeGeometry CollectProbeBakeGeometry(Scene& scene) = 0;
+    /// Static, visible triangles in world space for probe baking.
+    virtual ProbeBakeGeometry CollectProbeBakeGeometry(const RenderScene& scene) = 0;
     virtual bool ProbeHardwareRayTracingAvailable() const = 0;
 
     /// Another camera drawn each frame into its own image, lit and post-processed like the main view but without editor
@@ -257,7 +256,7 @@ public:
  * @brief The interface every rendering host uses. One instance renders one target.
  *
  * Lifecycle: CreateRenderer → Init → (SetProjectRoot, PrepareScene for each activated scene, then per frame:
- * RenderScene::Synchronize with SceneSyncOptions, SubmitHUICommands, RenderFrame; OnResize after the host recreates
+ * synchronize the RenderScene with SceneSyncOptions, submit the overlay's commands, RenderFrame; OnResize after the host recreates
  * the target) → Shutdown → destroy. Shutdown waits for frames in flight and releases every renderer-owned resource
  * (meshes, materials, pipelines, render targets); the host then destroys the target and the device.
  */
@@ -287,7 +286,7 @@ public:
     virtual const GpuMeshLibrary& Meshes() const = 0;
     /// Material identities this renderer resolves; records' own materials get identities in the same store.
     virtual const std::shared_ptr<MaterialStore>& Materials() const = 0;
-    /// What RenderScene::Synchronize needs from this renderer (mesh bounds and the material store).
+    /// What synchronizing a RenderScene needs from this renderer (mesh bounds and the material store).
     RenderSceneSyncOptions SceneSyncOptions(bool editorData) const;
     /// Caps material textures to this many pixels on their longer side (0 = full size).
     virtual void SetMaxMaterialTextureSize(uint32_t pixels) = 0;
@@ -320,8 +319,10 @@ public:
     virtual size_t EnvironmentGpuBytes() const = 0;
 
     // --- Frames ---
-    /// HUI draw commands for the next RenderFrame (the vector must stay alive until it returns).
-    virtual void SubmitHUICommands(const std::vector<HephaestusUI::UIDrawCommand>& commands) = 0;
+    /// What draws over the finished frame, such as the game UI (HephaestusUI::AttachHUIOverlay). Set before or after
+    /// Init; the renderer owns it and shuts it down. Returns it, or null when it could not start.
+    virtual IOverlayRenderer* SetOverlayRenderer(std::unique_ptr<IOverlayRenderer> overlay) = 0;
+    virtual IOverlayRenderer* GetOverlayRenderer() const = 0;
     /// Renders and presents one frame of a scene synchronized for this frame (null for an empty frame) from one view.
     /// False when the frame was not presented (target out of date, or device lost: see HasDeviceLost).
     virtual bool RenderFrame(const RenderScene* scene, const RenderCamera& camera, const FrameRenderConfig& config,

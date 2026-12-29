@@ -4,6 +4,7 @@
 #include "HUIRenderBackend.h"
 #include "UIFontAtlas.h"
 
+#include "../../../Gfx/OverlayRenderer.h"
 #include "../../../Gfx/VulkanBuffer.h"
 #include "../../../Gfx/VulkanTexture.h"
 
@@ -38,7 +39,7 @@ namespace Hephaestus::HephaestusUI {
  *
  * No Qt dependency. Renderer-agnostic layout/behaviour stays in the HUI core.
  */
-class VulkanHUIRenderer final : public IHUIRenderBackend, public IFontAtlasProvider {
+class VulkanHUIRenderer final : public IHUIRenderBackend, public IFontAtlasProvider, public IOverlayRenderer {
 public:
     VulkanHUIRenderer() = default;
     ~VulkanHUIRenderer() override;
@@ -48,17 +49,17 @@ public:
 
     /** Create Vulkan resources. The device must outlive this renderer. */
     bool Init(VulkanDevice* device, VkRenderPass renderPass, uint32_t subpass, VkFormat swapchainFormat,
-              const VkExtent2D& extent, uint32_t swapchainImageCount);
+              const VkExtent2D& extent, uint32_t swapchainImageCount) override;
 
     /** Recreate swapchain-dependent resources (pipeline + per-image buffers). */
     void OnSwapchainRecreated(VkRenderPass renderPass, uint32_t subpass, VkFormat swapchainFormat,
-                              const VkExtent2D& extent, uint32_t swapchainImageCount);
+                              const VkExtent2D& extent, uint32_t swapchainImageCount) override;
 
     /** Destroy swapchain-dependent resources (kept alive: textures/atlases). */
-    void OnSwapchainDestroyed();
+    void OnSwapchainDestroyed() override;
 
     /** Destroy all owned resources. */
-    void Shutdown();
+    void Shutdown() override;
 
     // ── IHUIRenderBackend ────────────────────────────────────────────────────
     void SetViewportSize(const UIVec2& viewportSize) override;
@@ -66,6 +67,7 @@ public:
     void SetDrawCommands(const std::vector<UIDrawCommand>& commands) override;
     void ClearDrawCommands() override;
     void PrepareFrame() override;
+    bool HasDrawCommands() const override { return m_Commands != nullptr; }
 
     // ── IFontAtlasProvider ───────────────────────────────────────────────────
     UIFontAtlas* GetOrCreateAtlas(const UIFontKey& key) override;
@@ -76,11 +78,11 @@ public:
      * vertex/index buffers (safe to write: their previous command buffer has
      * completed).
      */
-    void RecordDraw(VkCommandBuffer cmd, uint32_t imageIndex);
+    void RecordDraw(VkCommandBuffer cmd, uint32_t imageIndex) override;
 
     /** Copy dynamic images (video frames) changed by PrepareFrame into their textures. Call outside any render
      *  pass, before RecordDraw, in the same frame's command buffer. */
-    void RecordUploads(VkCommandBuffer cmd);
+    void RecordUploads(VkCommandBuffer cmd) override;
 
     /**
      * Show a GPU image the caller owns, such as a render target, wherever the UI asks for `imageId`. It must be in
@@ -88,8 +90,8 @@ public:
      * Setting it again replaces the image.
      */
     void SetExternalImage(const std::string& imageId, VkImage image, VkImageView view, VkSampler sampler,
-                          uint32_t width, uint32_t height);
-    void RemoveExternalImage(const std::string& imageId);
+                          uint32_t width, uint32_t height) override;
+    void RemoveExternalImage(const std::string& imageId) override;
 
 private:
     struct UITextureEntry {
@@ -162,7 +164,6 @@ private:
     UITextureInfo ResolveDynamicTexture(const std::string& imageId);
 
     // Recording helpers
-    static VkShaderModule LoadShaderModule(VkDevice device, const std::string& name);
     bool EnsureFrameBuffers(uint32_t imageIndex, uint32_t vertexCount, uint32_t indexCount);
 
     VulkanDevice* m_Device = nullptr;

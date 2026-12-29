@@ -64,6 +64,8 @@
 #include "../Gfx/VulkanDevice.h"
 #include "../Gfx/GpuMeshLibrary.h"
 #include "../Render/Renderer.h"
+#include "../Scene/SceneSync.h"
+#include "../UI/HephaestusUI/Rendering/HUIOverlay.h"
 #include <map>
 #include "../Gfx/VulkanSwapchain.h"
 
@@ -747,7 +749,7 @@ int main(int argc, char* argv[]) {
     g_RuntimeRoot = Bootstrap::GetRuntimeRoot();
     HP_LOG(Info, "Runtime root: " + g_RuntimeRoot.string());
 
-    // Change working directory to runtime root so shader paths work correctly
+    // Relative asset and script paths resolve against the runtime root.
     std::error_code ec;
     fs::current_path(g_RuntimeRoot, ec);
     if (ec) {
@@ -961,6 +963,7 @@ int main(int argc, char* argv[]) {
     // The renderer outlives nothing it borrows: it is shut down before the swapchain and the device below.
     const std::unique_ptr<Hephaestus::Renderer> rendererInstance = Hephaestus::CreateRenderer(selection.renderer->id);
     Hephaestus::Renderer& frameRenderer = *rendererInstance;
+    Hephaestus::HephaestusUI::AttachHUIOverlay(frameRenderer);
     if (!frameRenderer.Init({&vkdev, &swap, /*editorOverlays=*/false, /*assetChangeChecks=*/false, selection.settings})) {
         Bootstrap::ShowFatalError("Renderer Error", "Failed to initialize the frame renderer.");
         frameRenderer.Shutdown();
@@ -986,7 +989,7 @@ int main(int argc, char* argv[]) {
     
     Scene scene;
     // Render-relevant state extracted from the scene once per frame, just before RenderFrame.
-    Hephaestus::RenderScene renderScene;
+    Hephaestus::SceneSync renderScene;
     
     // Resolve scene path (relative to runtime root if not absolute)
     fs::path scenePath = g_Config.scenePath;
@@ -1143,7 +1146,7 @@ int main(int argc, char* argv[]) {
     bool sceneWarmup = false;   // the scene's first frame: scripts and game modules start, timelines wait
     bool sceneWarmedUp = false;
     bool sceneComplete = false; // prepared again with its loaded meshes' own material slots
-    Hephaestus::RenderScene upcomingRecords; // the scene read ahead, while its materials are prepared
+    Hephaestus::SceneSync upcomingRecords; // the scene read ahead, while its materials are prepared
     try {
         luaEngine.Initialize(&scene, window);
         // Set project root so script search paths resolve correctly on any device
@@ -2072,7 +2075,7 @@ int main(int argc, char* argv[]) {
 
         // Submit the renderer-independent HUI command list to the Vulkan overlay
         // backend; the frame renderer consumes it during RenderFrame().
-        frameRenderer.SubmitHUICommands(uiRenderer.GetDrawCommands());
+        Hephaestus::HephaestusUI::SubmitHUICommands(frameRenderer, uiRenderer.GetDrawCommands());
 
         // Synchronization point: gameplay, animation and render interpolation are done for this frame.
         renderScene.Synchronize(scene, frameRenderer.SceneSyncOptions(/*editorData=*/false));

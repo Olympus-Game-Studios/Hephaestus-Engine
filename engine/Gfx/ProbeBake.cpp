@@ -1,7 +1,7 @@
 #include "ProbeBake.h"
 #include "BakeBvh.h"
 
-#include "../Scene/Components.h"
+#include "RenderTypes.h"
 
 #include <algorithm>
 #include <array>
@@ -122,7 +122,7 @@ Vec3 ProbeRayDirection(uint32_t i, uint32_t n) {
 }
 
 ProbeBake BakeProbeVolume(const ProbeBakeGeometry& geometry, const Vec3& center,
-                          const ProbeVolumeComponent& volume, uint32_t raysPerProbe) {
+                          const RenderProbeVolume& volume, uint32_t raysPerProbe) {
     ProbeBake bake;
     bake.center = center;
     bake.size = volume.size;
@@ -212,7 +212,7 @@ uint64_t ProbeBakeGeometrySignature(const ProbeBakeGeometry& geometry) {
     return sum == 0 ? 1 : sum;
 }
 
-bool ProbeBakeMatchesVolume(const ProbeBake& bake, const Vec3& center, const ProbeVolumeComponent& volume) {
+bool ProbeBakeMatchesVolume(const ProbeBake& bake, const Vec3& center, const RenderProbeVolume& volume) {
     constexpr float kTolerance = 1.0e-4f;
     return bake.probeCounts[0] == std::max(1, volume.probeCountX) &&
            bake.probeCounts[1] == std::max(1, volume.probeCountY) &&

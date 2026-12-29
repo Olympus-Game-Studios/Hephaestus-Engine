@@ -43,7 +43,8 @@ struct LuaScriptComponent;
 struct TransformComponent;
 struct TagComponent;
 struct CharacterComponent;
-struct MeshRendererComponent;
+struct RenderMesh;
+using MeshRendererComponent = RenderMesh;
 class AudioEngine;
 
 namespace Hephaestus::HephaestusUI {

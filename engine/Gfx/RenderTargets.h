@@ -10,7 +10,7 @@
 namespace Hephaestus {
 
 /// An off-screen image game code asks for: drawn each frame from a camera at `eye` looking at `target` (engine
-/// units, +Y up), over a transparent background, with only the meshes sent to it (MeshRendererComponent::renderTarget).
+/// units, +Y up), over a transparent background, with only the meshes sent to it (RenderMesh::renderTarget).
 /// The UI shows it as an image by its id.
 struct RenderTargetRequest {
     uint32_t width = 256;

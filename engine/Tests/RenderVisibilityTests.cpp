@@ -5,7 +5,7 @@
 //
 // HEPHAESTUS_VISIBILITY_BENCH=1 prints query, rebuild and memory measurements for 1k-50k objects.
 #include "Render/RenderBatching.h"
-#include "Render/RenderScene.h"
+#include "Scene/SceneSync.h"
 #include "Render/RenderVisibility.h"
 #include "Scene/CharacterComponent.h"
 #include "Scene/Components.h"
@@ -286,7 +286,7 @@ void TestBoundsFromSourceAndFallback()
     Entity a = AddMesh(scene, Vec3(10, 0, 0), 0, Vec3(0, 0, kPi / 2), Vec3(2, 1, 1)); // rotated, nonuniform
     Entity b = AddMesh(scene, Vec3(0, 0, 0), 1);
     Entity c = AddMesh(scene, Vec3(0, 0, 0), 7); // handle with no geometry: nothing drawn
-    RenderScene render;
+    SceneSync render;
     render.Synchronize(scene, {false, &meshes});
     const RenderObject* oa = render.FindByEntity(static_cast<entt::entity>(a));
     const RenderObject* ob = render.FindByEntity(static_cast<entt::entity>(b));
@@ -304,7 +304,7 @@ void TestBoundsFromSourceAndFallback()
         CHECK(visible.size() == 1 && ob && visible[0] == ob->id.index);
     }
     // Without a source, authored bounds are not trusted.
-    RenderScene noSource;
+    SceneSync noSource;
     noSource.Synchronize(scene);
     CHECK(noSource.FindByEntity(static_cast<entt::entity>(a))->boundsUnknown);
     // New geometry behind a handle (hot reload) updates bounds without any ECS change.
@@ -337,7 +337,7 @@ void TestSkinnedRecordBounds()
     const Mat4 raised = Mat4::Multiply(Mat4::Translation(Vec3(0, 1.5f, 0)),
                                        Mat4::Multiply(Mat4::RotationZ(kPi * 0.5f), Mat4::Translation(Vec3(0, -1.5f, 0))));
     character.bonePalette = {Mat4::Identity(), raised, raised};
-    RenderScene render;
+    SceneSync render;
     render.Synchronize(scene, {false, &meshes});
     const RenderObject* object = render.FindByEntity(static_cast<entt::entity>(e));
     CHECK(object && object->pose && !object->boundsUnknown);
@@ -366,7 +366,7 @@ void TestIdentityAndLifecycle()
     Scene scene("Life");
     FakeMeshes meshes;
     meshes.meshes.push_back({Box(Vec3(0, 0, 0), 0.5f)});
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> entities;
     for (int i = 0; i < 100; ++i) entities.push_back(AddMesh(scene, Vec3(static_cast<float>(i) * 2.0f, 0, -10), 0));
     for (uint64_t i = 0; i <= RenderSpatialIndex::kSettleSyncs; ++i) render.Synchronize(scene, {false, &meshes});
@@ -433,7 +433,7 @@ void TestRandomizedEquivalence()
     meshes.meshes.push_back({Box(Vec3(0, 0, 0), 0.5f)});
     meshes.meshes.push_back({AABB(Vec3(-0.2f, 0, -0.2f), Vec3(0.2f, 3.0f, 0.2f))});
     meshes.meshes.push_back({AABB(Vec3(-20, -0.1f, -20), Vec3(20, 0.1f, 20))});
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> live;
     auto randomEntity = [&]() {
         return AddMesh(scene, Vec3(u(rng) * 300, u(rng) * 20, u(rng) * 300), static_cast<size_t>(rng() % 3),
@@ -575,7 +575,7 @@ void TestCascadeCasters()
     float splits[CSM_CASCADE_COUNT + 1];
     ComputeCascadeSplits(0.1f, 100.0f, splits);
     Entity straddler = AddMesh(scene, Vec3(0, 0.5f, -splits[1]), 0, {}, Vec3(1, 1, 3));
-    RenderScene render;
+    SceneSync render;
     for (uint64_t i = 0; i <= RenderSpatialIndex::kSettleSyncs; ++i) render.Synchronize(scene, {false, &meshes});
     auto object = [&](Entity e) { return render.FindByEntity(static_cast<entt::entity>(e)); };
 
@@ -639,7 +639,7 @@ void TestLocalLightCasters()
     Entity invalid = AddMesh(scene, Vec3(500, 0, 0), 2);
     // Nonuniformly scaled and rotated: a long plank whose far end reaches into range.
     Entity plank = AddMesh(scene, Vec3(-16, 3, 0), 0, Vec3(0, 0.2f, 0), Vec3(14, 0.2f, 0.5f));
-    RenderScene render;
+    SceneSync render;
     render.Synchronize(scene, {false, &meshes});
     auto object = [&](Entity e) { return render.FindByEntity(static_cast<entt::entity>(e)); };
     const ShadowLightRange reach{light, range};
@@ -683,7 +683,7 @@ void TestRandomizedShadowViews()
     meshes.meshes.push_back({Box(Vec3(0, 0, 0), 0.5f)});
     meshes.meshes.push_back({AABB(Vec3(-0.2f, 0, -0.2f), Vec3(0.2f, 8.0f, 0.2f))});
     meshes.meshes.push_back({AABB(Vec3(-30, -0.1f, -30), Vec3(30, 0.1f, 30))});
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> live;
     auto randomEntity = [&]() {
         return AddMesh(scene, Vec3(u(rng) * 200, u(rng) * 15, u(rng) * 200), static_cast<size_t>(rng() % 3),
@@ -769,7 +769,7 @@ void TestCascadeReceiverPlanes()
                                   Vec3(u(rng), u(rng) * kPi, u(rng)),
                                   Vec3(0.5f + std::abs(u(rng)) * 4, 0.5f + std::abs(u(rng)) * 12, 0.5f + std::abs(u(rng)) * 4)));
     }
-    RenderScene render;
+    SceneSync render;
     render.Synchronize(scene, {false, &meshes});
     int missed = 0, required = 0, boxKept = 0, receiverKept = 0, planesAdded = 0, cases = 0;
     for (int trial = 0; trial < 6; ++trial) {
@@ -839,7 +839,7 @@ void TestShadowBatchMembership()
     meshes.meshes.push_back({Box(Vec3(0, 0, 0), 0.5f)});
     std::vector<Entity> row;
     for (int i = 0; i < 100; ++i) row.push_back(AddMesh(scene, Vec3(static_cast<float>(i) * 3.0f, 0.5f, 0), 0));
-    RenderScene render;
+    SceneSync render;
     render.Synchronize(scene, {false, &meshes});
     std::vector<DrawItem> casters;
     for (const RenderObject* object : render.Objects()) {
@@ -960,7 +960,7 @@ void Bench()
         meshes.meshes.push_back({Box(Vec3(0, 0, 0), 0.45f)});
         const int side = static_cast<int>(std::ceil(std::sqrt(count)));
         for (int i = 0; i < count; ++i) AddMesh(scene, Vec3((i % side) * 2.0f - side, 0.5f, (i / side) * 2.0f - side), 0);
-        RenderScene render;
+        SceneSync render;
         for (uint64_t i = 0; i <= RenderSpatialIndex::kSettleSyncs; ++i) render.Synchronize(scene, {false, &meshes});
         const auto& stats = render.Spatial().GetStats();
         const float L = side * 2.0f;

@@ -3,7 +3,6 @@
 
 #include "ProbeGpuUtil.h"
 #include "VulkanDevice.h"
-#include "../Scene/Components.h"
 #include "../Render/RenderScene.h"
 
 #include <algorithm>
@@ -18,7 +17,6 @@ namespace Hephaestus {
 
 namespace {
 
-using ProbeGpu::LoadShader;
 using ProbeGpu::SubmitOnce;
 
 constexpr int kIrradianceTile = 10;  // shaders/probe_common.glsl IRRADIANCE_TILE
@@ -213,7 +211,7 @@ bool ProbeGI::createPlaceholders() {
 
 bool ProbeGI::createComputePipeline() {
     if (!m_device->SupportsStorageImageExtendedFormats()) return false;
-    VkShaderModule module = LoadShader(m_device->device, "probe_update.comp.spv");
+    VkShaderModule module = LoadShaderModule(m_device->device, "probe_update.comp.spv");
     if (!module) return false;
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -377,8 +375,8 @@ bool ProbeGI::createDebugPipeline(const std::string& shader, VkPipeline& out) {
     info.layout = m_debugLayout;
     info.renderPass = m_debugRenderPass;
     info.subpass = m_debugSubpass;
-    VkShaderModule vert = LoadShader(device, shader + ".vert.spv");
-    VkShaderModule frag = LoadShader(device, shader + ".frag.spv");
+    VkShaderModule vert = LoadShaderModule(device, shader + ".vert.spv");
+    VkShaderModule frag = LoadShaderModule(device, shader + ".frag.spv");
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
     if (vert && frag) {
         const VkPipelineShaderStageCreateInfo stages[2] = {
@@ -746,10 +744,10 @@ void ProbeGI::prepareVolume(const RenderScene* scene, const std::string& project
     }
 
     const bool tracing = m_tracerReady && m_tracingEnabled;
-    const ProbeVolumeComponent* volume = nullptr;
-    const RenderProbeVolume* volumeRecord = nullptr;
-    for (const RenderProbeVolume& candidateRecord : scene->ProbeVolumes()) {
-        const ProbeVolumeComponent& candidate = candidateRecord.volume;
+    const RenderProbeVolume* volume = nullptr;
+    const RenderProbeVolumeRecord* volumeRecord = nullptr;
+    for (const RenderProbeVolumeRecord& candidateRecord : scene->ProbeVolumes()) {
+        const RenderProbeVolume& candidate = candidateRecord.volume;
         if (m_volumesEnabled && candidate.enabled &&
             ((candidate.hardwareRayTracing && tracing) || !candidate.bakePath.empty())) {
             volume = &candidate;
@@ -819,7 +817,7 @@ void ProbeGI::prepareVolume(const RenderScene* scene, const std::string& project
         m_bakeGrid.size = volume->size;
     }
 
-    ProbeVolumeComponent grid;
+    RenderProbeVolume grid;
     grid.size = m_bakeGrid.size;
     grid.probeCountX = m_bakeGrid.probeCounts[0];
     grid.probeCountY = m_bakeGrid.probeCounts[1];

@@ -35,6 +35,7 @@
 !/editor/**
 !/shaders/
 !/shaders/**
+/shaders/*.spv
 !/assets_raw/
 !/assets_raw/**
 !/assets_cooked/

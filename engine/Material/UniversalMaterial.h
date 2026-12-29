@@ -6,7 +6,7 @@
 // data (the Standard renderer's MaterialUBO from A4.4). Version 1 described what the Standard renderer drew when it was
 // introduced, with its conventions made explicit; version 2 adds baked lightmaps, texture layers and multiply coverage; version 3 adds vertex deformation; docs/universal-rendering/UNIVERSAL_MATERIALS_A4.md lists them.
 //
-// Separate from the authored data (MaterialComponent, the .hematerial document), from identity and revision
+// Separate from the authored data (RenderMaterial, the .hematerial document), from identity and revision
 // (MaterialStore) and from GPU storage (RenderMaterialRegistry). LowerMaterial turns authored data into it: pure,
 // deterministic, no I/O.
 
@@ -220,7 +220,7 @@ const UniversalMaterial& DiagnosticMaterial();
 
 /// Authored surface values to universal semantics. Diagnostics (optional) name what could not be represented as
 /// is; nothing is dropped without one.
-UniversalMaterial LowerMaterial(const MaterialComponent& authored, std::vector<std::string>* diagnostics = nullptr);
+UniversalMaterial LowerMaterial(const RenderMaterial& authored, std::vector<std::string>* diagnostics = nullptr);
 /// What a lowered graph adds to a material's requirements: MaterialGraph, standard.glsl for plugin (GLSL) nodes, and
 /// "graph.<node type>" unsupported entries for operations no renderer implements as authored (and "graph.invalid").
 /// LowerMaterialAsset applies it; an editor applies it to the graph being edited.

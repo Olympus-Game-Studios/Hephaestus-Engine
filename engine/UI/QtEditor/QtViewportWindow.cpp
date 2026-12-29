@@ -3,8 +3,6 @@
  * @brief Implementation of the native Qt window for Vulkan viewport.
  */
 
-#if HEPHAESTUS_EDITOR_QT_UI
-
 #include "QtViewportWindow.h"
 
 #ifdef __APPLE__
@@ -539,5 +537,3 @@ void QtViewportWindow::ReleaseCursor()
 
 } // namespace QtEditor
 } // namespace Hephaestus
-
-#endif // HEPHAESTUS_EDITOR_QT_UI

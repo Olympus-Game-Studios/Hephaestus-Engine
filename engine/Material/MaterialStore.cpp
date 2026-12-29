@@ -14,7 +14,7 @@ const char* MaterialKindName(MaterialKind kind)
     return "runtime";
 }
 
-MaterialId MaterialStore::Create(MaterialKind kind, const MaterialComponent* values, MaterialId parent)
+MaterialId MaterialStore::Create(MaterialKind kind, const RenderMaterial* values, MaterialId parent)
 {
     uint32_t index;
     if (!m_free.empty()) {
@@ -44,7 +44,7 @@ void MaterialStore::Destroy(MaterialId id)
     --m_live;
 }
 
-void MaterialStore::Changed(MaterialId id, const MaterialComponent* values)
+void MaterialStore::Changed(MaterialId id, const RenderMaterial* values)
 {
     if (!find(id)) return;
     Entry& entry = m_entries[id.index];
@@ -61,7 +61,7 @@ const MaterialStore::Entry* MaterialStore::find(MaterialId id) const
 
 bool MaterialStore::IsValid(MaterialId id) const { return find(id) != nullptr; }
 
-const MaterialComponent* MaterialStore::Values(MaterialId id) const
+const RenderMaterial* MaterialStore::Values(MaterialId id) const
 {
     const Entry* entry = find(id);
     return entry ? entry->values : nullptr;

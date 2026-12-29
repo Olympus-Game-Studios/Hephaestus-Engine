@@ -11,7 +11,7 @@
 #include "Gfx/StandardMaterialCompiler.h"
 #include "Material/UniversalMaterial.h"
 #include "Render/RenderMaterialRegistry.h"
-#include "Render/RenderScene.h"
+#include "Scene/SceneSync.h"
 #include "Scene/Components.h"
 #include "Scene/Scene.h"
 
@@ -126,7 +126,7 @@ void Frame(RenderMaterialCache& cache, const RenderScene* render, FakeSource& so
     for (const RenderObject* object : render->Objects()) cache.Record(*render, *object, source);
 }
 
-const RenderMaterialCache::Slot& SlotOf(RenderMaterialCache& cache, const RenderScene& render, FakeSource& source,
+const RenderMaterialCache::Slot& SlotOf(RenderMaterialCache& cache, const SceneSync& render, FakeSource& source,
                                         Entity entity)
 {
     const RenderObject* object = render.FindByEntity(static_cast<entt::entity>(entity));
@@ -291,7 +291,7 @@ void TestRecordCaches()
     source.assets["b.hematerial"].albedo = Vec3(0.9f, 0.1f, 0.1f);
 
     Scene scene("Materials");
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> shared, own;
     for (int i = 0; i < 1000; ++i) shared.push_back(AddMesh(scene, Vec3(float(i), 0, 0), "a.hematerial"));
     for (int i = 0; i < 1000; ++i) {
@@ -445,7 +445,7 @@ void TestRandomized()
     const char* paths[] = {"a", "b", "c", "d"};
     for (const char* path : paths) source.assets[path].albedo = Vec3(float(path[0]), 0, 0);
     Scene scene("Random");
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> entities;
     std::mt19937 rng(11);
     for (int frame = 0; frame < 300; ++frame) {
@@ -598,7 +598,7 @@ void TestSelectiveInvalidation()
     source.assets["b"].albedo = Vec3(0.2f, 0, 0);
     source.assets["c"].albedo = Vec3(0.3f, 0, 0);
     Scene scene("Selective");
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> onA, onB, own;
     for (int i = 0; i < 1000; ++i) onA.push_back(AddMesh(scene, Vec3(float(i), 0, 0), "a"));
     for (int i = 0; i < 1000; ++i) onB.push_back(AddMesh(scene, Vec3(float(i), 1, 0), "b"));
@@ -757,16 +757,16 @@ void TestMaterialIdentities()
     auto shared = std::make_shared<MaterialStore>();
     const RenderSceneSyncOptions sync{false, nullptr, shared};
     Scene scene("Identity");
-    RenderScene render;
+    SceneSync render;
     Entity e = AddMesh(scene, {});
     e.AddComponent<MaterialComponent>().albedo = Vec3(0.5f, 0.5f, 0.5f);
     Entity twin = AddMesh(scene, Vec3(1, 0, 0));
     twin.AddComponent<MaterialComponent>().albedo = Vec3(0.5f, 0.5f, 0.5f);
     Entity bare = AddMesh(scene, Vec3(2, 0, 0)); // no MaterialComponent
     render.Synchronize(scene, sync);
-    auto record = [](const RenderScene& in, Entity entity) { return in.FindByEntity(static_cast<entt::entity>(entity)); };
-    auto idOf = [&](const RenderScene& in, Entity entity) { return record(in, entity)->materialId; };
-    auto request = [&](const RenderScene& in, Entity entity) { return in.RequestMaterialId(record(in, entity)->id); };
+    auto record = [](const SceneSync& in, Entity entity) { return in.FindByEntity(static_cast<entt::entity>(entity)); };
+    auto idOf = [&](const SceneSync& in, Entity entity) { return record(in, entity)->materialId; };
+    auto request = [&](const SceneSync& in, Entity entity) { return in.RequestMaterialId(record(in, entity)->id); };
     CHECK(!idOf(render, e) && !idOf(render, twin) && shared->LiveCount() == 0); // nothing asked yet
     CHECK(!request(render, bare) && shared->LiveCount() == 0);                   // no copy, no identity
     const uint64_t stampBefore = record(render, e)->contentSync;
@@ -809,14 +809,14 @@ void TestMaterialIdentities()
     CHECK(next->LiveCount() == 0);
     {
         const std::weak_ptr<MaterialStore> watch = next;
-        RenderScene temporary;
+        SceneSync temporary;
         temporary.Synchronize(scene, {false, nullptr, next});
         CHECK(next->LiveCount() == 0 && request(temporary, e) && next->LiveCount() == 1);
         next.reset(); // the renderer is destroyed first
         CHECK(!watch.expired());
     }
     // Without a store, records keep their values without an identity (probe bake extraction, verify mode).
-    RenderScene anonymous;
+    SceneSync anonymous;
     anonymous.Synchronize(scene);
     CHECK(record(anonymous, e)->material && !idOf(anonymous, e) && !request(anonymous, e));
 
@@ -829,7 +829,7 @@ void TestMaterialIdentities()
     FakeSource source(*shared);
     source.assets["a"].albedo = Vec3(0.3f, 0, 0);
     Scene pair("Pair");
-    RenderScene pairRender;
+    SceneSync pairRender;
     Entity left = AddMesh(pair, {});
     left.AddComponent<MaterialComponent>().albedo = Vec3(0.3f, 0, 0);
     Entity right = AddMesh(pair, Vec3(2, 0, 0));
@@ -959,7 +959,7 @@ void TestStandardCompilation()
     red.albedo = Vec3(0.3f, 0, 0);
     source.Load("a", red);
     Scene scene("Standard");
-    RenderScene render;
+    SceneSync render;
     std::vector<Entity> own;
     for (int i = 0; i < 50; ++i) {
         Entity e = AddMesh(scene, Vec3(float(i), 0, 0));
@@ -1058,7 +1058,7 @@ void TestStandardCompilation()
     // Scene switch: every record's entry is released. The asset's shared entry stays for reuse (the bounded
     // retention of shared entries, I1), so the default and that one remain.
     Scene other("Other");
-    RenderScene otherRender;
+    SceneSync otherRender;
     otherRender.Synchronize(other, sync);
     cache.BeginFrame(&otherRender);
     CHECK(registry.LiveCount() == 2);
@@ -1084,7 +1084,7 @@ void Bench()
         RenderMaterialCache cache(registry, *store);
         FakeSource source(*store);
         Scene scene("Bench");
-        RenderScene render;
+        SceneSync render;
         std::vector<Entity> entities;
         for (int i = 0; i < count; ++i) {
             entities.push_back(AddMesh(scene, Vec3(float(i), 0, 0)));

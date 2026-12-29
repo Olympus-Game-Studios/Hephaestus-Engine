@@ -47,6 +47,10 @@ inline std::filesystem::path ResourceRootFor(const std::filesystem::path& execut
 std::filesystem::path ExecutablePath();
 std::filesystem::path ExecutableDirectory();
 
+std::filesystem::path RuntimeResourceRootFor(const std::filesystem::path& executableDirectory);
+
+std::filesystem::path RuntimeResourceRoot();
+
 // %LOCALAPPDATA%\<appName> on Windows, where logs and crash dumps go so the install folder
 // stays read-only; empty on other platforms or when Windows can't provide the folder.
 std::filesystem::path LocalAppDataFor(const std::filesystem::path& appName);

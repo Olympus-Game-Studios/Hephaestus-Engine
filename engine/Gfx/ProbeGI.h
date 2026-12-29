@@ -23,7 +23,7 @@ namespace Hephaestus {
 
 class RenderScene;
 
-// Only the first enabled ProbeVolumeComponent that is baked, or that asks for hardware ray tracing on a GPU
+// Only the first enabled RenderProbeVolume that is baked, or that asks for hardware ray tracing on a GPU
 // that supports it, is lit.
 class ProbeGI {
 public:

@@ -31,6 +31,14 @@ bool Check(bool condition, const std::string& message) {
     return condition;
 }
 
+bool CheckBudget(double measuredMs, double budgetMs, const std::string& message) {
+    if (!HEPHAESTUS_TIMING_BUDGETS) {
+        std::cout << "[timing not enforced in an unoptimised build] " << message << " (" << measuredMs << " ms)\n";
+        return true;
+    }
+    return Check(measuredMs < budgetMs, message + " (" + std::to_string(measuredMs) + " ms)");
+}
+
 bool Near(float a, float b, float eps = 1e-3f) { return std::fabs(a - b) <= eps; }
 
 } // namespace

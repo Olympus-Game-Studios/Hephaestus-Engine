@@ -15,9 +15,9 @@ bool Same(const Mat4& a, const Mat4& b)
 
 } // namespace
 
-float LightImportance(const RenderLight& renderLight, const LightView& view)
+float LightImportance(const RenderLightRecord& renderLight, const LightView& view)
 {
-    const LightComponent& light = renderLight.light;
+    const RenderLight& light = renderLight.light;
     const float range = std::max(light.range, 0.01f);
     const Vec3 toLight = vsub(renderLight.position, view.position);
     const float distance = vlen(toLight);
@@ -30,15 +30,15 @@ float LightImportance(const RenderLight& renderLight, const LightView& view)
     float importance =
         std::max(light.intensity, 0.0f) * std::max({light.color.x, light.color.y, light.color.z, 0.0f}) * coverage;
     switch (light.shadowPriority) {
-        case LightComponent::ShadowPriority::Low: importance *= 0.25f; break;
-        case LightComponent::ShadowPriority::High: importance *= 4.0f; break;
-        case LightComponent::ShadowPriority::Always: importance += 1e20f; break;
+        case RenderLight::ShadowPriority::Low: importance *= 0.25f; break;
+        case RenderLight::ShadowPriority::High: importance *= 4.0f; break;
+        case RenderLight::ShadowPriority::Always: importance += 1e20f; break;
         default: break;
     }
     return importance;
 }
 
-void LocalShadowSlots::Assign(bool points, const std::vector<const RenderLight*>& candidates, uint32_t limit,
+void LocalShadowSlots::Assign(bool points, const std::vector<const RenderLightRecord*>& candidates, uint32_t limit,
                               const LightView& view, float fade)
 {
     Holder* const first = m_holders.data() + (points ? 0 : kPointLights);
@@ -52,7 +52,7 @@ void LocalShadowSlots::Assign(bool points, const std::vector<const RenderLight*>
 
     m_ranked.clear();
     const bool contested = candidates.size() > limit;
-    for (const RenderLight* light : candidates) {
+    for (const RenderLightRecord* light : candidates) {
         m_ranked.emplace_back(contested ? LightImportance(*light, view) * (in(chosen, light->entityId) ? 1.5f : 1.0f) : 1.0f,
                               light);
     }
@@ -90,7 +90,7 @@ void LocalShadowSlots::Assign(bool points, const std::vector<const RenderLight*>
     }
 }
 
-const LocalShadowSlots::Holder* LocalShadowSlots::find(const RenderLight& light) const
+const LocalShadowSlots::Holder* LocalShadowSlots::find(const RenderLightRecord& light) const
 {
     const bool point = light.light.type == LightType::Point;
     const auto first = m_holders.begin() + (point ? 0 : kPointLights);
@@ -99,7 +99,7 @@ const LocalShadowSlots::Holder* LocalShadowSlots::find(const RenderLight& light)
     return holder == last ? nullptr : &*holder;
 }
 
-int LocalShadowSlots::Tile(const RenderLight& light) const
+int LocalShadowSlots::Tile(const RenderLightRecord& light) const
 {
     const Holder* holder = find(light);
     if (!holder) return -1;
@@ -107,7 +107,7 @@ int LocalShadowSlots::Tile(const RenderLight& light) const
     return static_cast<int>(slot < kPointLights ? slot * 6 : kPointLights * 6 + slot - kPointLights);
 }
 
-float LocalShadowSlots::Strength(const RenderLight& light) const
+float LocalShadowSlots::Strength(const RenderLightRecord& light) const
 {
     const Holder* holder = find(light);
     return holder ? holder->strength : 0.0f;

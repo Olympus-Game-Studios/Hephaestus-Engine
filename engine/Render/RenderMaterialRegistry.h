@@ -178,7 +178,7 @@ class RenderMaterialCache {
 public:
     struct Slot {
         MaterialId id;                               ///< none: the default, or values without an identity
-        const MaterialComponent* material = nullptr; ///< its values when resolved; null: the default
+        const RenderMaterial* material = nullptr; ///< its values when resolved; null: the default
         uint32_t entry = RenderMaterialRegistry::kDefault;
         bool program = false;
     };

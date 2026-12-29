@@ -37,6 +37,7 @@
 #include "../../Core/EditorContext.h"
 #include "../../Core/EditorCameraController.h"
 #include "../../Scene/SceneAuthoring.h"
+#include "../../Scene/SceneSync.h"
 #include "../../Automation/AutomationBackend.h"
 #include "../../Core/PlayModeManager.h"
 #include "../../Construction/ConstructionSystem.h"
@@ -53,7 +54,8 @@ class PluginScriptHost;
 class ScriptEngine;
 class AudioEngine;
 struct GLFWwindow;
-struct MeshRendererComponent;
+struct RenderMesh;
+using MeshRendererComponent = RenderMesh;
 
 namespace Physics {
 class JoltPhysicsEngine;
@@ -527,7 +529,7 @@ private:
     // Shared frame renderer
     std::unique_ptr<Hephaestus::Renderer> m_frameRenderer;
     // Render-relevant state extracted from the active scene once per frame, just before RenderFrame.
-    Hephaestus::RenderScene m_renderScene;
+    Hephaestus::SceneSync m_renderScene;
     std::function<void(float dt)> m_preRenderCallback;
     std::function<void()> m_beforePlayCallback;
     std::vector<EditorDebugLine> m_debugLines;

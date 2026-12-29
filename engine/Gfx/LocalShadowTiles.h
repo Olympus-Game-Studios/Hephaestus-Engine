@@ -18,7 +18,7 @@ struct LightView {
 /// How much a local light adds to what the view sees: its brightness times how much of the view its reach covers (all of
 /// it with the camera inside, its angular size squared from outside, nothing when its reach is wholly out of view),
 /// weighted by the artist's shadow priority.
-float LightImportance(const RenderLight& light, const LightView& view);
+float LightImportance(const RenderLightRecord& light, const LightView& view);
 
 /**
  * Which lights hold the shadow atlas's tiles: up to 4 point lights with six tiles each (0 to 23), then up to 8 spot and
@@ -33,24 +33,24 @@ public:
     /// until another is clearly more important, so shadows do not come and go as a camera moves between similar lights.
     /// When one does take over, the old shadow fades out before its tiles are handed on and the new one fades in.
     /// fade: the share of a fade that passes with this call; 1: at once (a camera cut).
-    void Assign(bool points, const std::vector<const RenderLight*>& candidates, uint32_t limit, const LightView& view,
+    void Assign(bool points, const std::vector<const RenderLightRecord*>& candidates, uint32_t limit, const LightView& view,
                 float fade = 1.0f);
     /// The light's first tile since the last Assign of its kind; -1: it has none.
-    int Tile(const RenderLight& light) const;
+    int Tile(const RenderLightRecord& light) const;
     /// How far that shadow is faded in, 0 to 1.
-    float Strength(const RenderLight& light) const;
+    float Strength(const RenderLightRecord& light) const;
 
 private:
     struct Holder {
-        uint32_t light = UINT32_MAX; ///< RenderLight::entityId; UINT32_MAX: free
+        uint32_t light = UINT32_MAX; ///< RenderLightRecord::entityId; UINT32_MAX: free
         float strength = 0.0f;
     };
-    const Holder* find(const RenderLight& light) const;
+    const Holder* find(const RenderLightRecord& light) const;
 
     std::array<Holder, kPointLights + kSpotLights> m_holders;
     std::vector<uint32_t> m_chosen[2]; ///< [spot]: the lights the last Assign wanted to have tiles
     std::vector<uint32_t> m_bare[2];   ///< [spot]: those that lit the view without a shadow then
-    std::vector<std::pair<float, const RenderLight*>> m_ranked;
+    std::vector<std::pair<float, const RenderLightRecord*>> m_ranked;
 };
 
 /**

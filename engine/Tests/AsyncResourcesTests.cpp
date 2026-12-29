@@ -14,6 +14,7 @@
 #include "Scene/Components.h"
 #include "Scene/Entity.h"
 #include "Scene/Scene.h"
+#include "Scene/SceneSync.h"
 #include "Scene/ScenePreparation.h"
 #include "Scene/SceneSerializer.h"
 
@@ -48,7 +49,7 @@ void WriteCube(const fs::path& file)
 }
 
 // Renders until `done` holds (or ten seconds pass).
-bool RenderUntil(Hephaestus::Renderer& renderer, Hephaestus::RenderScene& records, Scene& scene, const std::function<bool()>& done)
+bool RenderUntil(Hephaestus::Renderer& renderer, Hephaestus::SceneSync& records, Scene& scene, const std::function<bool()>& done)
 {
     Hephaestus::FrameRenderConfig config;
     config.isPlaying = true;
@@ -124,7 +125,7 @@ int main()
         renderer.SetAsyncResources(true);
 
         Scene scene;
-        Hephaestus::RenderScene records;
+        Hephaestus::SceneSync records;
         const auto request = [&] {
             records.Synchronize(scene, renderer.SceneSyncOptions(false));
             renderer.PrepareScene(records);
