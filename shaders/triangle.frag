@@ -177,8 +177,9 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0) {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
 }
 
-// Cook-Torrance: the light a surface sends to V of what arrives along L, cosine included.
-vec3 reflectedLight(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic, float roughness, vec3 F0) {
+// Cook-Torrance: the light a surface sends to V of what arrives along L, cosine included. The diffuse part has its own
+// cosine, because a panel's diffuse light comes from another of its points than its highlight.
+vec3 reflectedLight(vec3 N, vec3 V, vec3 L, float diffuseCosine, vec3 albedo, float metallic, float roughness, vec3 F0) {
     vec3 H = normalize(V + L);
     float NDF = DistributionGGX(N, H, roughness);
     float G = GeometrySmith(N, V, L, roughness);
@@ -186,7 +187,7 @@ vec3 reflectedLight(vec3 N, vec3 V, vec3 L, vec3 albedo, float metallic, float r
     float NdotL = max(dot(N, L), 0.0);
     vec3 specular = NDF * G * F / (4.0 * max(dot(N, V), 0.0) * NdotL + 0.0001);
     vec3 kD = (vec3(1.0) - F) * (1.0 - metallic); // what is not reflected; metals have no diffuse
-    return (kD * albedo / PI + specular) * NdotL;
+    return kD * albedo / PI * diffuseCosine + specular * NdotL;
 }
 
 // Rougher surfaces read a blurrier (smaller) mip of the environment.
@@ -650,8 +651,9 @@ vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
 }
 
 // A glowing rectangle, by representative points: diffuse from the panel's point nearest the surface, specular from the
-// point nearest the reflected view ray, so a panel lights softly and shows as a shape in glossy surfaces.
-vec3 areaLight(GridLight light, float range, vec3 N, vec3 V, vec3 albedo, float metallic, float roughness, vec3 F0) {
+// point nearest the reflected view ray, so a panel lights softly and shows as a shape in glossy surfaces. Gives the
+// highlight's direction and the diffuse cosine for reflectedLight, and returns the panel's strength here.
+float areaLight(GridLight light, float range, vec3 N, vec3 V, out vec3 L, out float diffuseCosine) {
     vec3 center = light.positionRange.xyz;
     vec3 facing = light.directionInner.xyz;
     vec3 right = light.attenuation.xyz;
@@ -662,7 +664,6 @@ vec3 areaLight(GridLight light, float range, vec3 N, vec3 V, vec3 albedo, float 
     vec3 nearest = center + right * at.x + up * at.y;
     vec3 toNearest = nearest - fragWorldPos;
     float distance = length(toNearest);
-    if (distance > range) return vec3(0.0);
     vec3 Ld = toNearest / max(distance, 1e-4);
     vec3 R = reflect(-V, N);
     vec3 glint = nearest;
@@ -672,16 +673,10 @@ vec3 areaLight(GridLight light, float range, vec3 N, vec3 V, vec3 albedo, float 
         at = clamp(vec2(dot(hit, right), dot(hit, up)), -halfSize, halfSize);
         glint = center + right * at.x + up * at.y;
     }
-    vec3 Ls = normalize(glint - fragWorldPos);
-    float emission = max(dot(facing, -Ld), 0.0); // a panel is brightest straight on
-    vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.w * dynamicFalloff(distance, range) * emission;
-    vec3 H = normalize(V + Ls);
-    float NdotLs = max(dot(N, Ls), 0.0);
-    vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
-    vec3 specular = DistributionGGX(N, H, roughness) * GeometrySmith(N, V, Ls, roughness) * F /
-                    (4.0 * max(dot(N, V), 0.0) * NdotLs + 0.0001);
-    vec3 kD = (vec3(1.0) - F) * (1.0 - metallic);
-    return (kD * albedo / PI * max(dot(N, Ld), 0.0) + specular * NdotLs) * radiance;
+    L = normalize(glint - fragWorldPos);
+    diffuseCosine = max(dot(N, Ld), 0.0);
+    // A panel is brightest straight on.
+    return dynamicFalloff(distance, range) * max(dot(facing, -Ld), 0.0);
 }
 
 // The editor's Levels view (which version each mesh draws; blue: it has surface detail) and Light cost view (how many
@@ -756,7 +751,7 @@ void main() {
     if (lighting.dirLightDirIntensity.w > 0.0 && dot(N, normalize(-lighting.dirLightDirIntensity.xyz)) > 0.0) {
         vec3 L = normalize(-lighting.dirLightDirIntensity.xyz);
         float shadowFactor = sampleDirectionalShadow(fragLightSpacePos, N, L);
-        Lo += reflectedLight(N, V, L, albedo, metallic, roughness, F0) *
+        Lo += reflectedLight(N, V, L, max(dot(N, L), 0.0), albedo, metallic, roughness, F0) *
               (lighting.dirLightColor.rgb * lighting.dirLightDirIntensity.w * shadowFactor);
     }
 
@@ -778,17 +773,18 @@ void main() {
         // One spotShadow call for spot and area lights: a second one, even removed by EXTENDED_LIGHTING, stops the
         // driver from inlining it and costs every scene with local lights.
         vec4 shadow = vec4(light.shadow.xy, range, light.shadow.w);
+        float diffuseCosine = max(dot(N, L), 0.0);
         float atten;
         if (light.shadow.z > 1.5) {
             float cone = area ? 1.0 : calculateSpotlightFalloff(light.directionInner.xyz, -L, light.directionInner.w, light.attenuation.w);
             if (cone <= 0.0) continue;
-            atten = (area ? 1.0 : calculateAttenuation(distance, light.attenuation.xyz) * cone) * spotShadow(shadow, lightPos);
+            float reach = area ? areaLight(light, range, N, V, L, diffuseCosine) : calculateAttenuation(distance, light.attenuation.xyz) * cone;
+            atten = reach * spotShadow(shadow, lightPos);
         } else {
             atten = (light.shadow.z > 0.5 ? dynamicFalloff(distance, range) : calculateAttenuation(distance, light.attenuation.xyz)) *
                     pointShadow(shadow, lightPos);
         }
-        Lo += (area ? areaLight(light, range, N, V, albedo, metallic, roughness, F0)
-                    : reflectedLight(N, V, L, albedo, metallic, roughness, F0) * light.colorIntensity.rgb * light.colorIntensity.w) * atten;
+        Lo += reflectedLight(N, V, L, diffuseCosine, albedo, metallic, roughness, F0) * (light.colorIntensity.rgb * light.colorIntensity.w * atten);
     }
 
     // ── Ambient Lighting ─────────────────────────────────────
