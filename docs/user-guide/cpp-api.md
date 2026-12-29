@@ -59,7 +59,7 @@ A few conventions:
 hp::SpawnOptions options;
 options.position = hp::Vec3{0, 1, 0};
 options.vars.emplace_back("health", 40);
-hp::Entity enemy = hp::Scene::Instantiate("assets/prefabs/Enemy.hpprefab", options);
+hp::Entity enemy = hp::Scene::Instantiate("assets/prefabs/Enemy.heprefab", options);
 ```
 
 ## Time, application and logging

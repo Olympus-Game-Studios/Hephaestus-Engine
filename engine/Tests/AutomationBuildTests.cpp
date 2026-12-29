@@ -158,11 +158,11 @@ int main()
     ok &= Check(backend.m_buildStarts == 0, "rejected package does not start a build");
 
     auto validated = Call(service, "build.validate",
-                          {{"configuration", "Development"}, {"startupScene", "assets/scenes/A.hpscene"}});
+                          {{"configuration", "Development"}, {"startupScene", "assets/scenes/A.hescene"}});
     ok &= Check(validated.Ok() && validated.value.value("state", "") == "succeeded" &&
                     validated.value.value("action", "") == "validate",
                 "build.validate completes with the recorded action");
-    ok &= Check(backend.m_lastRequest.startupScene == "assets/scenes/A.hpscene",
+    ok &= Check(backend.m_lastRequest.startupScene == "assets/scenes/A.hescene",
                 "build.validate forwards the startup scene");
     ok &= Check(validated.value["problems"].is_array() && validated.value["problems"].size() == 1 &&
                     validated.value["problems"][0].value("severity", "") == "warning",

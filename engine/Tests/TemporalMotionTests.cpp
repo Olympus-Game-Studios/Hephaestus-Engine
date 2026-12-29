@@ -35,18 +35,19 @@ struct Case {
     double worst;        // the same for the worst single frame
 };
 
-// Measured on an RTX 4090; each limit leaves about 5% over what was measured.
+// Measured on an RTX 4090 at each of the 8 jitter phases a run can start from (which one depends on how many frames
+// loading took); each limit leaves about 5% over the worst of them.
 const Case kCases[] = {
     {"still", "Camera", "", 0.64, 0.66},
-    {"sideways", "Camera", "t:Translate(0.03, 0, 0)", 0.87, 0.94},
-    {"forward", "Camera", "t:Translate(0, 0, -0.03)", 0.95, 0.99},
-    {"turn", "Camera", "t:Rotate(0, 0.4, 0)", 1.02, 1.19},
-    {"stop", "Camera", "if n < EVENT then t:Translate(0.03, 0, 0) end", 0.78, 0.94},
-    {"cut", "Camera", "if n == EVENT then t:SetPosition(-7, 3, 6) t:Rotate(0, -45, 0) end", 0.56, 0.66},
-    {"moving object", "Ball", "t:SetPosition(-3 + n * 0.07, 1.2, 4)", 0.82, 0.95},
-    {"spinning object", "Spinner", "t:Rotate(0, 5, 3)", 0.90, 1.00},
+    {"sideways", "Camera", "t:Translate(0.03, 0, 0)", 0.87, 0.99},
+    {"forward", "Camera", "t:Translate(0, 0, -0.03)", 0.95, 1.04},
+    {"turn", "Camera", "t:Rotate(0, 0.4, 0)", 1.02, 1.36},
+    {"stop", "Camera", "if n < EVENT then t:Translate(0.03, 0, 0) end", 0.78, 0.96},
+    {"cut", "Camera", "if n == EVENT then t:SetPosition(-7, 3, 6) t:Rotate(0, -45, 0) end", 0.56, 0.78},
+    {"moving object", "Ball", "t:SetPosition(-3 + n * 0.07, 1.2, 4)", 0.82, 0.99},
+    {"spinning object", "Spinner", "t:Rotate(0, 5, 3)", 0.90, 1.06},
     {"object removed", "Ball", "if n == EVENT then Mesh.setVisible(false) end", 0.66, 0.68},
-    {"glass", "Glass", "t:SetPosition(-2 + n * 0.05, 1.5, 5)", 0.92, 1.06},
+    {"glass", "Glass", "t:SetPosition(-2 + n * 0.05, 1.5, 5)", 0.92, 1.21},
 };
 
 void Write(const fs::path& path, const std::string& text)
@@ -110,7 +111,7 @@ void WriteProject(const fs::path& root)
         std::string body = test.body;
         for (size_t at; (at = body.find("EVENT")) != std::string::npos;) body.replace(at, 5, std::to_string(kEvent));
         const std::string file = std::string("assets/scripts/") + test.name + ".lua";
-        Write(root / file, "local n = 0\nfunction onUpdate(dt)\n  n = n + 1\n  local t = this:GetTransform()\n  " + body + "\nend\n");
+        Write(root / file, "local n = 0\nfunction onUpdate(dt)\n  if dt == 0 then return end -- while the scene loads\n  n = n + 1\n  local t = this:GetTransform()\n  " + body + "\nend\n");
         const auto script = [&](const char* entity) { return std::string(entity) == test.entity ? file : std::string(); };
         std::string scene = R"({"scene":{"name":"Motion","version":"1.0"},"environment":{"skybox":"","ambientColor":[0.12,0.13,0.16],"ambientIntensity":0.4},"entities":[)";
         scene += Entity(1, "Sun", "0,20,0", "-0.9,0.6,0", "1,1,1",
@@ -127,7 +128,7 @@ void WriteProject(const fs::path& root)
         if (std::string(test.entity) == "Glass") {
             scene += "," + Entity(10, "Glass", "0,1.5,5", "0,0,0", "1.6,1.6,1.6", Mesh("sphere", "glass"), script("Glass"));
         }
-        Write(root / "assets/scenes" / (std::string(test.name) + ".hpscene"), scene + "]}");
+        Write(root / "assets/scenes" / (std::string(test.name) + ".hescene"), scene + "]}");
     }
 }
 
@@ -143,7 +144,7 @@ bool Draw(const fs::path& game, const fs::path& root, const Case& test, const st
     Write(root / ".hephaestus/graphics.json", R"({"defaultRenderer":"standard.fidelity","profiles":{"high":{"settings":{)" + settings + "}}}}");
     const fs::path log = root / (std::string(test.name) + ".log");
     const auto file = [&](int frame) { return (out / (std::to_string(frame) + ".png")).string(); };
-    std::string command = "\"" + game.string() + "\" --scene \"" + (root / "assets/scenes" / (std::string(test.name) + ".hpscene")).string() +
+    std::string command = "\"" + game.string() + "\" --scene \"" + (root / "assets/scenes" / (std::string(test.name) + ".hescene")).string() +
                           "\" --renderer standard.fidelity --quality high --windowed --no-vsync --width " + std::to_string(kWidth * scale) +
                           " --height " + std::to_string(kHeight * scale) + " --benchmark \"" + (out / "run.csv").string() +
                           "\" --benchmark-fixed-step 0.0166667 --benchmark-seconds " + std::to_string((kLast + 20) / 60.0);

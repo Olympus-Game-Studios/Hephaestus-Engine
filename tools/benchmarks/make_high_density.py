@@ -7,8 +7,8 @@ It makes three generated meshes under assets/meshes/Benchmark (no third-party ar
   Rock.glb  - a noisy icosphere, 81,920 triangles, two materials (top and bottom halves)
   Knot.glb  - a torus knot tube, 73,728 triangles, one material
   Cards.glb - 400 loose foliage-like cards, 800 triangles (too small and too open to decimate)
-and assets/scenes/Benchmarks/HighDensity.hpscene with 576 of them on a 24 x 24 grid around a fixed camera, a
-ground and a shadowing sun, plus ManyInstances.hpscene with 4,096 small cubes (many identical draws) and ManyLights.hpscene with 256 point
+and assets/scenes/Benchmarks/HighDensity.hescene with 576 of them on a 24 x 24 grid around a fixed camera, a
+ground and a shadowing sun, plus ManyInstances.hescene with 4,096 small cubes (many identical draws) and ManyLights.hescene with 256 point
 lights over 1,024 cubes. Rerunning overwrites those files only.
 """
 import json
@@ -161,7 +161,7 @@ def main():
         os.makedirs(root, exist_ok=True)
         with open(project, 'w') as f:
             json.dump({'formatVersion': 1, 'name': 'Benchmarks', 'description': 'Generated benchmark scenes',
-                       'defaultScene': 'assets/scenes/Benchmarks/HighDensity.hpscene'}, f, indent=4)
+                       'defaultScene': 'assets/scenes/Benchmarks/HighDensity.hescene'}, f, indent=4)
     meshes = os.path.join(root, 'assets', 'meshes', 'Benchmark')
     scenes = os.path.join(root, 'assets', 'scenes', 'Benchmarks')
     os.makedirs(meshes, exist_ok=True)
@@ -196,7 +196,7 @@ def main():
                                  'meshImported': True, 'backfaceCulling': kind != 'Cards'}})
     scene = {'schema': 'HephaestusScene', 'version': 1, 'name': 'HighDensity', 'entityCount': len(entities),
              'prefabInstanceCount': 0, 'prefabInstances': [], 'entities': entities}
-    with open(os.path.join(scenes, 'HighDensity.hpscene'), 'w') as f:
+    with open(os.path.join(scenes, 'HighDensity.hescene'), 'w') as f:
         json.dump(scene, f, indent=1)
 
     # Many small identical draws (instance batching measurements): 4,096 cubes around the same camera.
@@ -209,7 +209,7 @@ def main():
                 'MeshRenderer': {'visible': True, 'hideInGame': False, 'meshSource': 'builtin://cube',
                                  'meshImported': False, 'backfaceCulling': True}})
     scene = dict(scene, name='ManyInstances', entityCount=len(entities), entities=entities)
-    with open(os.path.join(scenes, 'ManyInstances.hpscene'), 'w') as f:
+    with open(os.path.join(scenes, 'ManyInstances.hescene'), 'w') as f:
         json.dump(scene, f, indent=1)
 
     # Many lights (Adaptive Lighting): 1,024 cubes under 256 coloured point lights and a dim sun.
@@ -230,9 +230,9 @@ def main():
                 'Light': {'type': 'Point', 'enabled': True, 'color': colour, 'intensity': 4.0, 'range': 8.0,
                           'castsShadow': False}})
     scene = dict(scene, name='ManyLights', entityCount=len(entities), entities=entities)
-    with open(os.path.join(scenes, 'ManyLights.hpscene'), 'w') as f:
+    with open(os.path.join(scenes, 'ManyLights.hescene'), 'w') as f:
         json.dump(scene, f, indent=1)
-    print('wrote', meshes, 'and', os.path.join(scenes, 'HighDensity.hpscene'))
+    print('wrote', meshes, 'and', os.path.join(scenes, 'HighDensity.hescene'))
 
 
 if __name__ == '__main__':

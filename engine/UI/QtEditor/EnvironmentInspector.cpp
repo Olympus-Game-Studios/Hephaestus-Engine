@@ -462,7 +462,7 @@ void EnvironmentInspector::browseHDRI()
 void EnvironmentInspector::reloadHDRI()
 {
     // Clearing and re-setting the path forces the renderer to reload the texture
-    // (EngineFrameRenderer detects path changes and calls m_skybox.LoadHDRI())
+    // (EngineFrameRenderer detects path changes and derives the sky, reflections and irradiance again)
     if (!m_ctx || !m_ctx->HasActiveScene()) return;
 
     auto& reg = m_ctx->GetActiveScene()->GetRegistry();

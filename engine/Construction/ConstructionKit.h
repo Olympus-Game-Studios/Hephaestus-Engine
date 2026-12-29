@@ -22,7 +22,7 @@ struct KitPiece {
     bool variant = false;        // placed only where it is swapped in by hand, never chosen by the kit
 };
 
-// A .hpkit file: the prefab pieces that dress a wall.
+// A .hekit file: the prefab pieces that dress a wall.
 struct KitDefinition {
     std::string name;
     std::vector<KitPiece> pieces;

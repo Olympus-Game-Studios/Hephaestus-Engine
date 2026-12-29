@@ -36,6 +36,6 @@ An atlas plugin can register `.hpatlas` and `.hpatlasmodel`, create an integrate
 - Plugin importers are exposed from the Content Browser creation menu; richer batch-import options are deferred.
 - Viewport tools can contribute commands/context actions, but continuous pointer/raycast input is not public yet.
 - Runtime/hybrid types are recognized for forward compatibility; packaged-game loading and runtime staging are not enabled.
-- `File -> Open Plugin` is deferred. A `.hpplugin` already defines a root with `Content`, `Source`, and `Resources`, and its mounted-content abstraction is independent of `ProjectContext`, so a shared workspace facade can be added without cloning the project system.
+- `File -> Open Plugin` is deferred. A `.heplugin` already defines a root with `Content`, `Source`, and `Resources`, and its mounted-content abstraction is independent of `ProjectContext`, so a shared workspace facade can be added without cloning the project system.
 
 Future capability interfaces should be added beside the existing Editor, Assets, Scene, Project, Settings, and Undo services. Rendering, Physics, Audio, Networking, and Runtime capabilities must remain explicit opt-in groups rather than arbitrary internal pointers.

@@ -468,7 +468,7 @@ bool TestSceneSerializeCharacter() {
     Scene scene("CharacterSerialize");
     Entity entity = scene.CreateEntity("Cultist");
     auto& character = entity.AddComponent<CharacterComponent>();
-    character.characterPath = "assets/characters/Cultist.hpcharacter";
+    character.characterPath = "assets/characters/Cultist.hecharacter";
     character.defaultAnimation = "Idle";
     character.playbackSpeed = 1.25f;
     character.runController = false;

@@ -198,12 +198,12 @@ def generate(project, character=None, character_clip="Walk"):
     hdris.mkdir(parents=True, exist_ok=True)
     shutil.copy2(REPO / "assets" / "textures" / "hdris" / "studio_garden_1k.hdr", hdris / "studio_garden_1k.hdr")
     for name in ("MultiMaterialRuntimeTest", "EnvironmentReflectionTest"):
-        shutil.copy2(REPO / "assets" / "scenes" / f"{name}.hpscene", scenes / f"{name}.hpscene")
+        shutil.copy2(REPO / "assets" / "scenes" / f"{name}.hescene", scenes / f"{name}.hescene")
 
     empty = SceneBuilder("Bench_Empty")
     empty.sun()
     empty.camera((0, 3, 10))
-    empty.write(scenes / "Bench_Empty.hpscene")
+    empty.write(scenes / "Bench_Empty.hescene")
 
     static = SceneBuilder("Bench_Static")
     static.sun()
@@ -213,7 +213,7 @@ def generate(project, character=None, character_clip="Walk"):
         shape = "builtin://sphere" if i % 2 else "builtin://cube"
         static.add(f"Static_{i}", {"Transform": transform((x, 0.5, z)), "MeshRenderer": mesh(shape),
                                    "Material": material(palette(i), (i % 4) / 3, 0.2 + (i % 5) / 6)})
-    static.write(scenes / "Bench_Static.hpscene")
+    static.write(scenes / "Bench_Static.hescene")
 
     geometry = SceneBuilder("Bench_Geometry")
     geometry.sun()
@@ -222,7 +222,7 @@ def generate(project, character=None, character_clip="Walk"):
     for i, x, z in grid(10000, 2.0):
         geometry.add(f"Sphere_{i}", {"Transform": transform((x, 0.5, z), scale=(0.9, 0.9, 0.9)),
                                      "MeshRenderer": mesh("builtin://sphere"), "Material": material(palette(i))})
-    geometry.write(scenes / "Bench_Geometry.hpscene")
+    geometry.write(scenes / "Bench_Geometry.hescene")
 
     # Load-scaling ladder: same entity shape as Bench_Geometry, sized for scene open/activation timing.
     for count in LOAD_LADDER:
@@ -232,7 +232,7 @@ def generate(project, character=None, character_clip="Walk"):
         for i, x, z in grid(count, 2.0):
             ladder.add(f"Sphere_{i}", {"Transform": transform((x, 0.5, z), scale=(0.9, 0.9, 0.9)),
                                        "MeshRenderer": mesh("builtin://sphere"), "Material": material(palette(i))})
-        ladder.write(scenes / f"Bench_Load_{count}.hpscene")
+        ladder.write(scenes / f"Bench_Load_{count}.hescene")
 
     # Mixed lifecycle workload per block of 100 entities: 50 static meshes (sphere and cube) with materials,
     # 10 dynamic rigid bodies, 5 Lua spinners, 1 point light, 7 parent-child pairs and a 20-deep chain;
@@ -266,7 +266,7 @@ def generate(project, character=None, character_clip="Walk"):
                 mixed.add(f"YBot_{i}", {"Transform": transform((x, 0, z + 8)),
                                         "Character": {"characterPath": character, "defaultAnimation": character_clip,
                                                       "playbackSpeed": 1.0, "runController": False}})
-        mixed.write(scenes / f"Bench_Mixed_{count}.hpscene")
+        mixed.write(scenes / f"Bench_Mixed_{count}.hescene")
 
     # Unique assets: every renderer references its own small OBJ, so registration loads one file per entity.
     unique_dir = project / "assets" / "meshes" / "unique"
@@ -287,7 +287,7 @@ def generate(project, character=None, character_clip="Walk"):
             source["meshImported"] = True
             unique.add(f"Unique_{i}", {"Transform": transform((x, 0, z)), "MeshRenderer": source,
                                        "Material": material(palette(i))})
-        unique.write(scenes / f"Bench_Unique_{count}.hpscene")
+        unique.write(scenes / f"Bench_Unique_{count}.hescene")
 
     # Visibility grid: the load-ladder layout with spheres and cubes; one variant without the sun shadow.
     for count, name, shadows in [(c, f"Bench_Vis_{c}", True) for c in VISIBILITY_LADDER] + \
@@ -299,7 +299,7 @@ def generate(project, character=None, character_clip="Walk"):
             vis.add(f"Vis_{i}", {"Transform": transform((x, 0.5, z), (0, i * 0.37, 0), (0.9, 0.9, 0.9)),
                                  "MeshRenderer": mesh("builtin://sphere" if i % 2 else "builtin://cube"),
                                  "Material": material(palette(i), (i % 4) / 3, 0.2 + (i % 5) / 6)})
-        vis.write(scenes / f"{name}.hpscene")
+        vis.write(scenes / f"{name}.hescene")
 
     # Transparency: opaque cubes with overlapping translucent panes in front of them (under 1024 main draws, so
     # every draw has its own material slot with culling on or off).
@@ -314,7 +314,7 @@ def generate(project, character=None, character_clip="Walk"):
             glass.update({"opacity": 0.35, "blendMode": "alphaBlend"})
             transparent.add(f"Glass_{i}", {"Transform": transform((x + 0.4, 1.0, z + 0.9), (0, 0.3, 0), (1.6, 1.4, 0.05)),
                                            "MeshRenderer": mesh("builtin://cube"), "Material": glass})
-    transparent.write(scenes / "Bench_Transparent.hpscene")
+    transparent.write(scenes / "Bench_Transparent.hescene")
 
     # Material capacity: every cube has its own albedo, so the distinct-material count exceeds the old 1,024 slots.
     for count in MATERIAL_LADDER:
@@ -325,7 +325,7 @@ def generate(project, character=None, character_clip="Walk"):
             albedo = ((i % 20) / 19 * 0.8 + 0.1, (i // 20 % 20) / 19 * 0.8 + 0.1, (i // 400) / (count // 400) * 0.8 + 0.1)
             unique_mat.add(f"Mat_{i}", {"Transform": transform((x, 0.5, z), scale=(0.9, 0.9, 0.9)),
                                         "MeshRenderer": mesh("builtin://cube"), "Material": material(albedo)})
-        unique_mat.write(scenes / f"Bench_Materials_{count}.hpscene")
+        unique_mat.write(scenes / f"Bench_Materials_{count}.hescene")
 
     # Outdoor: a floor and scattered trees (trunk and canopy) and rotated, nonuniformly scaled rocks.
     for count in OUTDOOR_SIZES:
@@ -357,7 +357,7 @@ def generate(project, character=None, character_clip="Walk"):
                                           "MeshRenderer": mesh("builtin://cube"),
                                           "Material": material((0.5, 0.5, 0.52), 0, 0.85)})
                 i += 1
-        outdoor.write(scenes / f"Bench_Outdoor_{count}.hpscene")
+        outdoor.write(scenes / f"Bench_Outdoor_{count}.hescene")
 
     # Indoor: a single-storey building of 8 m rooms; each room has a floor, a ceiling, four walls with a doorway
     # (two segments each) and 15 props, 25 objects per room.
@@ -395,7 +395,7 @@ def generate(project, character=None, character_clip="Walk"):
                                                  "MeshRenderer": mesh("builtin://sphere" if p % 3 == 0 else "builtin://cube"),
                                                  "Material": material(palette(n * 15 + p))})
                 n += 1
-        indoor.write(scenes / f"Bench_Indoor_{count}.hpscene")
+        indoor.write(scenes / f"Bench_Indoor_{count}.hescene")
 
     generate_shadow_scenes(project)
     generate_material_scenes(project)
@@ -418,7 +418,7 @@ def generate(project, character=None, character_clip="Walk"):
                                              "range": 16.0, "direction": [0, -1, 0],
                                              "spotAngles": {"inner": 20.0, "outer": 32.0},
                                              "shadow": {"castShadows": i < 8}}})
-    lighting.write(scenes / "Bench_Lighting.hpscene")
+    lighting.write(scenes / "Bench_Lighting.hescene")
 
     animated = SceneBuilder("Bench_Animated")
     animated.sun()
@@ -434,7 +434,7 @@ def generate(project, character=None, character_clip="Walk"):
             animated.add(f"YBot_{i}", {"Transform": transform((x, 0, z + 8)),
                                        "Character": {"characterPath": character, "defaultAnimation": character_clip,
                                                      "playbackSpeed": 1.0, "runController": False}})
-    animated.write(scenes / "Bench_Animated.hpscene")
+    animated.write(scenes / "Bench_Animated.hescene")
     (project / "rendering_baseline_cameras.json").write_text(json.dumps(CAMERAS, indent=2), encoding="utf-8")
     print(f"Generated benchmark project at {project}")
 
@@ -464,7 +464,7 @@ def generate_shadow_scenes(project):
                                            "range": 22.0, "direction": [0.3, -1, 0.2],
                                            "spotAngles": {"inner": 25.0, "outer": 40.0},
                                            "shadow": {"castShadows": True}}})
-    lights.write(scenes / "Bench_ShadowLights_10000.hpscene")
+    lights.write(scenes / "Bench_ShadowLights_10000.hescene")
 
     # A courtyard ringed by 20 m towers outside the camera's view; their shadows reach the courtyard floor. Cutout
     # cards (masked material) stand between the towers and cast alpha-tested shadows.
@@ -488,7 +488,7 @@ def generate_shadow_scenes(project):
         x, z = math.cos(angle) * 18, math.sin(angle) * 18
         towers.add(f"Card_{i}", {"Transform": transform((x, 3, z), (0, angle, 0), (0.05, 6, 6)),
                                  "MeshRenderer": mesh("builtin://cube"), "Material": cutout})
-    towers.write(scenes / "Bench_ShadowTowers.hpscene")
+    towers.write(scenes / "Bench_ShadowTowers.hescene")
 
 
 def generate_material_scenes(project):
@@ -512,7 +512,7 @@ def generate_material_scenes(project):
         renderer = mesh("builtin://sphere" if i % 2 else "builtin://cube")
         renderer["appliedMaterialPaths"] = [f"assets/materials/Shared_{i % 8}.hematerial"]
         shared.add(f"Shared_{i}", {"Transform": transform((x, 0.5, z), scale=(0.9, 0.9, 0.9)), "MeshRenderer": renderer})
-    shared.write(project / "assets" / "scenes" / "Bench_SharedMaterials_25000.hpscene")
+    shared.write(project / "assets" / "scenes" / "Bench_SharedMaterials_25000.hescene")
     generate_material_asset_scene(project)
 
 
@@ -531,7 +531,7 @@ def generate_material_asset_scene(project, count=5000):
         renderer = mesh("builtin://sphere" if i % 2 else "builtin://cube")
         renderer["appliedMaterialPaths"] = [f"assets/materials/many/M_{i}.hematerial"]
         scene.add(f"Asset_{i}", {"Transform": transform((x, 0.5, z), scale=(0.9, 0.9, 0.9)), "MeshRenderer": renderer})
-    scene.write(project / "assets" / "scenes" / f"Bench_MaterialAssets_{count}.hpscene")
+    scene.write(project / "assets" / "scenes" / f"Bench_MaterialAssets_{count}.hescene")
 
 
 class Mcp:
@@ -581,7 +581,7 @@ def run(args):
         before = mcp.call("renderer.get_stats")
         if not args.runtime:
             start = time.perf_counter()
-            path = f"assets/scenes/{scene}.hpscene"
+            path = f"assets/scenes/{scene}.hescene"
             try:
                 mcp.call("scene.open", {"path": path})
             except RuntimeError as error:
@@ -623,7 +623,7 @@ def run(args):
 def prepare(args):
     mcp = Mcp(args.url, timeout=120)
     source = REPO / "assets" / "Character" / "YBot"
-    path = "assets/characters/YBot.hpcharacter"
+    path = "assets/characters/YBot.hecharacter"
     if not (Path(args.project) / path).exists():
         imported = mcp.call("character.import", {"source": str(source / "Y-Bot.fbx"), "name": "YBot",
                                                  "destination": "assets/characters", "createController": False})
@@ -639,7 +639,7 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     g = sub.add_parser("generate")
     g.add_argument("--project", required=True)
-    g.add_argument("--character", help="Project-relative .hpcharacter for the animated scene")
+    g.add_argument("--character", help="Project-relative .hecharacter for the animated scene")
     p = sub.add_parser("prepare")
     p.add_argument("--project", required=True)
     p.add_argument("--url", default="http://127.0.0.1:8765/mcp")

@@ -43,13 +43,13 @@ int g_failures = 0;
 
 /// Texture slots by path, in order of first use; paths in missing never load.
 struct FakeSlots final : StandardTextureSlots {
-    std::map<std::pair<std::string, bool>, uint32_t> slots;
+    std::map<std::pair<std::string, Hephaestus::TextureUsage>, uint32_t> slots;
     std::set<std::string> missing;
     uint32_t DefaultSlot() const override { return 0; }
-    uint32_t Slot(const std::string& path, bool linear) override
+    uint32_t Slot(const std::string& path, Hephaestus::TextureUsage usage) override
     {
         if (path.empty() || missing.count(path)) return 0;
-        auto [it, added] = slots.try_emplace({path, linear}, static_cast<uint32_t>(slots.size() + 1));
+        auto [it, added] = slots.try_emplace({path, usage}, static_cast<uint32_t>(slots.size() + 1));
         return it->second;
     }
 };
@@ -82,7 +82,9 @@ bool LegacyPack(const MaterialComponent* values, const CompiledMaterialShader* p
     matUBO.emissiveLight = mat.emissiveLight;
     auto texture = [&](bool use, const std::string& path, bool linear, uint32_t& useOut, uint32_t& slotOut) {
         if (use && !path.empty()) {
-            slotOut = textures.Slot(path, linear);
+            slotOut = textures.Slot(path, &slotOut == &matUBO.normalTextureIndex ? Hephaestus::TextureUsage::TangentNormal
+                                          : linear                               ? Hephaestus::TextureUsage::Mask
+                                                                                 : Hephaestus::TextureUsage::Colour);
             useOut = slotOut != fallback ? 1u : 0u;
             complete &= useOut != 0;
         }
@@ -105,7 +107,7 @@ bool LegacyPack(const MaterialComponent* values, const CompiledMaterialShader* p
     if (program) {
         const auto& graphTextures = program->textures;
         for (size_t i = 0; i < graphTextures.size() && i < std::size(matUBO.graphTextureSlots); ++i) {
-            matUBO.graphTextureSlots[i] = textures.Slot(graphTextures[i].path, graphTextures[i].linear);
+            matUBO.graphTextureSlots[i] = textures.Slot(graphTextures[i].path, graphTextures[i].linear ? Hephaestus::TextureUsage::Mask : Hephaestus::TextureUsage::Colour);
             complete &= graphTextures[i].path.empty() || matUBO.graphTextureSlots[i] != fallback;
         }
     }
@@ -352,7 +354,7 @@ void Extensions()
     CompiledMaterialShader program;
     program.textures = {{"textures/g.png", true}};
     const MaterialUBO withProgram = Compile(&graph, slots, &program);
-    CHECK(withProgram.graphTextureSlots[0] == slots.Slot("textures/g.png", true));
+    CHECK(withProgram.graphTextureSlots[0] == slots.Slot("textures/g.png", Hephaestus::TextureUsage::Mask));
     MaterialUBO withoutSlots = withProgram;
     withoutSlots.graphTextureSlots[0] = 0;
     CHECK(Same(withoutSlots, Compile(&graph, slots)));
@@ -480,8 +482,8 @@ void LightmapLayersAndOldPrograms()
     values.deformSpread = 3.0f;
     const UniversalMaterial lit = LowerMaterial(values);
     CHECK(CompileStandardMaterial(&lit, nullptr, slots, out, 0, &blocks));
-    const uint32_t lightmap = slots.slots.at({"textures/lightmap.png", false}), a = slots.slots.at({"textures/a.png", false}),
-                   b = slots.slots.at({"textures/b.png", false});
+    const uint32_t lightmap = slots.slots.at({"textures/lightmap.png", Hephaestus::TextureUsage::Colour}), a = slots.slots.at({"textures/a.png", Hephaestus::TextureUsage::Colour}),
+                   b = slots.slots.at({"textures/b.png", Hephaestus::TextureUsage::Colour});
     CHECK(out.lightmapTextureIndex == lightmap && out.surfaceDetail == 0);
     CHECK(out.textureChannels & kStandardUnlit);
     CHECK(out.layerCount == 2 && out.layerBase != 0 && blocks.BlockSize(out.layerBase) == 2 * kStandardLayerVec4s);
@@ -546,7 +548,7 @@ void LightmapLayersAndOldPrograms()
     }
     program.interfaceVersion = kMaterialShaderInterfaceVersion;
     CHECK(!StandardProgramOutdated(lit, program));
-    slots.slots[{"textures/graph.png", false}] = kOldMaterialTextureSlots;
+    slots.slots[{"textures/graph.png", Hephaestus::TextureUsage::Colour}] = kOldMaterialTextureSlots;
     CHECK(CompileStandardMaterial(&simple, &program, slots, out) && out.graphTextureSlots[0] == kOldMaterialTextureSlots);
     program.interfaceVersion = 2;
     // The texture is there, so the material is complete: compiling it again would change nothing.

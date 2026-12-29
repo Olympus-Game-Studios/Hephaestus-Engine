@@ -601,7 +601,8 @@ bool EngineFrameRenderer::Init(const RendererCreateInfo& info)
                            vkFreeDescriptorSets(m_device->device, m_skinned.bonePool, 1, &mesh.boneDescriptorSet);
                            mesh.boneDescriptorSet = VK_NULL_HANDLE;
                        }
-                   }});
+                   }},
+                  m_jobs);
     m_meshes.SetMakeLevels(m_quality.meshDetailError > 0);
     if (const char* prepare = std::getenv("HEPHAESTUS_PIPELINE_PREPARE"); prepare && *prepare) {
         m_pipelinePrepareThreads = std::max(0, std::atoi(prepare)); // 0: build at first draw, as before A5.1
@@ -899,7 +900,13 @@ void EngineFrameRenderer::CancelFrameCapture()
 
 void EngineFrameRenderer::SetProjectRoot(const std::string& root)
 {
-    if (root != m_projectRoot) m_materialCache.Invalidate(); // relative material paths may resolve elsewhere
+    if (root != m_projectRoot) {
+        m_materialCache.Invalidate(); // relative material paths may resolve elsewhere
+        cancelTextureLoads();
+        for (auto& [key, job] : m_texturePreparations) job->store(true);
+        m_texturePreparations.clear();
+        m_failedTextures.clear();
+    }
     m_projectRoot = root;
     m_materialAssets.SetProjectRoot(root);
     if (m_uiOverlay) {
@@ -1135,6 +1142,7 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     RetireIdleEntries(m_characterBonePalettes, m_frameSerial, MAX_FRAMES_IN_FLIGHT,
                       [this](CharacterBoneGpu& gpu) { releaseCharacterBonePalette(gpu); });
     m_meshes.BeginFrame(m_frameSerial, MAX_FRAMES_IN_FLIGHT);
+    applyFinishedWork(); // before anything reads the meshes and textures it changes
     destroyRetiredPipelines(false); // programs no material uses any more
     
     // Deferred readback fallback: if the immediate readback below didn't run
@@ -1689,6 +1697,17 @@ void EngineFrameRenderer::Shutdown()
     if (m_device && m_device->device) {
         vkDeviceWaitIdle(m_device->device);
     }
+    // Background work ends before what it is for; its results are dropped.
+    m_jobs.CancelAll();
+    cancelTextureLoads();
+    m_loadedTextures.clear();
+    m_texturePreparations.clear();
+    m_environmentCompressions.clear();
+    m_skyJob.reset();
+    m_preparedSky.reset();
+    m_skyRequested.clear();
+    m_lastSkyboxPath.clear();
+    if (m_device && m_device->device) retireUploadBatches(true);
     finishCapture();
     m_capture.submitted = false;
     CancelFrameCapture();
@@ -1890,6 +1909,7 @@ void EngineFrameRenderer::traceObject(const RenderScene& scene, const RenderObje
             reinterpret_cast<const MaterialUBO*>(m_materialRegistry.Data(resolvedMaterial(scene, object, 0).entry));
         for (size_t meshHandle : object.meshParts) {
             if (meshHandle >= m_meshes.Entries().size()) continue;
+            if (!m_meshes.Entries()[meshHandle].vertexBuffer.buffer) continue; // still loading: its arrival rebuilds this
             ProbeTraceInstance instance;
             instance.mesh = &m_meshes.Entries()[meshHandle];
             instance.world = object.model;
@@ -5218,7 +5238,9 @@ double EngineFrameRenderer::PrepareScene(const RenderScene& scene, bool playing)
         if (m_swapchainDirty && !recreateSwapchainResources()) return 0.0; // the next frame tries again
         updateRenderTargets(&scene, true); // releases what only the previous scene used
     }
-    return preparePipelines(&scene, true, playing);
+    const double ms = preparePipelines(&scene, true, playing);
+    RequestSceneResources(scene);
+    return ms;
 }
 
 double EngineFrameRenderer::preparePipelines(const RenderScene* scene, bool sceneLoad, bool playing)
@@ -5239,7 +5261,8 @@ double EngineFrameRenderer::preparePipelines(const RenderScene* scene, bool scen
             // below check this scene's files again.
             m_materialPathChecks.clear();
             m_meshDefaultMaterials.clear();
-            loadSceneTextures(*scene);
+            m_failedTextures.clear();
+            if (!m_asyncResources) loadSceneTextures(*scene);
         }
         const RenderObject* previous = nullptr;
         for (const RenderObject* object : m_preparationRecords) {
@@ -5464,26 +5487,28 @@ void EngineFrameRenderer::markTexturesInUse()
 
 namespace {
 
-std::string MaterialTextureKey(const std::string& path, bool linear)
+std::string MaterialTextureKey(const std::string& path, Hephaestus::TextureUsage usage)
 {
-    return std::filesystem::path(path).lexically_normal().generic_string() + (linear ? "|linear" : "");
+    std::string key = std::filesystem::path(path).lexically_normal().generic_string();
+    return usage == Hephaestus::TextureUsage::Colour ? key : key + "|" + Hephaestus::TextureUsageName(usage);
 }
 
-/// Every texture a material's own values name, as CompileStandardMaterial asks for it: fn(path, linear).
+/// Every texture a material's own values name, as CompileStandardMaterial asks for it: fn(path, usage).
 template <typename Fn>
 void ForEachMaterialTexture(const MaterialComponent& material, Fn&& fn)
 {
-    const auto map = [&](bool use, const std::string& path, bool linear) {
-        if (use && !path.empty()) fn(path, linear);
+    using enum Hephaestus::TextureUsage;
+    const auto map = [&](bool use, const std::string& path, Hephaestus::TextureUsage usage) {
+        if (use && !path.empty()) fn(path, usage);
     };
-    map(material.useAlbedoTexture, material.albedoTexturePath, false);
-    map(material.useNormalTexture, material.normalTexturePath, true);
-    map(material.useRoughnessTexture, material.roughnessTexturePath, true);
-    map(material.useMetallicTexture, material.metallicTexturePath, true);
-    map(material.useAoTexture, material.aoTexturePath, true);
-    map(material.useLightmap, material.lightmapTexturePath, false);
+    map(material.useAlbedoTexture, material.albedoTexturePath, Colour);
+    map(material.useNormalTexture, material.normalTexturePath, TangentNormal);
+    map(material.useRoughnessTexture, material.roughnessTexturePath, Mask);
+    map(material.useMetallicTexture, material.metallicTexturePath, Mask);
+    map(material.useAoTexture, material.aoTexturePath, Mask);
+    map(material.useLightmap, material.lightmapTexturePath, Colour);
     for (const MaterialLayer& layer : material.layers) {
-        for (const std::string& frame : layer.frames) map(true, frame, false);
+        for (const std::string& frame : layer.frames) map(true, frame, Colour);
     }
 }
 
@@ -5516,39 +5541,48 @@ std::filesystem::path EngineFrameRenderer::resolveTexturePath(const std::string&
     return {};
 }
 
+template <typename Fn>
+void EngineFrameRenderer::forEachTexture(const RenderScene& scene, const RenderObject& object, Fn&& fn)
+{
+    using Hephaestus::TextureUsage;
+    if (!object.Has(kRenderHasMesh)) return;
+    const size_t slots = m_materialSource.SlotCount(object);
+    for (size_t slot = 0; slot < slots; ++slot) {
+        const Hephaestus::MaterialRef material = resolveMaterialForSlot(scene, object, static_cast<int>(slot));
+        if (!material.values) continue;
+        ForEachMaterialTexture(*material.values, fn);
+        if (const MaterialShaderProgram* program = materialShaderProgram(material.id)) {
+            for (const auto& texture : program->compiled.textures) {
+                if (!texture.path.empty()) fn(texture.path, texture.linear ? TextureUsage::Mask : TextureUsage::Colour);
+            }
+        }
+    }
+    for (const size_t handle : object.meshParts) {
+        if (const MeshGPU* mesh = m_meshes.GetMesh(handle); mesh && !mesh->detailNormals.empty()) {
+            fn(mesh->detailNormals, TextureUsage::ObjectNormal);
+        }
+    }
+}
+
 void EngineFrameRenderer::loadSceneTextures(const RenderScene& scene)
 {
-    // A scene's first textures, decoded on every core together and uploaded one by one: a few at a time, so their
-    // decoded pixels never pile up in memory.
-    struct Pending {
-        std::string path;
-        std::string file;
-        bool linear = false;
-        DecodedImage image;
-        bool decoded = false;
-    };
-    std::vector<Pending> pending;
+    // A scene's first textures, read on every core together and uploaded one by one: a few at a time, so their
+    // pixels never pile up in memory.
+    std::vector<LoadedTexture> pending;
     std::unordered_set<std::string> seen;
-    std::unordered_set<const MaterialComponent*> materials;
     const RenderObject* previous = nullptr;
     for (const RenderObject* object : m_preparationRecords) {
-        if (!object->Has(kRenderHasMesh)) continue;
         if (previous && !previous->material && !object->material && previous->meshAsset == object->meshAsset &&
             previous->materialPaths == object->materialPaths && previous->submeshCount == object->submeshCount) {
             continue; // neighbours that resolve the same way
         }
         previous = object;
-        const size_t slots = m_materialSource.SlotCount(*object);
-        for (size_t slot = 0; slot < slots; ++slot) {
-            const Hephaestus::MaterialRef material = resolveMaterialForSlot(scene, *object, static_cast<int>(slot));
-            if (!material.values || !materials.insert(material.values).second) continue;
-            ForEachMaterialTexture(*material.values, [&](const std::string& path, bool linear) {
-                std::string key = MaterialTextureKey(path, linear);
-                if (m_materialTextureLookup.count(key) || !seen.insert(std::move(key)).second) return;
-                std::string file = resolveTexturePath(path).string();
-                if (!file.empty()) pending.push_back({path, std::move(file), linear});
-            });
-        }
+        forEachTexture(scene, *object, [&](const std::string& path, Hephaestus::TextureUsage usage) {
+            std::string key = MaterialTextureKey(path, usage);
+            if (m_materialTextureLookup.count(key) || !seen.insert(key).second) return;
+            std::string file = resolveTexturePath(path).string();
+            if (!file.empty()) pending.push_back({std::move(key), std::move(file), usage});
+        });
     }
     if (pending.size() < 2) return;
     const size_t room = kMaxMaterialTextureSlots - m_materialTextureSlots.size();
@@ -5559,12 +5593,7 @@ void EngineFrameRenderer::loadSceneTextures(const RenderScene& scene)
         std::atomic<size_t> next{0};
         const auto work = [&] {
             for (size_t i; (i = next.fetch_add(1)) < count;) {
-                Pending& texture = pending[first + i];
-                try {
-                    texture.decoded = VulkanTexture::DecodeFile(texture.file, m_maxMaterialTextureSize, texture.image);
-                } catch (const std::exception&) {
-                    texture.decoded = false; // loaded, and reported, one by one below
-                }
+                loadTexture(pending[first + i], m_maxMaterialTextureSize, preparedTextureCache());
             }
         };
         std::vector<std::thread> workers;
@@ -5578,94 +5607,137 @@ void EngineFrameRenderer::loadSceneTextures(const RenderScene& scene)
         work();
         for (std::thread& worker : workers) worker.join();
         for (size_t i = first; i < first + count; ++i) {
-            ensureMaterialTextureSlot(pending[i].path, pending[i].linear, pending[i].decoded ? &pending[i].image : nullptr);
-            pending[i].image = {};
+            commitTexture(pending[i]);
+            pending[i] = {};
         }
     }
 }
 
-uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPath, bool linear, const DecodedImage* decoded)
+bool EngineFrameRenderer::loadTexture(LoadedTexture& texture, uint32_t maxDimension, const DerivedDataCache* cache)
+{
+    using Hephaestus::TextureUsage;
+    try {
+        if (Hephaestus::LoadPackagedTexture(texture.file, texture.usage, texture.prepared) ||
+            Hephaestus::LoadCachedPreparedTexture(texture.file, texture.usage, cache, texture.prepared)) {
+            return true;
+        }
+        texture.prepared = {};
+        if (VulkanTexture::DecodeFile(texture.file, maxDimension, texture.image)) return true;
+        texture.image = {};
+        // A package that left a texture asset's own image out has only its cooked copies: any of them will do.
+        for (const TextureUsage other : {TextureUsage::Colour, TextureUsage::TangentNormal, TextureUsage::Mask,
+                                         TextureUsage::ObjectNormal, TextureUsage::Hdr}) {
+            if (other != texture.usage && Hephaestus::LoadPackagedTexture(texture.file, other, texture.prepared)) return true;
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "[EngineFrameRenderer] Exception loading texture " << texture.file << ": " << e.what() << "\n";
+    }
+    texture.prepared = {};
+    texture.image = {};
+    return false;
+}
+
+bool EngineFrameRenderer::uploadTexture(VulkanTexture& texture, const LoadedTexture& loaded)
+{
+    if (loaded.prepared.levels > 0) {
+        return texture.LoadPrepared(m_device->allocator, m_device->device, m_device->physicalDevice, m_device->commandPool,
+                                    m_device->graphicsQueue, loaded.prepared, m_maxMaterialTextureSize);
+    }
+    return loaded.image.width > 0 &&
+           texture.LoadFromDecoded(m_device->allocator, m_device->device, m_device->physicalDevice, m_device->commandPool,
+                                   m_device->graphicsQueue, loaded.image, true,
+                                   loaded.usage == Hephaestus::TextureUsage::Colour);
+}
+
+bool EngineFrameRenderer::findTextureSlot(uint32_t& slot)
+{
+    slot = kNoMaterialTextureSlot;
+    if (m_materialTextureSlots.size() < kMaxMaterialTextureSlots) return true;
+    markTexturesInUse();
+    std::vector<uint64_t> lastUsed;
+    lastUsed.reserve(m_materialTextureSlots.size());
+    for (const auto& used : m_materialTextureSlots) lastUsed.push_back(used.lastUsedFrame);
+    slot = PickIdleMaterialTextureSlot(lastUsed, m_defaultMaterialTextureSlot, m_frameSerial, MAX_FRAMES_IN_FLIGHT);
+    if (slot != kNoMaterialTextureSlot) return true;
+    m_textureSlotsShort = true;
+    static bool overflowLogged = false;
+    if (!overflowLogged) {
+        std::cerr << "[EngineFrameRenderer] Material texture cache full (" << kMaxMaterialTextureSlots
+                  << ") with every texture in use. Using default.\n";
+        overflowLogged = true;
+    }
+    return false;
+}
+
+uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPath, Hephaestus::TextureUsage usage)
 {
     if (rawPath.empty()) return m_defaultMaterialTextureSlot;
-
-    namespace fs = std::filesystem;
-    const std::string key = MaterialTextureKey(rawPath, linear);
-
-    // Check if already loaded
-    auto existingIt = m_materialTextureLookup.find(key);
-    if (existingIt != m_materialTextureLookup.end()) {
-        m_materialTextureSlots[existingIt->second].lastUsedFrame = m_frameSerial;
-        return existingIt->second;
+    const std::string key = MaterialTextureKey(rawPath, usage);
+    if (const auto existing = m_materialTextureLookup.find(key); existing != m_materialTextureLookup.end()) {
+        m_materialTextureSlots[existing->second].lastUsedFrame = m_frameSerial;
+        return existing->second;
     }
-
-    uint32_t reuse = kNoMaterialTextureSlot;
-    if (m_materialTextureSlots.size() >= kMaxMaterialTextureSlots) {
-        markTexturesInUse();
-        std::vector<uint64_t> lastUsed;
-        lastUsed.reserve(m_materialTextureSlots.size());
-        for (const auto& slot : m_materialTextureSlots) lastUsed.push_back(slot.lastUsedFrame);
-        reuse = PickIdleMaterialTextureSlot(lastUsed, m_defaultMaterialTextureSlot, m_frameSerial, MAX_FRAMES_IN_FLIGHT);
-        if (reuse == kNoMaterialTextureSlot) {
-            m_textureSlotsShort = true;
-            static bool overflowLogged = false;
-            if (!overflowLogged) {
-                std::cerr << "[EngineFrameRenderer] Material texture cache full (" << kMaxMaterialTextureSlots
-                          << ") with every texture in use. Using default.\n";
-                overflowLogged = true;
-            }
-            return m_defaultMaterialTextureSlot;
-        }
+    uint32_t reuse;
+    if (m_textureLoads.count(key) || m_failedTextures.count(key) || !findTextureSlot(reuse)) {
+        return m_defaultMaterialTextureSlot;
     }
-
-    const fs::path resolvedPath = resolveTexturePath(rawPath);
-    if (resolvedPath.empty()) {
+    const std::string file = resolveTexturePath(rawPath).string();
+    if (file.empty()) {
         static int texFailCount = 0;
         if (texFailCount < 10) {
             std::cerr << "[EngineFrameRenderer] Texture not found: " << rawPath << "\n";
             texFailCount++;
         }
+        m_failedTextures.insert(key);
         return m_defaultMaterialTextureSlot;
     }
+    if (m_asyncResources) {
+        requestTexture(key, file, usage);
+        return m_defaultMaterialTextureSlot;
+    }
+    LoadedTexture loaded{key, file, usage};
+    loadTexture(loaded, m_maxMaterialTextureSize, preparedTextureCache());
+    return commitTexture(loaded);
+}
 
-    // Load texture
+uint32_t EngineFrameRenderer::commitTexture(const LoadedTexture& loaded)
+{
+    uint32_t slotIndex;
+    if (!findTextureSlot(slotIndex)) return m_defaultMaterialTextureSlot;
     MaterialTextureSlot newSlot;
+    bool uploaded = false;
     try {
-        const bool loaded =
-            decoded ? newSlot.texture.LoadFromDecoded(m_device->allocator, m_device->device, m_device->physicalDevice,
-                                                      m_device->commandPool, m_device->graphicsQueue, *decoded, true, !linear)
-                    : newSlot.texture.LoadFromFile(m_device->allocator, m_device->device, m_device->physicalDevice,
-                                                   m_device->commandPool, m_device->graphicsQueue, resolvedPath.string(),
-                                                   true, !linear, m_maxMaterialTextureSize);
-        if (!loaded) {
-            std::cerr << "[EngineFrameRenderer] Failed to load texture: " << resolvedPath << "\n";
-            return m_defaultMaterialTextureSlot;
-        }
+        uploaded = uploadTexture(newSlot.texture, loaded);
     } catch (const std::exception& e) {
-        std::cerr << "[EngineFrameRenderer] Exception loading texture '" << resolvedPath << "': " << e.what() << "\n";
+        std::cerr << "[EngineFrameRenderer] Exception uploading texture " << loaded.file << ": " << e.what() << "\n";
+    }
+    if (!uploaded) {
+        std::cerr << "[EngineFrameRenderer] Failed to load texture: " << loaded.file << "\n";
+        m_failedTextures.insert(loaded.key);
         return m_defaultMaterialTextureSlot;
     }
-
+    newSlot.prepared = loaded.prepared.levels > 0;
     newSlot.descriptor.sampler = newSlot.texture.sampler;
     newSlot.descriptor.imageView = newSlot.texture.imageView;
     newSlot.descriptor.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    newSlot.key = key;
-    newSlot.resolvedPath = resolvedPath.string();
-    newSlot.linear = linear;
+    newSlot.key = loaded.key;
+    newSlot.resolvedPath = loaded.file;
+    newSlot.usage = loaded.usage;
     newSlot.valid = true;
     newSlot.lastUsedFrame = m_frameSerial;
+    if (!newSlot.prepared) requestPreparation(loaded);
 
-    uint32_t slotIndex = static_cast<uint32_t>(m_materialTextureSlots.size());
-    if (reuse != kNoMaterialTextureSlot) {
+    if (slotIndex != kNoMaterialTextureSlot) {
         // The idle texture's view stays alive until every descriptor set has been rewritten to the new one.
-        MaterialTextureSlot& old = m_materialTextureSlots[reuse];
+        MaterialTextureSlot& old = m_materialTextureSlots[slotIndex];
         m_materialTextureLookup.erase(old.key);
         m_retiredTextures.emplace(m_nextRetiredTexture++, RetiredTexture{old.texture, m_frameSerial});
         old = std::move(newSlot);
-        slotIndex = reuse;
     } else {
+        slotIndex = static_cast<uint32_t>(m_materialTextureSlots.size());
         m_materialTextureSlots.push_back(std::move(newSlot));
     }
-    m_materialTextureLookup.emplace(key, slotIndex);
+    m_materialTextureLookup.emplace(loaded.key, slotIndex);
 
     // Defer descriptor writes and apply them when each swapchain image is acquired.
     // This avoids updating descriptor sets that may still be in flight on the GPU.
@@ -5673,9 +5745,209 @@ uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPa
         pending.push_back(slotIndex);
     }
 
-    std::cout << "[EngineFrameRenderer] Loaded material texture [" << slotIndex << "]: " << resolvedPath << "\n";
+    std::cout << "[EngineFrameRenderer] Loaded material texture [" << slotIndex << "]: " << loaded.file << "\n";
     return slotIndex;
 }
+
+void EngineFrameRenderer::requestTexture(const std::string& key, const std::string& file, Hephaestus::TextureUsage usage)
+{
+    auto texture = std::make_shared<LoadedTexture>(LoadedTexture{key, file, usage});
+    m_textureLoads[key] = m_jobs.Submit(
+        1,
+        [texture, size = m_maxMaterialTextureSize, prepared = m_texturePreparer != nullptr,
+         cache = m_derivedData](const std::atomic<bool>&) { loadTexture(*texture, size, prepared ? &cache : nullptr); },
+        [this, texture] { m_loadedTextures.push_back(std::move(*texture)); });
+}
+
+void EngineFrameRenderer::requestPreparation(const LoadedTexture& texture)
+{
+    if (!m_texturePreparer || m_texturePreparations.count(texture.key)) return;
+    auto out = std::make_shared<LoadedTexture>(LoadedTexture{texture.key, texture.file, texture.usage, true});
+    // Lowest priority: compressing is slow, and the decoded texture shows meanwhile.
+    m_texturePreparations[texture.key] = m_jobs.Submit(
+        -1,
+        [out, prepare = m_texturePreparer, cache = m_derivedData,
+         writable = m_derivedDataWritable](const std::atomic<bool>&) mutable {
+            std::string error;
+            if (!prepare(out->file, out->usage, &cache, writable, out->prepared, error, nullptr)) {
+                std::cerr << "[EngineFrameRenderer] Could not prepare texture " << out->file << ": " << error << "\n";
+                out->prepared = {};
+            }
+        },
+        [this, out] {
+            if (out->prepared.levels > 0) m_loadedTextures.push_back(std::move(*out));
+        });
+}
+
+void EngineFrameRenderer::replaceWithPrepared(const LoadedTexture& loaded)
+{
+    m_texturePreparations.erase(loaded.key);
+    const auto lookup = m_materialTextureLookup.find(loaded.key);
+    if (lookup == m_materialTextureLookup.end()) return; // no longer loaded: used next time it is
+    MaterialTextureSlot& slot = m_materialTextureSlots[lookup->second];
+    VulkanTexture prepared;
+    try {
+        if (!uploadTexture(prepared, loaded)) return;
+    } catch (const std::exception& e) {
+        std::cerr << "[EngineFrameRenderer] Exception uploading texture " << loaded.file << ": " << e.what() << "\n";
+        return;
+    }
+    m_retiredTextures.emplace(m_nextRetiredTexture++, RetiredTexture{slot.texture, m_frameSerial});
+    slot.texture = prepared;
+    slot.prepared = true;
+    slot.descriptor.sampler = slot.texture.sampler;
+    slot.descriptor.imageView = slot.texture.imageView;
+    for (auto& pending : m_pendingTextureSlotUpdates) pending.push_back(lookup->second);
+}
+
+void EngineFrameRenderer::cancelTextureLoads()
+{
+    for (auto& [key, job] : m_textureLoads) job->store(true);
+    m_textureLoads.clear();
+    std::erase_if(m_loadedTextures, [](const LoadedTexture& texture) { return !texture.replacement; });
+    m_texturesArrived = true;
+}
+
+void EngineFrameRenderer::applyFinishedWork()
+{
+    retireUploadBatches(false);
+    m_jobs.Poll();
+    if (!m_meshes.HasPrepared() && m_loadedTextures.empty()) return;
+    const auto start = std::chrono::steady_clock::now();
+    const auto more = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() < m_uploadBudgetMs;
+    };
+    const bool batched = beginUploadBatch();
+    m_meshes.UploadPrepared(more);
+    for (bool first = true; !m_loadedTextures.empty() && (first || more()); first = false) {
+        const LoadedTexture loaded = std::move(m_loadedTextures.front());
+        m_loadedTextures.pop_front();
+        if (loaded.replacement) {
+            replaceWithPrepared(loaded);
+            continue;
+        }
+        m_textureLoads.erase(loaded.key);
+        if (!m_materialTextureLookup.count(loaded.key)) commitTexture(loaded);
+        m_texturesArrived = true;
+    }
+    // Submitted now, not with the frame: ray tracing builds its structures from these meshes with its own submissions.
+    if (batched) submitUploadBatch();
+}
+
+bool EngineFrameRenderer::beginUploadBatch()
+{
+    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    alloc.commandPool = m_device->commandPool;
+    alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(m_device->device, &alloc, &m_uploadBatch.cmd) != VK_SUCCESS) {
+        m_uploadBatch.cmd = VK_NULL_HANDLE;
+        return false; // each upload is submitted and waited for on its own
+    }
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(m_uploadBatch.cmd, &begin);
+    SetTextureUploadBatch(&m_uploadBatch);
+    return true;
+}
+
+void EngineFrameRenderer::submitUploadBatch()
+{
+    SetTextureUploadBatch(nullptr);
+    // Everything later on this queue sees the copies.
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+    vkCmdPipelineBarrier(m_uploadBatch.cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0,
+                         nullptr, 0, nullptr);
+    vkEndCommandBuffer(m_uploadBatch.cmd);
+    SubmittedUploads submitted;
+    submitted.cmd = m_uploadBatch.cmd;
+    submitted.staging = std::move(m_uploadBatch.staging);
+    m_uploadBatch = {};
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(m_device->device, &fenceInfo, nullptr, &submitted.fence);
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &submitted.cmd;
+    if (vkQueueSubmit(m_device->graphicsQueue, 1, &submit, submitted.fence) != VK_SUCCESS) {
+        std::cerr << "[EngineFrameRenderer] Could not submit resource uploads\n";
+        for (VulkanBuffer& staging : submitted.staging) staging.Destroy(m_device->allocator);
+        vkFreeCommandBuffers(m_device->device, m_device->commandPool, 1, &submitted.cmd);
+        vkDestroyFence(m_device->device, submitted.fence, nullptr);
+        return;
+    }
+    m_submittedUploads.push_back(std::move(submitted));
+}
+
+void EngineFrameRenderer::retireUploadBatches(bool wait)
+{
+    for (auto it = m_submittedUploads.begin(); it != m_submittedUploads.end();) {
+        if (wait) vkWaitForFences(m_device->device, 1, &it->fence, VK_TRUE, UINT64_MAX);
+        if (!wait && vkGetFenceStatus(m_device->device, it->fence) != VK_SUCCESS) {
+            ++it;
+            continue;
+        }
+        for (VulkanBuffer& staging : it->staging) staging.Destroy(m_device->allocator);
+        vkFreeCommandBuffers(m_device->device, m_device->commandPool, 1, &it->cmd);
+        vkDestroyFence(m_device->device, it->fence, nullptr);
+        it = m_submittedUploads.erase(it);
+    }
+}
+
+size_t EngineFrameRenderer::RequestSceneResources(const RenderScene& scene, size_t from, double budgetMs)
+{
+    if (!m_initialized || !m_asyncResources) return SIZE_MAX;
+    const auto start = std::chrono::steady_clock::now();
+    const auto& objects = scene.Objects();
+    for (size_t i = from; i < objects.size(); ++i) {
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() > budgetMs) return i;
+        forEachTexture(scene, *objects[i], [this](const std::string& path, Hephaestus::TextureUsage usage) {
+            ensureMaterialTextureSlot(path, usage);
+        });
+    }
+    if (const EnvironmentComponent* sky = scene.Environment();
+        sky && sky->type == EnvironmentComponent::BackgroundType::HDRI && !sky->hdriPath.empty()) {
+        const std::string wanted = skyIdentity(sky->hdriPath);
+        if (wanted != m_lastSkyboxPath && wanted != m_skyRequested) requestSky(sky->hdriPath);
+    }
+    return SIZE_MAX;
+}
+
+size_t EngineFrameRenderer::PendingResources() const
+{
+    return m_meshes.PendingPreparations() + m_textureLoads.size() + (m_skyJob || m_preparedSky ? 1 : 0);
+}
+
+void EngineFrameRenderer::PumpResources(const RenderScene* scene, const FrameRenderConfig& config)
+{
+    if (!m_initialized || m_deviceLost) return;
+    applyFinishedWork();
+    prepareEnvironment(scene, config, UINT32_MAX); // no image's descriptors
+}
+
+std::vector<MaterialTextureInfo> EngineFrameRenderer::MaterialTextures() const
+{
+    std::vector<MaterialTextureInfo> out;
+    for (const MaterialTextureSlot& slot : m_materialTextureSlots) {
+        if (!slot.valid || slot.resolvedPath.empty() || !slot.texture.allocation) continue;
+        VmaAllocationInfo allocation{};
+        vmaGetAllocationInfo(m_device->allocator, slot.texture.allocation, &allocation); // what the GPU holds
+        out.push_back({slot.resolvedPath, slot.usage, slot.prepared, slot.texture.format, slot.texture.sourceWidth,
+                       slot.texture.sourceHeight, slot.texture.width, slot.texture.height, slot.texture.mipLevels,
+                       static_cast<size_t>(allocation.size)});
+    }
+    return out;
+}
+
+void EngineFrameRenderer::SetDerivedDataRoot(const std::filesystem::path& root, bool writable)
+{
+    m_derivedData.SetRoot(root);
+    m_derivedDataWritable = writable;
+    m_meshes.SetDerivedDataRoot(root, writable);
+}
+
+void EngineFrameRenderer::SetEnvironmentCacheRoot(const std::filesystem::path& root) { m_environmentCache.SetRoot(root); }
 
 void EngineFrameRenderer::SetMaxMaterialTextureSize(uint32_t pixels)
 {
@@ -5686,6 +5958,7 @@ void EngineFrameRenderer::SetMaxMaterialTextureSize(uint32_t pixels)
     if (!m_device) {
         return;
     }
+    cancelTextureLoads(); // they are being read at the old size
     bool waited = false;
     uint32_t reloaded = 0;
     for (uint32_t index = 0; index < m_materialTextureSlots.size(); ++index) {
@@ -5704,14 +5977,14 @@ void EngineFrameRenderer::SetMaxMaterialTextureSize(uint32_t pixels)
             waited = true;
         }
         VulkanTexture resized;
-        if (!resized.LoadFromFile(m_device->allocator, m_device->device, m_device->physicalDevice,
-                                   m_device->commandPool, m_device->graphicsQueue, slot.resolvedPath, true,
-                                   !slot.linear, pixels)) {
+        LoadedTexture data{slot.key, slot.resolvedPath, slot.usage};
+        if (!loadTexture(data, pixels, preparedTextureCache()) || !uploadTexture(resized, data)) {
             std::cerr << "[EngineFrameRenderer] Failed to reload texture at a new size: " << slot.resolvedPath << "\n";
             continue;
         }
         slot.texture.Destroy(m_device->allocator, m_device->device);
         slot.texture = resized;
+        slot.prepared = data.prepared.levels > 0;
         ++reloaded;
         slot.descriptor.sampler = slot.texture.sampler;
         slot.descriptor.imageView = slot.texture.imageView;
@@ -5731,9 +6004,9 @@ void EngineFrameRenderer::updateEnvironmentReflectionDescriptor(uint32_t imageIn
 
     VkDescriptorImageInfo imageInfo{};
     imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    if (m_skybox.hasHDRI && m_skybox.environmentTexture.imageView != VK_NULL_HANDLE) {
-        imageInfo.imageView = m_skybox.environmentTexture.imageView;
-        imageInfo.sampler = m_skybox.environmentTexture.sampler;
+    if (m_skybox.hasHDRI && m_skybox.reflectionTexture.imageView != VK_NULL_HANDLE) {
+        imageInfo.imageView = m_skybox.reflectionTexture.imageView;
+        imageInfo.sampler = m_skybox.reflectionTexture.sampler;
     } else {
         imageInfo.imageView = m_dummyTexture.imageView;
         imageInfo.sampler = m_dummyTexture.sampler;
@@ -5796,83 +6069,137 @@ void EngineFrameRenderer::prepareEnvironment(const RenderScene* scene, const Fra
         (config.renderSkybox && m_skybox.initialized && scene) ? scene->Environment() : nullptr;
     if (envComp && envComp->type == EnvironmentComponent::BackgroundType::HDRI &&
         !envComp->hdriPath.empty()) {
-        if (envComp->hdriPath != m_lastSkyboxPath) {
-            // Resolve the HDRI path
-            namespace fs = std::filesystem;
-            std::string resolvedPath;
-            
-            // Try multiple resolve strategies
-            auto tryResolve = [](const std::string& candidate) -> bool {
-                return std::filesystem::exists(candidate);
-            };
-            
-            std::vector<std::string> candidates;
-            
-            // If path is already absolute
-            if (fs::path(envComp->hdriPath).is_absolute()) {
-                candidates.push_back(envComp->hdriPath);
-            }
-            
-            // Strategy 1: relative to known project root (set by editor)
-            if (!m_projectRoot.empty()) {
-                fs::path pr(m_projectRoot);
-                candidates.push_back((pr / envComp->hdriPath).string());
-                candidates.push_back((pr / "assets" / envComp->hdriPath).string());
-            }
-            
-            // Strategy 2: relative to working directory
-            candidates.push_back(envComp->hdriPath);
-            candidates.push_back("assets/" + envComp->hdriPath);
-            candidates.push_back("../assets/" + envComp->hdriPath);
-            
-            // Strategy 3: walk up from CWD looking for .heproject (fallback)
-            {
-                fs::path cwd = fs::current_path();
-                fs::path search = cwd;
-                for (int i = 0; i < 10 && !search.empty(); ++i) {
-                    std::error_code ec;
-                    for (const auto& entry : fs::directory_iterator(search, fs::directory_options::skip_permission_denied, ec)) {
-                        if (entry.path().extension() == ".heproject") {
-                            candidates.push_back((search / envComp->hdriPath).string());
-                            candidates.push_back((search / "assets" / envComp->hdriPath).string());
-                            break;
-                        }
-                    }
-                    auto parent = search.parent_path();
-                    if (parent == search) break;
-                    search = parent;
-                }
-            }
-            
-            for (const auto& candidate : candidates) {
-                if (tryResolve(candidate)) {
-                    resolvedPath = candidate;
-                    break;
-                }
-            }
-            
-            if (!resolvedPath.empty()) {
-                static bool pathLogPrinted = false;
-                if (!pathLogPrinted) {
-                    std::cout << "[Skybox] Resolved HDRI path: " << resolvedPath << "\n";
-                    pathLogPrinted = true;
-                }
-                vkDeviceWaitIdle(m_device->device);
-                if (m_skybox.LoadHDRI(resolvedPath, m_device->allocator,
-                                      m_device->physicalDevice, m_device->commandPool,
-                                      m_device->graphicsQueue, m_device->device)) {
-                    m_lastSkyboxPath = envComp->hdriPath;
-                }
-            } else {
-                static bool failLogPrinted = false;
-                if (!failLogPrinted) {
-                    std::cerr << "[Skybox] Could not resolve HDRI path: " << envComp->hdriPath << "\n";
-                    failLogPrinted = true;
-                }
+        const std::string wanted = skyIdentity(envComp->hdriPath); // a quality change derives the sky again
+        if (wanted != m_lastSkyboxPath) {
+            if (m_skyRequested != wanted || (!m_skyJob && !m_preparedSky)) requestSky(envComp->hdriPath);
+            if (m_preparedSky) {
+                showSky(*std::exchange(m_preparedSky, nullptr));
+                m_lastSkyboxPath = wanted; // one that failed too: it is not tried again every frame
             }
         }
     }
     updateEnvironmentReflectionDescriptor(imageIndex);
+}
+
+std::string EngineFrameRenderer::resolveHdriPath(const std::string& hdriPath) const
+{
+    namespace fs = std::filesystem;
+    std::vector<std::string> candidates;
+    if (fs::path(hdriPath).is_absolute()) candidates.push_back(hdriPath);
+    // Relative to the project root (set by the editor and the game), then to the working directory.
+    if (!m_projectRoot.empty()) {
+        fs::path pr(m_projectRoot);
+        candidates.push_back((pr / hdriPath).string());
+        candidates.push_back((pr / "assets" / hdriPath).string());
+    }
+    candidates.push_back(hdriPath);
+    candidates.push_back("assets/" + hdriPath);
+    candidates.push_back("../assets/" + hdriPath);
+    // Fallback: walk up from the working directory looking for a .heproject.
+    fs::path search = fs::current_path();
+    for (int i = 0; i < 10 && !search.empty(); ++i) {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(search, fs::directory_options::skip_permission_denied, ec)) {
+            if (entry.path().extension() == ".heproject") {
+                candidates.push_back((search / hdriPath).string());
+                candidates.push_back((search / "assets" / hdriPath).string());
+                break;
+            }
+        }
+        auto parent = search.parent_path();
+        if (parent == search) break;
+        search = parent;
+    }
+    for (const auto& candidate : candidates) {
+        std::error_code ec;
+        if (fs::exists(candidate, ec)) return candidate;
+    }
+    return {};
+}
+
+std::string EngineFrameRenderer::skyIdentity(const std::string& hdriPath) const
+{
+    return hdriPath + "#" + std::to_string(m_quality.skySize) + "_" + std::to_string(m_quality.reflectionSize);
+}
+
+const DerivedDataCache& EngineFrameRenderer::skyCache(bool& writable) const
+{
+    writable = m_environmentCache.HasRoot() || m_derivedDataWritable;
+    return m_environmentCache.HasRoot() ? m_environmentCache : m_derivedData;
+}
+
+EnvironmentResourceSettings EngineFrameRenderer::environmentSettings(const std::string& resolvedHdri)
+{
+    const EnvironmentResourceSettings plain{m_quality.skySize, m_quality.reflectionSize, false};
+    if (!VulkanTexture::CanSample(m_device->physicalDevice, Hephaestus::TextureFormat::Bc6hUfloat)) return plain;
+    const EnvironmentResourceSettings compressed = CompressedEnvironmentSettings(m_quality.skySize, m_quality.reflectionSize);
+    std::error_code ec;
+    if (std::filesystem::exists(PackagedEnvironmentPath(resolvedHdri, compressed), ec)) return compressed;
+    if (!m_environmentCompressor) return plain;
+    bool writable = false;
+    const DerivedDataCache& cache = skyCache(writable);
+    const std::string key = cache.HasRoot() ? EnvironmentCacheKey(resolvedHdri, compressed) : std::string();
+    if (key.empty()) return plain;
+    if (cache.Has(key)) return compressed;
+    // Compressing an 8k sky takes seconds: the uncompressed one shows until it is ready.
+    if (!m_environmentCompressions.count(key)) {
+        auto ok = std::make_shared<bool>(false);
+        m_environmentCompressions[key] = m_jobs.Submit(
+            0,
+            [resolvedHdri, compressed, cache = cache, writable, compress = m_environmentCompressor,
+             ok](const std::atomic<bool>&) mutable {
+                EnvironmentResources resources;
+                std::string error;
+                *ok = PrepareEnvironmentResources(resolvedHdri, compressed, &cache, writable, resources, error, nullptr, compress);
+                if (!*ok) std::cerr << "[Skybox] Could not compress " << resolvedHdri << ": " << error << "\n";
+            },
+            [this, ok] {
+                if (*ok) m_lastSkyboxPath.clear(); // loaded again, from derived data
+            });
+    }
+    return plain;
+}
+
+void EngineFrameRenderer::requestSky(const std::string& hdriPath)
+{
+    if (m_skyJob) std::exchange(m_skyJob, nullptr)->store(true); // another sky was asked for meanwhile
+    m_preparedSky.reset();
+    m_skyRequested = skyIdentity(hdriPath);
+    auto sky = std::make_shared<PreparedSky>();
+    sky->path = resolveHdriPath(hdriPath);
+    if (sky->path.empty()) {
+        std::cerr << "[Skybox] Could not resolve HDRI path: " << hdriPath << "\n";
+        m_preparedSky = sky; // not ok: the scene goes on without it
+        return;
+    }
+    bool writable = false;
+    const DerivedDataCache& source = skyCache(writable);
+    auto prepare = [sky, settings = environmentSettings(sky->path), cache = source, writable](const std::atomic<bool>&) mutable {
+        const auto start = std::chrono::steady_clock::now();
+        std::string error;
+        sky->ok = PrepareEnvironmentResources(sky->path, settings, &cache, writable, sky->resources, error, &sky->fromCache);
+        if (!sky->ok) std::cerr << "[Skybox] " << error << "\n";
+        sky->milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    };
+    if (!m_asyncResources) {
+        prepare(std::atomic<bool>{false});
+        m_preparedSky = sky;
+        return;
+    }
+    m_skyJob = m_jobs.Submit(3, prepare, [this, sky] {
+        m_skyJob.reset();
+        m_preparedSky = sky;
+    });
+}
+
+void EngineFrameRenderer::showSky(const PreparedSky& sky)
+{
+    if (!sky.ok) return;
+    vkDeviceWaitIdle(m_device->device);
+    m_skybox.LoadEnvironment(sky.path, sky.resources, m_device->allocator, m_device->physicalDevice, m_device->commandPool,
+                             m_device->graphicsQueue, m_device->device);
+    std::cout << "[Skybox] Environment " << (sky.fromCache ? "from derived data" : "derived") << " in " << sky.milliseconds
+              << " ms\n";
 }
 
 bool EngineFrameRenderer::buildMaterialData(const Hephaestus::MaterialRef& ref, MaterialUBO& out)
@@ -5930,7 +6257,9 @@ void EngineFrameRenderer::beginMaterialFrame(const RenderScene* scene)
     m_materialFrame = {};
     const auto start = std::chrono::steady_clock::now();
     if (!m_materialCacheEnabled) m_materialCache.Invalidate(); // diagnostic: resolve everything every frame
+    if (std::exchange(m_texturesArrived, false)) m_materialCache.Retry();
     if (start >= m_materialRetryAt) {
+        if (m_assetChangeChecks) m_failedTextures.clear(); // the files may be there, or right, by now
         m_materialCache.Retry();
         m_materialRetryAt = start + kMaterialRecheckInterval;
     }
@@ -6336,7 +6665,7 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
             uint32_t bits = levelsView && level
                                 ? static_cast<uint32_t>(level - mesh.lods.data() + 1) << kSurfaceDetailLevelShift : 0u;
             if (detail) {
-                const uint32_t normals = ensureMaterialTextureSlot(mesh.detailNormals, true);
+                const uint32_t normals = ensureMaterialTextureSlot(mesh.detailNormals, Hephaestus::TextureUsage::ObjectNormal);
                 if (normals != m_defaultMaterialTextureSlot) {
                     bits |= normals | kSurfaceDetailBaked | (level ? kSurfaceDetailNormals : 0u);
                 }
@@ -7820,6 +8149,7 @@ void EngineFrameRenderer::destroyAllResources()
 {
     if (!m_device || !m_device->device) return;
     destroyCameraViews();
+    destroyRenderTargetPipeline();
 
     // Cleanup command buffers
     if (!m_commandBuffers.empty()) {
@@ -7961,34 +8291,42 @@ void EngineFrameRenderer::BillboardPipeline::Cleanup()
     initialized = false;
 }
 
-bool EngineFrameRenderer::Skybox::LoadHDRI(const std::string& path, VmaAllocator allocator,
-                                            VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue,
-                                            VkDevice device)
+bool EngineFrameRenderer::Skybox::LoadEnvironment(const std::string& path, const EnvironmentResources& resources,
+                                                   VmaAllocator allocator, VkPhysicalDevice physDevice, VkCommandPool cmdPool,
+                                                   VkQueue queue, VkDevice device)
 {
-    if (path == loadedHDRIPath && hasHDRI) {
-        return true; // Already loaded this exact path
-    }
-
-    // Destroy old texture
     environmentTexture.Destroy(allocator, device);
-
-    // Load new HDRI
-    std::vector<float> pixels;
-    if (!environmentTexture.LoadHDRFromFile(allocator, device, physDevice, cmdPool, queue, path, &pixels, true)) {
-        // Fallback to 1x1 white
+    reflectionTexture.Destroy(allocator, device);
+    const bool compressed = resources.Compressed();
+    const bool sky = compressed
+        ? environmentTexture.LoadPrepared(allocator, device, physDevice, cmdPool, queue, resources.compressedSky)
+        : environmentTexture.LoadHalfLevels(allocator, device, physDevice, cmdPool, queue, resources.sky.data(),
+                                            resources.sky.size(), resources.skyWidth, resources.skyHeight, 1);
+    const bool reflection = sky && (compressed
+        ? reflectionTexture.LoadPrepared(allocator, device, physDevice, cmdPool, queue, resources.compressedReflection)
+        : reflectionTexture.LoadHalfLevels(allocator, device, physDevice, cmdPool, queue, resources.reflection.data(),
+                                           resources.reflection.size(), resources.reflectionWidth,
+                                           resources.reflectionHeight, resources.reflectionLevels));
+    if (!sky || !reflection) {
+        environmentTexture.Destroy(allocator, device);
+        reflectionTexture.Destroy(allocator, device);
         environmentTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
+        reflectionTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
         irradianceSH = {};
         hasHDRI = false;
+        gpuBytes = 0;
         loadedHDRIPath.clear();
-        std::cerr << "[Skybox] Failed to load HDRI: " << path << " — falling back to solid color\n";
+        std::cerr << "[Skybox] Failed to load the environment of " << path << "; falling back to a solid colour\n";
         return false;
     }
-
-    irradianceSH = ProjectEquirectIrradianceSH(pixels.data(), environmentTexture.width,
-                                               environmentTexture.height);
+    irradianceSH = resources.irradiance;
     hasHDRI = true;
+    gpuBytes = resources.GpuBytes();
     loadedHDRIPath = path;
-    std::cout << "[Skybox] Loaded HDRI: " << path << " (" << environmentTexture.width << "x" << environmentTexture.height << ")\n";
+    std::cout << "[Skybox] Loaded HDRI: " << path << " (sky " << resources.skyWidth << "x" << resources.skyHeight
+              << ", reflections " << resources.reflectionWidth << "x" << resources.reflectionHeight << " with "
+              << resources.reflectionLevels << " levels, " << (compressed ? "BC6H, " : "") << gpuBytes / (1024.0 * 1024.0)
+              << " MB)\n";
     return true;
 }
 
@@ -8077,6 +8415,7 @@ void EngineFrameRenderer::Skybox::Cleanup(VmaAllocator allocator, VkDevice devic
     }
 
     environmentTexture.Destroy(allocator, device);
+    reflectionTexture.Destroy(allocator, device);
 
     hasHDRI = false;
     initialized = false;
@@ -8378,6 +8717,7 @@ bool EngineFrameRenderer::Skybox::Init(VkDevice device, VkRenderPass renderPass,
 
     // Create a fallback 1x1 white texture
     environmentTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
+    reflectionTexture.CreateSolidColor(allocator, device, physDevice, cmdPool, queue, 0xFFFFFFFF);
 
     initialized = true;
     std::cout << "[Skybox] Initialized in EngineFrameRenderer\n";

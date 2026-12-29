@@ -44,6 +44,10 @@ public:
 
     // Scene management
     void Clear();
+    /// Becomes what source holds (its entities, name and source file), keeping this scene's identity so everything
+    /// holding this scene stays valid; source is left empty. A scene read ahead (ScenePreparation) is activated so
+    /// without reading it again.
+    void TakeContents(Scene& source);
     const std::string& GetName() const { return m_Name; }
     void SetName(const std::string& name) { m_Name = name; }
 

@@ -43,7 +43,7 @@ int main() {
     fs::remove_all(root);
     const fs::path project = root / "project";
     const fs::path runtime = root / "runtime";
-    Write(project / "assets" / "scenes" / "Main.hpscene", "{}");
+    Write(project / "assets" / "scenes" / "Main.hescene", "{}");
     Write(runtime / kPlayerExecutable);
     Write(runtime / "lua54.dll");
     Write(runtime / "shaders" / "fixture.spv");
@@ -54,7 +54,7 @@ int main() {
     request.runtimeSearchRoot = runtime;
     request.outputRoot = root / "output";
     request.productName = "BuildServiceFixture";
-    request.startupScene = "assets/scenes/Main.hpscene";
+    request.startupScene = "assets/scenes/Main.hescene";
     request.configuration = BuildConfiguration::Release;
     request.validateFirst = false;
     request.prepareMeshLevels = false; // the player here is a stand-in file

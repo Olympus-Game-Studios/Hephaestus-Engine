@@ -88,6 +88,7 @@ A setting the renderer does not provide is turned off with a message.
 | `bloom`, `filmEffects` | post processing | live |
 | `renderScale` | resolution policy and upscaling | live |
 | `maxTextureSize` | resource budget | live, reloads textures |
+| `skySize`, `reflectionSize` | resource budget | live, derives the sky again |
 
 `QualityChangesNeedingRestart` names what waits. The editor, Lua and the documentation all report it.
 

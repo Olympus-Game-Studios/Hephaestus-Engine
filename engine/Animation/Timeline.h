@@ -106,6 +106,7 @@ struct CinematicState {
     std::vector<ActiveTitle> titles;
     std::vector<ActiveTitle> warmTitles; ///< titles coming up, drawn invisibly so their fonts are ready in time
     std::string requestScene; ///< the host loads it and clears this
+    std::string upcomingScene; ///< where the playing cinematic goes when it ends: the host prepares it meanwhile
     bool skipHeld = false;    ///< a skip control was down last frame (skips on press, not hold)
     /// Playback measurement: how far the picture's own clock was from the master sound this frame before it followed
     /// it (seconds; 0 without a master sound). Real-time benchmarks report its largest value.

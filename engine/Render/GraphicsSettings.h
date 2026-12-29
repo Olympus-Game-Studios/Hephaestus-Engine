@@ -49,6 +49,8 @@ struct RendererQualitySettings {
     /// The coarser versions are made as meshes load, so turning it on needs a restart.
     double meshDetailError = 0.0;
     uint32_t maxTextureSize = 0;          ///< longer side of material textures; 0: full size
+    uint32_t skySize = 4096;              ///< an HDRI sky's width as drawn; twice that (at most 8192) where it is compressed
+    uint32_t reflectionSize = 512;        ///< the width of the smaller sky that surfaces reflect
     bool softSunShadows = true;           ///< the sun's shadow edges widen with distance, from its angular size
     // Off unless a project or player asks for them; nothing is allocated, compiled in or recorded for one that is off.
     bool temporal = false;                ///< accumulates jittered frames: smooth edges, steady shadows and reflections

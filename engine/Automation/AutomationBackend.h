@@ -77,6 +77,12 @@ public:
         outError = "Viewport camera is unavailable";
         return false;
     }
+    /// Pilot a camera with the viewport (null stops).
+    virtual bool PilotCamera(entt::entity, std::string& outError)
+    {
+        outError = "Piloting a camera is unavailable";
+        return false;
+    }
     virtual bool FocusEntities(const std::vector<entt::entity>&, std::string& outError)
     {
         outError = "Viewport framing is unavailable";

@@ -1,4 +1,5 @@
 #include "ConstructionAutomation.h"
+#include "../Assets/AssetTypes.h"
 
 #include "AutomationToolSupport.h"
 
@@ -63,12 +64,12 @@ bool ApplyParams(ConstructionShapeComponent& shape, const Json& arguments, std::
     if (arguments.contains("faces")) data["faces"] = arguments["faces"];
     if (arguments.contains("kit")) {
         if (!arguments["kit"].is_string()) {
-            error = "kit must be a .hpkit path, or empty to remove the kit";
+            error = "kit must be a .hekit path, or empty to remove the kit";
             return false;
         }
         const std::string kit = arguments["kit"].get<std::string>();
-        if (!kit.empty() && (kit.size() < 6 || kit.compare(kit.size() - 6, 6, ".hpkit") != 0)) {
-            error = "kit must be a .hpkit path";
+        if (!kit.empty() && !HasNativeExtension(kit, ".hekit")) {
+            error = "kit must be a .hekit path";
             return false;
         }
         if (!kit.empty() && shape.recipe != Recipe::Wall && !(shape.recipe == Recipe::Box && shape.box.hollow)) {
@@ -241,7 +242,7 @@ void RegisterConstructionAutomation(AutomationService& service)
                       {"operation", {{"type", "string"}, {"enum", Json::array({"add", "subtract"})}}},
                       {"faces", FacesSchema()},
                       {"kit", {{"type", "string"},
-                               {"description", "a .hpkit that dresses a wall or hollow room with prefab pieces; "
+                               {"description", "a .hekit that dresses a wall or hollow room with prefab pieces; "
                                                "empty removes it"}}},
                       {"mesh", {{"type", "object"},
                                 {"description", "an editable mesh's corners and faces, replacing them: "

@@ -51,6 +51,8 @@ There are five profiles: **Low**, **Medium**, **High**, **Ultra** and **Custom**
 | Dynamic resolution: draws smaller while the graphics card misses the target frame rate; the smallest scale it uses, and the target | `dynamicResolution`, `minimumRenderScale`, `targetFps` |
 | [Simpler versions of big models](content-browser.md#simpler-versions-of-big-models): how many pixels they may be off (0 always draws the original) | `meshDetailError` |
 | Largest material texture (0 is full size) | `maxTextureSize` |
+| Width of the sky picture made from an HDRI (compressed skies are twice as wide, up to 8192) | `skySize` |
+| Width of the sky's reflections | `reflectionSize` |
 
 The last four lighting features are off in every built-in profile, apart from `dynamicGi` in High and Ultra of projects made with this version. `dynamicGi` and `rayTracedReflections` need Standard Fidelity and a GPU with ray tracing, and do nothing elsewhere. Temporal accumulation is never turned on for you: without it the game draws every frame from scratch at the resolution you chose. With it, fast-moving objects can leave faint trails.
 

@@ -61,6 +61,10 @@ constexpr QualitySettingInfo kSettings[] = {
      QualitySettingKind::Scale, 0, 8, false, HE_GET(meshDetailError), HE_SET(meshDetailError, double)},
     {"maxTextureSize", "Maximum texture size", "Longer side of material textures; 0 keeps them at full size.",
      QualitySettingKind::PowerOfTwo, 64, 16384, true, HE_GET(maxTextureSize), HE_SET(maxTextureSize, uint32_t)},
+    {"skySize", "Sky size", "Width of the HDRI sky as it is drawn, never more than the image has. A sky prepared by the editor or a build is compressed and twice as wide, up to 8192.",
+     QualitySettingKind::PowerOfTwo, 512, 8192, false, HE_GET(skySize), HE_SET(skySize, uint32_t)},
+    {"reflectionSize", "Reflection size", "Width of the smaller sky that surfaces reflect.",
+     QualitySettingKind::PowerOfTwo, 64, 2048, false, HE_GET(reflectionSize), HE_SET(reflectionSize, uint32_t)},
     {"softSunShadows", "Soft sun shadows", "Shadow edges widen with the distance to what casts them; off uses one width.",
      QualitySettingKind::Toggle, 0, 1, false, HE_GET(softSunShadows), HE_TOGGLE(softSunShadows)},
     {"temporal", "Temporal accumulation", "Blends frames to smooth edges and steady noisy shadows and reflections. Also what the engine's own upscaler works with.",
@@ -371,6 +375,16 @@ bool IsQualityProfile(std::string_view id)
 RendererQualitySettings BuiltInQuality(const RendererProfile& renderer, std::string_view profile)
 {
     RendererQualitySettings s; // Standard Fidelity, High
+    if (profile == "ultra") {
+        s.skySize = 8192;
+        s.reflectionSize = 1024;
+    } else if (profile == "medium") {
+        s.skySize = 2048;
+        s.reflectionSize = 256;
+    } else if (profile == "low") {
+        s.skySize = 1024;
+        s.reflectionSize = 128;
+    }
     if (renderer.id == "standard.performance") {
         s.rayTracing = false;
         s.localLights = 16;

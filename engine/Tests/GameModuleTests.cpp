@@ -10,6 +10,7 @@
 #include "GameModuleTestPlugin.h"
 
 #include <cstdint>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -156,6 +157,17 @@ int main(int argc, char** argv)
                       "a missing file reports an error");
         archives.Clear();
         pass &= Check(archives.Files().empty() && archives.MountCount() == 0, "Clear unmounts everything");
+        // Each scene of a game mounts its archives again: the same files come back (from what was read before) with
+        // the same order and contents, and an archive changed on disk since is read again.
+        pass &= Check(archives.Mount(root / "pak0.pk3", error) && archives.Mount(root / "pak1.pk3", error) &&
+                          ReadText(archives, "maps/borg1.bsp") == "override" && archives.Files().size() == 2,
+                      "mounting the same archives again after Clear gives the same files");
+        archives.Clear();
+        WriteZip(root / "pak1.pk3", {Stored("MAPS/BORG1.BSP", "changed on disk")});
+        std::filesystem::last_write_time(root / "pak1.pk3", std::filesystem::file_time_type::clock::now() + std::chrono::seconds(5));
+        pass &= Check(archives.Mount(root / "pak0.pk3", error) && archives.Mount(root / "pak1.pk3", error) &&
+                          ReadText(archives, "maps/borg1.bsp") == "changed on disk",
+                      "an archive changed on disk since is read again");
     }
 
     ZipEntry badCrc = Stored("a.txt", "abc");

@@ -65,6 +65,10 @@ public:
     /// Portable path of a texture written as is or converted; empty when it cannot be read or written.
     std::string WriteTexture(const SourceTexture& texture, const std::string& stem, bool scalar);
 
+    /// Automatic import of files already in the project: a texture file inside the project is referenced where it is,
+    /// not copied, and every texture is referenced as its native asset (.hetexture), imported when it has none.
+    void SetNativeInPlace(bool inPlace) { m_nativeInPlace = inPlace; }
+
     /// Source files written so far, for callers that copy whatever else a pack contains.
     const std::map<std::string, std::string>& Written() const { return m_written; }
 
@@ -72,6 +76,7 @@ private:
     std::filesystem::path m_projectRoot;
     std::filesystem::path m_folder;
     std::map<std::string, std::string> m_written;
+    bool m_nativeInPlace = false;
 };
 
 /// File-name safe version of a material or asset name.

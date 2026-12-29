@@ -3,6 +3,7 @@
 
 #include "../../PluginAPI/PluginAPI.h"
 #include "../../Plugins/PluginManifest.h"
+#include "../../Assets/AssetAutoImport.h"
 #include <QIcon>
 #include <QPointer>
 #include <QStringList>
@@ -32,6 +33,8 @@ public:
     void PopulateContextMenu(const char* location, QMenu&, const QString& portablePath = {});
     void PopulateAssetCreationMenu(QMenu&, const QString& targetDirectory);
     void PopulateImporterMenu(QMenu&, const QString& targetDirectory);
+    /// Plugins' importers for automatic import of their formats dropped into assets/.
+    std::vector<Hephaestus::AssetAutoImport::ExtraImporter> AutoImporters() const;
     bool OpenCustomAsset(const QString& portablePath);
     QString CustomAssetTypeId(const QString& path) const;
     QString CustomAssetDisplayName(const QString& path) const;

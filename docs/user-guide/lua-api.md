@@ -56,7 +56,7 @@ The `Transform` table has the same as functions for the script's own entity: `ge
 | `Scene.FindFirstCamera()` / `Scene.FindCameras()` | Find camera entities. |
 | `Scene.GetActiveCamera()` / `Scene.SetActiveCamera(entity)` | Which camera the player sees through. |
 | `Scene.reload()` | Restart the current scene from its saved file (at a safe point after this frame). |
-| `Scene.load(path)` | Switch to another saved scene, such as `"assets/scenes/Level1.hpscene"`, at the same safe point. In the editor, stopping Play goes back to the scene you were editing. |
+| `Scene.load(path)` | Switch to another saved scene, such as `"assets/scenes/Level1.hescene"`, at the same safe point. In the editor, stopping Play goes back to the scene you were editing. |
 
 ## Mesh
 

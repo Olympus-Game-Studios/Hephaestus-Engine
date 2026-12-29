@@ -401,6 +401,53 @@ bool TestLookAtAndOrbit()
     return ok;
 }
 
+// Motion reads where things are in the frame it is evaluated: a path inside a set that this frame scales up from 0
+// (shown from this shot on), and a camera looking at the ship that a path moves in the same frame.
+bool TestMotionSeesThisFrame()
+{
+    bool ok = true;
+    Scene scene;
+    Entity director = scene.CreateEntity("Director");
+    Entity set = scene.CreateEntity("Set");
+    set.GetComponent<TransformComponent>().position = Vec3(1000, 0, 0);
+    set.GetComponent<TransformComponent>().scale = Vec3(0, 0, 0); // hidden until the sequence shows it
+    Entity path = MakePath(scene, {Vec3(0, 0, 0), Vec3(100, 0, 0)});
+    scene.SetParent(path, set, false);
+    Entity ship = scene.CreateEntity("Ship");
+    Entity camera = scene.CreateEntity("Cam");
+    camera.GetComponent<TransformComponent>().position = Vec3(1050, 0, 50);
+    AnimationAsset seq{AnimationAssetKind::Sequence};
+    seq.duration = 10.0;
+    seq.bindings = {Slot("Ship"), Slot("Path"), Slot("Set"), Slot("Cam")};
+    AnimationTrack show;
+    show.kind = AnimationTrackKind::Property;
+    show.slot = 2;
+    show.property = "Transform.scale";
+    for (int i = 0; i < 3; ++i) show.curves[i].SetKey(0.0, 1.0f, CurveInterpolation::Constant);
+    seq.tracks.push_back(show);
+    AnimationTrack follow;
+    follow.kind = AnimationTrackKind::Motion;
+    follow.slot = 0;
+    follow.motion.kind = MotionKind::FollowPath;
+    follow.motion.target = 1;
+    follow.curves[0] = Line(0.0, 0.0f, 10.0, 1.0f);
+    seq.tracks.push_back(follow);
+    AnimationTrack look;
+    look.kind = AnimationTrackKind::Motion;
+    look.slot = 3;
+    look.motion.kind = MotionKind::LookAt;
+    look.motion.target = 0;
+    seq.tracks.push_back(look);
+    std::vector<SequenceRestValue> rest;
+    SequencePlayer::Apply(scene, director, seq, 5.0, rest, false);
+    const Vec3 at = ship.GetComponent<TransformComponent>().position;
+    ok &= Check(vlen(vsub(at, Vec3(1050, 0, 0))) < 1e-2f, "on the path the first time its set is shown (not at the set's origin)");
+    const Vec3 r = camera.GetComponent<TransformComponent>().rotation;
+    const float yaw = r.y * 180.0f / static_cast<float>(kPi);
+    ok &= Check(std::fabs(std::fabs(yaw) - 90.0f) < 1.0f, "the camera looks at where the ship is this frame (yaw " + std::to_string(yaw) + ")");
+    return ok;
+}
+
 bool TestRecording()
 {
     bool ok = true;
@@ -448,6 +495,7 @@ int main()
     pass &= TestPaths();
     pass &= TestFollowPath();
     pass &= TestLookAtAndOrbit();
+    pass &= TestMotionSeesThisFrame();
     pass &= TestRecording();
     std::cout << (pass ? "Motion tests passed\n" : "Motion tests FAILED\n");
     return pass ? 0 : 1;

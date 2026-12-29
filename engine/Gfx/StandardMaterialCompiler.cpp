@@ -110,8 +110,8 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
     bool complete = true;
     const bool oldProgram = program && program->interfaceVersion < kLayeredMaterialShaderInterfaceVersion;
     // The slot of a texture the shader can address, and whether the texture itself is there.
-    auto slotOf = [&](const std::string& path, bool linear) {
-        const uint32_t slot = textures.Slot(path, linear);
+    auto slotOf = [&](const std::string& path, TextureUsage usage) {
+        const uint32_t slot = textures.Slot(path, usage);
         complete &= path.empty() || slot != fallback;
         return oldProgram && slot >= kOldMaterialTextureSlots ? fallback : slot;
     };
@@ -123,13 +123,14 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
     out.ao = s.occlusion;
     out.emissiveStrength = s.emissionIntensity;
     out.emissiveLight = ExtensionNumber(m, kStandardEmissiveLight, "strength", 0.0f);
-    auto texture = [&](const std::optional<MaterialTexture>& map, uint32_t& use, uint32_t& slot) {
+    auto texture = [&](const std::optional<MaterialTexture>& map, uint32_t& use, uint32_t& slot,
+                       TextureUsage data = TextureUsage::Mask) {
         if (!map) return;
-        slot = slotOf(map->path, map->colorSpace == MaterialColorSpace::Linear);
+        slot = slotOf(map->path, map->colorSpace == MaterialColorSpace::Linear ? data : TextureUsage::Colour);
         use = slot != fallback ? 1u : 0u;
     };
     texture(s.baseColorTexture, out.useAlbedoTexture, out.albedoTextureIndex);
-    texture(s.normalTexture, out.useNormalTexture, out.normalTextureIndex);
+    texture(s.normalTexture, out.useNormalTexture, out.normalTextureIndex, TextureUsage::TangentNormal);
     texture(s.roughnessTexture, out.useRoughnessTexture, out.roughnessTextureIndex);
     texture(s.metallicTexture, out.useMetallicTexture, out.metallicTextureIndex);
     texture(s.occlusionTexture, out.useAoTexture, out.aoTextureIndex);
@@ -149,7 +150,7 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
         out.graphParameterBase = program->parameters.empty() ? 0u : graphParameterBase;
         const auto& graphTextures = program->textures;
         for (size_t i = 0; i < graphTextures.size() && i < std::size(out.graphTextureSlots); ++i) {
-            out.graphTextureSlots[i] = slotOf(graphTextures[i].path, graphTextures[i].linear);
+            out.graphTextureSlots[i] = slotOf(graphTextures[i].path, graphTextures[i].linear ? TextureUsage::Mask : TextureUsage::Colour);
         }
     }
     uint32_t useLightmap = 0, lightmapSlot = fallback;
@@ -163,7 +164,7 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
             const size_t frameCount = std::min(layer.frames.size(), MaterialLayer::kMaxFrames);
             uint32_t frames[MaterialLayer::kMaxFrames];
             std::fill(std::begin(frames), std::end(frames), fallback);
-            for (size_t f = 0; f < frameCount; ++f) frames[f] = slotOf(layer.frames[f], false);
+            for (size_t f = 0; f < frameCount; ++f) frames[f] = slotOf(layer.frames[f], TextureUsage::Colour);
             PackLayer(layer, frames, static_cast<uint32_t>(frameCount), useLightmap != 0, &packed[i * kStandardLayerVec4s]);
         }
         out.layerBase = blocks->Acquire(packed.data(), out.layerCount * kStandardLayerVec4s);

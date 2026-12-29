@@ -936,7 +936,7 @@ struct StandardSource : RenderMaterialSource, StandardTextureSlots {
     }
     bool HasProgram(const MaterialRef& ref) override { return programs.count(ref.id) != 0; }
     uint32_t DefaultSlot() const override { return 0; }
-    uint32_t Slot(const std::string& path, bool) override { return loaded.count(path) ? 1 + static_cast<uint32_t>(std::distance(loaded.begin(), loaded.find(path))) : 0; }
+    uint32_t Slot(const std::string& path, TextureUsage) override { return loaded.count(path) ? 1 + static_cast<uint32_t>(std::distance(loaded.begin(), loaded.find(path))) : 0; }
 };
 
 const MaterialUBO& Compiled(const RenderMaterialRegistry& registry, uint32_t entry)

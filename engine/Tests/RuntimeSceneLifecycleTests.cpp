@@ -197,7 +197,7 @@ int main()
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);
-    const fs::path source = root / "Restart.hpscene";
+    const fs::path source = root / "Restart.hescene";
 
     Scene authored("Restart Test");
     Entity player = authored.CreateEntity("Player");
@@ -264,7 +264,7 @@ int main()
     }
 
     // Scene.load: another scene replaces this one during Play, and Stop gives the edited scene its own path back.
-    const fs::path other = root / "Other.hpscene";
+    const fs::path other = root / "Other.hescene";
     {
         Scene otherScene("Other");
         otherScene.CreateEntity("OnlyInOther");
@@ -280,6 +280,22 @@ int main()
     ok &= Check(play.IsRealtime(), "Editor Stop restores realtime execution semantics");
     ok &= Check(fs::path(scene.GetSourceAssetPath()) == source && static_cast<bool>(scene.FindEntityByName("Player")),
                 "Stop restores the edited scene and its own source path after a Scene.load");
+
+    // Entering and leaving Play repeatedly, with a scene change each time (activated from a copy read ahead, as the
+    // game does), always gives the edited scene back unchanged.
+    for (int round = 0; round < 5; ++round) {
+        ok &= Check(play.StartPlayMode(), "enter Play again (round " + std::to_string(round) + ")");
+        Scene readAhead;
+        ok &= Check(SceneSerializer::Deserialize(readAhead, other, error), "read the next scene ahead");
+        scene.TakeContents(readAhead);
+        ok &= Check(static_cast<bool>(scene.FindEntityByName("OnlyInOther")) && EntityCount(readAhead) == 0 &&
+                        fs::path(scene.GetSourceAssetPath()) == fs::weakly_canonical(other),
+                    "activating a scene read ahead replaces the running one and leaves the copy empty");
+        play.StopPlayMode();
+        ok &= Check(fs::path(scene.GetSourceAssetPath()) == source && EntityCount(scene) == 2 &&
+                        static_cast<bool>(scene.FindEntityByName("Player")),
+                    "leave Play: the edited scene is back (round " + std::to_string(round) + ")");
+    }
 
     Scene inMemory("Unsaved");
     Hephaestus::PlayModeManager unsavedPlay;

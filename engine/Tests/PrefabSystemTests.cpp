@@ -138,7 +138,7 @@ bool TestPrefabSaveLoad(const fs::path& outDir) {
     }
 
     PrefabAsset asset;
-    const fs::path prefabPath = outDir / "Lamp.hpprefab";
+    const fs::path prefabPath = outDir / "Lamp.heprefab";
     if (!SavePrefabFromHierarchy(scratch, root, prefabPath, asset)) {
         return Check(false, "failed to save/load lamp prefab");
     }
@@ -190,7 +190,7 @@ bool TestSceneRoundtripAndTransforms(const fs::path& outDir) {
         return Check(false, "failed to build lamp hierarchy");
     }
     PrefabAsset asset;
-    const fs::path prefabPath = outDir / "LampScene.hpprefab";
+    const fs::path prefabPath = outDir / "LampScene.heprefab";
     if (!SavePrefabFromHierarchy(scratch, root, prefabPath, asset)) {
         return Check(false, "failed to save prefab for scene test");
     }
@@ -228,7 +228,7 @@ bool TestSceneRoundtripAndTransforms(const fs::path& outDir) {
     plainDefault.AddComponent<MeshRendererComponent>();
 
     PrefabOverrideSystem::SyncAllInstances(scene);
-    const fs::path scenePath = outDir / "LampScene.hpscene";
+    const fs::path scenePath = outDir / "LampScene.hescene";
     SceneSerializer serializer(scene);
     std::string error;
     if (!serializer.Serialize(scenePath, error)) {
@@ -292,7 +292,7 @@ bool TestRefreshKeepsOverride(const fs::path& outDir) {
         return Check(false, "failed to build lamp hierarchy");
     }
     PrefabAsset asset;
-    const fs::path prefabPath = outDir / "LampRefresh.hpprefab";
+    const fs::path prefabPath = outDir / "LampRefresh.heprefab";
     if (!SavePrefabFromHierarchy(scratch, root, prefabPath, asset)) {
         return Check(false, "failed to save prefab for refresh test");
     }
@@ -350,7 +350,7 @@ bool TestApplyAndRevert(const fs::path& outDir) {
         return Check(false, "failed to build lamp hierarchy");
     }
     PrefabAsset asset;
-    const fs::path prefabPath = outDir / "LampApply.hpprefab";
+    const fs::path prefabPath = outDir / "LampApply.heprefab";
     if (!SavePrefabFromHierarchy(scratch, root, prefabPath, asset)) {
         return Check(false, "failed to save prefab for apply test");
     }
@@ -420,7 +420,7 @@ bool TestLuaScriptApplyAndRevert(const fs::path& outDir) {
         return Check(false, "failed to build hierarchy for Lua apply test");
     }
     PrefabAsset asset;
-    const fs::path prefabPath = outDir / "LampLuaApply.hpprefab";
+    const fs::path prefabPath = outDir / "LampLuaApply.heprefab";
     if (!SavePrefabFromHierarchy(scratch, root, prefabPath, asset)) {
         return Check(false, "failed to save prefab for Lua apply test");
     }
@@ -541,7 +541,7 @@ bool TestCreateFromSelectionAndUnpack(const fs::path& outDir) {
         return Check(false, "failed to build hierarchy for create-from-selection");
     }
 
-    const fs::path prefabPath = outDir / "FromSelection.hpprefab";
+    const fs::path prefabPath = outDir / "FromSelection.heprefab";
     Entity instance;
     std::string error;
     if (!PrefabOverrideSystem::CreateFromSelection(scene, root, prefabPath, &instance, error)) {
@@ -604,7 +604,7 @@ bool TestNestedPrefabs(const fs::path& outDir) {
     if (!BuildLampHierarchy(authoring, lampRoot, lampShade)) {
         return Check(false, "build lamp");
     }
-    const fs::path lampPath = outDir / "NestedLamp.hpprefab";
+    const fs::path lampPath = outDir / "NestedLamp.heprefab";
     Entity lamp;
     if (!PrefabOverrideSystem::CreateFromSelection(authoring, lampRoot, lampPath, &lamp, error)) {
         std::cerr << error << "\n";
@@ -620,7 +620,7 @@ bool TestNestedPrefabs(const fs::path& outDir) {
     post.AddComponent<MaterialComponent>().albedo = Vec3(0.2f, 0.2f, 0.2f);
     authoring.SetParent(lamp, post);
     lamp.GetComponent<TransformComponent>().position = Vec3(1.0f, 2.0f, 0.0f);
-    const fs::path postPath = outDir / "GuardPost.hpprefab";
+    const fs::path postPath = outDir / "GuardPost.heprefab";
     Entity postInstance;
     if (!PrefabOverrideSystem::CreateFromSelection(authoring, post, postPath, &postInstance, error)) {
         std::cerr << error << "\n";
@@ -717,7 +717,7 @@ bool TestNestedPrefabs(const fs::path& outDir) {
 
     // A variant: a prefab made from a single instance links that prefab at its root.
     Entity variantSource = FindByTag(authoring, "Post");
-    const fs::path variantPath = outDir / "GuardPostVariant.hpprefab";
+    const fs::path variantPath = outDir / "GuardPostVariant.heprefab";
     Entity variant;
     ok &= Check(PrefabOverrideSystem::CreateFromSelection(authoring, variantSource, variantPath, &variant, error),
                 "create a variant");
@@ -733,11 +733,11 @@ bool TestNestedPrefabs(const fs::path& outDir) {
 
     // A prefab that includes itself loads instead of recursing forever.
     PrefabAsset loop = variantRaw;
-    loop.nodes[0].prefabPath = (outDir / "Loop.hpprefab").generic_string();
-    PrefabSerializer::Serialize(loop, outDir / "Loop.hpprefab", error);
+    loop.nodes[0].prefabPath = (outDir / "Loop.heprefab").generic_string();
+    PrefabSerializer::Serialize(loop, outDir / "Loop.heprefab", error);
     PrefabAsset loopExpanded;
     error.clear();
-    ok &= Check(PrefabOverrideSystem::LoadAsset((outDir / "Loop.hpprefab").generic_string(), loopExpanded, error),
+    ok &= Check(PrefabOverrideSystem::LoadAsset((outDir / "Loop.heprefab").generic_string(), loopExpanded, error),
                 "a prefab that includes itself still loads");
     return ok;
 }
@@ -754,7 +754,7 @@ bool TestCreatedPrefabPathsArePortable(const fs::path& outDir) {
     const std::string absoluteMesh = (project / "assets" / "models" / "Gun.fbx").generic_string();
     body.AddComponent<MeshRendererComponent>().meshAssetPath = absoluteMesh;
 
-    const fs::path prefabPath = project / "assets" / "prefabs" / "Gun.hpprefab";
+    const fs::path prefabPath = project / "assets" / "prefabs" / "Gun.heprefab";
     Entity instance;
     std::string error;
     bool ok = Check(PrefabOverrideSystem::CreateFromSelection(scene, root, prefabPath, &instance, error),
@@ -771,10 +771,10 @@ bool TestCreatedPrefabPathsArePortable(const fs::path& outDir) {
     ok &= Check(data && PrefabOverrideSystem::ListOverrides(*data).empty(),
                 "absolute live mesh path is not an override of its portable prefab key");
 
-    const fs::path scenePath = project / "assets" / "Portable.hpscene";
+    const fs::path scenePath = project / "assets" / "Portable.hescene";
     ok &= Check(SceneSerializer(scene).Serialize(scenePath, error), "save scene: " + error);
     const std::string sceneText = readText(scenePath);
-    ok &= Check(sceneText.find("\"prefabPath\": \"assets/prefabs/Gun.hpprefab\"") != std::string::npos &&
+    ok &= Check(sceneText.find("\"prefabPath\": \"assets/prefabs/Gun.heprefab\"") != std::string::npos &&
                     sceneText.find(project.generic_string()) == std::string::npos,
                 "scene stores the prefab instance path as a project key");
 
@@ -796,7 +796,7 @@ bool TestMissingPrefab(const fs::path& outDir) {
         return Check(false, "failed to build lamp hierarchy");
     }
     PrefabAsset asset;
-    const fs::path prefabPath = outDir / "MissingSoon.hpprefab";
+    const fs::path prefabPath = outDir / "MissingSoon.heprefab";
     if (!SavePrefabFromHierarchy(scratch, root, prefabPath, asset)) {
         return Check(false, "failed to save prefab for missing test");
     }
@@ -804,7 +804,7 @@ bool TestMissingPrefab(const fs::path& outDir) {
     Scene scene("Missing");
     InstantiateAt(scene, asset, prefabPath.generic_string(), Vec3(5, 0, 5));
     PrefabOverrideSystem::SyncAllInstances(scene);
-    const fs::path scenePath = outDir / "Missing.hpscene";
+    const fs::path scenePath = outDir / "Missing.hescene";
     SceneSerializer serializer(scene);
     std::string error;
     if (!serializer.Serialize(scenePath, error)) {
@@ -863,7 +863,7 @@ bool TestInstantiatePoseAndVars(const fs::path& outDir) {
     }
 
     PrefabAsset asset;
-    const fs::path prefabPath = outDir / "LampPoseVars.hpprefab";
+    const fs::path prefabPath = outDir / "LampPoseVars.heprefab";
     if (!SavePrefabFromHierarchy(scratch, root, prefabPath, asset)) {
         return Check(false, "failed to save lamp prefab for pose/vars");
     }
@@ -1014,7 +1014,7 @@ bool TestRigidBodyMotionInvariant(const fs::path& outDir) {
                     "capture writes a matching isStatic mirror");
     }
 
-    const fs::path scenePath = outDir / "OldRigidBody.hpscene";
+    const fs::path scenePath = outDir / "OldRigidBody.hescene";
     {
         std::ofstream sceneFile(scenePath);
         sceneFile << R"({
@@ -1052,7 +1052,7 @@ bool TestRigidBodyMotionInvariant(const fs::path& outDir) {
         ok &= Check(dynamicBody.motion == RigidBodyMotion::Dynamic && !dynamicBody.isStatic && dynamicBody.layer == 0
                         && MotionSynced(dynamicBody),
                     "old dynamic scene body is Dynamic on layer 0");
-        const fs::path savedPath = outDir / "OldRigidBodySaved.hpscene";
+        const fs::path savedPath = outDir / "OldRigidBodySaved.hescene";
         ok &= Check(SceneSerializer(loaded).Serialize(savedPath, error), "resave old scene: " + error);
         std::ifstream saved(savedPath);
         const std::string savedText((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
@@ -1072,8 +1072,8 @@ bool TestRigidBodyMotionInvariant(const fs::path& outDir) {
                     "scene duplicate keeps motion and isStatic together");
     }
 
-    const fs::path staticPrefab = outDir / "OldStatic.hpprefab";
-    const fs::path dynamicPrefab = outDir / "OldDynamic.hpprefab";
+    const fs::path staticPrefab = outDir / "OldStatic.heprefab";
+    const fs::path dynamicPrefab = outDir / "OldDynamic.heprefab";
     {
         std::ofstream file(staticPrefab);
         file << R"({
@@ -1139,7 +1139,7 @@ bool TestRigidBodyMotionInvariant(const fs::path& outDir) {
         ok &= Check(PrefabOverrideSystem::IsPropertyOverridden(instance, nodeId, "RigidBody", "motion")
                         || PrefabOverrideSystem::IsPropertyOverridden(instance, nodeId, "RigidBody", "isStatic"),
                     "prefab instance records the rigid-body override");
-        const fs::path prefabScene = outDir / "OldPrefabInstance.hpscene";
+        const fs::path prefabScene = outDir / "OldPrefabInstance.hescene";
         ok &= Check(SceneSerializer(prefabs).Serialize(prefabScene, error), "save prefab instance scene: " + error);
         Scene reloaded("ReloadedPrefabs");
         ok &= Check(SceneSerializer::Deserialize(reloaded, prefabScene, error), "reload prefab instance scene: " + error);

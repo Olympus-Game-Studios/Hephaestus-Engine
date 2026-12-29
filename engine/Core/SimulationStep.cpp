@@ -119,7 +119,7 @@ bool RunSimulationStep(const SimulationStepContext& context, float realDt)
     // cinematic whose music leads follows the music instead, except in a fixed-step run, where only game time counts
     // (so a capture or export shows the same frame every run).
     constexpr float kMaxTimelineStep = 0.1f;
-    Timeline::Tick(scene, std::min(dt, kMaxTimelineStep), [&](Entity target, const std::string& function) {
+    if (!context.holdTimelines) Timeline::Tick(scene, std::min(dt, kMaxTimelineStep), [&](Entity target, const std::string& function) {
         if (context.lua && context.lua->CallEntityFunction(function, target, {})) return;
         if (context.pluginScripts) {
             context.pluginScripts->CallEntityFunction(static_cast<uint32_t>(target), function, {},

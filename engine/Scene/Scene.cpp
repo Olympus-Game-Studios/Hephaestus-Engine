@@ -410,6 +410,20 @@ void Scene::Clear()
     m_PrimarySelected = entt::null;
 }
 
+void Scene::TakeContents(Scene& source)
+{
+    if (&source == this) return;
+    Clear();
+    m_Registry = std::move(source.m_Registry); // its context too (cinematic state and the like start empty)
+    source.m_Registry = entt::registry{};
+    m_Name = std::move(source.m_Name);
+    m_SourceAssetPath = std::move(source.m_SourceAssetPath);
+    m_PrimarySelected = source.m_PrimarySelected;
+    source.m_PrimarySelected = entt::null;
+    ++source.m_ContentGeneration;
+    MarkReconstructedFromSource();
+}
+
 namespace {
 // An entity and its children as Duplicate and Paste recreate them.
 struct EntitySnapshot {

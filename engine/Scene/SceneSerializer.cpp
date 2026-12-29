@@ -1,5 +1,6 @@
 #include "SceneSerializer.h"
 #include "SceneLifecycleTrace.h"
+#include "../Assets/AssetTypes.h"
 
 #include "Scene.h"
 #include "Components.h"
@@ -935,7 +936,7 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
 static bool ReadSceneFile(const std::filesystem::path& filepath, std::string& outContents, std::string& outError)
 {
     Hephaestus::SceneLifecycleStage stage("read");
-    std::ifstream stream(filepath, std::ios::binary | std::ios::ate);
+    std::ifstream stream(ResolveNativeAssetPath(filepath), std::ios::binary | std::ios::ate);
     if (!stream.is_open()) {
         outError = "unable to open '" + filepath.string() + "'";
         return false;

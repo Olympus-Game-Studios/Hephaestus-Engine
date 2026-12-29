@@ -6,6 +6,7 @@
 // numbering and the slots a compiled Material Graph program samples. Pipelines and descriptors stay with the renderer.
 // docs/universal-rendering/UNIVERSAL_MATERIALS_A4.md describes the contract.
 
+#include "../Assets/TextureFormat.h"
 #include "../Core/Math.h"
 
 #include <array>
@@ -95,8 +96,9 @@ public:
     /// The slot drawn when a texture is missing or not loaded yet.
     virtual uint32_t DefaultSlot() const = 0;
     /// The slot of a texture (a portable asset path), loading it if needed; DefaultSlot() while it is not available.
-    /// linear: data read as stored; otherwise sRGB colour, decoded when sampled.
-    virtual uint32_t Slot(const std::string& path, bool linear) = 0;
+    /// usage: Colour is sRGB, decoded when sampled; the others are data read as stored, prepared for what reads them
+    /// (a TangentNormal may hold X and Y only).
+    virtual uint32_t Slot(const std::string& path, TextureUsage usage) = 0;
 
 protected:
     ~StandardTextureSlots() = default;

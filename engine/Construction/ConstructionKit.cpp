@@ -1,4 +1,5 @@
 #include "ConstructionKit.h"
+#include "../Assets/AssetTypes.h"
 
 #include "ConstructionGeometry.h"
 
@@ -141,7 +142,7 @@ std::vector<Face> FacesOf(const ConstructionShapeComponent& shape, const std::ve
 
 bool LoadKit(const std::filesystem::path& file, KitDefinition& out, std::string& error)
 {
-    std::ifstream in(file, std::ios::binary);
+    std::ifstream in(ResolveNativeAssetPath(file), std::ios::binary);
     if (!in) {
         error = "Cannot open kit " + file.string();
         return false;

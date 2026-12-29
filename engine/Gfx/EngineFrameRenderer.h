@@ -38,6 +38,7 @@
 #include "VulkanGizmo.h"
 #include "VulkanLightGizmo.h"
 #include "SkyIrradiance.h"
+#include "EnvironmentResources.h"
 #include "ProbeBake.h"
 #include "ProbeGI.h"
 #include "StandardMaterialCompiler.h"
@@ -50,7 +51,9 @@
 #include "PostEffects.h"
 #include "RenderProfiling.h"
 #include "../Assets/CompiledMaterialShader.h"
+#include "../Assets/DerivedDataCache.h"
 #include "../Assets/MeshAsset.h"
+#include "../Core/BackgroundJobs.h"
 #include "../Material/MaterialAssetLibrary.h"
 #include "../Scene/Components.h"
 #include "../Core/EditorDebugDraw.h"
@@ -135,6 +138,21 @@ public:
     const RendererQualitySettings& GetQuality() const override { return m_quality; }
     void SetQuality(const RendererQualitySettings& quality) override;
     UpscalingStatus GetUpscalingStatus() const override;
+
+    void SetDerivedDataRoot(const std::filesystem::path& root, bool writable) override;
+    void SetEnvironmentCacheRoot(const std::filesystem::path& root) override;
+    void SetPreparers(Hephaestus::TexturePreparer texture, EnvironmentCompressor environment) override
+    {
+        m_texturePreparer = texture;
+        m_environmentCompressor = environment;
+    }
+    void SetAsyncResources(bool enabled) override { m_asyncResources = enabled; }
+    void SetUploadBudgetMs(double ms) override { m_uploadBudgetMs = ms; }
+    size_t RequestSceneResources(const RenderScene& scene, size_t from = 0, double budgetMs = 1.0e30) override;
+    size_t PendingResources() const override;
+    void PumpResources(const RenderScene* scene, const FrameRenderConfig& config) override;
+    std::vector<MaterialTextureInfo> MaterialTextures() const override;
+    size_t EnvironmentGpuBytes() const override { return m_skybox.gpuBytes; }
 
     void SubmitHUICommands(const std::vector<Hephaestus::HephaestusUI::UIDrawCommand>& commands) override;
     /// Every pass reads the render scene; none reads the ECS.
@@ -583,7 +601,8 @@ private:
         VkDescriptorImageInfo descriptor{};
         std::string key;
         std::string resolvedPath;
-        bool linear = false;
+        Hephaestus::TextureUsage usage = Hephaestus::TextureUsage::Colour;
+        bool prepared = false; // uploaded as the asset pipeline prepared it (else decoded from the file)
         uint64_t lastUsedFrame = 0; // the frame that last looked it up
     };
     // A texture whose slot was given to another, destroyed once every swapchain image's descriptors were rewritten
@@ -605,6 +624,56 @@ private:
     uint64_t m_textureUseMarkedFrame = 0;
     bool m_textureSlotsShort = false; // a texture found no idle slot: unused materials are released next frame
     void markTexturesInUse();
+
+    // Background work: meshes (GpuMeshLibrary), textures and skies are read, decoded and prepared on these workers and
+    // uploaded by applyFinishedWork, at the start of a frame, in one command buffer submitted ahead of the frame's own.
+    BackgroundJobs m_jobs;
+    bool m_asyncResources = false;
+    double m_uploadBudgetMs = 4.0; ///< per frame; at least one upload is done
+    void applyFinishedWork();
+    TextureUploadBatch m_uploadBatch;
+    struct SubmittedUploads {
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        std::vector<VulkanBuffer> staging;
+    };
+    std::vector<SubmittedUploads> m_submittedUploads;
+    bool beginUploadBatch();
+    void submitUploadBatch();
+    void retireUploadBatches(bool wait);
+
+    /// A material texture's data, ready to upload.
+    struct LoadedTexture {
+        std::string key;
+        std::string file;
+        Hephaestus::TextureUsage usage = Hephaestus::TextureUsage::Colour;
+        bool replacement = false; ///< prepared in the background, for a texture that is drawn decoded meanwhile
+        DecodedImage image;       ///< the file decoded, when nothing prepared it
+        Hephaestus::PreparedTexture prepared; ///< levels > 0 when something did
+    };
+    /// Fills a texture's data (thread safe): what the package prepared beside it, else what derived data has (null: do
+    /// not look), else the file decoded. False, with nothing thrown, when it cannot be read.
+    static bool loadTexture(LoadedTexture& texture, uint32_t maxDimension, const DerivedDataCache* cache);
+    bool uploadTexture(VulkanTexture& texture, const LoadedTexture& loaded);
+    /// A slot for a new texture: kNoMaterialTextureSlot appends one. False when every slot is in use.
+    bool findTextureSlot(uint32_t& slot);
+    uint32_t commitTexture(const LoadedTexture& loaded); ///< the default's slot when it cannot be uploaded
+    void replaceWithPrepared(const LoadedTexture& loaded);
+    void requestTexture(const std::string& key, const std::string& file, Hephaestus::TextureUsage usage);
+    void requestPreparation(const LoadedTexture& texture);
+    /// Drops texture loading in the background; what still needs the textures asks again. Not the preparations.
+    void cancelTextureLoads();
+    /// fn(path, usage) for every texture a record's materials, their compiled graphs and its meshes name.
+    template <typename Fn> void forEachTexture(const RenderScene& scene, const RenderObject& object, Fn&& fn);
+    const DerivedDataCache* preparedTextureCache() const { return m_texturePreparer ? &m_derivedData : nullptr; }
+    std::unordered_map<std::string, BackgroundJobs::Token> m_textureLoads; ///< by texture key, until uploaded
+    std::deque<LoadedTexture> m_loadedTextures;                            ///< waiting for their upload
+    std::unordered_map<std::string, BackgroundJobs::Token> m_texturePreparations; ///< by texture key; failed ones stay
+    std::unordered_set<std::string> m_failedTextures; ///< not read again until something may have changed
+    bool m_texturesArrived = false; ///< materials that drew without one are built again next frame
+    Hephaestus::TexturePreparer m_texturePreparer = nullptr;
+    DerivedDataCache m_derivedData;
+    bool m_derivedDataWritable = false;
 
     // Material table: the registry's entries in a dynamic UBO per image, grown on demand
     VkDeviceSize m_materialStride = 0;           // Aligned stride for one material in the dynamic UBO
@@ -785,9 +854,9 @@ private:
     struct TextureSlotsAdapter final : Hephaestus::StandardTextureSlots {
         explicit TextureSlotsAdapter(EngineFrameRenderer& owner) : renderer(owner) {}
         uint32_t DefaultSlot() const override { return renderer.m_defaultMaterialTextureSlot; }
-        uint32_t Slot(const std::string& path, bool linear) override
+        uint32_t Slot(const std::string& path, Hephaestus::TextureUsage usage) override
         {
-            return renderer.ensureMaterialTextureSlot(path, linear);
+            return renderer.ensureMaterialTextureSlot(path, usage);
         }
         EngineFrameRenderer& renderer;
     } m_textureSlots{*this};
@@ -800,8 +869,8 @@ private:
     // Material system helpers
     Hephaestus::MaterialRef resolveMaterialFromPath(const std::string& materialPath);
     Hephaestus::MaterialRef loadMaterialFromPath(const std::string& materialPath);
-    /// decoded: the file's pixels when they are already there; null: read here.
-    uint32_t ensureMaterialTextureSlot(const std::string& rawPath, bool linear = false, const DecodedImage* decoded = nullptr);
+    /// The slot of a texture, loading it first; asynchronous resources only ask for it (the default's slot meanwhile).
+    uint32_t ensureMaterialTextureSlot(const std::string& rawPath, Hephaestus::TextureUsage usage);
     std::filesystem::path resolveTexturePath(const std::string& rawPath) const; ///< empty: no such file
     void loadSceneTextures(const RenderScene& scene); ///< those of m_preparationRecords
     void updateEnvironmentReflectionDescriptor(uint32_t imageIndex);
@@ -1065,9 +1134,12 @@ private:
         VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> descriptorSets;
 
-        // Environment texture (loaded HDRI or fallback)
+        // What the scene's HDRI becomes (EnvironmentResources): the visible sky, the reflection map (its levels for
+        // rougher surfaces) and diffuse irradiance. Solid white until one is loaded.
         VulkanTexture environmentTexture;
+        VulkanTexture reflectionTexture;
         IrradianceSH irradianceSH{};
+        size_t gpuBytes = 0;
 
         // Cube vertex buffer for skybox
         VkBuffer vertexBuffer = VK_NULL_HANDLE;
@@ -1089,9 +1161,8 @@ private:
                   VmaAllocator allocator, VkPhysicalDevice physDevice,
                   VkCommandPool cmdPool, VkQueue queue, uint32_t frameCount);
         void Recreate(VkDevice device, VkRenderPass renderPass, VkExtent2D extent);
-        bool LoadHDRI(const std::string& path, VmaAllocator allocator,
-                      VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue,
-                      VkDevice device);
+        bool LoadEnvironment(const std::string& path, const EnvironmentResources& resources, VmaAllocator allocator,
+                             VkPhysicalDevice physDevice, VkCommandPool cmdPool, VkQueue queue, VkDevice device);
         void UpdateDescriptorSet(uint32_t imageIndex, VkBuffer cameraUBO, VkDevice device);
         void Draw(VkCommandBuffer cmd, uint32_t imageIndex, const SkyboxPushConstants& pc);
         void Cleanup(VmaAllocator allocator, VkDevice device);
@@ -1106,7 +1177,30 @@ private:
     };
     Skybox m_skybox;
     bool createSkyboxResources();
-    std::string m_lastSkyboxPath;  // For live-editing change detection
+    std::string m_lastSkyboxPath;  // skyIdentity of what m_skybox shows (or failed to load)
+    // Derived from the HDRI at the quality's sizes, on a worker with asynchronous resources (the previous sky stays
+    // until the next is ready).
+    DerivedDataCache m_environmentCache; ///< without a root: m_derivedData
+    EnvironmentCompressor m_environmentCompressor = nullptr;
+    struct PreparedSky {
+        std::string path; ///< resolved file; empty: not found
+        EnvironmentResources resources;
+        bool ok = false;
+        bool fromCache = false;
+        double milliseconds = 0.0;
+    };
+    std::string resolveHdriPath(const std::string& hdriPath) const;
+    std::string skyIdentity(const std::string& hdriPath) const; ///< the HDRI and the sizes it is derived for
+    const DerivedDataCache& skyCache(bool& writable) const;
+    /// BC6H when the GPU samples it and something prepared it (the package, or derived data, which the editor fills in
+    /// the background: the sky is loaded again then), else half floats.
+    EnvironmentResourceSettings environmentSettings(const std::string& resolvedHdri);
+    void requestSky(const std::string& hdriPath);
+    void showSky(const PreparedSky& sky);
+    std::unordered_map<std::string, BackgroundJobs::Token> m_environmentCompressions; ///< by cache key; failed ones stay
+    std::string m_skyRequested;                 ///< identity of the sky being prepared or waiting in m_preparedSky
+    BackgroundJobs::Token m_skyJob;
+    std::shared_ptr<PreparedSky> m_preparedSky;
     float m_lastSkyboxIntensity = -1.0f;
     std::string m_projectRoot;    // Project root for resolving relative asset paths
 

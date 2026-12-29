@@ -2,8 +2,10 @@
 
 #include "RenderProfiling.h"
 #include "VulkanDevice.h"
+#include "VulkanTexture.h"
 #include "../Assets/MeshLod.h"
 #include "../Assets/MeshSettings.h"
+#include "../Assets/ModelImporter.h"
 #include "../Scene/Components.h"
 
 #include <meshoptimizer.h>
@@ -32,6 +34,14 @@ void WeldVertices(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices)
     vertices = std::move(kept);
 }
 
+// `indices` starts with the mesh's own, which `data` keeps; its levels' follow.
+void Weld(MeshData& data, std::vector<uint32_t>& indices)
+{
+    const size_t own = data.indices.size();
+    WeldVertices(data.vertices, indices);
+    data.indices.assign(indices.begin(), indices.begin() + own);
+}
+
 // Culling relies on it, whoever built the MeshData.
 AABB VertexBounds(const std::vector<Vertex>& vertices)
 {
@@ -52,8 +62,9 @@ void LogLevels(const std::string& name, size_t indexCount, const std::vector<Mes
 
 } // namespace
 
-void GpuMeshLibrary::Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks)
+void GpuMeshLibrary::Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks, BackgroundJobs& jobs)
 {
+    m_jobs = &jobs;
     m_device = device;
     m_keepCpuCopies = keepCpuCopies;
     m_hooks = std::move(hooks);
@@ -61,7 +72,8 @@ void GpuMeshLibrary::Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks)
 
 void GpuMeshLibrary::Shutdown()
 {
-    stopPreparations();
+    cancelPreparations();
+    m_loaded.clear();
     if (m_device) {
         for (MeshGPU& mesh : m_meshes) {
             mesh.Destroy(m_device->allocator);
@@ -116,21 +128,13 @@ size_t GpuMeshLibrary::AddStaticMesh(const std::string& name, const MeshData& da
     const std::filesystem::path model = modelPath(sourcePath);
     if (m_makeLevels && m_background && m_derivedDataWritable && !model.empty()) {
         // The original at once; its levels and detail follow from the worker.
-        PreparedMesh original;
-        original.data = data;
-        original.indices = data.indices;
-        const size_t handle = AddMesh(uploadStatic(name, std::move(original), sourcePath, imported));
-        queuePreparation(handle, name, data, model);
+        const size_t handle = AddMesh(uploadStatic(name, unprepared(data), sourcePath, imported));
+        queueLevels(handle, name, data, model);
         return handle;
     }
-    PreparedMesh prepared;
-    if (m_makeLevels) {
-        prepared = prepare(name, data, model, m_derivedData, m_derivedDataWritable);
-    } else {
-        prepared.data = data;
-        prepared.indices = data.indices;
-    }
-    return AddMesh(uploadStatic(name, std::move(prepared), sourcePath, imported));
+    return AddMesh(uploadStatic(name,
+                                m_makeLevels ? prepare(name, data, model, m_derivedData, m_derivedDataWritable) : unprepared(data),
+                                sourcePath, imported));
 }
 
 void GpuMeshLibrary::ReplaceStaticMesh(size_t handle, const MeshData& data)
@@ -140,7 +144,7 @@ void GpuMeshLibrary::ReplaceStaticMesh(size_t handle, const MeshData& data)
     if (slot.skinned) return;
     const std::filesystem::path model = modelPath(slot.sourcePath);
     if (m_background && m_derivedDataWritable && !model.empty()) {
-        queuePreparation(handle, slot.name, data, model); // the current geometry stays until it is ready
+        queueLevels(handle, slot.name, data, model); // the current geometry stays until it is ready
         return;
     }
     replace(handle, prepare(slot.name, data, model, m_derivedData, m_derivedDataWritable));
@@ -162,7 +166,6 @@ void GpuMeshLibrary::replace(size_t handle, PreparedMesh prepared)
 void GpuMeshLibrary::SetDerivedDataRoot(const std::filesystem::path& root, bool writable)
 {
     if (root == m_derivedRoot && writable == m_derivedDataWritable) return;
-    stopPreparations(); // the worker reads the cache
     m_derivedRoot = root;
     m_derivedDataWritable = writable;
     m_derivedData.SetRoot(root);
@@ -195,7 +198,7 @@ GpuMeshLibrary::PreparedMesh GpuMeshLibrary::prepare(const std::string& name, co
     }
     // Coarser levels follow the original's indices in the same buffer: the original stays at offset 0.
     out.indices = out.data.indices;
-    if (cancelled && cancelled->load()) return out;
+    if (cancelled && cancelled->load()) return out; // never used
     const auto start = std::chrono::steady_clock::now();
     MeshLodSource source = MeshLodSource::None;
     out.lods = GetMeshLods(out.data, out.indices, settings, &cache, writable, &source);
@@ -204,40 +207,64 @@ GpuMeshLibrary::PreparedMesh GpuMeshLibrary::prepare(const std::string& name, co
     if (source == MeshLodSource::Built && cache.HasRoot() && !writable) {
         std::cout << "[MeshLod] " << name << ": levels were not prepared when the game was built; built them now\n";
     }
+    Weld(out.data, out.indices);
     return out;
 }
 
-void GpuMeshLibrary::queuePreparation(size_t handle, const std::string& name, const MeshData& input,
-                                      const std::filesystem::path& model)
+GpuMeshLibrary::PreparedMesh GpuMeshLibrary::unprepared(const MeshData& input)
+{
+    PreparedMesh out;
+    out.data = input;
+    out.indices = input.indices;
+    Weld(out.data, out.indices);
+    return out;
+}
+
+void GpuMeshLibrary::queuePreparation(size_t handle, bool requested,
+                                      std::function<PreparedMesh(const std::atomic<bool>& cancelled)> make)
 {
     cancelPreparation(handle);
-    Job job{handle, m_nextJobToken++, name, input, model, std::make_shared<std::atomic<bool>>(false)};
-    m_jobTokens[handle] = {job.token, job.cancelled};
-    {
-        std::lock_guard lock(m_jobMutex);
-        m_jobs.push_back(std::move(job));
-    }
-    if (!m_worker.joinable()) {
-        // One worker: jobs share the derived-data cache's files, and the editor keeps its other cores.
-        m_worker = std::thread([this] {
-            for (;;) {
-                Job job;
-                {
-                    std::unique_lock lock(m_jobMutex);
-                    m_jobWake.wait(lock, [this] { return m_stopWorker || !m_jobs.empty(); });
-                    if (m_stopWorker) return;
-                    job = std::move(m_jobs.front());
-                    m_jobs.pop_front();
-                }
-                if (job.cancelled->load()) continue;
-                PreparedMesh prepared = prepare(job.name, job.input, job.model, m_derivedData, true, job.cancelled.get());
-                if (job.cancelled->load()) continue;
-                std::lock_guard lock(m_jobMutex);
-                m_results.emplace_back(std::move(job), std::move(prepared));
-            }
-        });
-    }
-    m_jobWake.notify_one();
+    auto prepared = std::make_shared<Prepared>();
+    prepared->handle = handle;
+    prepared->token = m_nextJobToken++;
+    prepared->requested = requested;
+    // What a scene waits for goes before improvements to what is already drawn.
+    m_jobTokens[handle] = {prepared->token,
+                           m_jobs->Submit(
+                               requested ? 2 : 0,
+                               [prepared, make = std::move(make)](const std::atomic<bool>& cancelled) { prepared->mesh = make(cancelled); },
+                               [this, prepared] { m_prepared.push_back(std::move(*prepared)); })};
+}
+
+void GpuMeshLibrary::queueLevels(size_t handle, const std::string& name, const MeshData& input,
+                                 const std::filesystem::path& model)
+{
+    // Jobs keep their own copy of the cache's settings: SetDerivedDataRoot may change it meanwhile.
+    queuePreparation(handle, false, [name, input, model, cache = m_derivedData](const std::atomic<bool>& cancelled) mutable {
+        return prepare(name, input, model, cache, true, &cancelled);
+    });
+}
+
+size_t GpuMeshLibrary::RequestStaticMesh(const std::string& key, const std::filesystem::path& file)
+{
+    if (const size_t existing = GetMeshHandle(key); existing != SIZE_MAX) return existing;
+    if (!m_device || key.empty()) return MeshRendererComponent::InvalidMesh;
+    MeshGPU empty{};
+    empty.name = empty.sourceKey = key;
+    empty.sourcePath = key;
+    const size_t handle = AddMesh(std::move(empty));
+    AddMeshAlias(file.lexically_normal().generic_string(), handle);
+    queuePreparation(handle, true, [key, file, model = modelPath(key), levels = m_makeLevels, cache = m_derivedData,
+                                    writable = m_derivedDataWritable](const std::atomic<bool>& cancelled) mutable {
+        MeshData data;
+        std::string error;
+        if (!ModelImporter::LoadModel(file, data, error) || data.vertices.empty() || data.indices.empty()) {
+            std::cerr << "[GpuMeshLibrary] Could not load mesh " << key << ": " << (error.empty() ? "no geometry" : error) << "\n";
+            return PreparedMesh{};
+        }
+        return levels ? prepare(key, data, model, cache, writable, &cancelled) : unprepared(data);
+    });
+    return handle;
 }
 
 void GpuMeshLibrary::cancelPreparation(size_t handle)
@@ -248,36 +275,25 @@ void GpuMeshLibrary::cancelPreparation(size_t handle)
     m_jobTokens.erase(it);
 }
 
-void GpuMeshLibrary::pollPreparations()
-{
-    if (m_jobTokens.empty()) return;
-    std::vector<std::pair<Job, PreparedMesh>> results;
-    {
-        std::lock_guard lock(m_jobMutex);
-        results.swap(m_results);
-    }
-    for (auto& [job, prepared] : results) {
-        const auto it = m_jobTokens.find(job.handle);
-        if (it == m_jobTokens.end() || it->second.first != job.token) continue; // replaced or invalidated meanwhile
-        m_jobTokens.erase(it);
-        replace(job.handle, std::move(prepared));
-    }
-}
-
-void GpuMeshLibrary::stopPreparations()
+void GpuMeshLibrary::cancelPreparations()
 {
     for (auto& [handle, job] : m_jobTokens) job.second->store(true);
     m_jobTokens.clear();
-    if (!m_worker.joinable()) return;
-    {
-        std::lock_guard lock(m_jobMutex);
-        m_stopWorker = true;
-        m_jobs.clear();
+    m_prepared.clear();
+}
+
+void GpuMeshLibrary::UploadPrepared(const std::function<bool()>& more)
+{
+    for (bool first = true; !m_prepared.empty() && (first || more()); first = false) {
+        Prepared prepared = std::move(m_prepared.front());
+        m_prepared.pop_front();
+        const auto it = m_jobTokens.find(prepared.handle);
+        if (it == m_jobTokens.end() || it->second.first != prepared.token) continue; // replaced or invalidated meanwhile
+        m_jobTokens.erase(it);
+        if (prepared.mesh.data.vertices.empty()) continue;
+        replace(prepared.handle, std::move(prepared.mesh));
+        if (prepared.requested) m_loaded.push_back(prepared.handle);
     }
-    m_jobWake.notify_all();
-    m_worker.join();
-    m_stopWorker = false;
-    m_results.clear();
 }
 
 MeshGPU GpuMeshLibrary::uploadStatic(const std::string& name, PreparedMesh prepared, const std::filesystem::path& sourcePath,
@@ -308,7 +324,6 @@ MeshGPU GpuMeshLibrary::uploadStatic(const std::string& name, PreparedMesh prepa
     copyCpuTriangles(mesh, data);
     std::vector<uint32_t>& indices = prepared.indices;
     std::vector<Vertex>& vertices = prepared.data.vertices;
-    WeldVertices(vertices, indices);
     mesh.vertexCount = static_cast<uint32_t>(vertices.size());
 
     // Ray-traced probes build acceleration structures from these buffers and read triangles by address.
@@ -337,6 +352,18 @@ MeshGPU GpuMeshLibrary::uploadStatic(const std::string& name, PreparedMesh prepa
     vmaMapMemory(allocator, stagingIB.allocation, &mapped);
     std::memcpy(mapped, indices.data(), static_cast<size_t>(ibSize));
     vmaUnmapMemory(allocator, stagingIB.allocation);
+
+    if (TextureUploadBatch* batch = GetTextureUploadBatch()) {
+        // Copied before the frame runs; the staging buffers go once the copies are done.
+        VkBufferCopy region{};
+        region.size = vbSize;
+        vkCmdCopyBuffer(batch->cmd, stagingVB.buffer, mesh.vertexBuffer.buffer, 1, &region);
+        region.size = ibSize;
+        vkCmdCopyBuffer(batch->cmd, stagingIB.buffer, mesh.indexBuffer.buffer, 1, &region);
+        batch->staging.push_back(stagingVB);
+        batch->staging.push_back(stagingIB);
+        return mesh;
+    }
 
     VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cmdAlloc.commandPool = m_device->commandPool;
@@ -583,7 +610,6 @@ void GpuMeshLibrary::BeginFrame(uint64_t frameSerial, uint64_t framesInFlight)
         }
         retired.mesh.Destroy(m_device->allocator);
     });
-    pollPreparations();
 }
 
 bool GpuMeshLibrary::MeshBounds(size_t meshHandle, RenderMeshBounds& out) const

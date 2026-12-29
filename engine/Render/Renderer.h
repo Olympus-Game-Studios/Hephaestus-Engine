@@ -15,7 +15,9 @@
 #include "GraphicsSettings.h"
 #include "RenderScene.h"
 #include "RenderVisibility.h"
+#include "../Assets/TextureFormat.h"
 #include "../Core/EditorDebugDraw.h"
+#include "../Gfx/EnvironmentResources.h"
 #include "../Gfx/RenderProfiling.h"
 #include "../Material/MaterialCompatibility.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
@@ -23,6 +25,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -165,6 +168,17 @@ struct UpscalingStatus {
     bool fsr3Available = false;      ///< its runtime is installed and has not failed
 };
 
+/// A material texture as the GPU holds it.
+struct MaterialTextureInfo {
+    std::string file;
+    TextureUsage usage = TextureUsage::Colour;
+    bool prepared = false; ///< block compressed or given prebuilt levels, else decoded from the file
+    TextureFormat format{};
+    uint32_t sourceWidth = 0, sourceHeight = 0;
+    uint32_t width = 0, height = 0, levels = 0;
+    size_t gpuBytes = 0;   ///< its allocation
+};
+
 /// What a renderer needs from its host. Both pointers are borrowed and must outlive the renderer's Shutdown.
 struct RendererCreateInfo {
     VulkanDevice* device = nullptr;      ///< initialized shared device (queues, allocator, pipeline cache)
@@ -283,6 +297,27 @@ public:
     virtual void SetQuality(const RendererQualitySettings& quality) = 0;
     virtual const RendererQualitySettings& GetQuality() const = 0;
     virtual UpscalingStatus GetUpscalingStatus() const = 0;
+
+    // --- Asynchronous resources ---
+    /// Where prepared meshes, textures and skies are kept (derived data under a project, or beside a package's content).
+    virtual void SetDerivedDataRoot(const std::filesystem::path& root, bool writable) = 0;
+    /// Skies derived at this machine's sizes are kept here instead (games: a package is read only).
+    virtual void SetEnvironmentCacheRoot(const std::filesystem::path& root) = 0;
+    /// Compress textures and skies in the background and use the result once ready (editor hosts; null: never).
+    virtual void SetPreparers(TexturePreparer texture, EnvironmentCompressor environment) = 0;
+    /// Textures and skies load on worker threads and show as they arrive, instead of the frame that needs them waiting.
+    virtual void SetAsyncResources(bool enabled) = 0;
+    /// Time per frame spent uploading what has arrived (at least one resource is).
+    virtual void SetUploadBudgetMs(double ms) = 0;
+    /// Asks for what a scene needs without releasing anything the current one uses, from its record number `from` on and
+    /// for about `budgetMs`. Returns where to go on, or SIZE_MAX when all of it was asked for.
+    virtual size_t RequestSceneResources(const RenderScene& scene, size_t from = 0, double budgetMs = 1.0e30) = 0;
+    /// Meshes, textures and skies still being loaded or waiting for their upload.
+    virtual size_t PendingResources() const = 0;
+    /// Uploads what has arrived without drawing a frame (a host that keeps the last picture while a scene loads).
+    virtual void PumpResources(const RenderScene* scene, const FrameRenderConfig& config) = 0;
+    virtual std::vector<MaterialTextureInfo> MaterialTextures() const = 0;
+    virtual size_t EnvironmentGpuBytes() const = 0;
 
     // --- Frames ---
     /// HUI draw commands for the next RenderFrame (the vector must stay alive until it returns).

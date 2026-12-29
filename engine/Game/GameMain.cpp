@@ -23,6 +23,8 @@
  */
 
 #include <GLFW/glfw3.h>
+#include "../Assets/NativeAssets.h"
+#include "../Assets/AssetTypes.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -62,6 +64,7 @@
 #include "../Gfx/VulkanDevice.h"
 #include "../Gfx/GpuMeshLibrary.h"
 #include "../Render/Renderer.h"
+#include <map>
 #include "../Gfx/VulkanSwapchain.h"
 
 // Physics
@@ -88,6 +91,7 @@
 #include "../Scene/Scene.h"
 #include "../Scene/SceneLifecycleTrace.h"
 #include "../Scene/SceneSerializer.h"
+#include "../Scene/ScenePreparation.h"
 #include "../Scene/PrefabOverrideSystem.h"
 #include "../Animation/AnimationLibrary.h"
 #include "../Scene/Transform.h"
@@ -175,7 +179,7 @@ struct GameConfig {
     bool vsync = true;
     std::string scenePath;
     std::string projectName;
-    std::string inputProfile = "assets/input/Default.hpinput";
+    std::string inputProfile = "assets/input/Default.heinput";
     bool physicsEnabled = true;
     std::string renderer; // --renderer and --quality: this run only
     std::string quality;
@@ -187,6 +191,7 @@ struct GameConfig {
     std::vector<std::pair<float, std::string>> captures;
     std::string exportDir;      // --export <dir>: every frame as a numbered PNG at a fixed frame rate (offline export)
     float exportFps = 30.0f;    // --export-fps
+    float exportFrom = 0.0f;    // --export-from: frames before this game time are played but not written
     int exportSupersample = 1;  // --export-supersample: draw this many times larger and filter down
     bool cookMeshLods = false;  // --cook-mesh-lods [<shared cache>]: prepare every model's automatic levels, then quit
     std::string cookSharedCache;
@@ -304,15 +309,15 @@ static std::string DiscoverDefaultScene() {
         return "";
     }
 
-    // Look for .hpscene files
+    // Look for scene files
     for (const auto& entry : fs::directory_iterator(scenesDir)) {
-        if (entry.path().extension() == ".hpscene") {
+        if (HasNativeExtension(entry.path(), ".hescene")) {
             HP_LOG(Info, "Auto-discovered scene: " + entry.path().string());
             return entry.path().string();
         }
     }
 
-    HP_LOG(Warning, "No .hpscene files found in assets/scenes/");
+    HP_LOG(Warning, "No scene files found in assets/scenes/");
     return "";
 }
 
@@ -468,6 +473,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             config.exportDir = argv[++i];
         } else if (arg == "--export-fps" && i + 1 < argc) {
             config.exportFps = std::clamp(std::stof(argv[++i]), 1.0f, 240.0f);
+        } else if (arg == "--export-from" && i + 1 < argc) {
+            config.exportFrom = std::max(0.0f, std::stof(argv[++i]));
         } else if (arg == "--export-supersample" && i + 1 < argc) {
             config.exportSupersample = std::clamp(std::stoi(argv[++i]), 1, 4);
         } else if (arg == "--capture" && i + 2 < argc) {
@@ -510,7 +517,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             std::cout << "  --capture <s> <png>    Save the frame shown at <s> seconds of game time as a PNG; may be repeated\n";
             std::cout << "  --export <dir>         Offline export: every frame as <dir>/frame_00000.png at --export-fps (default 30)\n";
             std::cout << "                         for --benchmark-seconds of game time; --export-supersample <n> draws n times\n";
-            std::cout << "                         larger and filters each frame down to --width\n";
+            std::cout << "                         larger and filters each frame down to --width; --export-from <s> writes only the\n";
+            std::cout << "                         frames from <s> seconds on, numbered as in the whole export\n";
             std::cout << "  --cook-mesh-lods [<dir>]  Build step: prepare every packaged model's automatic levels and quit;\n";
             std::cout << "                         <dir> is a project whose derived-data cache is reused and filled\n";
             std::cout << "  --help                 Show this help message\n";
@@ -616,7 +624,9 @@ static int CookMeshLods(const fs::path& contentRoot, const fs::path& sharedProje
             it.disable_recursion_pending();
             continue;
         }
-        if (it->is_regular_file(ec) && ModelImporter::IsSupportedExtension(it->path())) {
+        if (it->is_regular_file(ec) && ModelImporter::IsSupportedExtension(it->path()) &&
+            (HasNativeExtension(it->path(), Hephaestus::NativeAssets::kMeshExtension) ||
+             Hephaestus::NativeAssets::FindNativeAssetForSource(it->path()).empty())) { // a source's asset is cooked instead
             models.push_back({fs::relative(it->path(), contentRoot, ec).generic_string(), it->path()});
         }
     }
@@ -678,7 +688,7 @@ static int CookMeshLods(const fs::path& contentRoot, const fs::path& sharedProje
     // Characters: their skinned parts get levels too, from the same vertices UploadVisual gives the renderer.
     for (auto it = fs::recursive_directory_iterator(contentRoot, fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_regular_file(ec) || it->path().extension() != ".hpcharacter") continue;
+        if (!it->is_regular_file(ec) || !HasNativeExtension(it->path(), ".hecharacter")) continue;
         const std::string portable = fs::relative(it->path(), contentRoot, ec).generic_string();
         Hephaestus::CharacterRuntimeData character;
         std::string error;
@@ -1043,7 +1053,7 @@ int main(int argc, char* argv[]) {
 
     Hephaestus::InputSystem inputSystem;
     if (g_Config.inputProfile.empty() || g_Config.inputProfile == "Default") {
-        g_Config.inputProfile = "assets/input/Default.hpinput";
+        g_Config.inputProfile = "assets/input/Default.heinput";
     }
     fs::path inputProfilePath = g_Config.inputProfile;
     if (inputProfilePath.is_relative()) {
@@ -1120,6 +1130,20 @@ int main(int argc, char* argv[]) {
     }
     bool sceneReloadRequested = false;
     std::string pendingScenePath;
+    // A scene's meshes, textures and sky load on worker threads; its simulation (and so a cinematic's clock and
+    // music) waits behind a black frame until they are ready, so nothing starts before it can be shown.
+    bool scenePreparing = true;
+    int scenePreparingFrames = 0;
+    auto scenePreparingSince = std::chrono::steady_clock::now();
+    std::string preloadedScene; // a cinematic's next scene, prepared while it plays
+    Hephaestus::ScenePreparation scenePreparation; // scenes read ahead, activated without reading them again
+    bool holdPicture = false;      // a scene change keeps the last picture on screen while the new scene prepares
+    fs::path upcomingPrepared; // the scene read ahead whose materials are being prepared a little each frame
+    size_t upcomingNext = 0;
+    bool sceneWarmup = false;   // the scene's first frame: scripts and game modules start, timelines wait
+    bool sceneWarmedUp = false;
+    bool sceneComplete = false; // prepared again with its loaded meshes' own material slots
+    Hephaestus::RenderScene upcomingRecords; // the scene read ahead, while its materials are prepared
     try {
         luaEngine.Initialize(&scene, window);
         // Set project root so script search paths resolve correctly on any device
@@ -1244,7 +1268,13 @@ int main(int argc, char* argv[]) {
 
     // ── Generate Builtin Primitive Meshes ─────────────────────────
     // Automatic levels come prepared from the build (--cook-mesh-lods) in the package's derived data.
-    frameRenderer.Meshes().SetDerivedDataRoot(g_RuntimeRoot, false);
+    frameRenderer.SetDerivedDataRoot(g_RuntimeRoot, false);
+    frameRenderer.SetAsyncResources(true);
+    // Skies derived for this machine's quality tier are kept with the player's saved data (the package is read only).
+    if (const fs::path userData = Hephaestus::UserDataFor(g_Config.projectName.empty() ? std::string("HephaestusGame") : g_Config.projectName);
+        !userData.empty()) {
+        frameRenderer.SetEnvironmentCacheRoot(userData / "Saved");
+    }
     Hephaestus::AddBuiltinMeshes(frameRenderer.Meshes());
     HP_LOG(Info, "Generated builtin primitive meshes");
 
@@ -1256,76 +1286,22 @@ int main(int argc, char* argv[]) {
         Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer.Meshes());
     }
     
-    // Resolves, loads and uploads one renderer's mesh; used for the scene and for prefabs spawned by scripts.
-    auto loadRendererMesh = [&frameRenderer](MeshRendererComponent& renderer, const std::string& entityName) -> bool {
-        bool loaded = false;
-        if (IsRuntimeGeneratedVisual(renderer)) {
-            loaded = true;
-            return loaded;
-        }
-
-        // Skip entities without mesh asset paths
-        if (renderer.meshAssetPath.empty()) {
-            HP_LOG(Info, "  Skipping " + entityName + " (no mesh path)");
-            return loaded;
-        }
-
-        // Handle builtin:// meshes by assigning pre-generated handles
-        if (renderer.meshAssetPath.rfind("builtin://", 0) == 0) {
-            std::string builtinKey = renderer.meshAssetPath;
-            // Normalize to lowercase for comparison
-            std::transform(builtinKey.begin(), builtinKey.end(), builtinKey.begin(), ::tolower);
-
-            size_t builtinHandle = frameRenderer.Meshes().GetMeshHandle(builtinKey);
-            if (builtinHandle != SIZE_MAX) {
-                renderer.meshHandle = builtinHandle;
-                loaded = true;
-            } else {
-                HP_LOG(Warning, "  " + entityName + " references unknown builtin mesh: " + renderer.meshAssetPath);
-            }
-            return loaded;
-        }
-
-        // Skip .hpscene files (scene references, not meshes)
-        if (renderer.meshAssetPath.find(".hpscene") != std::string::npos) {
-            HP_LOG(Info, "  Skipping " + entityName + " (scene reference, not a mesh)");
-            return loaded;
-        }
-
-        // Shared-mesh hits are not logged per entity: each log line is flushed, which
-        // dominated activation time in large scenes.
-        std::string meshKey = renderer.meshAssetPath;
-
-        // Check if already loaded
-        size_t cachedIdx = frameRenderer.Meshes().GetMeshHandle(meshKey);
-        if (cachedIdx != SIZE_MAX) {
-            renderer.meshHandle = cachedIdx;
-
-            // Sync submesh count from cached mesh
-            const MeshGPU& cachedMesh = *frameRenderer.Meshes().GetMesh(cachedIdx);
-            int cachedSubmeshCount = cachedMesh.submeshes.empty() ? 1 : static_cast<int>(cachedMesh.submeshes.size());
-            if (renderer.submeshCount != cachedSubmeshCount) {
-                HP_LOG(Info, "    Syncing submeshCount from cached mesh: " + std::to_string(renderer.submeshCount) + " -> " + std::to_string(cachedSubmeshCount));
-                renderer.submeshCount = cachedSubmeshCount;
-            }
-            loaded = true;
-            return loaded;
-        }
-
-        HP_LOG(Info, "  Processing " + entityName + " -> " + meshKey);
+    bool quietMeshLog = false; // preparing a scene ahead: no line per mesh
+    // Where a scene's mesh key is on disk (empty when nowhere): file lookups only, so a worker can run it too.
+    auto resolveMeshFile = [](const std::string& meshAssetPath, bool quiet) -> fs::path {
         // Load mesh from file – try multiple resolution strategies
         // so that scenes created on another device still work.
         fs::path meshPath;
-        fs::path assetP(renderer.meshAssetPath);
-        if (Hephaestus::AssetPathPolicy::IsPluginContentKey(renderer.meshAssetPath)) {
+        fs::path assetP(meshAssetPath);
+        if (Hephaestus::AssetPathPolicy::IsPluginContentKey(meshAssetPath)) {
             meshPath = Hephaestus::AssetPathPolicy::ResolvePortableKey(
                 !g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot,
-                renderer.meshAssetPath);
+                meshAssetPath);
             if (meshPath.empty()) {
                 HP_LOG(Error, Hephaestus::AssetPathPolicy::UnresolvedPluginContentMessage(
-                                  renderer.meshAssetPath) +
-                                  " (" + renderer.meshAssetPath + ")");
-                return loaded;
+                                  meshAssetPath) +
+                                  " (" + meshAssetPath + ")");
+                return {};
             }
         }
 
@@ -1410,7 +1386,7 @@ int main(int argc, char* argv[]) {
                     if (!fs::is_directory(dir, ec)) continue;
                     fs::path candidate = dir / filename;
                     if (fs::exists(candidate, ec)) {
-                        HP_LOG(Info, "    Fallback found '" + renderer.meshAssetPath + "' at " + candidate.string());
+                        if (!quiet) HP_LOG(Info, "    Fallback found '" + meshAssetPath + "' at " + candidate.string());
                         meshPath = candidate;
                         break;
                     }
@@ -1422,6 +1398,72 @@ int main(int argc, char* argv[]) {
         if (meshPath.empty() && assetP.is_absolute() && fs::exists(assetP)) {
             meshPath = assetP;
         }
+
+        return meshPath;
+    };
+    // Resolves, loads and uploads one renderer's mesh; used for the scene and for prefabs spawned by scripts.
+    auto loadRendererMesh = [&frameRenderer, &quietMeshLog, resolveMeshFile](MeshRendererComponent& renderer, const std::string& entityName) -> bool {
+        auto info = [&](const std::string& message) { if (!quietMeshLog) HP_LOG(Info, message); };
+        bool loaded = false;
+        if (IsRuntimeGeneratedVisual(renderer)) {
+            loaded = true;
+            return loaded;
+        }
+
+        // Skip entities without mesh asset paths
+        if (renderer.meshAssetPath.empty()) {
+            info("  Skipping " + entityName + " (no mesh path)");
+            return loaded;
+        }
+
+        // Handle builtin:// meshes by assigning pre-generated handles
+        if (renderer.meshAssetPath.rfind("builtin://", 0) == 0) {
+            std::string builtinKey = renderer.meshAssetPath;
+            // Normalize to lowercase for comparison
+            std::transform(builtinKey.begin(), builtinKey.end(), builtinKey.begin(), ::tolower);
+
+            size_t builtinHandle = frameRenderer.Meshes().GetMeshHandle(builtinKey);
+            if (builtinHandle != SIZE_MAX) {
+                renderer.meshHandle = builtinHandle;
+                info("  " + entityName + " using builtin mesh: " + renderer.meshAssetPath + " (handle " + std::to_string(renderer.meshHandle) + ")");
+                loaded = true;
+            } else {
+                HP_LOG(Warning, "  " + entityName + " references unknown builtin mesh: " + renderer.meshAssetPath);
+            }
+            return loaded;
+        }
+
+        // Skip scene files (scene references, not meshes)
+        if (HasNativeExtension(renderer.meshAssetPath, ".hescene")) {
+            info("  Skipping " + entityName + " (scene reference, not a mesh)");
+            return loaded;
+        }
+
+        std::string meshKey = renderer.meshAssetPath;
+        info("  Processing " + entityName + " -> " + meshKey);
+
+        // Check if already loaded
+        size_t cachedIdx = frameRenderer.Meshes().GetMeshHandle(meshKey);
+        if (cachedIdx != SIZE_MAX) {
+            renderer.meshHandle = cachedIdx;
+
+            // Sync submesh count from cached mesh
+            const MeshGPU& cachedMesh = *frameRenderer.Meshes().GetMesh(cachedIdx);
+            int cachedSubmeshCount = cachedMesh.submeshes.empty() ? 1 : static_cast<int>(cachedMesh.submeshes.size());
+            if (cachedMesh.indexCount == 0) return true; // still loading: synced when it is (TakeLoadedMeshes)
+            if (renderer.submeshCount != cachedSubmeshCount) {
+                info("    Syncing submeshCount from cached mesh: " + std::to_string(renderer.submeshCount) + " -> " + std::to_string(cachedSubmeshCount));
+                renderer.submeshCount = cachedSubmeshCount;
+            }
+
+            info("    Reusing cached mesh (submeshes=" + std::to_string(cachedMesh.submeshes.size()) +
+                ", materialSlots=" + std::to_string(renderer.appliedMaterialPaths.size()) + ")");
+            loaded = true;
+            return loaded;
+        }
+
+        fs::path meshPath = resolveMeshFile(renderer.meshAssetPath, quietMeshLog);
+        fs::path assetP(renderer.meshAssetPath);
 
         // 6. Fallback: map engine mesh paths to builtin:// equivalents.
         //    Handles .engine/meshes/X.glb or bare filenames like Cube.glb
@@ -1461,44 +1503,13 @@ int main(int argc, char* argv[]) {
             return loaded;
         }
 
-        MeshData meshData;
-        std::string importError;
-        HP_LOG(Info, "    Loading from: " + meshPath.string());
-
-        if (ModelImporter::LoadModel(meshPath, meshData, importError)) {
-            HP_LOG(Info, "    Model imported, uploading to GPU...");
-            size_t idx = frameRenderer.Meshes().AddStaticMesh(meshKey, meshData, meshKey, false);
-            if (idx != MeshRendererComponent::InvalidMesh) {
-                renderer.meshHandle = idx;
-                frameRenderer.Meshes().AddMeshAlias(meshKey, idx);
-                frameRenderer.Meshes().AddMeshAlias(meshPath.lexically_normal().generic_string(), idx);
-
-                // Update submesh count from the loaded mesh data
-                const MeshGPU& loadedMesh = *frameRenderer.Meshes().GetMesh(idx);
-                int newSubmeshCount = loadedMesh.submeshes.empty() ? 1 : static_cast<int>(loadedMesh.submeshes.size());
-                if (renderer.submeshCount != newSubmeshCount) {
-                    HP_LOG(Info, "    Updating submeshCount: " + std::to_string(renderer.submeshCount) + " -> " + std::to_string(newSubmeshCount));
-                    renderer.submeshCount = newSubmeshCount;
-                }
-
-                // Log submesh/material debug info
-                HP_LOG(Info, "    Loaded mesh: " + meshKey + " (submeshes=" + std::to_string(loadedMesh.submeshes.size()) +
-                    ", materialSlots=" + std::to_string(renderer.appliedMaterialPaths.size()) + ")");
-
-                // Warn if submesh count doesn't match material slot count
-                if (!loadedMesh.submeshes.empty() &&
-                    renderer.appliedMaterialPaths.size() != loadedMesh.submeshes.size()) {
-                    HP_LOG(Warning, "    Mesh '" + meshKey + "' has " + std::to_string(loadedMesh.submeshes.size()) +
-                        " submeshes but " + std::to_string(renderer.appliedMaterialPaths.size()) +
-                        " material paths assigned. Some sections may use fallback materials.");
-                }
-
-                loaded = true;
-            } else {
-                HP_LOG(Warning, "    GPU upload failed for: " + meshKey);
-            }
+        // Imported and prepared on the renderer's workers; drawn once uploaded (its submesh count is synced then).
+        const size_t idx = frameRenderer.Meshes().RequestStaticMesh(meshKey, meshPath);
+        if (idx != MeshRendererComponent::InvalidMesh) {
+            renderer.meshHandle = idx;
+            loaded = true;
         } else {
-            HP_LOG(Warning, "    Failed to load mesh " + meshPath.string() + ": " + importError);
+            HP_LOG(Warning, "    Could not request mesh: " + meshKey);
         }
         return loaded;
     };
@@ -1548,11 +1559,12 @@ int main(int argc, char* argv[]) {
     };
     loadSceneMeshes();
     
-    HP_LOG(Info, "Loaded " + std::to_string(frameRenderer.Meshes().GetMeshCount()) + " unique meshes to GPU");
+    HP_LOG(Info, "Requested " + std::to_string(frameRenderer.Meshes().GetMeshCount()) + " unique meshes");
 
     // Materials, compiled programs and their pipelines while the scene loads (A5.1), not on the frames that first draw
-    // them. The frame loop's synchronization then finds nothing new; what appears later is prepared before the frame
-    // that draws it.
+    // them, and its textures and sky asked for. Done again once its meshes have arrived with their own material slots.
+    // The frame loop's synchronization then finds nothing new; what appears later is prepared before the frame that
+    // draws it.
     auto prepareSceneRendering = [&]() {
         Hephaestus::SceneLifecycleStage stage("renderPrepare");
         renderScene.Synchronize(scene, frameRenderer.SceneSyncOptions(/*editorData=*/false));
@@ -1772,9 +1784,14 @@ int main(int argc, char* argv[]) {
             }
             pendingScenePath.clear();
         }
-        Scene staged;
+        // A scene read ahead (a cinematic's next scene) is activated as it is; any other is read now. Either way it
+        // is read into a separate scene first, so a file that fails leaves the running scene untouched.
+        std::shared_ptr<Scene> staged = scenePreparation.Take(sourcePath);
+        const bool prepared = staged != nullptr;
+        if (!staged) staged = std::make_shared<Scene>();
         std::string reloadError;
-        if (sourcePath.empty() || !SceneSerializer::Deserialize(staged, sourcePath, reloadError)) {
+        scenePreparation.CancelAll(); // what was read ahead for the scene being left is not needed now
+        if (!prepared && (sourcePath.empty() || !SceneSerializer::Deserialize(*staged, sourcePath, reloadError))) {
             if (reloadError.empty()) reloadError = "current scene has no authored source asset";
             sceneReloadFailed = true;
             HP_LOG(Error, "Cannot load scene from '" + sourcePath.string() + "': " + reloadError);
@@ -1798,21 +1815,25 @@ int main(int argc, char* argv[]) {
         inputSystem.ResetTransientState();
         renderScene.Reset(); // the scene is rebuilt below: render records and their history start over
 
-        if (!SceneSerializer::Deserialize(scene, sourcePath, reloadError)) {
-            sceneReloadFailed = true;
-            HP_LOG(Error, "Failed to reconstruct scene: " + reloadError);
-            scene.Clear();
-            Bootstrap::ShowFatalError("Scene Restart Error",
-                "Failed to reconstruct the current authored scene:\n" + reloadError);
-            sceneReloadProcessing = false;
-            return true;
-        }
+        scene.TakeContents(*staged);
+        HP_LOG(Info, std::string(prepared ? "Activated the scene read ahead: " : "Loaded scene: ") + sourcePath.string());
 
         construction.Update(scene);
+        quietMeshLog = true; // a line per mesh cost 50 ms of a scene change; failures are still logged
         loadSceneMeshes();
+        quietMeshLog = false;
+        scenePreparing = true;
+        holdPicture = true;
+        scenePreparingFrames = 0;
+        sceneWarmedUp = false;
+        sceneComplete = false;
+        scenePreparingSince = std::chrono::steady_clock::now();
+        preloadedScene.clear();
+        upcomingPrepared.clear();
         const fs::path characterRoot = !g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot;
         Hephaestus::CharacterRuntime::BindScene(scene, characterRoot, &frameRenderer.Meshes());
         prepareSceneRendering();
+        upcomingRecords.Reset(); // kept until here, so the materials it prepared stay for the scene now active
         luaEngine.OnSimulationStarted();
         cppScripts.AwakeScripts();
         if (!physicsFailed && g_Config.physicsEnabled) {
@@ -1868,6 +1889,7 @@ int main(int argc, char* argv[]) {
         step.input = &inputSystem;
         step.menuOpen = graphicsMenu.IsOpen();
         step.fixedStep = !g_Config.benchmark.csvPath.empty() && g_Config.benchmark.fixedStep > 0.0f;
+        step.holdTimelines = sceneWarmup;
         step.physics = physicsFailed || !g_Config.physicsEnabled ? nullptr : &physicsSystem;
         step.cppScripts = &cppScripts;
         step.onPhysicsError = reportPhysicsError;
@@ -1934,7 +1956,9 @@ int main(int argc, char* argv[]) {
         if (frameRenderer.PacedFrameSeconds() > 0.0) {
             deltaTime = static_cast<float>(frameRenderer.PacedFrameSeconds());
         }
-        if (benchmark.Active()) {
+        if (scenePreparing) {
+            deltaTime = 0.0f; // nothing runs, and no benchmark frame or capture time counts, until the scene is ready
+        } else if (benchmark.Active()) {
             deltaTime = benchmark.GameDelta(deltaTime);
         }
         // Offline export: until the last frame's picture is written, frames are drawn again with no time passing.
@@ -1942,11 +1966,16 @@ int main(int argc, char* argv[]) {
         const bool exportWaiting = !g_Config.exportDir.empty() && frameRenderer.HasPendingScreenshots();
         if (exportWaiting) deltaTime = 0.0f;
         if (!g_Config.exportDir.empty() && benchmark.Active() && !exportWaiting && !benchmarkDone) {
+            // Frames keep their number in the whole export (frame N is N / fps seconds in), so a part re-exported
+            // with --export-from drops in among the others.
             static uint32_t exportFrame = 0;
-            char name[32];
-            std::snprintf(name, sizeof name, "frame_%05u.png", exportFrame++);
-            Hephaestus::ScreenshotRequests::Instance().Request(
-                {(std::filesystem::path(g_Config.exportDir) / name).string(), exportWidth});
+            const uint32_t frame = exportFrame++;
+            if (frame >= static_cast<uint32_t>(std::lround(g_Config.exportFrom * g_Config.exportFps))) {
+                char name[32];
+                std::snprintf(name, sizeof name, "frame_%05u.png", frame);
+                Hephaestus::ScreenshotRequests::Instance().Request(
+                    {(std::filesystem::path(g_Config.exportDir) / name).string(), exportWidth});
+            }
         }
         static double captureClock = 0.0;
         captureClock += deltaTime;
@@ -2010,7 +2039,9 @@ int main(int argc, char* argv[]) {
 #if HEPHAESTUS_RUNTIME_AUTOMATION
         realtimeSimulation = !packagedAutomation || packagedAutomation->IsRealtime();
 #endif
-        if (realtimeSimulation) {
+        if (scenePreparing) {
+            frameRenderer.SetUploadBudgetMs(1.0e9); // behind a black frame: upload as fast as it can
+        } else if (realtimeSimulation) {
             simulateGameplayFrame(deltaTime);
         } else {
             // Keep host-side UI clock frozen too; gameplay/HUI updates are
@@ -2022,6 +2053,13 @@ int main(int argc, char* argv[]) {
         uiSystem.Render(uiRenderer);
         if (const auto* cinematic = Hephaestus::GetCinematicState(scene)) {
             HUI::DrawCinematicOverlay(*cinematic, uiRenderer, uiContext.GetLayoutSize());
+        }
+        if (scenePreparing && !holdPicture) {
+            HUI::UIDrawRectCommand black;
+            black.rect = {0.0f, 0.0f, uiContext.GetLayoutSize().x, uiContext.GetLayoutSize().y};
+            black.fillColor = HUI::UIColor::Black();
+            black.zOrder = 1 << 30;
+            uiRenderer.DrawRect(black);
         }
 
         if (realtimeSimulation) {
@@ -2038,8 +2076,97 @@ int main(int argc, char* argv[]) {
 
         // Synchronization point: gameplay, animation and render interpolation are done for this frame.
         renderScene.Synchronize(scene, frameRenderer.SceneSyncOptions(/*editorData=*/false));
-        const bool rendered = frameRenderer.RenderFrame(&renderScene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
+        // A scene change keeps the last picture while the next scene prepares: its resources are loaded and its scripts
+        // start without a frame being drawn (no black flash between a cinematic's scenes, no half-loaded frame).
+        bool rendered = true;
+        if (scenePreparing && holdPicture) {
+            frameRenderer.PumpResources(&renderScene, renderConfig);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        } else {
+            rendered = frameRenderer.RenderFrame(&renderScene, gameCamera.ToRenderCamera(), renderConfig, deltaTime);
+        }
         physicsSystem.RestoreSimulationPoses(scene);
+        // Meshes that finished loading: the scene's renderers learn their submesh counts.
+        for (const size_t handle : frameRenderer.Meshes().TakeLoaded()) {
+            const MeshGPU* mesh = frameRenderer.Meshes().GetMesh(handle);
+            const int submeshes = mesh && !mesh->submeshes.empty() ? static_cast<int>(mesh->submeshes.size()) : 1;
+            for (auto entity : scene.GetEntitiesWith<MeshRendererComponent>()) {
+                auto& renderer = scene.GetRegistry().get<MeshRendererComponent>(entity);
+                if (renderer.meshHandle == handle) renderer.submeshCount = submeshes;
+            }
+        }
+        if (scenePreparing && rendered && ++scenePreparingFrames >= 2) {
+            const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - scenePreparingSince).count();
+            if (sceneWarmedUp) {
+                // One more black frame after the warm-up, so the first frame shown starts from a normal frame time.
+                scenePreparing = false;
+                sceneWarmedUp = false;
+                holdPicture = false;
+            } else if (frameRenderer.PendingResources() == 0 && !sceneComplete) {
+                prepareSceneRendering();
+                sceneComplete = true;
+            } else if (frameRenderer.PendingResources() == 0 || waited > 60.0) {
+                // Scripts and game modules start now (their first-use work stays behind the black frame); timelines,
+                // and with them a cinematic's clock and music, start on the first frame shown.
+                sceneWarmup = true;
+                simulateGameplayFrame(0.0f);
+                sceneWarmup = false;
+                sceneWarmedUp = scenePreparingFrames > 0; // not when a script changed scenes meanwhile
+                frameRenderer.SetUploadBudgetMs(4.0);
+                const std::string note = "Scene ready after " + std::to_string(waited) + " s (" +
+                                         std::to_string(frameRenderer.PendingResources()) + " resources still loading)";
+                if (waited > 60.0) HP_LOG(Warning, note);
+                else HP_LOG(Info, note);
+            }
+        }
+        // A cinematic's next scene is prepared while it plays, so the change to it does not wait for loading.
+        if (!scenePreparing) {
+            if (const auto* cinematic = Hephaestus::GetCinematicState(scene);
+                cinematic && !cinematic->upcomingScene.empty() && cinematic->upcomingScene != preloadedScene) {
+                preloadedScene = cinematic->upcomingScene;
+                fs::path nextPath = fs::u8path(preloadedScene);
+                if (nextPath.is_relative()) nextPath = (!g_ProjectRoot.empty() ? g_ProjectRoot : g_RuntimeRoot) / nextPath;
+                // Read on a worker (a scene file can take 100 ms), its models' files found there too; its models are
+                // requested when it is read, and its materials prepared a little each frame (below).
+                const std::string name = preloadedScene;
+                scenePreparation.Prepare(nextPath, [&, name, nextPath, resolveMeshFile](Scene& upcoming) -> std::function<void(Scene&)> {
+                    auto meshFiles = std::make_shared<std::vector<std::pair<std::string, fs::path>>>();
+                    std::unordered_set<std::string> seen;
+                    for (auto entity : upcoming.GetEntitiesWith<MeshRendererComponent>()) {
+                        const auto& renderer = upcoming.GetRegistry().get<MeshRendererComponent>(entity);
+                        const std::string& key = renderer.meshAssetPath;
+                        if (key.empty() || IsRuntimeGeneratedVisual(renderer) || key.rfind("builtin://", 0) == 0 ||
+                            HasNativeExtension(key, ".hescene") || !seen.insert(key).second) {
+                            continue;
+                        }
+                        fs::path file = resolveMeshFile(key, true);
+                        if (!file.empty()) meshFiles->emplace_back(key, std::move(file));
+                    }
+                    return [&, name, meshFiles, nextPath](Scene& upcoming) {
+                        for (const auto& [key, file] : *meshFiles) frameRenderer.Meshes().RequestStaticMesh(key, file);
+                        for (auto entity : upcoming.GetEntitiesWith<MeshRendererComponent>()) {
+                            auto& renderer = upcoming.GetRegistry().get<MeshRendererComponent>(entity);
+                            const size_t handle = frameRenderer.Meshes().GetMeshHandle(renderer.meshAssetPath);
+                            if (handle != SIZE_MAX) renderer.meshHandle = handle; // records without a mesh have no materials
+                        }
+                        upcomingRecords.Synchronize(upcoming, frameRenderer.SceneSyncOptions(/*editorData=*/false));
+                        upcomingPrepared = nextPath;
+                        upcomingNext = 0;
+                        HP_LOG(Info, "Preparing the next scene " + name + " (" + std::to_string(meshFiles->size()) + " models)");
+                    };
+                });
+            }
+            if (!upcomingPrepared.empty()) {
+                // The scene is still held by the preparation until it becomes active (or is cancelled).
+                if (scenePreparation.Peek(upcomingPrepared)) {
+                    upcomingNext = frameRenderer.RequestSceneResources(upcomingRecords, upcomingNext, 2.0);
+                    if (upcomingNext == SIZE_MAX) upcomingPrepared.clear();
+                } else {
+                    upcomingPrepared.clear();
+                }
+            }
+        }
+        scenePreparation.Poll();
         if (rendered && benchmark.Active()) {
             // Cinematic playback figures: the music's lead over the picture's own clock, and camera cuts.
             static entt::entity lastCinematicCamera = entt::null;
@@ -2050,7 +2177,7 @@ int main(int argc, char* argv[]) {
                 lastCinematicCamera = camera;
             }
         }
-        if (rendered && benchmark.Active() && !exportWaiting && !benchmarkDone &&
+        if (rendered && benchmark.Active() && !scenePreparing && !exportWaiting && !benchmarkDone &&
             !benchmark.Record(frameRenderer.GetLastFrameStats().sample, frameRenderer.LatestGpuSample(), deltaTime)) {
             benchmarkDone = true;
         }
@@ -2074,6 +2201,22 @@ int main(int argc, char* argv[]) {
                                       std::to_string(swap.extent.height) + ", " +
                                       frameRenderer.Profile().name + " " + graphics.profile + ", vsync " +
                                       (g_Config.vsync ? "on" : "off") + ", " + vkdev.DescribeCapabilities()));
+        // Material textures as the GPU holds them (allocation sizes), by format.
+        std::map<std::string, std::pair<size_t, size_t>> byFormat; // format -> count, bytes
+        size_t prepared = 0, total = 0;
+        for (const auto& texture : frameRenderer.MaterialTextures()) {
+            auto& entry = byFormat[Hephaestus::TextureFormatName(texture.format)];
+            ++entry.first;
+            entry.second += texture.gpuBytes;
+            total += texture.gpuBytes;
+            prepared += texture.prepared ? 1 : 0;
+        }
+        std::string line = "Material textures: " + std::to_string(total / (1024 * 1024)) + " MB on the GPU, " +
+                           std::to_string(prepared) + " prepared;";
+        for (const auto& [format, entry] : byFormat) {
+            line += " " + format + " " + std::to_string(entry.first) + " (" + std::to_string(entry.second / (1024 * 1024)) + " MB)";
+        }
+        HP_LOG(Info, line);
     }
 
     // ── Cleanup ───────────────────────────────────

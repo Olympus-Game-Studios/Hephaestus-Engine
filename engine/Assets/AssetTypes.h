@@ -1,7 +1,12 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 enum class AssetType {
     Unknown = 0,
@@ -71,6 +76,91 @@ inline AssetType AssetTypeFromString(const std::string& value) {
     return AssetType::Unknown;
 }
 
+/// Native Hephaestus files are written with a canonical ".he" extension. Files from older projects with a legacy
+/// extension of the same schema are still read and edited, as the same type; the project upgrade renames them.
+struct NativeExtensionAlias {
+    const char* canonical;
+    const char* legacy;
+};
+inline constexpr NativeExtensionAlias kNativeExtensionAliases[] = {
+    {".hescene", ".hpscene"},         {".heprefab", ".hpprefab"}, {".heprefab", ".hpblueprint"},
+    {".hematerial", ".hpmat"},        {".hecharacter", ".hpcharacter"}, {".hekit", ".hpkit"},
+    {".heinput", ".hpinput"},         {".heplugin", ".hpplugin"},
+};
+
+inline std::string LowerExtension(const std::filesystem::path& path) {
+    std::string ext = path.extension().string();
+    for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext;
+}
+
+/// The canonical extension of a native file's extension (".hpscene" -> ".hescene"); others unchanged (lowercase).
+inline std::string CanonicalNativeExtension(const std::filesystem::path& pathOrExtension) {
+    const std::filesystem::path p = pathOrExtension;
+    std::string ext = p.has_extension() ? LowerExtension(p) : LowerExtension(std::filesystem::path("x" + p.string()));
+    for (const auto& alias : kNativeExtensionAliases) {
+        if (ext == alias.legacy) return alias.canonical;
+    }
+    return ext;
+}
+
+inline bool IsLegacyNativeExtension(const std::filesystem::path& path) {
+    const std::string ext = LowerExtension(path);
+    for (const auto& alias : kNativeExtensionAliases) {
+        if (ext == alias.legacy) return true;
+    }
+    return false;
+}
+
+/// Whether `path` is a native file of the kind whose canonical extension is `canonical` (legacy aliases included).
+inline bool HasNativeExtension(const std::filesystem::path& path, const char* canonical) {
+    return CanonicalNativeExtension(path) == canonical;
+}
+
+/// File-name patterns for a native kind, canonical first: "*.hescene *.hpscene" (file dialogs, directory listings).
+inline std::string NativeFilePatterns(const char* canonical) {
+    std::string patterns = std::string("*") + canonical;
+    for (const auto& alias : kNativeExtensionAliases) {
+        if (std::string(alias.canonical) == canonical) patterns += std::string(" *") + alias.legacy;
+    }
+    return patterns;
+}
+
+/// `path` with its legacy native extension replaced by the canonical one.
+inline std::filesystem::path CanonicalNativePath(const std::filesystem::path& path) {
+    std::filesystem::path out = path;
+    if (IsLegacyNativeExtension(path)) out.replace_extension(CanonicalNativeExtension(path));
+    return out;
+}
+
+/// A native file named by an older or newer spelling: `path` when it exists, else the same file under the other
+/// extensions of its kind (a script asking for "X.hpprefab" after the project upgrade, or for "X.heprefab" in a project
+/// not yet upgraded), else `path` unchanged. Each fallback is logged once, so code still naming old files can be found.
+inline std::filesystem::path ResolveNativeAssetPath(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (path.empty() || std::filesystem::exists(path, ec)) return path;
+    const std::string canonical = CanonicalNativeExtension(path);
+    std::vector<std::string> candidates;
+    if (canonical != LowerExtension(path)) candidates.push_back(canonical);
+    for (const auto& alias : kNativeExtensionAliases) {
+        if (canonical == alias.canonical && LowerExtension(path) != alias.legacy) candidates.push_back(alias.legacy);
+    }
+    for (const std::string& ext : candidates) {
+        std::filesystem::path candidate = path;
+        candidate.replace_extension(ext);
+        if (!std::filesystem::exists(candidate, ec)) continue;
+        static std::mutex mutex;
+        static std::set<std::string> logged;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (logged.insert(path.generic_string()).second) {
+            std::cerr << "[Assets] " << path.generic_string() << " not found; using " << candidate.filename().generic_string()
+                      << " (update the path that names it)\n";
+        }
+        return candidate;
+    }
+    return path;
+}
+
 /// Script extensions added at runtime by scripting-language plugins.
 inline std::unordered_map<std::string, AssetType>& PluginScriptExtensions() {
     static std::unordered_map<std::string, AssetType> extensions;
@@ -89,7 +179,6 @@ inline void RegisterScriptAssetExtension(const std::string& extension) {
 inline AssetType AssetTypeFromExtension(const std::string& extension) {
     static const std::unordered_map<std::string, AssetType> extensionMap = {
         // Scenes
-        {".hpscene", AssetType::Scene},
         {".hescene", AssetType::Scene},
         {".scene", AssetType::Scene},
         
@@ -99,6 +188,7 @@ inline AssetType AssetTypeFromExtension(const std::string& extension) {
         {".gltf", AssetType::StaticMesh},
         {".glb", AssetType::StaticMesh},
         {".dae", AssetType::StaticMesh},
+        {".hemesh", AssetType::StaticMesh},
         
         // Textures
         {".png", AssetType::Texture},
@@ -109,10 +199,10 @@ inline AssetType AssetTypeFromExtension(const std::string& extension) {
         {".hdr", AssetType::Texture},
         {".bmp", AssetType::Texture},
         {".exr", AssetType::Texture},
+        {".hetexture", AssetType::Texture},
         
         // Materials
         {".hematerial", AssetType::Material},
-        {".hpmat", AssetType::Material},
         {".material", AssetType::Material},
         {".mat", AssetType::Material},
         
@@ -131,12 +221,11 @@ inline AssetType AssetTypeFromExtension(const std::string& extension) {
         {".flac", AssetType::Audio},
         
         // Characters
-        {".hpcharacter", AssetType::Character},
-        {".hpkit", AssetType::Kit},
+        {".hecharacter", AssetType::Character},
+        {".hekit", AssetType::Kit},
 
         // Prefabs (and legacy blueprint extensions)
-        {".hpprefab", AssetType::Prefab},
-        {".hpblueprint", AssetType::Prefab},
+        {".heprefab", AssetType::Prefab},
         {".blueprint", AssetType::Prefab},
         
         // Shaders
@@ -152,7 +241,7 @@ inline AssetType AssetTypeFromExtension(const std::string& extension) {
         
         // UI Layouts
         {".hui", AssetType::UILayout},
-        {".hpinput", AssetType::InputMap},
+        {".heinput", AssetType::InputMap},
 
         // Text
         {".txt", AssetType::Text},
@@ -165,11 +254,8 @@ inline AssetType AssetTypeFromExtension(const std::string& extension) {
         {".cfg", AssetType::Text}
     };
     
-    // Convert to lowercase for comparison
-    std::string ext = extension;
-    for (auto& c : ext) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
+    // Lowercase, and legacy native extensions as their canonical ones
+    const std::string ext = CanonicalNativeExtension(extension);
     
     auto it = extensionMap.find(ext);
     if (it != extensionMap.end()) {

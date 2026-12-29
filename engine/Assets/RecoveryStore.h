@@ -3,7 +3,7 @@
  * @brief Non-Qt crash-recovery store under <project>/.hephaestus/recovery/.
  *
  * Persists scene document snapshots and session heartbeats so the editor can
- * offer restore after an unclean exit. Never writes into real .hpscene assets.
+ * offer restore after an unclean exit. Never writes into real scene assets.
  */
 #pragma once
 
@@ -43,7 +43,7 @@ public:
     bool EndSessionClean();
 
     /**
-     * Write a scene snapshot under snapshots/ (never into .hpscene assets).
+     * Write a scene snapshot under snapshots/ (never into scene assets).
      * @return Snapshot id on success, empty string on failure.
      */
     std::string WriteSceneSnapshot(const std::string& documentId,

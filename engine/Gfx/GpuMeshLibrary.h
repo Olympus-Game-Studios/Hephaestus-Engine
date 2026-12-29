@@ -3,20 +3,18 @@
 #include "../Assets/DerivedDataCache.h"
 #include "../Assets/DetailBake.h"
 #include "../Assets/MeshAsset.h"
+#include "../Core/BackgroundJobs.h"
 #include "../Render/RenderScene.h"
 #include "Vertex.h"
 
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -46,10 +44,12 @@ public:
     GpuMeshLibrary() = default;
     GpuMeshLibrary(const GpuMeshLibrary&) = delete;
     GpuMeshLibrary& operator=(const GpuMeshLibrary&) = delete;
-    ~GpuMeshLibrary() override { stopPreparations(); }
+    ~GpuMeshLibrary() override { cancelPreparations(); }
 
-    /// keepCpuCopies keeps triangle positions for CPU picking and probe baking (editor hosts).
-    void Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks);
+    /// keepCpuCopies keeps triangle positions for CPU picking and probe baking (editor hosts). jobs prepare meshes in
+    /// the background (SetBackgroundPreparation, RequestStaticMesh); the renderer polls them and stops them before
+    /// Shutdown.
+    void Init(VulkanDevice* device, bool keepCpuCopies, Hooks hooks, BackgroundJobs& jobs);
     /// Whether static meshes uploaded from now on also get coarser levels (MeshLod.h), which take time to make and memory.
     void SetMakeLevels(bool make) { m_makeLevels = make; }
     bool MakesLevels() const { return m_makeLevels; }
@@ -59,7 +59,7 @@ public:
     /// Editor: model files appear at once with their original geometry, and their levels and surface detail are
     /// prepared on a worker thread and swapped in when ready. Replacing or invalidating a mesh cancels its preparation.
     void SetBackgroundPreparation(bool enabled) { m_background = enabled; }
-    size_t PendingPreparations() const { return m_jobTokens.size(); }
+    size_t PendingPreparations() const { return m_jobTokens.size(); } ///< requested meshes included, until uploaded
     bool IsPreparing(size_t handle) const { return m_jobTokens.count(handle) != 0; }
     /// Destroys every mesh, retired ones included, without calling hooks. The device must be idle.
     void Shutdown();
@@ -68,6 +68,15 @@ public:
     /// Uploads to device-local buffers. InvalidMesh when there is no geometry.
     size_t AddStaticMesh(const std::string& name, const MeshData& data, const std::filesystem::path& sourcePath,
                          bool imported);
+    /// A model file's static mesh, loading in the background: its handle at once, or the one `key` already has. `file`
+    /// is the model on disk; `key` is how scenes name it (and where its derived data is). The mesh is empty, and not
+    /// drawn, until UploadPrepared uploads it; a model that cannot be read stays empty.
+    size_t RequestStaticMesh(const std::string& key, const std::filesystem::path& file);
+    /// Uploads what the jobs prepared while more() is true (at least one). Meshes requested appear in TakeLoaded.
+    void UploadPrepared(const std::function<bool()>& more);
+    bool HasPrepared() const { return !m_prepared.empty(); }
+    /// Requested meshes uploaded since the last call: their submesh counts are known now.
+    std::vector<size_t> TakeLoaded() { return std::exchange(m_loaded, {}); }
     /// Uploads `data` again into an existing static mesh's slot (its Optimise settings changed); the old buffers are
     /// released after the frames in flight.
     void ReplaceStaticMesh(size_t handle, const MeshData& data);
@@ -121,25 +130,26 @@ private:
         SurfaceDetailFiles detail;
         SurfaceDetailChoice choice;
     };
-    struct Job {
+    struct Prepared {
         size_t handle = 0;
         uint64_t token = 0;
-        std::string name;
-        MeshData input;
-        std::filesystem::path model;
-        std::shared_ptr<std::atomic<bool>> cancelled;
+        bool requested = false; ///< the first geometry of a requested mesh; else a replacement for what it shows
+        PreparedMesh mesh;      ///< no vertices: it could not be loaded
     };
-    /// Thread safe. `model` is empty for meshes that are not files.
+    /// The mesh as it is, without levels. Thread safe, as is prepare.
+    static PreparedMesh unprepared(const MeshData& input);
+    /// `model` is empty for meshes that are not files.
     static PreparedMesh prepare(const std::string& name, const MeshData& input, const std::filesystem::path& model,
                                 DerivedDataCache& cache, bool writable, const std::atomic<bool>* cancelled = nullptr);
     std::filesystem::path modelPath(const std::filesystem::path& sourcePath) const;
     MeshGPU uploadStatic(const std::string& name, PreparedMesh prepared, const std::filesystem::path& sourcePath,
                          bool imported);
     void replace(size_t handle, PreparedMesh prepared);
-    void queuePreparation(size_t handle, const std::string& name, const MeshData& input, const std::filesystem::path& model);
+    /// Runs make on a worker for the mesh, instead of what was being prepared for it.
+    void queuePreparation(size_t handle, bool requested, std::function<PreparedMesh(const std::atomic<bool>& cancelled)> make);
+    void queueLevels(size_t handle, const std::string& name, const MeshData& input, const std::filesystem::path& model);
     void cancelPreparation(size_t handle);
-    void pollPreparations();
-    void stopPreparations(); ///< drops every pending one and ends the worker; the next one starts it again
+    void cancelPreparations();
     void retire(MeshGPU&& mesh);
     void copyCpuTriangles(MeshGPU& mesh, const MeshData& data) const;
 
@@ -160,14 +170,11 @@ private:
     std::filesystem::path m_derivedRoot;
     bool m_derivedDataWritable = false;
     bool m_background = false;
-    std::unordered_map<size_t, std::pair<uint64_t, std::shared_ptr<std::atomic<bool>>>> m_jobTokens;
+    BackgroundJobs* m_jobs = nullptr;
+    std::unordered_map<size_t, std::pair<uint64_t, BackgroundJobs::Token>> m_jobTokens;
     uint64_t m_nextJobToken = 1;
-    std::thread m_worker;
-    std::condition_variable m_jobWake;
-    std::mutex m_jobMutex; // guards the three below
-    std::deque<Job> m_jobs;
-    std::vector<std::pair<Job, PreparedMesh>> m_results;
-    bool m_stopWorker = false;
+    std::deque<Prepared> m_prepared; ///< waiting for their upload
+    std::vector<size_t> m_loaded;
 };
 
 /// Releases and erases the entries (with a lastUsedFrame) that no frame still in flight can be reading.

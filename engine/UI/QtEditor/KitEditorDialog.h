@@ -18,7 +18,7 @@ QT_END_NAMESPACE
 namespace Hephaestus {
 namespace QtEditor {
 
-// Edits a .hpkit: its prefab pieces, their roles, widths and stretch, with a trial fill of a wall length.
+// Edits a .hekit: its prefab pieces, their roles, widths and stretch, with a trial fill of a wall length.
 class KitEditorDialog : public QDialog
 {
     Q_OBJECT

@@ -501,7 +501,7 @@ bool CharacterImporter::Import(const CharacterImportRequest& request,
     std::error_code ec;
     std::filesystem::create_directories(request.destinationFolderAbs, ec);
     const std::filesystem::path characterAbs =
-        request.destinationFolderAbs / (name + ".hpcharacter");
+        request.destinationFolderAbs / (name + ".hecharacter");
     if (std::filesystem::exists(characterAbs, ec)) {
         outError = "A character named \"" + name + "\" already exists in this folder.";
         return false;

@@ -29,7 +29,10 @@ void evaluateSurfaceShading(inout Surface surface) {
     vec2 texCoord = surface.texCoord;
     if (material.useNormalTexture != 0u) {
         uint index = material.normalTextureIndex % MAX_TEXTURE_SLOTS;
-        vec3 tangentNormal = texture(materialTextures[index], texCoord, ubo.mipBias).rgb * 2.0 - 1.0;
+        // X and Y only: Z is rebuilt (prepared normal maps keep two channels, BC5).
+        vec3 tangentNormal;
+        tangentNormal.xy = texture(materialTextures[index], texCoord, ubo.mipBias).rg * 2.0 - 1.0;
+        tangentNormal.z = sqrt(max(0.0, 1.0 - dot(tangentNormal.xy, tangentNormal.xy)));
         surface.normal = perturbNormal(surface.normal, fragWorldPos, texCoord, tangentNormal);
     }
     if (material.useRoughnessTexture != 0u) {

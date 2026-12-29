@@ -100,6 +100,16 @@ std::string ArchiveFileSystem::Key(const std::string& virtualPath) {
 }
 
 bool ArchiveFileSystem::Mount(const std::filesystem::path& archivePath, std::string& error) {
+    std::error_code ec;
+    const auto modified = std::filesystem::last_write_time(archivePath, ec);
+    const auto known = m_Read.find(archivePath.generic_string());
+    if (!ec && known != m_Read.end() && known->second.modified == modified &&
+        known->second.fileSize == std::filesystem::file_size(archivePath, ec) && !ec) {
+        Archive again = std::move(known->second);
+        m_Read.erase(known);
+        Add(std::move(again));
+        return true;
+    }
     std::ifstream file(archivePath, std::ios::binary);
     if (!file) {
         error = "cannot open archive " + archivePath.string();
@@ -155,6 +165,7 @@ bool ArchiveFileSystem::Mount(const std::filesystem::path& archivePath, std::str
     Archive archive;
     archive.path = archivePath;
     archive.fileSize = fileSize;
+    archive.modified = modified;
     std::size_t offset = 0;
     for (uint32_t i = 0; i < entryCount; ++i) {
         if (offset + kCentralHeaderSize > directory.size() || U32(&directory[offset]) != kCentralHeader) {
@@ -197,16 +208,24 @@ bool ArchiveFileSystem::Mount(const std::filesystem::path& archivePath, std::str
         archive.entries.push_back(std::move(entry));
     }
 
+    Add(std::move(archive));
+    return true;
+}
+
+void ArchiveFileSystem::Add(Archive archive) {
     const std::size_t archiveIndex = m_Archives.size();
     for (std::size_t e = 0; e < archive.entries.size(); ++e) {
         m_Index[Key(archive.entries[e].name)] = Location{archiveIndex, e};
     }
     m_Archives.push_back(std::move(archive));
     m_FilesDirty = true;
-    return true;
 }
 
 void ArchiveFileSystem::Clear() {
+    for (Archive& archive : m_Archives) {
+        const std::string path = archive.path.generic_string();
+        m_Read[path] = std::move(archive);
+    }
     m_Archives.clear();
     m_Index.clear();
     m_Files.clear();
@@ -215,13 +234,16 @@ void ArchiveFileSystem::Clear() {
 
 const std::vector<std::string>& ArchiveFileSystem::Files() const {
     if (m_FilesDirty) {
-        m_Files.clear();
-        m_Files.reserve(m_Index.size());
+        // Sorted by their index keys (already lower case), not by making a key per comparison.
+        std::vector<std::pair<const std::string*, const std::string*>> sorted;
+        sorted.reserve(m_Index.size());
         for (const auto& [key, location] : m_Index) {
-            m_Files.push_back(m_Archives[location.archive].entries[location.entry].name);
+            sorted.emplace_back(&key, &m_Archives[location.archive].entries[location.entry].name);
         }
-        std::sort(m_Files.begin(), m_Files.end(),
-                  [](const std::string& a, const std::string& b) { return Key(a) < Key(b); });
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return *a.first < *b.first; });
+        m_Files.clear();
+        m_Files.reserve(sorted.size());
+        for (const auto& [key, name] : sorted) m_Files.push_back(*name);
         m_FilesDirty = false;
     }
     return m_Files;

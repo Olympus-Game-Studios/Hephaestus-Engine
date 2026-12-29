@@ -25,7 +25,7 @@ public:
      * @param parentDir Parent folder that will contain the new project directory.
      * @param name Project folder / display name.
      * @param engineVersion Optional engine version string (defaults to VersionInfo).
-     * @param createDefaultScene When true, writes assets/scenes/default.hpscene.
+     * @param createDefaultScene When true, writes assets/scenes/default.hescene.
      * @param outResult Optional result paths on success.
      * @param outError Optional human-readable error on failure.
      * @param editorMode Optional workspace mode the editor opens the project in ("default", "artist", "programmer", "animation").
