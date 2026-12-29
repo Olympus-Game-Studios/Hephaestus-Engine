@@ -305,13 +305,13 @@ bool EngineFrameRenderer::SupportsWireframe() const
 
 const StandardFeatures& StandardFidelityFeatures()
 {
-    static constexpr StandardFeatures features{&StandardRendererProfile, true, false, false, false};
+    static constexpr StandardFeatures features{&StandardRendererProfile, true, false, false};
     return features;
 }
 
 const StandardFeatures& StandardPerformanceFeatures()
 {
-    static constexpr StandardFeatures features{&StandardPerformanceRendererProfile, false, true, true, true};
+    static constexpr StandardFeatures features{&StandardPerformanceRendererProfile, false, true, true};
     return features;
 }
 
@@ -473,8 +473,9 @@ Cell EngineFrameRenderer::probeGridCounts() const
 
 EngineFrameRenderer::RenderTargets EngineFrameRenderer::neededTargets(const RenderScene* scene) const
 {
-    bool sun = !m_features.onDemandTargets, local = sun, probeSun = sun, bloom = sun;
-    if (m_features.onDemandTargets && scene) {
+    // Shadow maps, the probe sun map and bloom exist only while the scene uses them.
+    bool sun = false, local = false, probeSun = false, bloom = false;
+    if (scene) {
         for (const RenderLight& light : scene->Lights()) {
             if (!light.light.enabled || !light.light.castShadows) continue;
             if (light.light.type == LightType::Directional) sun = true;
@@ -9255,6 +9256,7 @@ bool EngineFrameRenderer::createBloomResources()
     image.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     VmaAllocationCreateInfo alloc{};
     alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    alloc.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // exactly its size: a shared block would be up to three times that
     if (vmaCreateImage(m_device->allocator, &image, &alloc, &m_bloom.image, &m_bloom.allocation, nullptr) != VK_SUCCESS) {
         return false;
     }

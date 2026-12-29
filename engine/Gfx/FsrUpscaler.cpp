@@ -190,6 +190,7 @@ bool FsrUpscaler::CreateImage(Image& image, VkFormat format) {
     info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
     VmaAllocationCreateInfo alloc{};
     alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    alloc.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // screen-sized: a shared block would leave more unused
     if (vmaCreateImage(m_device->allocator, &info, &alloc, &image.image, &image.allocation, nullptr) != VK_SUCCESS) return false;
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view.image = image.image;

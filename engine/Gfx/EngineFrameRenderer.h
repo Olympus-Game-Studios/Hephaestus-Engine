@@ -85,10 +85,9 @@ struct StandardFeatures {
     const RendererProfile& (*profile)();
     bool rayTracing;      ///< hardware ray queries, where the device, the settings and the scene use them
     bool fastShadows;     ///< shadow maps filtered with four gathers, without penumbra search or cascade cross-fade
-    bool onDemandTargets; ///< shadow maps, the probe sun map and bloom exist only while the scene uses them
     bool nearestLights;   ///< scenes with too many lights keep the nearest, not the first
 };
-/// PBR with the full shadow filter, penumbrae and optional ray tracing; its targets are allocated up front.
+/// PBR with the full shadow filter, penumbrae and optional ray tracing.
 const StandardFeatures& StandardFidelityFeatures();
 /// The same materials and scene for frame rate and memory (docs/universal-rendering/STANDARD_PERFORMANCE_ARCHITECTURE.md).
 const StandardFeatures& StandardPerformanceFeatures();

@@ -33,7 +33,6 @@ This is an engine-internal table. It is not a plugin interface, and no binary co
 |---|---|---|
 | `rayTracing` | yes | no |
 | `fastShadows` | no | yes |
-| `onDemandTargets` | no | yes |
 | `nearestLights` | no | yes |
 | scene colour (`prepareTarget`) | RGBA16F | R11G11B10F where the device can blend and filter it |
 

@@ -126,6 +126,7 @@ bool TemporalResolve::CreateHistory(const VulkanSwapchain& target, VkImageView m
         image.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         VmaAllocationCreateInfo alloc{};
         alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+        alloc.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // screen-sized: a shared block would leave more unused
         if (vmaCreateImage(m_device->allocator, &image, &alloc, &kept.image, &kept.allocation, nullptr) !=
             VK_SUCCESS) {
             return false;

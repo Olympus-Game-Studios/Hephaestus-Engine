@@ -31,7 +31,7 @@ Culling, instancing, shadow caster culling, material registry, parameter blocks,
 
 ## Render targets on demand
 
-`EngineFrameRenderer::neededTargets` looks at the render scene's lights, probe volumes and environment and at the quality settings:
+Both Standard renderers do this. `EngineFrameRenderer::neededTargets` looks at the render scene's lights, probe volumes and environment and at the quality settings:
 
 | Target | Needed when |
 |---|---|
