@@ -400,24 +400,16 @@ float tracedLocalShadow(vec3 lightPos, float strength) {
 }
 #endif
 
-float pointShadow(vec4 params, vec3 lightPos) {
-#ifdef RAY_TRACED_SHADOWS
-    if (EXTENDED_LIGHTING && params.x < -1.5) {
-        return tracedLocalShadow(lightPos, params.y);
-    }
-#endif
-    if (params.x < 0.0) {
-        return 1.0;
-    }
-    vec3 d = fragWorldPos - lightPos;
+// The tile of a point light's six that holds direction d from it.
+int cubeFace(vec3 d) {
     vec3 a = abs(d);
-    int face = a.x >= a.y && a.x >= a.z ? (d.x >= 0.0 ? 0 : 1)
-             : a.y >= a.z ? (d.y >= 0.0 ? 2 : 3)
-             : (d.z >= 0.0 ? 4 : 5);
-    return localShadow(int(params.x) + face, lightPos, params);
+    return a.x >= a.y && a.x >= a.z ? (d.x >= 0.0 ? 0 : 1)
+         : a.y >= a.z ? (d.y >= 0.0 ? 2 : 3)
+         : (d.z >= 0.0 ? 4 : 5);
 }
 
-float spotShadow(vec4 params, vec3 lightPos) {
+// params.x is the tile itself: a point light's face is already in it.
+float gridLightShadow(vec4 params, vec3 lightPos) {
 #ifdef RAY_TRACED_SHADOWS
     if (EXTENDED_LIGHTING && params.x < -1.5) {
         return tracedLocalShadow(lightPos, params.y);
@@ -758,20 +750,21 @@ void main() {
     // ── Point and spot lights, from the light grid ───────────
     uvec2 gridCell = lightGridCell();
     for (uint k = 0u; k < gridCell.y; ++k) {
-        GridLight light = gridLights[gridCells[gridCell.x + k]];
-        bool area = EXTENDED_LIGHTING && light.shadow.z > 2.5;
-        vec3 lightPos = light.positionRange.xyz;
-        float range = light.positionRange.w;
+        uint lightIndex = gridCells[gridCell.x + k];
+        vec3 lightPos = gridLights[lightIndex].positionRange.xyz;
+        float range = gridLights[lightIndex].positionRange.w;
         vec3 L = lightPos - fragWorldPos;
         float distance = length(L);
         if (distance > range) continue;
+        GridLight light = gridLights[lightIndex];
+        bool area = EXTENDED_LIGHTING && light.shadow.z > 2.5;
         L = L / distance;
         // A panel lights only its front, but also surfaces that face away from its middle.
         if (area ? dot(light.directionInner.xyz, L) >= 0.0 : dot(N, L) <= 0.0) continue;
         if (area) range -= length(vec2(light.attenuation.w, light.directionInner.w)); // the grid's reaches past the corners
 
-        // One spotShadow call for spot and area lights: a second one, even removed by EXTENDED_LIGHTING, stops the
-        // driver from inlining it and costs every scene with local lights.
+        // One gridLightShadow call for every kind of light: with a second one, even one EXTENDED_LIGHTING removes, the
+        // driver no longer inlines it, which costs Standard Fidelity 10% of this pass with many lights in view.
         vec4 shadow = vec4(light.shadow.xy, range, light.shadow.w);
         float diffuseCosine = max(dot(N, L), 0.0);
         float atten;
@@ -779,11 +772,12 @@ void main() {
             float cone = area ? 1.0 : calculateSpotlightFalloff(light.directionInner.xyz, -L, light.directionInner.w, light.attenuation.w);
             if (cone <= 0.0) continue;
             float reach = area ? areaLight(light, range, N, V, L, diffuseCosine) : calculateAttenuation(distance, light.attenuation.xyz) * cone;
-            atten = reach * spotShadow(shadow, lightPos);
+            atten = reach;
         } else {
-            atten = (light.shadow.z > 0.5 ? dynamicFalloff(distance, range) : calculateAttenuation(distance, light.attenuation.xyz)) *
-                    pointShadow(shadow, lightPos);
+            atten = light.shadow.z > 0.5 ? dynamicFalloff(distance, range) : calculateAttenuation(distance, light.attenuation.xyz);
+            if (shadow.x >= 0.0) shadow.x += float(cubeFace(fragWorldPos - lightPos));
         }
+        atten *= gridLightShadow(shadow, lightPos);
         Lo += reflectedLight(N, V, L, diffuseCosine, albedo, metallic, roughness, F0) * (light.colorIntensity.rgb * light.colorIntensity.w * atten);
     }
 

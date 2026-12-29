@@ -45,10 +45,10 @@ float calculateAttenuation(float distance, vec3 attenuation) {
     return 1.0 / (attenuation.x + attenuation.y * distance + attenuation.z * distance * distance);
 }
 
-// Calculate spotlight cone falloff (smooth transition between inner and outer cone)
+// Calculate spotlight cone falloff (smooth transition between inner and outer cone). Both directions have length 1.
 float calculateSpotlightFalloff(vec3 lightDir, vec3 lightToFrag, float innerAngle, float outerAngle) {
     // Calculate cosine of angle between light direction and direction to fragment
-    float cosTheta = dot(normalize(lightDir), normalize(lightToFrag));
+    float cosTheta = dot(lightDir, lightToFrag);
     
     // Cone angles are stored as full cone aperture, so we need half-angles for comparison
     float halfInner = innerAngle * 0.5;
