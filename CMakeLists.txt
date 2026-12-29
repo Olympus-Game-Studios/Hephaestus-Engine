@@ -1535,6 +1535,9 @@ if (GLSLC_EXECUTABLE)
     file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/Release/shaders)
     file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/Debug/shaders)
 
+    # Sources and line numbers in Debug's shaders, for RenderDoc and validation messages. No -O in Release: the driver
+    # optimizes them itself, and glslc -O made most scenes 0 to 2% slower (RENDERER_CONSOLIDATION_STATUS.md, C7).
+    set(SHADER_DEBUG_FLAGS $<$<CONFIG:Debug>:-g>)
     set(SHADER_OUTPUTS)
     foreach(SRC ${SHADER_SOURCES})
         get_filename_component(FN ${SRC} NAME)
@@ -1548,10 +1551,10 @@ if (GLSLC_EXECUTABLE)
         add_custom_command(
             OUTPUT ${OUT}
             COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUTPUT_DIR}
-            COMMAND ${GLSLC_EXECUTABLE} ${GLSLC_EXTRA_FLAGS} ${SRC} -o ${OUT}
+            COMMAND ${GLSLC_EXECUTABLE} ${SHADER_DEBUG_FLAGS} ${GLSLC_EXTRA_FLAGS} ${SRC} -o ${OUT}
             DEPENDS ${SRC} ${SHADER_INCLUDES}
             COMMENT "Compiling ${FN} -> ${OUT}"
-            VERBATIM
+            VERBATIM COMMAND_EXPAND_LISTS
         )
         list(APPEND SHADER_OUTPUTS ${OUT})
     endforeach()
@@ -1561,11 +1564,11 @@ if (GLSLC_EXECUTABLE)
     add_custom_command(
         OUTPUT ${RT_FRAG_OUT}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUTPUT_DIR}
-        COMMAND ${GLSLC_EXECUTABLE} --target-env=vulkan1.2 -DRAY_TRACED_SHADOWS
+        COMMAND ${GLSLC_EXECUTABLE} ${SHADER_DEBUG_FLAGS} --target-env=vulkan1.2 -DRAY_TRACED_SHADOWS
                 ${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.frag -o ${RT_FRAG_OUT}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/shaders/triangle.frag ${SHADER_INCLUDES}
         COMMENT "Compiling triangle.frag (ray-traced shadows) -> ${RT_FRAG_OUT}"
-        VERBATIM
+        VERBATIM COMMAND_EXPAND_LISTS
     )
     list(APPEND SHADER_OUTPUTS ${RT_FRAG_OUT})
 
