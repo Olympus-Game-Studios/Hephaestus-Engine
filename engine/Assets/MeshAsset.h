@@ -41,31 +41,32 @@ struct MeshLodLevel {
 };
 
 struct MeshGPU {
-    std::string name;
-    std::filesystem::path sourcePath;
-    std::string sourceKey;
+    // Read for every draw of every frame, so together at the start.
     VulkanBuffer vertexBuffer;
     VulkanBuffer indexBuffer;
     uint32_t vertexCount = 0;
     uint32_t indexCount = 0;
     std::vector<MeshData::Submesh> submeshes;
     std::vector<MeshLodLevel> lods;  // coarser levels, finest first (automatic decimation)
-    bool lodsFromCache = false;      // read from derived data rather than built when the mesh loaded
+    VkDescriptorSet boneDescriptorSet = VK_NULL_HANDLE;
     int previewLod = -1;             // editor comparison: always draw this level (0 = original); -1 chooses by distance
+    bool imported = false;
+    bool skinned = false;
+    bool lodsFromCache = false;      // read from derived data rather than built when the mesh loaded
+    uint32_t boneCount = 0;
+    AABB bounds{};
     std::string detailNormals;       // surface detail maps (DetailBake.h PrepareSurfaceDetail); empty without
     uint32_t detailResolution = 0;   // what the surface detail decision measured and chose (editor statistics)
     float detailShadingShare = 0.0f;
     uint64_t detailMapBytes = 0;
     std::string detailReason;
-    AABB bounds{};
-    bool imported = false;
-    bool skinned = false;
-    uint32_t boneCount = 0;
+    std::string name;
+    std::filesystem::path sourcePath;
+    std::string sourceKey;
     /// Skinned: per-bone bind-space bounds and the bounds under the palette in boneBuffer, for culling.
     Hephaestus::SkinBounds skinBounds;
     AABB restPoseBounds = Hephaestus::EmptyAabb();
     VulkanBuffer boneBuffer;
-    VkDescriptorSet boneDescriptorSet = VK_NULL_HANDLE;
     // Editor only: object-space triangles for probe baking.
     std::vector<Vec3> cpuPositions;
     std::vector<uint32_t> cpuIndices;
