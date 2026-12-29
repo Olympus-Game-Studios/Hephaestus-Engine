@@ -10,7 +10,8 @@ Updated 2026-12-29. Companion to the [integration design](RENDERER_CONSOLIDATION
 | C3 Merge to 515521d | Done: e232229 |
 | C4 Merge to ca1c9a0 | Done: 38b058c |
 | C5 Merge to 24a4174 | Done: c4f1f69, improvements up to f9672c1. See [C5](#c5) |
-| C6 to C9 | Not started. Work is stopped for review |
+| C6 Merge to 754fa92 | Done: 902d536, improvements up to 2d68168. See [C6](#c6) |
+| C7 to C9 | Not started. Work is stopped for review |
 
 ## Approved decisions
 
@@ -218,7 +219,7 @@ As of C4. The ones on motion vectors, per-frame instance lists and the pipeline 
 
 # C5
 
-Foundations' 24a4174 is merged: animation, Sequencer, motion vectors, FSR 1 and 3.1, dynamic resolution, light grid, mesh levels and benchmark mode. Work is stopped before C6.
+Foundations' 24a4174 is merged: animation, Sequencer, motion vectors, FSR 1 and 3.1, dynamic resolution, light grid, mesh levels and benchmark mode. C6 followed.
 
 | Commit | Change |
 |---|---|
@@ -323,7 +324,7 @@ Foundations uses 528 MB of GPU memory there, Universal 269 to 296 MB. Quality le
 
 Packaged benchmarks could not see this one. With any object without a Timeline selected, the merged editor ran at **4 frames a second**, with one CPU core fully busy, against 50 to 56 in C4. Selecting such an object closed the already closed sequence. That was announced as a newly opened one, which rebuilt the Inspector, which selected the object again, without end. It now runs at 57 to 65, the display's limit. A test covers it.
 
-The fault is Foundations' own and is still in 971d813, so that branch has it today.
+Foundations had the same fault at 24a4174 and fixed it itself in ea1b464, so 971d813 does not have it. (An earlier version of this page said it did.)
 
 ## GPU memory
 
@@ -476,3 +477,185 @@ The NVIDIA driver keeps its own cache, so the engine's file saves little here. E
 7. Show the Upscaler setting by name.
 8. Run one round on an 8 GB GPU before the character limits are published to users.
 9. Measure the editor's frame rate with an object selected after every merge, and turn the Qt editor tests on in the normal test build.
+
+---
+
+# C6
+
+Foundations' 754fa92 is merged: shadow tile cache, light importance, area lights, glowing materials, surface detail, cinematic tools and the Linux build files. Work is stopped before C7.
+
+| Commit | Change |
+|---|---|
+| 6b1582a | Test runs isolate the editor's user data themselves, and refuse to start when that fails |
+| b9b8043 | Shader time follows the frame steps; `--capture` may be repeated |
+| bd1eef2 | Temporal resolve blurs less in slow movement; motion picture test |
+| 902d536 | The merge |
+| 3e89345 | Sequencer finds an object once for its tracks; Debug speed limits for two tests |
+| 00dafe9 | One shadow lookup for spot and area lights |
+| 6252613 | No level or surface detail work for meshes without either |
+| 2d68168 | One reflection evaluation for area lights and all others |
+
+Measurements are packaged Release, RTX 4090, driver 621.47, native resolution, quality High and medians of interleaved rounds, unless stated. The tables were measured at 6252613. 2d68168 changes only the surface shader and was measured separately.
+
+## Exit criterion
+
+**Many lights are faster than in Foundations.** Mean time per frame at 1080p, over all frames of 3 rounds (ShadowLights 2). Both sides use the same settings, those a Foundations tier migrates to, without temporal accumulation.
+
+| Scene | Foundations High | C6 | Foundations Medium | C6 |
+|---|---|---|---|---|
+| 100 lights | 2.74 ms | 0.59 | 2.69 ms | 0.31 |
+| 500 lights | 3.00 | 0.65 | 2.99 | 0.37 |
+| Lighting, 32 lights | 2.49 | 0.58 | 2.49 | 0.30 |
+| ShadowLights 10,000 | 21.5 | 1.21 | 15.3 | 0.99 |
+| Static, no local lights | 0.66 | 0.47 | 0.55 | 0.30 |
+
+With temporal accumulation on in both, the order is the same (ShadowLights 21.3 against 1.30 ms). Foundations was built with a temporary switch that turns its temporal passes off. These means are the fair figure: without a frame limit, C6's frames alternate between short and long, so its median is higher than its mean.
+
+## C6: what was replaced or moved
+
+3,252 lines were added by 24a4174 to 754fa92. 742 are not in the merged files literally, and each has one of these equivalents:
+
+| Foundations change | Merged as | State |
+|---|---|---|
+| Glowing materials found by scanning every mesh, every frame | `EmissiveLights`, fed by the render scene's change lists | Replaced |
+| Shadow tile check that visits every caster | `LocalShadowTileCache`, fed by the change lists | Replaced |
+| Choice of shadowed lights inside the renderer | `LocalShadowSlots`, for both renderers | Moved |
+| Mesh level and surface detail as `RenderQuality` values | `meshDetailError` setting; the old `mesh_detail` value is imported | Replaced |
+| Smallest scale of dynamic resolution in `UpscaleSettings` | `minimumRenderScale` setting | Replaced |
+| `[Graphics]` in `game.ini` and the Rendering page of Project Settings | `graphics.json` and the Graphics page | Replaced |
+| In-game graphics screen on Foundations' tiers | Same screen on the quality profiles | Replaced |
+| Levels and Light Cost views, Compare With Original | Same, on the shared quality settings | Kept |
+| Crash log's module name | Already present in another form | Equivalent |
+
+No open rows. Settings changed by the merge: none. Native resolution stays the default, no upscaler turns itself on, and mesh levels stay off by default.
+
+**Behaviour that differs from C5.** In both renderers, shadow maps now go to the lights that add most to the view instead of the first in the scene. Scenes with more shadowed lights than tiles can look different.
+
+## Emissive objects
+
+The list of glowing objects changes only when the render scene reports a change to an object or a material changes. Nothing is scanned in a frame without changes. Cost of 200 glowing objects that light their surroundings, against the same objects without:
+
+| Scene, Fidelity | CPU | GPU |
+|---|---|---|
+| Static | 0.077 to 0.082 ms | 0.058 to 0.058 |
+| Materials 5,000 | 0.241 to 0.242 | 0.057 to 0.058 |
+| Mixed 5,000, moving | 0.337 to 0.344 | 0.136 to 0.137 |
+
+One area light in Static costs 0.005 ms of GPU time in Fidelity and 0.002 in Performance, with a shadow 0.009 and 0.003.
+
+## Shadow tiles
+
+A tile is drawn again only when its light, a caster in it or the look of one changes. In ShadowLights 10,000 the frame falls from 1.82 to 0.99 ms in Fidelity, and from 1.29 to 0.89 in Performance.
+
+Pictures were compared with C5, which draws every tile every frame, at fixed times with a walking character. The largest difference is 3 of 255, in both renderers.
+
+## Main scene pass
+
+Two slowdowns were found and removed:
+
+- **Two shadow lookups.** The area light brought a second call of the spot shadow lookup. Although that code is removed when no area light needs it, the driver then handled both calls more slowly. ShadowLights at 4K rose from 0.538 to 0.624 ms. With one call it is 0.544.
+- **Two reflection evaluations.** The area light had its own copy of the reflection code, which cost 5.8% whenever GI, reflections or another extended feature was on. Now it is shared.
+
+Main pass at 4K, C6 against C5 and against Universal:
+
+| Scene | Fidelity, C5 | Fidelity, Universal | Performance, C5 | Performance, Universal |
+|---|---|---|---|---|
+| Static | 0% | -0.6% | 0% | +1.9% |
+| Outdoor 10,000 | +0.4% | -1.4% | +0.5% | **+7.2%** |
+| Lighting | +1.2% | -1.7% | 0% | **+5.9%** |
+| ShadowLights 10,000 | +1.1% | +1.9% | 0% | **+9.0%** |
+| Static, GI 2 and reflections 2 | +1.1% | | | |
+| Lighting, GI 2 and reflections 2 | +2.4% | | | |
+
+C6 adds at most 2.4%, inside the 3% budget. **Standard Performance is still slower than Universal here**, by the same amount as C5.
+
+### Material layer variant, measured again
+
+The surface shader without material layers, as an upper bound for a separate variant, 4K main pass:
+
+| Scene | Performance | Fidelity |
+|---|---|---|
+| Static | -1.9% | -1.1% |
+| Outdoor 10,000 | -3.6% (0.197 to 0.189 ms) | -1.5% |
+| Lighting | 0% | -1.2% |
+
+It returns half of what Performance lost in Outdoor and nothing in Lighting. It is not added. Compiling the surface shader with `glslc -O` looks better: it cut the ShadowLights main pass by about 11% in one test, without a new variant. It needs a full picture and speed check first.
+
+## Cumulative performance
+
+Frame time in milliseconds, then the change against Universal and against C5.
+
+| Scene | 1080p Fidelity | 1080p Performance | 4K Fidelity | 4K Performance |
+|---|---|---|---|---|
+| Static | 0.308 (-0.3, +0.2%) | 0.291 (+0.1, -0.1%) | 0.430 (-0.6, 0%) | 0.387 (0, +0.1%) |
+| Materials 5,000 | 0.497 (+0.6, +1.3%) | 0.479 (**+6.3**, +4.2%) | | |
+| Outdoor 10,000 | 0.974 (**+4.9**, +1.0%) | 0.939 (**+5.2**, +1.6%) | 0.995 (**+4.4**, +0.6%) | 0.933 (+1.2, +0.1%) |
+| Lighting | 0.333 (-6.3, -6.1%) | 0.312 (-1.4, -2.4%) | 0.508 (-5.2, -3.9%) | 0.457 (0, -1.8%) |
+| Animated | 0.496 (**+4.3**, +4.5%) | 0.472 (+0.4, -1.4%) | | |
+| ShadowLights 10,000 | 0.985 (-43.6, -45.9%) | 0.886 (-32.0, -31.5%) | 1.233 (-31.5, -32.7%) | 0.946 (-27.9, -29.2%) |
+| Mixed 5,000, camera moves | 1.191 (+3.2, -0.6%) | 1.154 (+1.8, +1.1%) | | |
+| Lighting, camera moves | 0.332 (-6.8, -6.4%) | 0.313 (-1.4, -2.2%) | | |
+
+- The script samples about 30 frames per run, which leaves some 5% of noise in short scenes. The scenes over 3% against C5 were repeated on 2d68168 with 6 rounds: Materials -2.1% in Fidelity and +2.7% in Performance, Outdoor +0.6% in both. Animated in Performance is +1.9%. In Fidelity it is 0.477 against C5's 0.479 ms when every frame is counted.
+- CPU time in those repeats is -1.9% to +2.3% against C5, GPU time within 0.1%, and the slowest 1% within +2.6%.
+- Lighting's CPU time falls by 56 to 60% in Fidelity, and ShadowLights' by 54 to 58%.
+- Process GPU memory at 1080p: Fidelity 236 to 243 MB (Universal 269 to 296), Performance 135 to 150 MB (Universal 153 to 180). At 4K, Fidelity uses 465 to 472 MB, **7% more than Universal** and equal to C5; Performance uses 6% less.
+- Load times are equal within a few milliseconds.
+
+## Temporal accumulation: forward movement
+
+The error came from blur. When the picture moves by a fraction of a pixel per frame, history is read between pixels again and again, and each read softens it a little. Fast movement hides this and standing still avoids it, so slow forward movement was worst. The resolve now reads history with a sharper filter, and keeps less of it the further a read falls between pixels.
+
+Error as a share of the error without anti-aliasing, so below 1 is an improvement:
+
+| Case | C5 | C6 |
+|---|---|---|
+| Still | 0.611 | 0.611 |
+| Sideways | 0.895 | 0.826 |
+| **Forward** | **1.143** | **0.902** |
+| Turning | 1.039 | 0.968 |
+| Movement stops | 0.775 | 0.740 |
+| Camera cut | 0.533 | 0.533 |
+| Moving object | 0.805 | 0.779 |
+| Spinning object | 0.911 | 0.854 |
+| Object removed | 0.625 | 0.624 |
+| Glass | 0.870 | 0.869 |
+
+These come from the new test's own scene, so they are not comparable with the C5 table above. Quality and half scale improve as well. The `TemporalMotion` test renders these ten cases and fails when one gets worse; it needs a Vulkan GPU. The cost is unchanged: 0.044 ms at 1080p and 0.158 to 0.167 at 4K. A moving skinned character is not in the test.
+
+## Test isolation
+
+`HEPHAESTUS_USER_DATA_ROOT` moves the editor's and launcher's files into one folder and their registry settings into a separate test key (`HKCU\Software\HephaestusTest`). The program does this itself, so no plugin has to load. If any part of it fails, it ends with code 77 before it reads or writes settings. The Qt editor tests use it too. macOS always refuses, because its preferences cannot be redirected.
+
+**Correction to C5:** that report said nothing was written to personal settings. The repository's own `EditorQtSmoke` test did write one entry under the editor's `codeEditor` registry key and removed it again. That cannot happen any more. In C6 the personal registry settings were identical before and after the editor runs.
+
+## Tests
+
+- **Release: 119 of 119. Debug: 119 of 119.** Both at 2d68168.
+- **The two Debug failures were speed limits**, met with optimised code only: Debug is 7 to 30 times slower there. Part of it was real, because a sequence searched the scene again for every track. That is fixed (Debug evaluation 25.7 to 13.8 ms, Release 0.85 to 0.79). Release limits are unchanged; Debug gets four times as long.
+- **Vulkan and synchronisation validation: no messages** in 6 packaged runs and 2 editor runs over both renderers, and none in 4 more packaged runs at 2d68168.
+- **Pictures:** identical to C5 in both renderers with the new features off, and with GI 2 and reflections 2 on. With temporal on they differ, as intended.
+- **Editor, isolated:** 60 frames a second, the display's limit, with nothing, an area light, a glowing object, a character and a floor selected, in Play and after it. Both new shading views draw correctly in both renderers.
+- **Not run:** Linux (the build files are merged, not built), macOS, AMD, Intel, any GPU with less memory, and a Modeler build. The new cinematic tools have their unit and UI tests but were not used by hand. Compare With Original and the in-game graphics screen were not used by hand either.
+
+## Remaining regressions
+
+| What | Size | Origin |
+|---|---|---|
+| Main pass, Performance, against Universal | +6 to +9% at 4K, 0.007 to 0.025 ms | C2 to C5: layers and light grid |
+| Outdoor 10,000 frame, against Universal | +4 to +5%, about 0.05 ms, mostly CPU | Added up over C2 to C5 |
+| Materials 5,000 frame, Performance, against Universal | +6.3%, 0.03 ms | Same |
+| Slowest 1% of frames, against Universal | up to +8.6% (Outdoor, Performance, 4K); 5% limit | Same |
+| GPU memory at 4K, Fidelity, against Universal | +7%; 5% limit | C5, unchanged |
+
+Also open:
+
+- **First start of the editor:** without a saved window layout it opened 6,199 pixels wide on a 3,840 pixel screen, so the Inspector was off screen. The layout code is older than C6 and an earlier run also opened too wide. It was not investigated further.
+
+## Recommendations for C7
+
+1. Try `glslc -O` for the surface shaders before adding a material layer variant.
+2. Fix the editor's first window size.
+3. Build on Linux, and run one round on an AMD or Intel GPU and one on an 8 GB GPU.
+4. Turn the Qt editor tests on in the normal test build. They are off by default, although they cover the endless Inspector refresh of C5.
+5. Count every frame in benchmarks (`--benchmark`) instead of sampling, so that 3% can be judged in one set.
