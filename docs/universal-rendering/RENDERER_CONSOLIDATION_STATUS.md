@@ -1,6 +1,6 @@
 # Renderer Consolidation: status and results
 
-Updated 2026-12-29. Companion to the [integration design](RENDERER_CONSOLIDATION_PLAN.md). "Universal" is 19839aa, "Foundations" is 971d813.
+Updated 2026-12-30. Companion to the [integration design](RENDERER_CONSOLIDATION_PLAN.md). "Universal" is 19839aa, "Foundations" is 971d813.
 
 | Milestone | State |
 |---|---|
@@ -11,7 +11,8 @@ Updated 2026-12-29. Companion to the [integration design](RENDERER_CONSOLIDATION
 | C4 Merge to ca1c9a0 | Done: 38b058c |
 | C5 Merge to 24a4174 | Done: c4f1f69, improvements up to f9672c1. See [C5](#c5) |
 | C6 Merge to 754fa92 | Done: 902d536, improvements up to 2d68168. See [C6](#c6) |
-| C7 to C9 | Not started. Work is stopped for review |
+| C7 Merge to cfc083a | Done: 5b09af7, improvements up to 7f0da39. See [C7](#c7) |
+| C8 and C9 | Not started. Work is stopped for review |
 
 ## Approved decisions
 
@@ -659,3 +660,331 @@ Also open:
 3. Build on Linux, and run one round on an AMD or Intel GPU and one on an 8 GB GPU.
 4. Turn the Qt editor tests on in the normal test build. They are off by default, although they cover the endless Inspector refresh of C5.
 5. Count every frame in benchmarks (`--benchmark`) instead of sampling, so that 3% can be judged in one set.
+
+---
+
+# C7
+
+Foundations' cfc083a is merged: background loading, scenes read ahead, prepared textures and skies, native file names with the project upgrade, native mesh and texture assets, and the cinematic composing tools. Work is stopped before C8.
+
+| Commit | Change |
+|---|---|
+| 5b09af7 | The merge |
+| 19f7d7f | Local shadows fade when lights trade shadow maps |
+| 1a87405 | Standard Fidelity allocates shadow maps and bloom only when used |
+| 1b742c9 | Surface shader: one shadow filter call, layer fields read where used |
+| 7277d36 | Entity names are no longer copied every frame |
+| d0c376f | The editor opens inside the screen; a crash on exit is fixed |
+| fdbbabe | Motion test with animated characters |
+| 25690e7 | Debug shaders carry debug information |
+| 9d1b19d | Growth limits for the timed tests, tighter Debug limits |
+| 7f0da39 | Mesh fields that every draw reads are kept together |
+
+Measurements are packaged Release, RTX 4090, driver 621.47, native resolution, quality High and medians of interleaved rounds, unless stated.
+
+## Against the original thresholds
+
+The thresholds are those of the plan, and the baseline is still 19839aa. Scenes near a limit were repeated with 8 rounds, with Universal measured twice to show the noise (up to 1% for the frame, 3% for p99).
+
+| Requirement | C6 | C7 | Met |
+|---|---|---|---|
+| Frame time, 3% | Outdoor +5%, Materials +6.3% | Outdoor +0.5 to +2.1%, Materials -4.5 to -0.4% | **Yes** |
+| Slowest 1% of frames, 5% | up to +8.6% | up to +3.7% | **Yes** |
+| GPU memory, 5% | +7% at 4K, Fidelity | -8 to -35% | **Yes** |
+| Scene synchronisation, 3% | +4% | -16 to 0% | **Yes** |
+| Pipelines built while drawing, 0 | 0 | 0, and 0 late, in all 3,185 samples | **Yes** |
+| GPU frame, 3%, Fidelity | up to +4.5% | -27 to +1.7% | **Yes** |
+| GPU frame, 3%, Performance | up to +10.5% | Outdoor at 1080p **+11%**, 0.023 ms; else -28 to +1.7% | **No** |
+| Main pass, Performance | +6 to +9% at 4K | Lighting **+5%**, Outdoor **+5%**, ShadowLights **+8%** at 4K, up to +10% at 1080p | **No** |
+| CPU time without synchronisation, 3% | up to +6% | Outdoor **+2 to +5.5%**, 0.03 ms; Materials up to **+5%**; Static and Transparent up to **+21%**, 0.012 ms | **No** |
+
+**Why three are not met:**
+
+- **Main pass, Performance.** The surface shader carries material layers and the unlit branch (2 to 3.5%), the test for the second view (0.5 to 1.9%), the mip bias (0.7%) and the light grid. They cost a little even when a scene uses none of them. Removing them needs a separate shader variant, which is not wanted yet. ShadowLights gets back more in other passes: its GPU frame is equal or lower.
+- **GPU frame, Outdoor at 1080p.** 0.008 ms is the main pass. The rest is the sun shadow pass, which runs at one of two speeds from start to start (GPU frame 0.205 or 0.226 ms) with the same draws and triangles. Universal showed only the faster one here, but both versions switch between two speeds in Fidelity. At 1440p and 4K the difference is +0.3 and +1.7%. The cause was not found.
+- **CPU.** Part of the work moved out of synchronisation. Both together are +0.3 to +1.8% in Outdoor. In the small scenes the excess is 0.002 to 0.012 ms per frame. It was not traced to one cause.
+
+Bytes uploaded in an unchanged scene were not measured again.
+
+## Frame time
+
+Milliseconds, C7 first, then each version with C7's difference to it. Foundations runs High for Fidelity and Medium for Performance, without its temporal passes. It ran one round, and in the 5,000 and 10,000 object scenes it draws most materials as the default, because it stops at 1,024.
+
+| Renderer, size | Scene | C7 | Universal | Foundations | C5 | C6 |
+|---|---|---|---|---|---|---|
+| Fidelity 1080p | Static | 0.308 | 0.310 (-0.6%) | 0.624 (-50.6%) | 0.308 (+0.0%) | 0.308 (-0.1%) |
+| Fidelity 1080p | Lighting | 0.332 | 0.356 (-6.8%) | 2.517 (-86.8%) | 0.354 (-6.2%) | 0.332 (-0.0%) |
+| Fidelity 1080p | Materials 5,000 | 0.482 | 0.491 (-2.0%) | 4.154 (-88.4%) | 0.492 (-2.1%) | 0.501 (-4.0%) |
+| Fidelity 1080p | ShadowLights 10,000 | 0.946 | 1.794 (-47.3%) | 21.6 (-95.6%) | 1.833 (-48.4%) | 0.970 (-2.5%) |
+| Fidelity 1080p | Outdoor 10,000 | 0.955 | 0.938 (+1.7%) | 10.4 (-90.9%) | 0.962 (-0.7%) | 0.974 (-2.0%) |
+| Fidelity 1080p | Animated | 0.480 | 0.478 (+0.5%) | 2.278 (-78.9%) | 0.468 (+2.5%) | 0.479 (+0.4%) |
+| Fidelity 1080p | Transparent | 0.326 | 0.328 (-0.5%) | 1.174 (-72.2%) | 0.325 (+0.1%) | 0.326 (+0.1%) |
+| Fidelity 1080p | Mixed 5,000 | 1.112 | 1.119 (-0.6%) | 6.918 (-83.9%) | 1.137 (-2.2%) | 1.154 (-3.6%) |
+| Fidelity 1440p | Static | 0.337 | 0.340 (-0.9%) | 0.705 (-52.1%) | 0.337 (+0.0%) | 0.336 (+0.3%) |
+| Fidelity 1440p | Lighting | 0.373 | 0.402 (-7.4%) | 2.582 (-85.6%) | 0.397 (-6.2%) | 0.373 (+0.0%) |
+| Fidelity 1440p | Materials 5,000 | 0.474 | 0.476 (-0.4%) | 3.858 (-87.7%) | 0.489 (-3.2%) | 0.495 (-4.4%) |
+| Fidelity 1440p | ShadowLights 10,000 | 0.956 | 1.796 (-46.8%) | 21.5 (-95.6%) | 1.814 (-47.3%) | 0.979 (-2.3%) |
+| Fidelity 1440p | Outdoor 10,000 | 0.973 | 0.933 (+4.3%) | 10.4 (-90.7%) | 0.976 (-0.2%) | 0.984 (-1.1%) |
+| Fidelity 4K | Static | 0.431 | 0.433 (-0.6%) | 1.241 (-65.3%) | 0.430 (+0.2%) | 0.430 (+0.2%) |
+| Fidelity 4K | Lighting | 0.508 | 0.536 (-5.2%) | 2.550 (-80.1%) | 0.530 (-4.0%) | 0.509 (-0.1%) |
+| Fidelity 4K | Materials 5,000 | 0.475 | 0.497 (-4.5%) | 3.858 (-87.7%) | 0.507 (-6.4%) | 0.507 (-6.4%) |
+| Fidelity 4K | ShadowLights 10,000 | 1.201 | 1.796 (-33.1%) | 21.3 (-94.3%) | 1.812 (-33.7%) | 1.247 (-3.7%) |
+| Fidelity 4K | Outdoor 10,000 | 0.959 | 0.939 (+2.1%) | 10.2 (-90.6%) | 0.982 (-2.3%) | 0.981 (-2.2%) |
+| Performance 1080p | Static | 0.291 | 0.291 (+0.0%) | 0.540 (-46.1%) | 0.290 (+0.3%) | 0.291 (-0.1%) |
+| Performance 1080p | Lighting | 0.312 | 0.317 (-1.4%) | 2.545 (-87.7%) | 0.320 (-2.4%) | 0.313 (-0.1%) |
+| Performance 1080p | Materials 5,000 | 0.465 | 0.486 (-4.4%) | 3.441 (-86.5%) | 0.491 (-5.3%) | 0.487 (-4.6%) |
+| Performance 1080p | ShadowLights 10,000 | 0.872 | 1.297 (-32.7%) | 15.9 (-94.5%) | 1.329 (-34.4%) | 0.902 (-3.3%) |
+| Performance 1080p | Outdoor 10,000 | 0.900 | 0.884 (+1.8%) | 9.073 (-90.1%) | 0.912 (-1.3%) | 0.919 (-2.1%) |
+| Performance 1080p | Animated | 0.454 | 0.479 (-5.1%) | 0.589 (-22.9%) | 0.477 (-4.7%) | 0.450 (+1.0%) |
+| Performance 1080p | Transparent | 0.307 | 0.307 (+0.2%) | 0.567 (-45.8%) | 0.307 (+0.2%) | 0.307 (+0.2%) |
+| Performance 1080p | Mixed 5,000 | 1.096 | 1.102 (-0.6%) | 6.337 (-82.7%) | 1.128 (-2.9%) | 1.126 (-2.6%) |
+| Performance 1440p | Static | 0.311 | 0.311 (-0.0%) | 0.514 (-39.5%) | 0.311 (-0.0%) | 0.312 (-0.2%) |
+| Performance 1440p | Lighting | 0.343 | 0.346 (-0.9%) | 2.431 (-85.9%) | 0.350 (-2.0%) | 0.344 (-0.1%) |
+| Performance 1440p | Materials 5,000 | 0.467 | 0.472 (-1.1%) | 3.525 (-86.8%) | 0.485 (-3.8%) | 0.486 (-3.9%) |
+| Performance 1440p | ShadowLights 10,000 | 0.887 | 1.300 (-31.8%) | 15.3 (-94.2%) | 1.325 (-33.1%) | 0.914 (-2.9%) |
+| Performance 1440p | Outdoor 10,000 | 0.914 | 0.897 (+1.9%) | 9.000 (-89.8%) | 0.939 (-2.6%) | 0.936 (-2.4%) |
+| Performance 4K | Static | 0.387 | 0.387 (-0.1%) | 0.529 (-26.9%) | 0.388 (-0.3%) | 0.388 (-0.3%) |
+| Performance 4K | Lighting | 0.455 | 0.457 (-0.3%) | 2.503 (-81.8%) | 0.465 (-2.1%) | 0.458 (-0.6%) |
+| Performance 4K | Materials 5,000 | 0.472 | 0.482 (-2.1%) | 3.431 (-86.3%) | 0.487 (-3.1%) | 0.492 (-4.2%) |
+| Performance 4K | ShadowLights 10,000 | 0.922 | 1.289 (-28.5%) | 15.4 (-94.0%) | 1.333 (-30.8%) | 0.923 (-0.0%) |
+| Performance 4K | Outdoor 10,000 | 0.906 | 0.887 (+2.2%) | 8.980 (-89.9%) | 0.926 (-2.1%) | 0.930 (-2.6%) |
+
+### Slowest 1%
+
+Against Universal, then C6. Differences of up to 3% also appear between two runs of Universal. Transparent (+8.2%) and Lighting (+5.1%) at 1080p became -0.6% and +2.2% with 8 rounds, and Outdoor (+5.3% at 1440p) became +3.7%.
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.603 (-2.6, -0.2%) | 0.585 (+0.6, +1.2%) | 0.889 (+0.8, +1.3%) |
+| Fidelity | Lighting | 0.620 (+5.1, +2.8%) | 0.607 (+0.8, +4.2%) | 0.915 (+1.3, -2.2%) |
+| Fidelity | Materials 5,000 | 0.643 (-2.9, -5.2%) | 0.614 (+0.4, -5.7%) | 0.659 (-0.3, -2.4%) |
+| Fidelity | ShadowLights 10,000 | 1.256 (-41.6, -0.2%) | 1.632 (-22.4, -1.2%) | 1.453 (-32.8, -2.2%) |
+| Fidelity | Outdoor 10,000 | 1.268 (+1.4, -2.8%) | 1.266 (+4.6, -1.9%) | 1.252 (+2.0, -5.0%) |
+| Fidelity | Animated | 0.693 (-0.4, -1.0%) |  |  |
+| Fidelity | Transparent | 0.635 (+8.2, +8.8%) |  |  |
+| Fidelity | Mixed 5,000 | 1.660 (+3.2, -0.9%) |  |  |
+| Performance | Static | 0.602 (+1.3, -0.8%) | 0.532 (-4.6, -1.8%) | 0.881 (+0.8, +0.0%) |
+| Performance | Lighting | 0.600 (-1.5, +0.2%) | 0.570 (-4.1, +0.1%) | 0.899 (-0.8, -0.8%) |
+| Performance | Materials 5,000 | 0.635 (-1.8, -3.5%) | 0.618 (-0.9, -6.1%) | 0.630 (-1.3, -5.0%) |
+| Performance | ShadowLights 10,000 | 1.165 (-27.0, -4.1%) | 1.153 (-27.1, -3.1%) | 1.599 (-1.8, +0.9%) |
+| Performance | Outdoor 10,000 | 1.213 (+4.1, -2.3%) | 1.219 (+5.3, -5.2%) | 1.194 (+2.1, -3.6%) |
+| Performance | Animated | 0.669 (-2.3, -1.0%) |  |  |
+| Performance | Transparent | 0.603 (+0.2, +1.2%) |  |  |
+| Performance | Mixed 5,000 | 1.648 (+1.5, -0.6%) |  |  |
+
+### GPU frame
+
+Against Universal, then C6.
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.057 (-2.9, -0.3%) | 0.080 (-1.7, +1.2%) | 0.145 (-1.5, -0.1%) |
+| Fidelity | Lighting | 0.082 (-21.9, +0.2%) | 0.114 (-18.2, -0.1%) | 0.222 (-10.5, -0.2%) |
+| Fidelity | Materials 5,000 | 0.057 (-4.2, +0.0%) | 0.074 (-3.1, -0.2%) | 0.128 (-1.5, +0.0%) |
+| Fidelity | ShadowLights 10,000 | 0.523 (-21.2, -12.1%) | 0.687 (-8.0, -3.1%) | 0.906 (-9.7, -4.9%) |
+| Fidelity | Outdoor 10,000 | 0.255 (-6.8, -4.0%) | 0.334 (+7.0, +2.4%) | 0.453 (-2.4, +1.4%) |
+| Fidelity | Animated | 0.082 (-26.8, +0.0%) |  |  |
+| Fidelity | Transparent | 0.075 (-2.3, +0.3%) |  |  |
+| Fidelity | Mixed 5,000 | 0.158 (-11.7, -6.3%) |  |  |
+| Performance | Static | 0.040 (-0.4, -1.5%) | 0.056 (-1.3, -0.6%) | 0.103 (+0.5, -0.1%) |
+| Performance | Lighting | 0.061 (-7.2, -1.2%) | 0.087 (-4.5, -1.3%) | 0.170 (-1.0, -1.3%) |
+| Performance | Materials 5,000 | 0.040 (-4.6, +0.1%) | 0.052 (-3.8, +0.2%) | 0.091 (-2.4, -0.3%) |
+| Performance | ShadowLights 10,000 | 0.425 (-0.6, -0.3%) | 0.446 (-8.0, -3.8%) | 0.630 (-0.5, -0.1%) |
+| Performance | Outdoor 10,000 | 0.214 (+5.2, -4.8%) | 0.238 (+1.1, -1.1%) | 0.332 (+4.4, +0.8%) |
+| Performance | Animated | 0.066 (-28.3, -0.2%) |  |  |
+| Performance | Transparent | 0.056 (+0.6, +0.5%) |  |  |
+| Performance | Mixed 5,000 | 0.142 (+6.1, +7.5%) |  |  |
+
+### Main scene pass
+
+Against Universal, then C6. The smallest values are rounded to 0.001 ms by the profiler, which is several percent of them.
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.0287 (-3.4, +0.0%) | 0.0440 (-2.3, +0.0%) | 0.0911 (-1.1, +0.0%) |
+| Fidelity | Lighting | 0.0604 (+0.0, +0.0%) | 0.0860 (-2.9, -0.6%) | 0.1751 (-1.7, +0.0%) |
+| Fidelity | Materials 5,000 | 0.0195 (-5.0, +0.0%) | 0.0297 (+0.0, +0.0%) | 0.0635 (+0.0, +0.0%) |
+| Fidelity | ShadowLights 10,000 | 0.1526 (-9.1, -11.3%) | 0.2386 (-10.0, -12.7%) | 0.4792 (-10.0, -12.1%) |
+| Fidelity | Outdoor 10,000 | 0.1229 (+0.0, -4.0%) | 0.1731 (+3.7, +2.4%) | 0.2826 (-1.6, +0.4%) |
+| Fidelity | Animated | 0.0348 (+0.0, +0.0%) |  |  |
+| Fidelity | Transparent | 0.0553 (-1.8, +0.0%) |  |  |
+| Fidelity | Mixed 5,000 | 0.0276 (-3.6, -3.6%) |  |  |
+| Performance | Static | 0.0174 (+0.0, +0.0%) | 0.0266 (+0.0, +0.0%) | 0.0543 (+1.9, +0.0%) |
+| Performance | Lighting | 0.0451 (+7.3, -2.2%) | 0.0645 (+6.8, -1.6%) | 0.1270 (+4.6, -1.6%) |
+| Performance | Materials 5,000 | 0.0123 (+0.0, +0.0%) | 0.0174 (+0.0, +0.0%) | 0.0369 (+0.0, +0.0%) |
+| Performance | ShadowLights 10,000 | 0.1091 (+9.8, -1.4%) | 0.1516 (+8.0, -1.3%) | 0.2939 (+7.9, -1.4%) |
+| Performance | Outdoor 10,000 | 0.1044 (+6.8, +0.0%) | 0.1280 (+5.9, +0.0%) | 0.1966 (+5.8, +1.1%) |
+| Performance | Animated | 0.0225 (+4.8, +0.0%) |  |  |
+| Performance | Transparent | 0.0399 (+0.0, +0.0%) |  |  |
+| Performance | Mixed 5,000 | 0.0225 (+6.0, +1.1%) |  |  |
+
+### Repeats with 8 rounds
+
+C7 against Universal. The noise is the difference between two series of Universal. These figures replace those above for the threshold table.
+
+| Renderer | Scene | Frame | Slowest 1% | GPU frame | Main pass | CPU and synchronisation |
+|---|---|---|---|---|---|---|
+| Fidelity | Outdoor 10,000, 1080p | +1.1% (noise 0.7) | +2.7% (noise 0.9) | -8.5% (noise 0.1) | -2.9% (noise 0.0) | +0.9% (noise 0.7) |
+| Fidelity | Outdoor 10,000, 1440p | +0.5% (noise 0.1) | +1.8% (noise 0.3) | -4.8% (noise 0.0) | -4.0% (noise 0.3) | +0.3% (noise 0.1) |
+| Fidelity | Outdoor 10,000, 4K | +1.2% (noise 0.2) | +3.4% (noise 0.9) | +1.7% (noise 0.2) | +0.4% (noise 0.5) | +1.7% (noise 0.1) |
+| Fidelity | Lighting, 1080p | -6.6% (noise 0.0) | +2.2% (noise 2.5) | -21.7% (noise 0.0) | +0.0% (noise 0.0) | -58.8% (noise 0.3) |
+| Fidelity | Transparent, 1080p | -0.4% (noise 0.2) | -0.6% (noise 2.9) | -2.2% (noise 0.1) | -1.8% (noise 0.0) | +4.1% (noise 2.0) |
+| Fidelity | Mixed 5,000, 1080p | -1.8% (noise 0.6) | +0.2% (noise 0.0) | -11.1% (noise 1.5) | -3.6% (noise 0.0) | -3.4% (noise 0.3) |
+| Performance | Outdoor 10,000, 1080p | +0.8% (noise 0.8) | +3.1% (noise 0.8) | +11.2% (noise 0.1) | +8.5% (noise 0.0) | +0.4% (noise 0.6) |
+| Performance | Outdoor 10,000, 1440p | +0.6% (noise 0.7) | +3.7% (noise 0.2) | +0.3% (noise 0.1) | +4.2% (noise 0.0) | +0.7% (noise 0.7) |
+| Performance | Outdoor 10,000, 4K | +2.1% (noise 0.2) | +3.2% (noise 0.4) | +1.7% (noise 0.1) | +5.0% (noise 0.0) | +1.8% (noise 0.2) |
+| Performance | Lighting, 1080p | -1.5% (noise 0.1) | +1.8% (noise 0.8) | -7.2% (noise 0.2) | +7.3% (noise 0.0) | -45.8% (noise 1.1) |
+| Performance | Transparent, 1080p | +0.0% (noise 0.3) | -1.3% (noise 2.4) | +0.4% (noise 0.1) | +0.0% (noise 0.0) | +0.7% (noise 2.1) |
+| Performance | Mixed 5,000, 1080p | -0.2% (noise 1.0) | -0.5% (noise 0.9) | -2.6% (noise 0.4) | +8.0% (noise 3.8) | -0.7% (noise 1.4) |
+
+### Causes found and removed
+
+| Cause | Effect |
+|---|---|
+| The shadow filter was called from two places in the surface shader | Main pass in ShadowLights, Fidelity: -10 to -13% |
+| Spot cone direction normalised again for every pixel | 1.5 to 3% of the main pass in Performance |
+| Layer fields read before the test for layers | Part of the layer cost |
+| Entity names copied to the render scene every frame | Synchronisation -4 to -16% |
+| New mesh fields pushed those that every draw reads into a second cache line | Draw preparation 0.150 to 0.135 ms in Outdoor (Universal 0.129) |
+
+Bandwidth and allocation were ruled out for the main pass: the target formats, sizes, draws and triangles equal Universal's.
+
+## Shader compilation
+
+| Path | Compiler | Optimised | Debug information |
+|---|---|---|---|
+| Engine shaders, Release | `glslc` at build time | No | No |
+| Engine shaders, Debug | `glslc` at build time | No | Yes, since C7 (`-g`) |
+| Material graphs, editor | At run time, cached | No | Names only |
+| Material graphs, packages | Compiled or reused once while packaging | No | Names only |
+
+No path compiled with optimisation before, and Debug and Release were equal. The driver optimises the SPIR-V itself.
+
+**Invalidation works.** Engine shaders are built again when they or an include change. A compiled graph is used only while its source, the surface shader with all its includes, the compiler and the interface version are the same.
+
+**Why the first experiment gained 11%.** The driver stopped inlining the shadow filter when it was called from two places. `glslc -O` inlines before the driver sees it. Calling it from one place gives the same gain (-10.9%) without `-O`.
+
+Effect of `glslc -O`:
+
+| | Result |
+|---|---|
+| ShadowLights, Fidelity, main pass, before the fix | -9.6% |
+| Same, after the fix | 1 to 2% slower |
+| Other scenes, main pass | 0 to 1.9% slower |
+| Post effects, shadows and other shaders | -0.1 to +2.4% |
+| First start without any cache | 1.433 to 1.351 s Fidelity, 1.028 to 1.016 s Performance |
+| Start with the pipeline cache | 0.36 s, no change |
+| Compile time, one surface shader pair | 0.18 to 0.48 s |
+| SPIR-V size, all shaders | 694 to 508 kB |
+
+**It is not enabled**, because it is not consistently faster. No other mathematical transformation was enabled. No permutation was added: the two specialization constants and the ray tracing variants stay as they were. The pictures before and after the shader changes are identical, including a scene with layered materials.
+
+## GPU memory
+
+Resources at 4K in Lighting, in MB, read from the Vulkan calls:
+
+| Resource | Universal Fidelity | Fidelity before the fix | C7 Fidelity | C7 Performance | Class |
+|---|---|---|---|---|---|
+| Sun shadow map | 64 | 64 | 64 | 16 | Essential |
+| Scene colour | 63.8 | 63.8 | 63.8 | 31.9 | Essential |
+| Scene depth | 31.9 | 31.9 | 31.9 | 31.9 | Essential |
+| Local light shadow map | 32 | 32 | 32, none without shadowed local lights | 8 | Optional |
+| Bloom | 23.6 | 23.6 | 0, only while bloom is on | 0 | Was retained unnecessarily |
+| Probe GI sun map | 16 | 16 | 0, only while probe GI needs it | 0 | Was retained unnecessarily |
+| Buffers | 1.2 | 2.1 | 2.4 | 2.4 | Essential, one per frame in flight where the CPU writes |
+| Half-empty memory blocks | 7 | 46 | 6 | 6 | Was retained unnecessarily |
+| **Total in memory blocks** | **240** | **280** | **200** | **96** (Universal 120) | |
+
+- **The 7% was not a larger texture.** The images before the fix and in Universal were the same. Since C5 they were placed in shared blocks that stayed partly empty. Large targets now have their own allocation.
+- Nothing was duplicated per view or per frame except the buffers the CPU writes.
+- Temporarily required: upload buffers, released after use. History and FSR targets exist only while their setting is on.
+- Changing quality while running releases and resizes the targets (sun shadow map 8192, 4096, 2048).
+- **Potentially reusable, not done:** bloom could share memory with the sun shadow map, since a frame is done with one before it needs the other (-23.6 MB), or use an 11-bit format (half). Neither is needed to meet the threshold. They are the first two steps if volumetrics needs room; their targets should be created on demand in the same way.
+
+Process GPU memory, in MB, against Universal, Foundations and C6:
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 187 (-30.5, -72.0, -20.8%) | 233 (-26.1, -76.3, -25.8%) | 352 (-18.9, -72.1, -24.3%) |
+| Fidelity | Lighting | 220 (-18.2, -67.1, -6.8%) | 266 (-15.6, -73.0, -15.3%) | 385 (-11.3, -69.5, -17.2%) |
+| Fidelity | Materials 5,000 | 194 (-29.8, -71.0, -20.2%) | 240 (-25.5, -75.6, -25.3%) | 359 (-18.6, -71.6, -24.0%) |
+| Fidelity | ShadowLights 10,000 | 227 (-17.8, -66.1, -6.6%) | 273 (-15.3, -72.3, -15.0%) | 392 (-11.1, -69.0, -16.9%) |
+| Fidelity | Outdoor 10,000 | 194 (-29.8, -71.0, -20.2%) | 240 (-25.5, -75.6, -25.3%) | 359 (-18.6, -71.6, -24.0%) |
+| Fidelity | Animated | 194 (-34.6, -79.1, -20.2%) |  |  |
+| Fidelity | Transparent | 187 (-30.5, -72.0, -20.8%) |  |  |
+| Fidelity | Mixed 5,000 | 202 (-31.7, -78.1, -16.7%) |  |  |
+| Performance | Static | 129 (-15.8, -80.7, -4.5%) | 168 (-12.5, -82.9, -3.4%) | 270 (-8.2, -78.6, -2.2%) |
+| Performance | Lighting | 137 (-15.0, -79.5, -9.6%) | 176 (-12.0, -82.1, -3.3%) | 278 (-8.0, -77.9, -2.1%) |
+| Performance | Materials 5,000 | 135 (-15.1, -79.7, -4.2%) | 175 (-12.1, -82.2, -3.3%) | 277 (-8.0, -78.0, -2.1%) |
+| Performance | ShadowLights 10,000 | 143 (-14.4, -78.5, -4.0%) | 183 (-11.6, -81.4, -3.2%) | 285 (-7.8, -77.4, -2.1%) |
+| Performance | Outdoor 10,000 | 144 (-9.8, -78.5, +1.7%) | 175 (-12.1, -82.2, -3.3%) | 277 (-8.0, -78.0, -2.1%) |
+| Performance | Animated | 135 (-24.6, -85.4, -4.2%) |  |  |
+| Performance | Transparent | 129 (-15.8, -80.7, -4.5%) |  |  |
+| Performance | Mixed 5,000 | 135 (-24.6, -85.4, -4.2%) |  |  |
+
+## Moving characters
+
+`TemporalMotion` now has 11 cases with an animated, skinned character. Error as a share of the error without anti-aliasing (below 1 is better), mean over 8 jitter phases and worst single frame:
+
+| Case | Mean | Worst |
+|---|---|---|
+| Walking | 0.706 | 0.792 |
+| Running | 0.737 | 0.859 |
+| Limb movement | 0.666 | 0.769 |
+| Standing, animated pose | 0.572 | 0.588 |
+| Camera follows the character | 0.845 | 0.965 |
+| Enters the view | 0.686 | 0.769 |
+| Leaves the view | 0.756 | 0.853 |
+| Passes behind an object | 0.766 | 0.847 |
+| Change of animation | 0.702 | 0.765 |
+| Teleport | 0.709 | 0.860 |
+| Fast camera turn | 0.869 | 1.017 |
+
+- No ghosting or trails are visible in the pictures. When the character's motion vectors are broken on purpose, the values rise to 0.94 to 1.21 and the test fails.
+- The resolve itself was not changed, so C6's forward movement is preserved.
+- **Correction to C6:** the script's rotation takes radians. C6's turning, camera cut and spinning object cases therefore turned much faster than described. They are corrected, and all cases pass.
+
+## Shadow maps by relevance
+
+Lights that lost their shadow map switched within one frame. Now a shadow fades over 0.25 seconds, a light must be 1.5 times as relevant to take another's map, and a camera cut switches at once. A light whose shadow is set to `Always` keeps its map, so artists keep control of important lights.
+
+Sudden changes of a picture tile, with moving camera and lights beyond the budget:
+
+| Scene | Before | After |
+|---|---|---|
+| Fidelity, 32 lights | 308 | 13 |
+| Fidelity, 48 lights | 34 | 8 |
+| Fidelity, 100 lights | 30 | 8 |
+| Performance, 48 lights | 49 | 14 |
+| Performance, 100 lights | 170 | 170 |
+
+**The last row is not shadows.** Standard Performance shades at most 16 lights of each type, and a whole light appears or disappears when it passes that limit. Universal does the same.
+
+## Editor and runtime
+
+- **Window size:** a clean start opened 6,199 pixels wide on a 3,840 pixel screen, because two panels asked for more width than the screen has. It now opens at 80% of the screen, and maximised on small ones. Checked in all four layouts at three scales, and once at a logical width of 1,280. A saved layout that is too wide is brought back into the screen. **Several monitors could not be tested**; this machine has one.
+- **Crash on exit:** the Sequencer could read its scene after it was gone. The window change brought the fault to light. Fixed.
+- **Used through real mouse and key events, with validation on:** the cinematic tools (sequence, camera cut, title, letterbox, preview, Pilot, undo, save, Play), quality changes while running, Graphics settings with Apply and restart, renderer change, and settings kept over a restart. No validation messages.
+- **Compare With Original:** on a scene with reduced meshes it changes 4.7% of the pixels, and switching it off restores the exact picture, from the menu and with `\`.
+- **In-game graphics screen, packaged:** all five settings change at once and are kept for the next run and in the other renderer.
+- **Seen, not changed:** after Play stops, the Sequencer shows its preview at the playhead again, even if it had been stopped before.
+
+## Debug timing limits
+
+Correctness checks are the same in every configuration, and Release limits are unchanged. The Debug allowance falls from 4 to 2.5 times the Release limit. New in every configuration: four times the work may take at most 12 times as long. Linear work takes 4 times, quadratic 16, so a wrong algorithm fails in Debug too.
+
+## Tests
+
+- **Release: 127 of 127. Debug: 127 of 127.** Both at 7f0da39.
+- **Vulkan and synchronisation validation: no messages** in 8 packaged runs of four benchmark scenes, 2 of the feature scene, and the editor runs above, over both renderers.
+- **Pictures:** identical to C6 in six scenes and both renderers. Identical to Universal within 5 of 255 at 1080p, 1440p and 4K, except ShadowLights in Performance: 2.5% of the pixels differ, because shadow maps go to the most relevant lights since C6.
+- **Projects:** an old and an upgraded project open, play and package.
+- **Not run:** Linux, macOS, AMD, Intel, a GPU with less memory, several monitors, and a Modeler build, which needs C8.
+
+## Recommendations for C8
+
+1. Decide about a surface variant without layers and unlit. It is the only known way to bring the main pass in Performance under 3%.
+2. Keep `RenderScene` free of the ECS and the editor when its library is split off, and build the Modeler's copy against it, not the original checkout.
+3. Find the cause of the two speeds of the sun shadow pass at 1080p.
+4. Fade whole lights at the limit of 16 per type in Standard Performance.
+5. Run one round on Linux, on an AMD or Intel GPU and on an 8 GB GPU before C9.
