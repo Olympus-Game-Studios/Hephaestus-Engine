@@ -2486,7 +2486,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         target_include_directories(TemporalMotionTests PRIVATE engine extern)
         add_dependencies(TemporalMotionTests HephaestusGame)
         add_test(NAME TemporalMotion COMMAND TemporalMotionTests $<TARGET_FILE:HephaestusGame>
-                 ${CMAKE_BINARY_DIR}/temporal-motion-test)
+                 ${CMAKE_BINARY_DIR}/temporal-motion-test ${CMAKE_SOURCE_DIR})
         set_tests_properties(TemporalMotion PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL ON TIMEOUT 600)
     endif()
 

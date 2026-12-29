@@ -2,7 +2,7 @@
 // must stay closer to that reference than drawing without it does, by the margins below. Both runs happen on the same
 // machine, so the limits do not depend on the GPU. Needs a Vulkan device; without one the test is skipped (77).
 //
-//   TemporalMotionTests <HephaestusGame> <work folder> [case...]
+//   TemporalMotionTests <HephaestusGame> <work folder> <engine folder> [case...]
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
@@ -14,6 +14,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "stb_image.h"
@@ -29,7 +30,7 @@ constexpr int kLast = 80;
 
 struct Case {
     const char* name;
-    const char* entity;  // whose script moves it
+    const char* entity;  // whose script moves it (rotations are in radians)
     const char* body;    // Lua run every frame; n counts from 1
     double limit;        // largest mean error, as a share of the error without temporal
     double worst;        // the same for the worst single frame
@@ -41,13 +42,25 @@ const Case kCases[] = {
     {"still", "Camera", "", 0.64, 0.66},
     {"sideways", "Camera", "t:Translate(0.03, 0, 0)", 0.87, 0.99},
     {"forward", "Camera", "t:Translate(0, 0, -0.03)", 0.95, 1.04},
-    {"turn", "Camera", "t:Rotate(0, 0.4, 0)", 1.02, 1.36},
+    {"turn", "Camera", "t:Rotate(0, 0.007, 0)", 0.94, 1.06},
     {"stop", "Camera", "if n < EVENT then t:Translate(0.03, 0, 0) end", 0.78, 0.96},
-    {"cut", "Camera", "if n == EVENT then t:SetPosition(-7, 3, 6) t:Rotate(0, -45, 0) end", 0.56, 0.78},
+    {"cut", "Camera", "if n == EVENT then t:SetPosition(-7, 3, 6) t:Rotate(0, 0.8, 0) end", 0.76, 1.13},
     {"moving object", "Ball", "t:SetPosition(-3 + n * 0.07, 1.2, 4)", 0.82, 0.99},
-    {"spinning object", "Spinner", "t:Rotate(0, 5, 3)", 0.90, 1.06},
+    {"spinning object", "Spinner", "t:Rotate(0, 0.09, 0.05)", 0.73, 0.80},
     {"object removed", "Ball", "if n == EVENT then Mesh.setVisible(false) end", 0.66, 0.68},
     {"glass", "Glass", "t:SetPosition(-2 + n * 0.05, 1.5, 5)", 0.92, 1.21},
+    // A skinned character three metres away: a is its animator, cam the camera's transform.
+    {"walking", "YBot", "clip('Walk') t:SetPosition(-1.6 + n * 0.025, 0, 6)", 0.75, 0.84},
+    {"running", "YBot", "clip('Jog') t:SetPosition(-3.6 + n * 0.055, 0, 6)", 0.78, 0.91},
+    {"limbs", "YBot", "clip('Punch') t:SetRotation(0, 0.5, 0)", 0.70, 0.81},
+    {"idle pose", "YBot", "clip('Idle') t:SetRotation(0, 0, 0)", 0.61, 0.62},
+    {"tracked", "YBot", "clip('Walk') t:SetPosition(-1.6 + n * 0.025, 0, 6) cam:SetPosition(-1.6 + n * 0.025, 2.5, 9)", 0.89, 1.02},
+    {"entering view", "YBot", "clip('Walk') t:SetPosition(-3.9 + (n - 50) * 0.1, 0, 6)", 0.73, 0.81},
+    {"leaving view", "YBot", "clip('Walk') t:SetPosition(1.6 + (n - 50) * 0.08, 0, 6)", 0.80, 0.90},
+    {"behind object", "YBot", "clip('Walk') t:SetPosition(1.9 + (n - 50) * 0.08, 0, 2.6)", 0.81, 0.89},
+    {"clip change", "YBot", "if n < EVENT then clip('Walk') elseif n == EVENT then a:CrossFade('Jog', 0.3) end", 0.74, 0.81},
+    {"teleport", "YBot", "clip('Walk') t:SetPosition(n < EVENT and -1.3 or 1.3, 0, 6)", 0.75, 0.91},
+    {"fast turn", "YBot", "clip('Walk') t:SetPosition(-0.5 + n * 0.01, 0, 6) cam:Rotate(0, n % 14 < 7 and 0.07 or -0.07, 0)", 0.92, 1.07},
 };
 
 void Write(const fs::path& path, const std::string& text)
@@ -90,8 +103,26 @@ std::string Mesh(const char* shape, const char* material)
            "\",\"meshImported\":false,\"materials\":[],\"appliedMaterialPaths\":[\"assets/materials/" + material + ".hematerial\"]},\"Material\":{}";
 }
 
-void WriteProject(const fs::path& root)
+void WriteProject(const fs::path& root, const fs::path& engine)
 {
+    const fs::path ybot = engine / "assets/Character/YBot", copy = root / "assets/characters/.source";
+    fs::create_directories(copy);
+    std::string clips;
+    for (const auto& [id, file, end] : {std::tuple{"Walk", "Anims/YBot-Walking.fbx", "1.033333"}, std::tuple{"Jog", "Anims/YBot-Jog-Forward.fbx", "0"},
+                                        std::tuple{"Punch", "Anims/YBot-Punching.fbx", "0"}, std::tuple{"Idle", "Anims/YBot-Idle.fbx", "0"}}) {
+        fs::copy_file(ybot / file, copy / (std::string(id) + ".fbx"));
+        clips += std::string(clips.empty() ? "" : ",") + "{\"id\":\"" + id + "\",\"displayName\":\"" + id +
+                 "\",\"source\":\"assets/characters/.source/" + id + ".fbx\",\"sourceClip\":\"mixamo.com\",\"loop\":true,\"speed\":1,\"startTime\":0,\"endTime\":" + end + "}";
+    }
+    fs::copy_file(ybot / "Y-Bot.fbx", copy / "mesh.fbx");
+    Write(root / "assets/characters/YBot.hecharacter",
+          R"({"schema":"HephaestusCharacter","assetVersion":1,"name":"YBot","import":{"unitScale":1,"fbxSpaceConversion":"auto"},
+"skeleton":{"source":"assets/characters/.source/mesh.fbx","skin":"Skin Alpha_Joints","signature":""},
+"mesh":{"source":"assets/characters/.source/mesh.fbx","submeshes":[
+{"name":"Alpha_Body_MAT","material":"assets/materials/check.hematerial","meshPart":"Alpha_Surface"},
+{"name":"Alpha_Joints_MAT","material":"assets/materials/metal.hematerial","meshPart":"Alpha_Joints"}]},
+"animations":{"folders":[],"clips":[)" + clips + R"(]},"sockets":[],"controller":{"scriptPath":"","enabled":false},
+"defaults":{"animation":"Walk","playbackSpeed":1}})");
     const auto material = [&](const char* name, const std::string& rest) {
         Write(root / "assets/materials" / (std::string(name) + ".hematerial"),
               std::string("{\"name\":\"") + name + "\"," + rest + "}");
@@ -111,7 +142,12 @@ void WriteProject(const fs::path& root)
         std::string body = test.body;
         for (size_t at; (at = body.find("EVENT")) != std::string::npos;) body.replace(at, 5, std::to_string(kEvent));
         const std::string file = std::string("assets/scripts/") + test.name + ".lua";
-        Write(root / file, "local n = 0\nfunction onUpdate(dt)\n  if dt == 0 then return end -- while the scene loads\n  n = n + 1\n  local t = this:GetTransform()\n  " + body + "\nend\n");
+        std::string locals = "  local t = this:GetTransform()\n";
+        if (std::string(test.entity) == "YBot") {
+            locals += "  local a = this:GetAnimator()\n  local cam = Scene.findAllWithPrefix('Camera')[1]:GetTransform()\n"
+                      "  local function clip(name) if n == 1 then a:Play(name) t:SetRotation(0, 1.57, 0) end end\n";
+        }
+        Write(root / file, "local n = 0\nfunction onUpdate(dt)\n  if dt == 0 then return end -- while the scene loads\n  n = n + 1\n" + locals + "  " + body + "\nend\n");
         const auto script = [&](const char* entity) { return std::string(entity) == test.entity ? file : std::string(); };
         std::string scene = R"({"scene":{"name":"Motion","version":"1.0"},"environment":{"skybox":"","ambientColor":[0.12,0.13,0.16],"ambientIntensity":0.4},"entities":[)";
         scene += Entity(1, "Sun", "0,20,0", "-0.9,0.6,0", "1,1,1",
@@ -127,6 +163,10 @@ void WriteProject(const fs::path& root)
         scene += "," + Entity(9, "Ball", "3.5,0.8,4", "0,0,0", "1.6,1.6,1.6", Mesh("sphere", "metal"), script("Ball"));
         if (std::string(test.entity) == "Glass") {
             scene += "," + Entity(10, "Glass", "0,1.5,5", "0,0,0", "1.6,1.6,1.6", Mesh("sphere", "glass"), script("Glass"));
+        }
+        if (std::string(test.entity) == "YBot") {
+            scene += "," + Entity(11, "YBot", "0,0,6", "0,0,0", "1,1,1",
+                                  R"("Character":{"characterPath":"assets/characters/YBot.hecharacter","defaultAnimation":"Walk","playbackSpeed":1,"runController":false})", script("YBot"));
         }
         Write(root / "assets/scenes" / (std::string(test.name) + ".hescene"), scene + "]}");
     }
@@ -209,8 +249,8 @@ bool HasVulkanDevice()
 
 int main(int argc, char** argv)
 {
-    if (argc < 3) {
-        std::cerr << "Usage: TemporalMotionTests <HephaestusGame> <work folder> [case...]\n";
+    if (argc < 4) {
+        std::cerr << "Usage: TemporalMotionTests <HephaestusGame> <work folder> <engine folder> [case...]\n";
         return 2;
     }
     if (!HasVulkanDevice()) {
@@ -219,12 +259,12 @@ int main(int argc, char** argv)
     }
     const fs::path game = fs::absolute(argv[1]), root = fs::absolute(argv[2]);
     fs::remove_all(root);
-    WriteProject(root);
+    WriteProject(root, argv[3]);
 
     bool ok = true;
     std::printf("%-16s %8s %8s %7s %7s   error per frame, temporal / without\n", "case", "without", "temporal", "share", "worst");
     for (const Case& test : kCases) {
-        if (argc > 3 && std::none_of(argv + 3, argv + argc, [&](const char* name) { return std::string(name) == test.name; })) continue;
+        if (argc > 4 && std::none_of(argv + 4, argv + argc, [&](const char* name) { return std::string(name) == test.name; })) continue;
         std::vector<Picture> reference, without, temporal;
         if (!Draw(game, root, test, "", kReferenceScale, reference) || !Draw(game, root, test, "", 1, without) ||
             !Draw(game, root, test, "\"temporal\":true", 1, temporal)) {
