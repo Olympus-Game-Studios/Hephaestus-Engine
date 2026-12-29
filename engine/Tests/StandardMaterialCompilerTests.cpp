@@ -580,6 +580,20 @@ void CommonSurfaces()
     }
     slots.slots[{"textures/light.png", Hephaestus::TextureUsage::Colour}] = 7;
     CHECK(!common([](MaterialComponent& m) { m.useLightmap = true; m.lightmapTexturePath = "textures/light.png"; }));
+    CHECK(!common([](MaterialComponent& m) { m.useEmissiveTexture = true; m.emissiveTexturePath = "textures/light.png"; }));
+    MaterialUBO data;
+    MaterialComponent glow;
+    glow.useEmissiveTexture = true;
+    glow.emissiveTexturePath = "textures/light.png";
+    glow.emissive = Vec3(1, 1, 1);
+    glow.emissiveStrength = 2.0f;
+    const UniversalMaterial lit = LowerMaterial(glow);
+    CHECK(lit.requirements.Has(MaterialFeature::EmissionMap));
+    CHECK(CompileStandardMaterial(&lit, nullptr, slots, data) && data.emissiveTextureIndex == 7);
+    glow.emissiveTexturePath = "textures/missing.png"; // not there yet: glows without its map, compiled again later
+    slots.slots[{"textures/missing.png", Hephaestus::TextureUsage::Colour}] = slots.DefaultSlot();
+    const UniversalMaterial waiting = LowerMaterial(glow);
+    CHECK(!CompileStandardMaterial(&waiting, nullptr, slots, data) && data.emissiveTextureIndex == 0);
 }
 
 int main(int argc, char** argv)

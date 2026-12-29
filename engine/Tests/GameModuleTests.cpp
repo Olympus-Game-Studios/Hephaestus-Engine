@@ -15,6 +15,8 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <algorithm>
+#include <map>
 #include <vector>
 
 extern "C" const HPGameModule* const* HP_GetGameModules(uint32_t hostApiVersion, uint32_t* count);
@@ -221,19 +223,18 @@ int main(int argc, char** argv)
         PluginScriptHost host;
         std::vector<size_t> uploads;
         std::vector<size_t> releases;
-        std::size_t uploadedIndices = 0;
+        std::map<size_t, std::pair<std::size_t, float>> uploaded; // handle -> its last upload's index count and max x
         std::vector<size_t> replaced;
-        float uploadedMaxX = 0.0f;
         host.SetMeshSink(PluginScriptHost::MeshSink{
             [&](size_t handle, const std::string&, const MeshData& mesh) {
-                uploadedIndices = mesh.indices.size();
-                uploadedMaxX = mesh.bounds.max.x;
                 if (handle != MeshRendererComponent::InvalidMesh) {
                     replaced.push_back(handle);
-                    return handle;
+                } else {
+                    uploads.push_back(40 + uploads.size());
+                    handle = uploads.back();
                 }
-                uploads.push_back(40 + uploads.size());
-                return uploads.back();
+                uploaded[handle] = {mesh.indices.size(), mesh.bounds.max.x};
+                return handle;
             },
             [&](size_t handle) { releases.push_back(handle); }});
         lua.Initialize(&scene, nullptr);
@@ -266,18 +267,25 @@ int main(int argc, char** argv)
                       "a module that refuses to start gets no update or endPlay");
         const auto meshEntity = static_cast<entt::entity>(static_cast<uint32_t>(stats.meshEntity - 1));
         const auto* renderer = stats.meshEntity ? scene.GetRegistry().try_get<MeshRendererComponent>(meshEntity) : nullptr;
-        pass &= Check(renderer && uploads.size() == 3 && uploadedIndices == 3 && renderer->meshHandle == 40 &&
+        pass &= Check(renderer && uploads.size() == 4 && uploaded[40].first == 3 && renderer->meshHandle == 40 &&
                           renderer->submeshCount == 1 && renderer->appliedMaterialPaths.size() == 1 &&
                           renderer->localBounds.min.z == -1.0f,
                       "a game module creates a mesh entity with its material slots and bounds");
-        pass &= Check(stats.meshUpdated == 1 && replaced.size() == 2 && replaced[0] == 40 && replaced[1] == 40 && uploadedMaxX == 2.0f &&
+        pass &= Check(stats.meshUpdated == 1 && std::count(replaced.begin(), replaced.end(), 40) == 2 && uploaded[40].second == 2.0f &&
                           renderer && renderer->localBounds.max.x == 2.0f &&
                           stats.meshRematerialed == 1 && renderer->appliedMaterialPaths[0] == "materials/wall.hematerial",
                       "meshUpdate replaces the geometry in the same slot, with new bounds; a section's material "
                       "replaces its slot's, and a NULL one keeps it");
-        pass &= Check(stats.meshUpdateCountRejected == 1 && replaced.size() == 2,
+        pass &= Check(stats.meshUpdateCountRejected == 1 && std::count(replaced.begin(), replaced.end(), 40) == 2,
                       "meshUpdate refuses a different section count and uploads nothing");
-        pass &= Check(stats.badMeshRejected == 1 && uploads.size() == 3, "a mesh with an index past its vertices is rejected");
+        pass &= Check(stats.imageDecoded == 1 && stats.badImageRejected == 1,
+                      "imageDecode decodes an image for a module and rejects bytes that are not one");
+        pass &= Check(stats.badMeshRejected == 1 && uploads.size() == 4, "a mesh with an index past its vertices is rejected");
+        pass &= Check(stats.rayHit == 1, "meshRaycast hits a moved runtime mesh with its point, normal, distance, uv and weights");
+        pass &= Check(stats.rayHitSection == 1, "and names the section and the triangle within it");
+        pass &= Check(stats.rayMissed == 1, "it misses past maxDistance, beside the mesh and on anything meshCreate did not make");
+        pass &= Check(stats.rayUpdated == 1, "after meshUpdate it sees the new geometry");
+        pass &= Check(stats.viewRayWithoutView == 1, "viewRay returns 0 without a view");
         const auto gunEntity = static_cast<entt::entity>(static_cast<uint32_t>(stats.gunEntity - 1));
         const auto clearedEntity = static_cast<entt::entity>(static_cast<uint32_t>(stats.clearedEntity - 1));
         const auto* gun = stats.gunEntity ? scene.GetRegistry().try_get<MeshRendererComponent>(gunEntity) : nullptr;
@@ -348,7 +356,7 @@ int main(int argc, char** argv)
         pass &= Check(!Hephaestus::AnimatablePropertyRegistry::Instance().Find("Warp.factor") &&
                           Hephaestus::AnimatablePropertyRegistry::Instance().Find("Transform.position"),
                       "a module's animatable properties go when its session ends, and the engine's stay");
-        pass &= Check(releases == std::vector<size_t>{40, 41, 42}, "stopping play frees the session's meshes");
+        pass &= Check(releases == std::vector<size_t>{40, 41, 42, 43}, "stopping play frees the session's meshes");
 
         lua.OnSimulationStarted();
         Hephaestus::RunSimulationStep(step, 0.25f);

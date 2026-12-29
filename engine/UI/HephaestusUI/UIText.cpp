@@ -15,6 +15,7 @@ void UIText::OnEmitDrawCommands(UIRenderer& renderer) const {
     float fontSize = m_Font.GetPointSize();
     bool bold = m_Font.IsBold();
     bool italic = m_Font.IsItalic();
+    float letterSpacing = m_Font.GetLetterSpacing();
     bool shadow = m_Shadow;
     UIColor shadowColor = m_ShadowColor;
     UIVec2 shadowOffset = m_ShadowOffset;
@@ -34,6 +35,9 @@ void UIText::OnEmitDrawCommands(UIRenderer& renderer) const {
         }
         if (style->fontItalic) {
             italic = true;
+        }
+        if (style->letterSpacing != 0.0f) {
+            letterSpacing = style->letterSpacing;
         }
         alignment = style->textAlignment;
         if (style->textShadow) {
@@ -57,7 +61,8 @@ void UIText::OnEmitDrawCommands(UIRenderer& renderer) const {
         .zOrder = GetZOrder(),
         .shadow = shadow,
         .shadowColor = shadowColor,
-        .shadowOffset = shadowOffset
+        .shadowOffset = shadowOffset,
+        .letterSpacing = letterSpacing
     });
 }
 

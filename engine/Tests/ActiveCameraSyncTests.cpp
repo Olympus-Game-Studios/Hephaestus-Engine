@@ -1,3 +1,4 @@
+#include "Gfx/EngineFrameRenderer.h"
 #include "Scene/ActiveCameraSync.h"
 #include "Scene/Components.h"
 #include "Scene/Entity.h"
@@ -257,6 +258,46 @@ bool TestViewModelFovAdjust()
     return ok;
 }
 
+// The ray through a view point passes through every world point drawn there, the centre ray is the view forward, and
+// the top-left corner looks up and to the left.
+bool TestViewRay()
+{
+    constexpr float kDegToRad = 3.1415926535f / 180.0f;
+    bool ok = true;
+    for (const float roll : {0.0f, 0.4f}) {
+        const Vec3 position(1.0f, 2.0f, 3.0f);
+        const float yaw = 30.0f * kDegToRad, pitch = 10.0f * kDegToRad;
+        Mat4 view, projection;
+        Hephaestus::MakeCameraViewProjection(position, yaw, pitch, roll, false, 60.0f, 10.0f, 16.0f / 9.0f, 0.1f, 500.0f,
+                                             view, projection);
+        const Vec3 forward = vnorm(Hephaestus::CameraViewForward(yaw, pitch));
+        const Ray centre = Hephaestus::CameraViewRay(view, projection, 0.5f, 0.5f);
+        ok &= Check(NearVec(centre.direction, forward) && NearVec(centre.origin, vadd(position, vscale(forward, 0.1f))),
+                    "the centre ray starts on the near plane and looks along the view forward");
+        const Vec3 point = vadd(position, Vec3(6.0f, 1.5f, 2.0f));
+        const Vec3 clip = Mat4::TransformPoint(Mat4::Multiply(projection, view), point);
+        const Ray through = Hephaestus::CameraViewRay(view, projection, 0.5f * (clip.x + 1.0f), 0.5f * (clip.y + 1.0f));
+        const Vec3 toPoint = vsub(point, through.origin);
+        ok &= Check(NearVec(vscale(through.direction, vlen(toPoint)), toPoint), "the ray through a point's view position meets it");
+        const Mat4 frame = Hephaestus::MakeCameraViewFrame(position, yaw, pitch, roll);
+        const Vec3 up(frame.m[4], frame.m[5], frame.m[6]), right(frame.m[8], frame.m[9], frame.m[10]);
+        const Ray corner = Hephaestus::CameraViewRay(view, projection, 0.0f, 0.0f);
+        ok &= Check(vdot(corner.direction, up) > 0.1f && vdot(corner.direction, right) < -0.1f,
+                    "the top-left corner's ray looks up and to the left");
+    }
+    Hephaestus::RenderCamera camera; // the renderer's camera gives the same ray
+    camera.positionX = 1.0f, camera.positionY = 2.0f, camera.positionZ = 3.0f, camera.yawDeg = 30.0f, camera.pitchDeg = 10.0f;
+    Mat4 view, projection;
+    Hephaestus::MakeCameraViewProjection(Vec3(1.0f, 2.0f, 3.0f), 30.0f * kDegToRad, 10.0f * kDegToRad, 0.0f, false,
+                                         camera.fovDeg, camera.orthoHalfExtent, 2.0f, camera.nearPlane, camera.farPlane,
+                                         view, projection);
+    const Ray expected = Hephaestus::CameraViewRay(view, projection, 0.25f, 0.75f);
+    const Ray got = camera.ViewRay(2.0f, 0.25f, 0.75f);
+    ok &= Check(NearVec(got.origin, expected.origin) && NearVec(got.direction, expected.direction),
+                "RenderCamera::ViewRay uses the frame's matrices");
+    return ok;
+}
+
 } // namespace
 
 int main()
@@ -270,6 +311,7 @@ int main()
     ok &= TestParentedCamera();
     ok &= TestParentYawChildPitch();
     ok &= TestSetRotationRoundTrip();
+    ok &= TestViewRay();
     if (ok) {
         std::cout << "ActiveCameraSyncTests passed.\n";
     }

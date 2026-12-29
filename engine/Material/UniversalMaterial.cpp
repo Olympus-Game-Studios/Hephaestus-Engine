@@ -54,6 +54,7 @@ void DeriveRequirements(UniversalMaterial& material)
     if (s.emissionIntensity != 0.0f &&
         (s.emissionColor.x != 0.0f || s.emissionColor.y != 0.0f || s.emissionColor.z != 0.0f)) {
         r.required |= uint32_t(MaterialFeature::Emission);
+        if (s.emissionTexture) r.required |= uint32_t(MaterialFeature::EmissionMap);
     }
     switch (s.coverage) {
     case MaterialCoverage::Masked: r.required |= uint32_t(MaterialFeature::Masked); break;
@@ -244,6 +245,8 @@ UniversalMaterial LowerMaterial(const RenderMaterial& m, std::vector<std::string
     s.occlusionTexture = Texture(m.useAoTexture, m.aoTexturePath, MaterialColorSpace::Linear, Channel(m.aoChannel),
                                  "useAoTexture", diagnostics);
     s.emissionColor = {m.emissive.x, m.emissive.y, m.emissive.z};
+    s.emissionTexture = Texture(m.useEmissiveTexture, m.emissiveTexturePath, MaterialColorSpace::Srgb,
+                                MaterialTextureRead::Rgb, "useEmissiveTexture", diagnostics);
     s.emissionIntensity = m.emissiveStrength;
     s.coverage = Coverage(m.blendMode);
     s.opacity = m.opacity;

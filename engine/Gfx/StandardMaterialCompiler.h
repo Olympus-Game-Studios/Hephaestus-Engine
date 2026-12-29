@@ -25,7 +25,7 @@ enum class MaterialCoverage : uint8_t;
 
 /// Raised whenever the same UniversalMaterial would compile to different data. Compiled data is never stored
 /// outside the running renderer, so a new version only needs every entry rebuilt, which a renderer start does.
-inline constexpr uint32_t kStandardMaterialCompilerVersion = 4;
+inline constexpr uint32_t kStandardMaterialCompilerVersion = 5;
 
 /// One material as the Standard shaders read it (shaders/triangle.frag, material_common.glsl). The layout is part of
 /// kMaterialShaderInterfaceVersion: compiled Material Graph programs read it too.
@@ -33,7 +33,7 @@ struct alignas(16) MaterialUBO {
     Vec3 albedo;
     float albedoPadding;
     float metallic;
-    float metallicPadding0;
+    uint32_t emissiveTextureIndex; // glow map; 0 (the default texture's slot): none
     float metallicPadding1;
     float metallicPadding2;
     Vec3 emissive;
@@ -109,11 +109,11 @@ protected:
 uint32_t StandardBlendMode(MaterialCoverage coverage);
 inline bool IsStandardTranslucent(uint32_t blendMode) { return blendMode != 0 && blendMode != 3; }
 
-/// Whether the surface shader draws the material without its layer, lightmap, unlit, cut-out and blending code
+/// Whether the surface shader draws the material without its layer, lightmap, glow map, unlit, cut-out and blending code
 /// (triangle.frag COMMON_SURFACE) and gives the same picture. Not for materials with a graph program.
 inline bool IsStandardCommonSurface(const MaterialUBO& material)
 {
-    return material.blendMode == 0 && (material.textureChannels & kStandardUnlit) == 0 &&
+    return material.blendMode == 0 && material.emissiveTextureIndex == 0 && (material.textureChannels & kStandardUnlit) == 0 &&
            (material.opacity >= material.opacityMask || material.opacity >= 1.0f || material.opacityMask <= 0.0f);
 }
 

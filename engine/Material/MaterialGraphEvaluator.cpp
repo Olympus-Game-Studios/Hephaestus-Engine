@@ -525,7 +525,12 @@ bool EvaluateGraph(const Graph& graph, RenderMaterial& outMaterial, std::string&
     const float emissiveLight = outMaterial.emissiveLight;
     const float reflectionStrength = outMaterial.reflectionStrength;
     const MaterialBlendMode blendMode = outMaterial.blendMode;
+    // No node drives an emissive texture, so the material keeps its own.
+    const bool useEmissiveTexture = outMaterial.useEmissiveTexture;
+    std::string emissiveTexturePath = std::move(outMaterial.emissiveTexturePath);
     outMaterial = RenderMaterial();
+    outMaterial.useEmissiveTexture = useEmissiveTexture;
+    outMaterial.emissiveTexturePath = std::move(emissiveTexturePath);
     outMaterial.emissiveStrength = emissiveStrength;
     outMaterial.emissiveLight = emissiveLight;
     outMaterial.reflectionStrength = reflectionStrength;

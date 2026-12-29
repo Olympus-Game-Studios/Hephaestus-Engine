@@ -166,7 +166,7 @@ bool HUIParser::parseWidget(const JsonValue& node, HUIWidgetNode& widget)
         static const std::set<std::string> knownStyleKeys = {
             "backgroundColor", "backgroundImageId", "imageScaleMode", "imageTint",
             "borderColor", "borderWidth", "cornerRadius", "textColor", "fontFamily",
-            "fontSize", "fontBold", "fontItalic", "textAlignment", "padding", "opacity",
+            "fontSize", "fontBold", "fontItalic", "letterSpacing", "textAlignment", "padding", "opacity",
             "scale", "textShadow", "textShadowColor", "textShadowOffset"
         };
         for (const auto& [key, value] : styleVal->AsObject()) {
@@ -184,7 +184,7 @@ bool HUIParser::parseWidget(const JsonValue& node, HUIWidgetNode& widget)
         static const std::set<std::string> knownStyleKeys = {
             "backgroundColor", "backgroundImageId", "imageScaleMode", "imageTint",
             "borderColor", "borderWidth", "cornerRadius", "textColor", "fontFamily",
-            "fontSize", "fontBold", "fontItalic", "textAlignment", "padding", "opacity",
+            "fontSize", "fontBold", "fontItalic", "letterSpacing", "textAlignment", "padding", "opacity",
             "scale", "textShadow", "textShadowColor", "textShadowOffset"
         };
         for (const auto& [key, value] : normalStyleVal->AsObject()) {
@@ -200,7 +200,7 @@ bool HUIParser::parseWidget(const JsonValue& node, HUIWidgetNode& widget)
         static const std::set<std::string> knownStyleKeys = {
             "backgroundColor", "backgroundImageId", "imageScaleMode", "imageTint",
             "borderColor", "borderWidth", "cornerRadius", "textColor", "fontFamily",
-            "fontSize", "fontBold", "fontItalic", "textAlignment", "padding", "opacity",
+            "fontSize", "fontBold", "fontItalic", "letterSpacing", "textAlignment", "padding", "opacity",
             "scale", "textShadow", "textShadowColor", "textShadowOffset"
         };
         for (const auto& [key, value] : hoveredStyleVal->AsObject()) {
@@ -216,7 +216,7 @@ bool HUIParser::parseWidget(const JsonValue& node, HUIWidgetNode& widget)
         static const std::set<std::string> knownStyleKeys = {
             "backgroundColor", "backgroundImageId", "imageScaleMode", "imageTint",
             "borderColor", "borderWidth", "cornerRadius", "textColor", "fontFamily",
-            "fontSize", "fontBold", "fontItalic", "textAlignment", "padding", "opacity",
+            "fontSize", "fontBold", "fontItalic", "letterSpacing", "textAlignment", "padding", "opacity",
             "scale", "textShadow", "textShadowColor", "textShadowOffset"
         };
         for (const auto& [key, value] : pressedStyleVal->AsObject()) {
@@ -232,7 +232,7 @@ bool HUIParser::parseWidget(const JsonValue& node, HUIWidgetNode& widget)
         static const std::set<std::string> knownStyleKeys = {
             "backgroundColor", "backgroundImageId", "imageScaleMode", "imageTint",
             "borderColor", "borderWidth", "cornerRadius", "textColor", "fontFamily",
-            "fontSize", "fontBold", "fontItalic", "textAlignment", "padding", "opacity",
+            "fontSize", "fontBold", "fontItalic", "letterSpacing", "textAlignment", "padding", "opacity",
             "scale", "textShadow", "textShadowColor", "textShadowOffset"
         };
         for (const auto& [key, value] : disabledStyleVal->AsObject()) {
@@ -411,6 +411,11 @@ bool HUIParser::parseStyleBlock(const JsonValue& styleVal, UIStyle& style)
 
     auto* fontSizeVal = styleVal.Find("fontSize");
     if (fontSizeVal && fontSizeVal->IsNumber()) style.fontSize = static_cast<float>(fontSizeVal->AsNumber());
+
+    auto* letterSpacingVal = styleVal.Find("letterSpacing");
+    if (letterSpacingVal && letterSpacingVal->IsNumber()) {
+        style.letterSpacing = static_cast<float>(letterSpacingVal->AsNumber());
+    }
 
     auto* fontBoldVal = styleVal.Find("fontBold");
     if (fontBoldVal && fontBoldVal->IsBool()) style.fontBold = fontBoldVal->AsBool();
@@ -667,6 +672,7 @@ std::unique_ptr<UIElement> HUIBuilder::buildWidget(const HUIWidgetNode& node,
                     font.SetPointSize(node.style.fontSize);
                     font.SetBold(node.style.fontBold);
                     font.SetItalic(node.style.fontItalic);
+                    font.SetLetterSpacing(node.style.letterSpacing);
                     if (!node.style.fontFamily.empty()) {
                         font.SetFamilyName(node.style.fontFamily);
                     }
@@ -1099,6 +1105,11 @@ void serializeStyle(std::ostringstream& out,
     if (style.fontSize > 0.0f) {
         std::ostringstream e;
         e << ind1 << "\"fontSize\": " << style.fontSize;
+        entries.push_back(e.str());
+    }
+    if (style.letterSpacing != 0.0f) {
+        std::ostringstream e;
+        e << ind1 << "\"letterSpacing\": " << style.letterSpacing;
         entries.push_back(e.str());
     }
     if (style.fontBold)

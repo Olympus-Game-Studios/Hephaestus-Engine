@@ -40,6 +40,8 @@ Hephaestus is young, and I'd rather you know its gaps up front than discover the
 
 - No text fields, sliders, checkboxes or scrolling lists.
 - No keyboard or gamepad navigation between buttons.
+- Filled shapes (paths) are made from scripts only; the UI Editor and `.hui` files don't have them. Paths have no outline stroke, holes or gradients, and clicks hit the widget's rectangle, not its shape.
+- A screen drawn into an image (for a material or an Image widget) takes no mouse input, is set up from scripts only, and has no mip levels, so it shimmers when seen small and far away. Reading its pixels back or saving it as a PNG briefly waits for the GPU, so it isn't for every frame; Lua can't do either yet.
 
 ## Input
 

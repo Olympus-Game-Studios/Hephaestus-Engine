@@ -118,8 +118,9 @@ public:
      */
     const UIGlyphInfo* GetGlyph(uint32_t codepoint);
 
-    /** Layout text into wrapped, aligned lines of positioned glyphs. */
-    UITextLayoutResult LayoutText(const std::string& text, float maxWidth, bool wordWrap);
+    /** Layout text into wrapped, aligned lines of positioned glyphs, with `letterSpacing` pixels added after each
+     *  character but the last of a line. */
+    UITextLayoutResult LayoutText(const std::string& text, float maxWidth, bool wordWrap, float letterSpacing = 0.0f);
 
     // Atlas state
     [[nodiscard]] const uint8_t* GetPixels() const { return m_Pixels.get(); }

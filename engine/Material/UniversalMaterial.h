@@ -28,7 +28,7 @@ namespace Hephaestus {
 
 /// Schema version of UniversalMaterial. Raised when a field's meaning changes or a field is added that older
 /// consumers cannot ignore; lowering always produces the current version.
-inline constexpr uint32_t kUniversalMaterialVersion = 3;
+inline constexpr uint32_t kUniversalMaterialVersion = 4;
 
 enum class MaterialColorSpace : uint8_t {
     Srgb,   ///< colour data, sRGB-encoded: decoded to linear when sampled
@@ -101,6 +101,7 @@ struct UniversalSurface {
     float occlusion = 1.0f;                    ///< x texture channel; scales approximated indirect light only
     std::optional<MaterialTexture> occlusionTexture;
     MaterialRgb emissionColor{0.0f, 0.0f, 0.0f};    ///< linear; radiance = emissionColor x emissionIntensity
+    std::optional<MaterialTexture> emissionTexture; ///< sRGB: x texture rgb
     float emissionIntensity = 0.0f;            ///< scene-linear units, added after lighting, before exposure
     MaterialCoverage coverage = MaterialCoverage::Opaque;
     float opacity = 1.0f;
@@ -159,6 +160,7 @@ enum class MaterialFeature : uint32_t {
     Lightmap = 1u << 9,
     Layers = 1u << 10,
     VertexDeform = 1u << 11,
+    EmissionMap = 1u << 12,
     MaterialGraph = 1u << 16, ///< the surface comes from an authored node graph (see rendererSpecific)
 };
 constexpr uint32_t operator|(MaterialFeature a, MaterialFeature b) { return uint32_t(a) | uint32_t(b); }

@@ -34,8 +34,8 @@ private:
 };
 
 /// Writes `width` x `height` RGBA pixels as a PNG at `path`, box-filtered down to at most `maxWidth` across (keeping
-/// the shape; 0 keeps the size), opaque. Creates the folder. False with a message in `error`.
+/// the shape; 0 keeps the size), opaque unless `keepAlpha`. Creates the folder. False with a message in `error`.
 bool WriteScaledPng(const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t maxWidth, const std::string& path,
-                    std::string& error);
+                    std::string& error, bool keepAlpha = false);
 
 } // namespace Hephaestus

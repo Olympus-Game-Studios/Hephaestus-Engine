@@ -35,6 +35,13 @@ typedef struct GameModuleTestStats {
     int animPropertyRegistered;
     int animBuiltInRejected;
     float warpFactor;
+    int imageDecoded;
+    int badImageRejected;
+    int rayHit;            /* meshRaycast hit the moved panel at the expected point, normal, uv and distance */
+    int rayHitSection;     /* and named the second section's second triangle */
+    int rayMissed;         /* past maxDistance, beside the mesh, and on an entity meshCreate did not make */
+    int rayUpdated;        /* after meshUpdate the raycast sees the new geometry */
+    int viewRayWithoutView; /* viewRay returns 0 when there is no view */
 } GameModuleTestStats;
 
 GameModuleTestStats* TestGameModule_Stats(void);

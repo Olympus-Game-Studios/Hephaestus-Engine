@@ -6,9 +6,11 @@
 #include "../Animation/AnimatableProperties.h"
 #include "../Animation/CharacterPlayback.h"
 #include "../Animation/Timeline.h"
+#include "../Assets/ImageDecode.h"
 #include "../Assets/MeshAsset.h"
 #include "../Audio/AudioEngine.h"
 #include "../Core/EngineLog.h"
+#include "../Gfx/BakeBvh.h"
 #include "../Gfx/RenderTargets.h"
 #include "../Gfx/Screenshots.h"
 #include "../Input/InputMap.h"
@@ -108,15 +110,23 @@ std::filesystem::file_time_type WriteTime(const std::filesystem::path& path) {
 
 } // namespace
 
-static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::ImageTint) == HP_UI_IMAGE_TINT &&
+static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::LetterSpacing) == HP_UI_LETTER_SPACING &&
+              static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::ImageTint) == HP_UI_IMAGE_TINT &&
               static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::Text) == HP_UI_TEXT_CONTENT &&
               static_cast<uint32_t>(LuaScriptEngine::UIWidgetProperty::ChildAlignment) == HP_UI_CHILD_ALIGNMENT,
               "HPUIProperty must list LuaScriptEngine::UIWidgetProperty in the same order");
-static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetKind::Grid) == HP_UI_GRID,
+static_assert(static_cast<uint32_t>(LuaScriptEngine::UIWidgetKind::Path) == HP_UI_PATH,
               "HPUIWidgetKind must list LuaScriptEngine::UIWidgetKind in the same order");
 static_assert(static_cast<uint32_t>(Hephaestus::AnimValueKind::Colour4) == HP_ANIM_COLOUR4 &&
                   static_cast<uint32_t>(Hephaestus::AnimValueKind::Int) == HP_ANIM_INT,
               "HPAnimValueKind must list AnimValueKind in the same order");
+
+struct PluginScriptHost::PickMesh {
+    std::vector<Hephaestus::ProbeBakeTriangle> triangles; // in the mesh's own space; material is the section
+    std::vector<float> uvs;                               // six per triangle: its corners' texture coordinates
+    std::vector<uint32_t> sectionStart;                   // each section's first triangle
+    std::unique_ptr<Hephaestus::BakeBvh> bvh;             // over triangles, built by the first meshRaycast
+};
 
 struct PluginScriptHost::HostApi {
     static PluginScriptHost& Host(void* host) { return *static_cast<PluginScriptHost*>(host); }
@@ -791,7 +801,7 @@ struct PluginScriptHost::HostApi {
 
     static int32_t UISet(void* host, uint32_t widget, uint32_t property, const HPValue* value) {
         LuaScriptEngine* lua = Lua(host);
-        if (!lua || !value || property > HP_UI_IMAGE_TINT) {
+        if (!lua || !value || property > HP_UI_LETTER_SPACING) {
             return 0;
         }
         return lua->UISet(widget, static_cast<LuaScriptEngine::UIWidgetProperty>(property), ToPropertyValue(*value));
@@ -862,7 +872,7 @@ struct PluginScriptHost::HostApi {
         api.uiCreateSimpleMenu = [](void* host) -> uint32_t { return Lua(host) ? Lua(host)->UICreateSimpleMenu() : 0; };
         api.uiGetRoot = [](void* host, uint32_t screen) -> uint32_t { return Lua(host) ? Lua(host)->UIGetRoot(screen) : 0; };
         api.uiCreateWidget = [](void* host, uint32_t parent, uint32_t kind, const char* text) -> uint32_t {
-            if (!Lua(host) || kind > HP_UI_GRID) {
+            if (!Lua(host) || kind > HP_UI_PATH) {
                 return 0;
             }
             return Lua(host)->UICreateWidget(parent, static_cast<LuaScriptEngine::UIWidgetKind>(kind), text ? text : "");
@@ -897,6 +907,44 @@ struct PluginScriptHost::HostApi {
         };
         api.uiSetOnClick = &UISetOnClick;
         api.uiSetOnHover = &UISetOnHover;
+        api.uiSetPathContours = [](void* host, uint32_t widget, const float* points, const uint32_t* contourSizes,
+                                   uint32_t contourCount) -> int32_t {
+            if (!Lua(host) || (contourCount > 0 && !contourSizes)) return 0;
+            std::vector<std::vector<Vec2>> contours(contourCount);
+            size_t read = 0;
+            for (uint32_t c = 0; c < contourCount; ++c) {
+                if (contourSizes[c] > 0 && !points) return 0;
+                contours[c].reserve(contourSizes[c]);
+                for (uint32_t k = 0; k < contourSizes[c]; ++k, read += 2) {
+                    contours[c].emplace_back(points[read], points[read + 1]);
+                }
+            }
+            return Lua(host)->UISetPathContours(widget, std::move(contours));
+        };
+        api.uiScreenSetRenderTarget = [](void* host, uint32_t screen, const char* imageId, uint32_t width,
+                                         uint32_t height, int32_t everyFrame) -> int32_t {
+            return Lua(host) && Lua(host)->UISetScreenRenderTarget(screen, imageId ? imageId : "", width, height,
+                                                                   everyFrame != 0);
+        };
+        api.renderTargetSave = [](void*, const char* imageId, const char* path) -> int32_t {
+            if (!imageId || !*imageId || !path || !*path) return 0;
+            return Hephaestus::RenderTargetRequests::Instance().RequestReadback(imageId, path);
+        };
+        api.renderTargetReadPixels = [](void*, const char* imageId, uint8_t* rgba, size_t rgbaSize, uint32_t* width,
+                                        uint32_t* height) -> int32_t {
+            if (!imageId || !*imageId) return -1;
+            Hephaestus::RenderTargetRequests& targets = Hephaestus::RenderTargetRequests::Instance();
+            Hephaestus::RenderTargetPixels pixels;
+            if (!targets.TakePixels(imageId, pixels)) return targets.RequestReadback(imageId, "") ? 0 : -1;
+            if (width) *width = pixels.width;
+            if (height) *height = pixels.height;
+            if (!rgba || rgbaSize < pixels.rgba.size()) {
+                targets.StorePixels(imageId, std::move(pixels));
+                return -1;
+            }
+            std::copy(pixels.rgba.begin(), pixels.rgba.end(), rgba);
+            return 1;
+        };
         api.callControllerFunction = [](void* host, HPEntityId entity, const char* function, const HPValue* args,
                                         uint32_t argCount) -> int32_t {
             return entity != 0 &&
@@ -984,6 +1032,7 @@ struct PluginScriptHost::HostApi {
         api.archiveFileCount = &ArchiveFileCount;
         api.archiveFileName = &ArchiveFileName;
         api.archiveReadFile = &ArchiveReadFile;
+        api.imageDecode = &ImageDecode;
         api.meshCreate = &MeshCreate;
         api.colliderAddConvexHulls = &ColliderAddConvexHulls;
         api.meshUpdate = &MeshUpdate;
@@ -1012,6 +1061,11 @@ struct PluginScriptHost::HostApi {
         api.renderTargetSet = &RenderTargetSet;
         api.meshSetRenderTarget = &MeshSetRenderTarget;
         api.meshSetBackfaceCulling = &MeshSetBackfaceCulling;
+        api.viewRay = &ViewRay;
+        api.meshRaycast = &MeshRaycast;
+        api.uiSetPathFillRule = [](void* host, uint32_t widget, const char* rule) -> int32_t {
+            return Lua(host) && rule && Lua(host)->UISetPathFillRule(widget, rule) ? 1 : 0;
+        };
         api.audioSetPosition = &AudioSetPosition;
         api.audioSetListener = &AudioSetListener;
         api.colliderAddMesh = &ColliderAddMesh;
@@ -1176,6 +1230,23 @@ struct PluginScriptHost::HostApi {
         return 1;
     }
 
+    static int32_t ImageDecode(void*, const void* data, size_t size,
+                               void (*sink)(void* user, uint32_t width, uint32_t height, const uint8_t* rgba),
+                               void* user, char* error, size_t errorSize) {
+        if (!data || !sink) {
+            WriteError("imageDecode needs data and a sink", error, errorSize);
+            return 0;
+        }
+        Hephaestus::DecodedImage image;
+        std::string message;
+        if (!Hephaestus::DecodeImageToRgba8(static_cast<const uint8_t*>(data), size, image, message)) {
+            WriteError(message, error, errorSize);
+            return 0;
+        }
+        sink(user, image.width, image.height, image.rgba.data());
+        return 1;
+    }
+
     // Runtime meshes
 
     static void Grow(AABB& box, bool& empty, const Vec3& p) {
@@ -1243,6 +1314,86 @@ struct PluginScriptHost::HostApi {
         return true;
     }
 
+    // Picking
+
+    static void KeepForPicking(PluginScriptHost& self, size_t handle, const MeshData& mesh) {
+        auto pick = std::make_unique<PickMesh>();
+        for (const MeshData::Submesh& submesh : mesh.submeshes) {
+            pick->sectionStart.push_back(static_cast<uint32_t>(pick->triangles.size()));
+            for (uint32_t i = submesh.indexOffset; i + 2 < submesh.indexOffset + submesh.indexCount; i += 3) {
+                const Vertex* corner[3] = {&mesh.vertices[mesh.indices[i]], &mesh.vertices[mesh.indices[i + 1]],
+                                           &mesh.vertices[mesh.indices[i + 2]]};
+                Hephaestus::ProbeBakeTriangle triangle;
+                Vec3* points[3] = {&triangle.a, &triangle.b, &triangle.c};
+                for (int k = 0; k < 3; ++k) {
+                    *points[k] = Vec3(corner[k]->pos[0], corner[k]->pos[1], corner[k]->pos[2]);
+                    pick->uvs.push_back(corner[k]->texCoord[0]);
+                    pick->uvs.push_back(corner[k]->texCoord[1]);
+                }
+                triangle.material = static_cast<uint32_t>(submesh.materialSlot);
+                pick->triangles.push_back(triangle);
+            }
+        }
+        self.m_PickMeshes[handle] = std::move(pick);
+    }
+
+    static int32_t ViewRay(void* host, float x, float y, HPVec3* origin, HPVec3* direction) {
+        const CameraBinding* camera = ViewCamera(host);
+        float width = 0.0f, height = 0.0f;
+        if (!origin || !direction || !camera || !camera->viewRay || !Lua(host)->UIGetLayoutSize(width, height) ||
+            width <= 0.0f || height <= 0.0f) {
+            return 0;
+        }
+        Ray ray;
+        if (!camera->viewRay(x / width, y / height, ray)) return 0;
+        *origin = HPVec3{ray.origin.x, ray.origin.y, ray.origin.z};
+        *direction = HPVec3{ray.direction.x, ray.direction.y, ray.direction.z};
+        return 1;
+    }
+
+    static int32_t MeshRaycast(void* host, HPEntityId entity, HPVec3 origin, HPVec3 direction, float maxDistance,
+                               HPMeshHit* out) {
+        PluginScriptHost& self = Host(host);
+        if (!out || !self.m_Scene || !Valid(host, entity)) return 0;
+        const auto handleEntity = static_cast<entt::entity>(ToEntityId(entity));
+        const auto* renderer = self.m_Scene->GetRegistry().try_get<MeshRendererComponent>(handleEntity);
+        const auto found = renderer ? self.m_PickMeshes.find(renderer->meshHandle) : self.m_PickMeshes.end();
+        const float length = std::sqrt(direction.x * direction.x + direction.y * direction.y + direction.z * direction.z);
+        if (found == self.m_PickMeshes.end() || !(length > 0.0f)) return 0;
+        PickMesh& pick = *found->second;
+        if (!pick.bvh) pick.bvh = std::make_unique<Hephaestus::BakeBvh>(pick.triangles);
+        // The ray in the mesh's own space: the direction is not normalised again there, so t stays a world distance.
+        const Vec3 worldOrigin(origin.x, origin.y, origin.z);
+        const Vec3 worldDirection(direction.x / length, direction.y / length, direction.z / length);
+        const Mat4 world = self.m_Scene->GetWorldTransform(Entity(handleEntity, self.m_Scene));
+        const Mat4 inverse = Mat4::Invert(world);
+        float t = 0.0f;
+        uint32_t index = 0;
+        Vec2 weights;
+        if (!pick.bvh->Intersect(Mat4::TransformPoint(inverse, worldOrigin), Mat4::TransformDirection(inverse, worldDirection),
+                                 t, index, weights) ||
+            t > maxDistance) {
+            return 0;
+        }
+        const Hephaestus::ProbeBakeTriangle& triangle = pick.triangles[index];
+        const Vec3 a = Mat4::TransformPoint(world, triangle.a), b = Mat4::TransformPoint(world, triangle.b),
+                   c = Mat4::TransformPoint(world, triangle.c);
+        const Vec3 point = vadd(worldOrigin, vscale(worldDirection, t));
+        const Vec3 normal = vnorm(vcross(vsub(b, a), vsub(c, a)));
+        const float* uv = &pick.uvs[6 * static_cast<size_t>(index)];
+        const float w0 = 1.0f - weights.x - weights.y;
+        out->point = HPVec3{point.x, point.y, point.z};
+        out->normal = HPVec3{normal.x, normal.y, normal.z};
+        out->distance = t;
+        out->section = triangle.material;
+        out->triangle = index - pick.sectionStart[triangle.material];
+        out->barycentric[0] = weights.x;
+        out->barycentric[1] = weights.y;
+        out->uv[0] = w0 * uv[0] + weights.x * uv[2] + weights.y * uv[4];
+        out->uv[1] = w0 * uv[1] + weights.x * uv[3] + weights.y * uv[5];
+        return 1;
+    }
+
     static HPEntityId MeshCreate(void* host, const char* name, const HPMeshSection* sections, uint32_t sectionCount,
                                  char* error, size_t errorSize) {
         PluginScriptHost& self = Host(host);
@@ -1266,6 +1417,7 @@ struct PluginScriptHost::HostApi {
             return 0;
         }
         self.m_SessionMeshes.push_back(handle);
+        KeepForPicking(self, handle, mesh);
         Entity entity = self.m_Scene->CreateEntity(entityName);
         auto& renderer = entity.AddComponent<MeshRendererComponent>();
         renderer.SetMesh(handle, mesh.bounds, {}, false, static_cast<int>(sectionCount));
@@ -1406,6 +1558,7 @@ struct PluginScriptHost::HostApi {
             WriteError("the mesh could not be uploaded", error, errorSize);
             return 0;
         }
+        KeepForPicking(self, handle, mesh);
         renderer->localBounds = mesh.bounds;
         renderer->appliedMaterialPaths.resize(sectionCount);
         for (uint32_t s = 0; s < sectionCount; ++s) {
@@ -1933,6 +2086,7 @@ void PluginScriptHost::StopGameModules() {
         }
     }
     m_SessionMeshes.clear();
+    m_PickMeshes.clear();
     m_SessionColliders.clear();
     for (const std::string& imageId : m_SessionRenderTargets) Hephaestus::RenderTargetRequests::Instance().Remove(imageId);
     m_SessionRenderTargets.clear();

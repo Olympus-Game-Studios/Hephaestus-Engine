@@ -160,6 +160,8 @@ bool ParseMaterialAsset(json root, MaterialAssetDocument& out, std::string& erro
     read.Text("aoTexturePath", m.aoTexturePath);
     read.Flag("useLightmap", m.useLightmap);
     read.Text("lightmapTexturePath", m.lightmapTexturePath);
+    read.Flag("useEmissiveTexture", m.useEmissiveTexture);
+    read.Text("emissiveTexturePath", m.emissiveTexturePath);
     if (const auto layers = root.find("layers"); layers != root.end()) {
         std::string problem;
         if (!ParseMaterialLayers(*layers, m.layers, problem)) {
@@ -211,7 +213,7 @@ bool IsMaterialAssetKey(const std::string& key)
         "emissiveStrength", "emissiveLight", "reflectionStrength", "specular", "opacity", "opacityMask", "refraction", "blendMode",
         "useAlbedoTexture", "albedoTexturePath", "useNormalTexture", "normalTexturePath", "useRoughnessTexture",
         "roughnessTexturePath", "useMetallicTexture", "metallicTexturePath", "useAoTexture", "aoTexturePath",
-        "useLightmap", "lightmapTexturePath", "layers", "deform", "roughnessChannel", "metallicChannel", "aoChannel", "useWorldAlignedTexture", "worldTextureScale"};
+        "useLightmap", "lightmapTexturePath", "useEmissiveTexture", "emissiveTexturePath", "layers", "deform", "roughnessChannel", "metallicChannel", "aoChannel", "useWorldAlignedTexture", "worldTextureScale"};
     return std::any_of(std::begin(kKeys), std::end(kKeys), [&](const char* known) { return key == known; });
 }
 
@@ -260,6 +262,13 @@ void StoreMaterialAssetValues(const RenderMaterial& material, const std::string&
     } else {
         root.erase("useLightmap");
         root.erase("lightmapTexturePath");
+    }
+    if (material.useEmissiveTexture || !material.emissiveTexturePath.empty()) {
+        root["useEmissiveTexture"] = material.useEmissiveTexture;
+        root["emissiveTexturePath"] = AssetPathPolicy::ToPortableKey({}, material.emissiveTexturePath);
+    } else {
+        root.erase("useEmissiveTexture");
+        root.erase("emissiveTexturePath");
     }
     if (!material.layers.empty()) {
         root["layers"] = MaterialLayersToJson(material.layers);

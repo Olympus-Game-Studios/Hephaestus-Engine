@@ -78,6 +78,9 @@ struct RenderCamera {
     
     // Helper to compute forward direction
     void GetForwardDirection(float& outX, float& outY, float& outZ) const;
+    /// The world ray through (u, v) of a view of this camera at aspect = width / height, u and v from 0 at the
+    /// top-left corner to 1 at the bottom-right (CameraViewRay with the matrices the frame is drawn with).
+    Ray ViewRay(float aspect, float u, float v) const;
     
     // Helper to get camera position as array
     void GetPosition(float* outPos) const {

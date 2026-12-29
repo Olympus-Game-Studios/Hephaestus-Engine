@@ -218,11 +218,11 @@ These are the Standard renderer's actual behaviour (`material_surface.glsl`, `tr
 | Specular | `specular` 0.5 | Dielectric F0 = 0.08 × clamp(specular, 0, 1) (0.5 gives 0.04); metals use the base colour as F0 | Linear |
 | Normal | `normalTexture` (RGB) | Tangent space, unpacked as rgb × 2 − 1, no strength factor. Tangent frame from UV gradients: +X along increasing U, +Y along increasing V of the UV source, +Z the interpolated vertex normal. | Linear |
 | Ambient occlusion | `occlusion` 1; `occlusionTexture` (one channel) | factor × channel, not clamped; scales approximated indirect light only (ambient, probes, environment specular), never direct light | Linear |
-| Emission | `emissionColor` (0, 0, 0), `emissionIntensity` 0 | radiance = colour × intensity, not clamped, added after lighting | Scene-linear, the same units as light intensities, before exposure |
+| Emission | `emissionColor` (0, 0, 0), `emissionIntensity` 0; `emissionTexture` (RGB, version 4: none) | radiance = colour × texture.rgb × intensity, not clamped, added after lighting | Scene-linear, the same units as light intensities, before exposure |
 | Coverage | `coverage` `Opaque` | See "Alpha and blending" | |
 | Opacity | `opacity` 1 | clamped to 0–1 where used | |
 | Alpha cutoff | `alphaCutoff` 1 (authored `opacityMask`) | clamped to 0–1 | |
-| Textures | `MaterialTexture`: a texture is part of the surface only when enabled with a non-empty path | A disabled texture keeps its path in the authored data, but the surface does not read it | Base colour sRGB; every other map linear |
+| Textures | `MaterialTexture`: a texture is part of the surface only when enabled with a non-empty path | A disabled texture keeps its path in the authored data, but the surface does not read it | Base colour and emission sRGB; every other map linear |
 | Scalar channels | `read` = `R`, `G`, `B` or `A` per scalar map | One packed texture can feed several maps (ORM) | |
 | Sampling | `Anisotropic`, `Repeat` | Linear within and between mip levels, anisotropic filtering at the device maximum (Standard), coordinates tile | |
 | UV source | `uv.source` `Mesh0`, `uv.worldScale` 1 | `Mesh0`: the mesh's first UV set. `WorldAligned`: world position projected onto the surface's plane, × `worldScale` repeats per metre. Faces with \|n.y\| > 0.7 use (x, z); others run U along the face's horizontal direction (sign chosen so opposite faces match) and V up its slope. Every map reads the same coordinates. Version 1 has no per-texture tiling, offset or rotation: Standard has none. | Metres, world Y up |

@@ -29,7 +29,7 @@ layout(std140, set = 0, binding = 1) uniform MaterialUBO {
     vec3 albedo;              // offset 0, size 12 (padded to 16 in std140)
     float albedoPadding;      // offset 12, explicit padding
     float metallic;           // offset 16
-    float metallicPadding0;   // offset 20
+    uint emissiveTextureIndex; // offset 20: glow map; 0: none
     float metallicPadding1;   // offset 24
     float metallicPadding2;   // offset 28
     vec3 emissive;            // offset 32, size 12 (padded to 16 in std140)

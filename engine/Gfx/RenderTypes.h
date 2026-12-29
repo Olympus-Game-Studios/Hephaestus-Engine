@@ -187,7 +187,8 @@ struct RenderMaterial {
     bool useAoTexture = false;
     bool useLightmap = false;
     bool useWorldAlignedTexture = false; // Textures use world position instead of UV coordinates
-    bool unusedFlags[5] = {};            // up to the paths, so operator== reads no padding
+    bool useEmissiveTexture = false;
+    bool unusedFlags[4] = {};            // up to the paths, so operator== reads no padding
 
     std::string albedoTexturePath;
     std::string normalTexturePath;
@@ -196,6 +197,8 @@ struct RenderMaterial {
     std::string aoTexturePath;
     /// Baked lighting sampled at the mesh's second UV set; replaces dynamic lighting when used
     std::string lightmapTexturePath;
+    /// Glow colour: multiplies emissive * emissiveStrength, so set emissive (white for the map as it is) to see it
+    std::string emissiveTexturePath;
 
     /// Texture layers drawn over each other in order (see MaterialLayers.h); when present they make the whole colour
     std::vector<MaterialLayer> layers;
@@ -239,7 +242,7 @@ struct RenderMaterial {
 };
 
 static_assert(offsetof(RenderMaterial, albedoTexturePath) == 96 &&
-                  sizeof(RenderMaterial) == 96 + 6 * sizeof(std::string) + sizeof(std::vector<MaterialLayer>) +
+                  sizeof(RenderMaterial) == 96 + 7 * sizeof(std::string) + sizeof(std::vector<MaterialLayer>) +
                                                    sizeof(MaterialWave) + sizeof(float),
               "RenderMaterial changed: compare the new field in operator==");
 
@@ -253,7 +256,8 @@ inline bool RenderMaterial::operator==(const RenderMaterial& other) const
            same(albedoTexturePath, other.albedoTexturePath) && same(normalTexturePath, other.normalTexturePath) &&
            same(roughnessTexturePath, other.roughnessTexturePath) &&
            same(metallicTexturePath, other.metallicTexturePath) && same(aoTexturePath, other.aoTexturePath) &&
-           same(lightmapTexturePath, other.lightmapTexturePath) && layers == other.layers &&
+           same(lightmapTexturePath, other.lightmapTexturePath) &&
+           same(emissiveTexturePath, other.emissiveTexturePath) && layers == other.layers &&
            deformWave == other.deformWave && deformSpread == other.deformSpread;
 }
 

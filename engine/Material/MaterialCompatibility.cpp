@@ -260,6 +260,7 @@ struct Evaluation {
              "metallicTexturePath, roughnessTexturePath, aoTexturePath"},
             {MaterialFeature::WorldAlignedUv, Bits(RendererCapability::WorldAlignedUv), "useWorldAlignedTexture"},
             {MaterialFeature::Emission, Bits(RendererCapability::Emission), "emissive"},
+            {MaterialFeature::EmissionMap, Bits(RendererCapability::TextureSampling), "emissiveTexturePath"},
             {MaterialFeature::Masked, Bits(RendererCapability::AlphaMask), "blendMode"},
             {MaterialFeature::Blended, Bits(RendererCapability::AlphaBlend), "blendMode"},
             {MaterialFeature::Additive, Bits(RendererCapability::AdditiveBlend), "blendMode"},
@@ -297,7 +298,7 @@ struct Evaluation {
         }
         result.meshAttributes |= uint32_t(MeshAttribute::Normal) | uint32_t(MeshAttribute::Color);
         const bool textured = s.baseColorTexture || s.normalTexture || s.metallicTexture || s.roughnessTexture ||
-                              s.occlusionTexture;
+                              s.occlusionTexture || s.emissionTexture;
         if (textured && s.uv.source == MaterialUvSource::Mesh0) result.meshAttributes |= uint32_t(MeshAttribute::Uv0);
     }
 
@@ -611,7 +612,7 @@ uint64_t CompatibilityInputKey(const MaterialCompatibilityRequest& request)
     for (const std::string& entry : m.requirements.unsupported) text(entry);
     put(uint64_t(s.baseColorTexture.has_value()) | uint64_t(s.normalTexture.has_value()) << 1 |
         uint64_t(s.metallicTexture.has_value()) << 2 | uint64_t(s.roughnessTexture.has_value()) << 3 |
-        uint64_t(s.occlusionTexture.has_value()) << 4 | uint64_t(s.uv.source) << 8 | uint64_t(m.fallback) << 16 |
+        uint64_t(s.occlusionTexture.has_value()) << 4 | uint64_t(s.emissionTexture.has_value()) << 5 | uint64_t(s.uv.source) << 8 | uint64_t(m.fallback) << 16 |
         uint64_t(m.Portable()) << 24 | uint64_t(request.graphNeedsProgram) << 25 |
         uint64_t(request.programAvailable) << 26 | uint64_t(request.meshAttributes != nullptr) << 27);
     if (request.meshAttributes) put(*request.meshAttributes);

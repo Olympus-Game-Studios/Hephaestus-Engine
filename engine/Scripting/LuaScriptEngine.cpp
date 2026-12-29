@@ -18,6 +18,7 @@
 #include "../UI/HephaestusUI/UIHorizontalBox.h"
 #include "../UI/HephaestusUI/UIImage.h"
 #include "../UI/HephaestusUI/UIPanel.h"
+#include "../UI/HephaestusUI/UIPath.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
 #include "../UI/HephaestusUI/UIScreen.h"
 #include "../UI/HephaestusUI/UISimpleMenuExample.h"
@@ -7323,6 +7324,18 @@ void LuaScriptEngine::RegisterUIBindings() {
     lua_pushcfunction(m_State, Lua_UI_createGrid);
     lua_setfield(m_State, -2, "createGrid");
 
+    lua_pushcfunction(m_State, Lua_UI_createPath);
+    lua_setfield(m_State, -2, "createPath");
+
+    lua_pushcfunction(m_State, Lua_UI_setPathContours);
+    lua_setfield(m_State, -2, "setPathContours");
+
+    lua_pushcfunction(m_State, Lua_UI_setPathFillRule);
+    lua_setfield(m_State, -2, "setPathFillRule");
+
+    lua_pushcfunction(m_State, Lua_UI_setScreenRenderTarget);
+    lua_setfield(m_State, -2, "setScreenRenderTarget");
+
     lua_pushcfunction(m_State, Lua_UI_setGridColumns);
     lua_setfield(m_State, -2, "setGridColumns");
 
@@ -7367,6 +7380,12 @@ void LuaScriptEngine::RegisterUIBindings() {
 
     lua_pushcfunction(m_State, Lua_UI_setFontSize);
     lua_setfield(m_State, -2, "setFontSize");
+
+    lua_pushcfunction(m_State, Lua_UI_setFontFamily);
+    lua_setfield(m_State, -2, "setFontFamily");
+
+    lua_pushcfunction(m_State, Lua_UI_setLetterSpacing);
+    lua_setfield(m_State, -2, "setLetterSpacing");
 
     lua_pushcfunction(m_State, Lua_UI_setFontBold);
     lua_setfield(m_State, -2, "setFontBold");
@@ -8083,6 +8102,7 @@ Hephaestus::HephaestusUI::UIStyle StyleFromFields(const PropertyValue::Object& f
     number("fontSize", style.fontSize);
     flag("fontBold", style.fontBold);
     flag("fontItalic", style.fontItalic);
+    number("letterSpacing", style.letterSpacing);
     if (const PropertyValue* v = field("padding")) ReadSpacing(*v, style.padding);
     number("opacity", style.opacity);
     number("scale", style.scale);
@@ -8148,12 +8168,54 @@ uint32_t LuaScriptEngine::UICreateScreen(const std::string& name) {
     return RegisterUIScreenHandle(screen);
 }
 
+bool LuaScriptEngine::UISetScreenRenderTarget(uint32_t screenHandle, const std::string& imageId, uint32_t width,
+                                              uint32_t height, bool everyFrame) {
+    const std::shared_ptr<Hephaestus::HephaestusUI::UIScreen> screen = ResolveUIScreen(screenHandle);
+    if (!screen || !screen->SetRenderTarget(imageId, width, height, everyFrame)) {
+        return false;
+    }
+    if (imageId.empty() && m_UIContext) {
+        screen->SetViewportSize(m_UIContext->GetLayoutSize()); // back on the screen at the view's size
+    }
+    return true;
+}
+
 uint32_t LuaScriptEngine::UIGetRoot(uint32_t screenHandle) {
     const std::shared_ptr<Hephaestus::HephaestusUI::UIScreen> screen = ResolveUIScreen(screenHandle);
     if (!screen || !screen->GetRootCanvas()) {
         return 0;
     }
     return RegisterUIElementHandle(screen->GetRootCanvas());
+}
+
+bool LuaScriptEngine::UISetPathFillRule(uint32_t handle, const std::string& rule) {
+    using namespace Hephaestus::HephaestusUI;
+    auto* path = dynamic_cast<UIPath*>(ResolveUIElement(handle));
+    if (!path) {
+        return false;
+    }
+    if (rule == "union") path->SetFillRule(UIFillRule::Union);
+    else if (rule == "nonzero") path->SetFillRule(UIFillRule::NonZero);
+    else if (rule == "evenodd") path->SetFillRule(UIFillRule::EvenOdd);
+    else return false;
+    return true;
+}
+
+bool LuaScriptEngine::UISetPathContours(uint32_t handle, std::vector<std::vector<Vec2>> contours) {
+    using namespace Hephaestus::HephaestusUI;
+    auto* path = dynamic_cast<UIPath*>(ResolveUIElement(handle));
+    if (!path) {
+        return false;
+    }
+    std::vector<std::vector<UIVec2>> outlines;
+    outlines.reserve(contours.size());
+    for (const std::vector<Vec2>& contour : contours) {
+        std::vector<UIVec2>& outline = outlines.emplace_back();
+        outline.reserve(contour.size());
+        for (const Vec2& point : contour) outline.push_back({point.x, point.y});
+    }
+    path->SetContours(std::move(outlines));
+    return true;
 }
 
 uint32_t LuaScriptEngine::UICreateWidget(uint32_t parentHandle, UIWidgetKind kind, const std::string& text) {
@@ -8171,6 +8233,7 @@ uint32_t LuaScriptEngine::UICreateWidget(uint32_t parentHandle, UIWidgetKind kin
         case UIWidgetKind::VerticalBox: element = std::make_unique<UIVerticalBox>(); break;
         case UIWidgetKind::HorizontalBox: element = std::make_unique<UIHorizontalBox>(); break;
         case UIWidgetKind::Grid: element = std::make_unique<UIGridLayout>(); break;
+        case UIWidgetKind::Path: element = std::make_unique<UIPath>(); break;
     }
     if (!element) {
         return 0;
@@ -8393,6 +8456,10 @@ bool LuaScriptEngine::UISet(uint32_t handle, UIWidgetProperty property, const Pr
                 button->SetNormalStyle(style);
                 return true;
             }
+            if (auto* path = dynamic_cast<UIPath*>(element); path && property == UIWidgetProperty::BackgroundColor) {
+                path->SetFillColor(color);
+                return true;
+            }
             return false;
         }
         case UIWidgetProperty::CornerRadius:
@@ -8427,13 +8494,18 @@ bool LuaScriptEngine::UISet(uint32_t handle, UIWidgetProperty property, const Pr
             return false;
         case UIWidgetProperty::FontSize:
         case UIWidgetProperty::FontBold:
-        case UIWidgetProperty::FontItalic: {
-            if (property == UIWidgetProperty::FontSize ? !number : !flag) return false;
+        case UIWidgetProperty::FontItalic:
+        case UIWidgetProperty::FontFamily:
+        case UIWidgetProperty::LetterSpacing: {
+            const bool wantsNumber = property == UIWidgetProperty::FontSize || property == UIWidgetProperty::LetterSpacing;
+            if (property == UIWidgetProperty::FontFamily ? !text : wantsNumber ? !number : !flag) return false;
             auto* textElement = dynamic_cast<UIText*>(element);
             if (!textElement) return false;
             auto font = textElement->GetFont();
             if (property == UIWidgetProperty::FontSize) font.SetPointSize(f);
             else if (property == UIWidgetProperty::FontBold) font.SetBold(*flag);
+            else if (property == UIWidgetProperty::FontFamily) font.SetFamilyName(text->empty() ? "Default" : *text);
+            else if (property == UIWidgetProperty::LetterSpacing) font.SetLetterSpacing(f);
             else font.SetItalic(*flag);
             textElement->SetFont(font);
             return true;
@@ -8804,6 +8876,112 @@ int LuaScriptEngine::Lua_UI_createGrid(lua_State* L) {
 #endif
 }
 
+int LuaScriptEngine::Lua_UI_createPath(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    const uint32_t parentHandle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushinteger(L, static_cast<lua_Integer>(engine->UICreateWidget(parentHandle, UIWidgetKind::Path, "")));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+// UI.setPathContours(widget, {{x1, y1, x2, y2, ...}, ...}), or one contour as a flat {x1, y1, ...}.
+// UI.setPathFillRule(path, "union" | "nonzero" | "evenodd")
+int LuaScriptEngine::Lua_UI_setPathFillRule(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const char* rule = luaL_checkstring(L, 2);
+    lua_pushboolean(L, engine && engine->UISetPathFillRule(handle, rule));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_UI_setPathContours(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    luaL_checktype(L, 2, LUA_TTABLE);
+    const auto readContour = [L](int index) {
+        std::vector<Vec2> points;
+        const lua_Integer count = static_cast<lua_Integer>(lua_rawlen(L, index));
+        for (lua_Integer i = 1; i + 1 <= count; i += 2) {
+            lua_rawgeti(L, index, i);
+            lua_rawgeti(L, index, i + 1);
+            if (!lua_isnumber(L, -2) || !lua_isnumber(L, -1)) {
+                luaL_error(L, "UI.setPathContours: contour entries must be numbers (x1, y1, x2, y2, ...)");
+            }
+            points.emplace_back(static_cast<float>(lua_tonumber(L, -2)), static_cast<float>(lua_tonumber(L, -1)));
+            lua_pop(L, 2);
+        }
+        return points;
+    };
+    std::vector<std::vector<Vec2>> contours;
+    lua_rawgeti(L, 2, 1);
+    const bool single = lua_isnumber(L, -1) != 0;
+    lua_pop(L, 1);
+    if (single) {
+        contours.push_back(readContour(2));
+    } else {
+        const lua_Integer count = static_cast<lua_Integer>(lua_rawlen(L, 2));
+        for (lua_Integer c = 1; c <= count; ++c) {
+            lua_rawgeti(L, 2, c);
+            if (!lua_istable(L, -1)) {
+                luaL_error(L, "UI.setPathContours: expected a table of contours");
+            }
+            contours.push_back(readContour(lua_gettop(L)));
+            lua_pop(L, 1);
+        }
+    }
+    lua_pushboolean(L, engine->UISetPathContours(handle, std::move(contours)));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+// UI.setScreenRenderTarget(screen, imageId, width, height [, everyFrame]); an empty or nil imageId puts it back.
+int LuaScriptEngine::Lua_UI_setScreenRenderTarget(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const auto screen = engine ? engine->ScreenFromArgument(L, 1) : nullptr;
+    if (!screen) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const std::string imageId = luaL_optstring(L, 2, "");
+    const lua_Integer width = luaL_optinteger(L, 3, 0);
+    const lua_Integer height = luaL_optinteger(L, 4, 0);
+    const bool everyFrame = lua_toboolean(L, 5) != 0;
+    if (!imageId.empty() && (width < 1 || width > 4096 || height < 1 || height > 4096)) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    lua_pushboolean(L, engine->UISetScreenRenderTarget(engine->RegisterUIScreenHandle(screen), imageId,
+                                                       static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+                                                       everyFrame));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
 int LuaScriptEngine::Lua_UI_setGridColumns(lua_State* L) {
 #if LUA_AVAILABLE
     LuaScriptEngine* engine = GetInstance();
@@ -9073,6 +9251,40 @@ int LuaScriptEngine::Lua_UI_setFontSize(lua_State* L) {
 #endif
 }
 
+// UI.setFontFamily(widget, family): a family name, or a .ttf/.otf file (absolute, or under the project or its
+// assets or assets/fonts folders).
+int LuaScriptEngine::Lua_UI_setFontFamily(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, engine->UISet(handle, UIWidgetProperty::FontFamily, PropertyValue(std::string(luaL_checkstring(L, 2)))));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_UI_setLetterSpacing(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, engine->UISet(handle, UIWidgetProperty::LetterSpacing, PropertyValue(static_cast<double>(static_cast<float>(luaL_checknumber(L, 2))))));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
 int LuaScriptEngine::Lua_UI_setFontBold(lua_State* L) {
 #if LUA_AVAILABLE
     LuaScriptEngine* engine = GetInstance();
@@ -9132,8 +9344,9 @@ int LuaScriptEngine::Lua_UI_measureText(lua_State* L) {
     if (lua_isstring(L, 4)) {
         key.family = lua_tostring(L, 4);
     }
+    const float letterSpacing = static_cast<float>(luaL_optnumber(L, 5, 0.0));
     const std::string root = engine ? engine->m_ProjectRoot.generic_string() : std::string();
-    const auto measure = Hephaestus::HephaestusUI::MeasureHUIText(root, text, key);
+    const auto measure = Hephaestus::HephaestusUI::MeasureHUIText(root, text, key, letterSpacing);
     lua_pushnumber(L, measure.width);
     lua_pushnumber(L, measure.inkLeft);
     lua_pushnumber(L, measure.inkRight);

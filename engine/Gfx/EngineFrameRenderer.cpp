@@ -257,6 +257,17 @@ void RenderCamera::GetForwardDirection(float& outX, float& outY, float& outZ) co
     outZ = std::sin(yawR) * std::cos(pitchR);
 }
 
+Ray RenderCamera::ViewRay(float aspect, float u, float v) const
+{
+    constexpr float DEG_TO_RAD = 3.1415926535f / 180.0f;
+    Mat4 view, projection;
+    Hephaestus::MakeCameraViewProjection(Vec3(positionX, positionY, positionZ), yawDeg * DEG_TO_RAD,
+                                         pitchDeg * DEG_TO_RAD, rollDeg * DEG_TO_RAD,
+                                         projectionMode == ProjectionMode::Orthographic, fovDeg, orthoHalfExtent, aspect,
+                                         nearPlane, farPlane, view, projection);
+    return Hephaestus::CameraViewRay(view, projection, u, v);
+}
+
 bool EngineFrameRenderer::SupportsWireframe() const
 {
     return m_pipeline && m_pipeline->HasWireframePipeline();
@@ -1151,6 +1162,10 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     m_pacedFrameSeconds = m_hasPacedTime ? std::chrono::duration<double>(pacedNow - m_lastPacedTime).count() : 0.0;
     m_lastPacedTime = pacedNow;
     m_hasPacedTime = true;
+    // Before this image's descriptors are written and any material is resolved: a target dropped here leaves none
+    // sampling it.
+    syncRenderTargets();
+    readBackRenderTargets();
     flushPendingTextureDescriptorUpdates(imageIndex);
     
     vkResetFences(m_device->device, 1, &m_inFlightFences[m_currentFrame]);
@@ -1239,8 +1254,6 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
         }
     }
 
-    // Before the overlay is prepared: it draws the images render targets fill.
-    syncRenderTargets();
     serviceScreenshots();
 
     // Prepare the runtime HUI overlay geometry/uploads (queue work is allowed
@@ -2565,6 +2578,11 @@ void EngineFrameRenderer::destroyRenderTargetPipeline()
     m_renderTargetSampler = VK_NULL_HANDLE;
 }
 
+namespace {
+// A render target's material texture slot key: no texture file's key starts with it.
+const std::string kRenderTargetTextureKey = "<render target>";
+} // namespace
+
 bool EngineFrameRenderer::createRenderTarget(const std::string& imageId, uint32_t width, uint32_t height)
 {
     RenderTargetGpu target;
@@ -2580,9 +2598,14 @@ bool EngineFrameRenderer::createRenderTarget(const std::string& imageId, uint32_
     image.samples = VK_SAMPLE_COUNT_1_BIT;
     image.tiling = VK_IMAGE_TILING_OPTIMAL;
     image.format = m_renderTargetFormat;
-    image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    image.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    // Drawn sRGB encoded into a UNORM image when the swapchain is UNORM: materials sample it through an sRGB view.
+    const bool srgbView = m_renderTargetFormat == VK_FORMAT_R8G8B8A8_UNORM;
+    if (srgbView) image.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     bool ok = vmaCreateImage(m_device->allocator, &image, &alloc, &target.colour, &target.colourAllocation, nullptr) ==
               VK_SUCCESS;
+    image.flags = 0;
     image.format = VK_FORMAT_D32_SFLOAT;
     image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     ok = ok && vmaCreateImage(m_device->allocator, &image, &alloc, &target.depth, &target.depthAllocation, nullptr) ==
@@ -2594,6 +2617,11 @@ bool EngineFrameRenderer::createRenderTarget(const std::string& imageId, uint32_
         view.format = m_renderTargetFormat;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         ok = vkCreateImageView(m_device->device, &view, nullptr, &target.colourView) == VK_SUCCESS;
+        target.materialView = target.colourView;
+        if (ok && srgbView) {
+            view.format = VK_FORMAT_R8G8B8A8_SRGB;
+            ok = vkCreateImageView(m_device->device, &view, nullptr, &target.materialView) == VK_SUCCESS;
+        }
     }
     if (ok) {
         view.image = target.depth;
@@ -2654,6 +2682,7 @@ bool EngineFrameRenderer::createRenderTarget(const std::string& imageId, uint32_
     if (m_uiOverlay) {
         m_uiOverlay->SetExternalImage(imageId, target.colour, target.colourView, m_renderTargetSampler, width, height);
     }
+    m_materialCache.Retry(); // materials that named it before it existed
     return true;
 }
 
@@ -2663,8 +2692,23 @@ void EngineFrameRenderer::destroyRenderTarget(const std::string& imageId)
     if (found == m_renderTargets.end()) return;
     vkDeviceWaitIdle(m_device->device); // the UI or a frame in flight may still use it
     if (m_uiOverlay) m_uiOverlay->RemoveExternalImage(imageId);
+    // A material slot sampling it samples the blank texture instead, written before any frame binds its set again.
+    if (const auto slot = m_materialTextureLookup.find(kRenderTargetTextureKey + imageId);
+        slot != m_materialTextureLookup.end()) {
+        MaterialTextureSlot& material = m_materialTextureSlots[slot->second];
+        material.descriptor.sampler = m_dummyTexture.sampler;
+        material.descriptor.imageView = m_dummyTexture.imageView;
+        material.key.clear();
+        material.lastUsedFrame = 0; // free for the next texture
+        for (auto& pending : m_pendingTextureSlotUpdates) pending.push_back(slot->second);
+        m_materialTextureLookup.erase(slot);
+        m_materialCache.Invalidate(); // compiled materials hold the slot's number, which another texture may get
+    }
     RenderTargetGpu& target = found->second;
     if (target.framebuffer) vkDestroyFramebuffer(m_device->device, target.framebuffer, nullptr);
+    if (target.materialView && target.materialView != target.colourView) {
+        vkDestroyImageView(m_device->device, target.materialView, nullptr);
+    }
     if (target.colourView) vkDestroyImageView(m_device->device, target.colourView, nullptr);
     if (target.depthView) vkDestroyImageView(m_device->device, target.depthView, nullptr);
     if (target.colour) vmaDestroyImage(m_device->allocator, target.colour, target.colourAllocation);
@@ -2725,6 +2769,134 @@ void EngineFrameRenderer::syncRenderTargets()
     }
 }
 
+uint32_t EngineFrameRenderer::renderTargetMaterialSlot(const std::string& imageId)
+{
+    const auto target = m_renderTargets.find(imageId);
+    if (target == m_renderTargets.end() || !m_renderTargetSampler) return kNoMaterialTextureSlot;
+    const std::string key = kRenderTargetTextureKey + imageId;
+    if (const auto found = m_materialTextureLookup.find(key); found != m_materialTextureLookup.end()) {
+        m_materialTextureSlots[found->second].lastUsedFrame = m_frameSerial;
+        return found->second;
+    }
+    uint32_t slotIndex;
+    if (!findTextureSlot(slotIndex)) return m_defaultMaterialTextureSlot;
+    MaterialTextureSlot slot;
+    slot.valid = true;
+    slot.descriptor = {m_renderTargetSampler, target->second.materialView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    slot.key = key;
+    slot.prepared = true; // nothing for the asset pipeline to prepare
+    slot.lastUsedFrame = m_frameSerial;
+    return placeTextureSlot(slotIndex, std::move(slot));
+}
+
+namespace {
+// The UI blends premultiplied colour into a transparent target: undone here, in linear light for an sRGB image.
+void UnpremultiplyRgba(std::vector<uint8_t>& rgba, bool srgb)
+{
+    float toLinear[256];
+    for (int i = 0; i < 256; ++i) {
+        const float c = static_cast<float>(i) / 255.0f;
+        toLinear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+    }
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        const uint8_t a = rgba[i + 3];
+        if (a == 0 || a == 255) continue;
+        const float alpha = static_cast<float>(a) / 255.0f;
+        for (size_t k = 0; k < 3; ++k) {
+            float c = srgb ? toLinear[rgba[i + k]] : static_cast<float>(rgba[i + k]) / 255.0f;
+            c = std::min(1.0f, c / alpha);
+            if (srgb) c = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f;
+            rgba[i + k] = static_cast<uint8_t>(std::lround(c * 255.0f));
+        }
+    }
+}
+} // namespace
+
+void EngineFrameRenderer::readBackRenderTargets()
+{
+    std::vector<std::pair<std::string, std::string>> requests = RenderTargetRequests::Instance().TakeReadbackRequests();
+    for (const auto& [id, path] : requests) {
+        const auto found = m_renderTargets.find(id);
+        if (found == m_renderTargets.end() || !found->second.drawn) {
+            RenderTargetRequests::Instance().RequestReadback(id, path); // not drawn yet: a later frame
+            continue;
+        }
+        const RenderTargetGpu& target = found->second;
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(target.width) * target.height * 4;
+        VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        info.size = bytes;
+        info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo alloc{};
+        alloc.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        if (vmaCreateBuffer(m_device->allocator, &info, &alloc, &buffer, &allocation, nullptr) != VK_SUCCESS) {
+            std::cerr << "[EngineFrameRenderer] Render target '" << id << "' readback: no buffer\n";
+            continue;
+        }
+        VkCommandBufferAllocateInfo cmdAlloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cmdAlloc.commandPool = m_device->commandPool;
+        cmdAlloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cmdAlloc.commandBufferCount = 1;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        vkAllocateCommandBuffers(m_device->device, &cmdAlloc, &cmd);
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &begin);
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = target.colour;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barrier.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &barrier);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {target.width, target.height, 1};
+        vkCmdCopyImageToBuffer(cmd, target.colour, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &barrier);
+        vkEndCommandBuffer(cmd);
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cmd;
+        const bool copied = vkQueueSubmit(m_device->graphicsQueue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+                            vkQueueWaitIdle(m_device->graphicsQueue) == VK_SUCCESS;
+        vkFreeCommandBuffers(m_device->device, m_device->commandPool, 1, &cmd);
+        RenderTargetPixels pixels;
+        void* mapped = nullptr;
+        if (copied && vmaMapMemory(m_device->allocator, allocation, &mapped) == VK_SUCCESS) {
+            vmaInvalidateAllocation(m_device->allocator, allocation, 0, VK_WHOLE_SIZE);
+            const auto* source = static_cast<const uint8_t*>(mapped);
+            pixels.rgba.assign(source, source + bytes);
+            pixels.width = target.width;
+            pixels.height = target.height;
+            vmaUnmapMemory(m_device->allocator, allocation);
+        }
+        vmaDestroyBuffer(m_device->allocator, buffer, allocation);
+        if (pixels.rgba.empty()) {
+            std::cerr << "[EngineFrameRenderer] Render target '" << id << "' readback failed\n";
+            continue;
+        }
+        UnpremultiplyRgba(pixels.rgba, m_renderTargetFormat == VK_FORMAT_R8G8B8A8_SRGB);
+        if (path.empty()) {
+            RenderTargetRequests::Instance().StorePixels(id, std::move(pixels));
+            continue;
+        }
+        std::string error;
+        if (!WriteScaledPng(pixels.rgba.data(), pixels.width, pixels.height, 0, path, error, true)) {
+            std::cerr << "[EngineFrameRenderer] Render target '" << id << "' to " << path << ": " << error << "\n";
+        }
+    }
+}
+
 void EngineFrameRenderer::collectRenderTargetDraws(const RenderScene& scene, const RenderObject& object)
 {
     const std::string& target = scene.Path(object.renderTarget);
@@ -2753,9 +2925,17 @@ void EngineFrameRenderer::recordRenderTargets(VkCommandBuffer cmd, uint32_t imag
     if (m_renderTargets.empty() || !m_renderTargetPipeline) return;
     const std::map<std::string, RenderTargetRequest> requests = RenderTargetRequests::Instance().Snapshot();
     constexpr float kDegreesToRadians = 3.14159265f / 180.0f;
-    for (const auto& [id, target] : m_renderTargets) {
+    for (auto& [id, target] : m_renderTargets) {
         const auto request = requests.find(id);
         if (request == requests.end()) continue;
+        if (request->second.ui) {
+            if (m_uiOverlay && m_uiOverlay->RecordTarget(cmd, imageIndex, id, m_renderTargetPass, target.framebuffer,
+                                                         target.width, target.height, !target.drawn)) {
+                target.drawn = true;
+            }
+            continue;
+        }
+        target.drawn = true;
         VkClearValue clears[2]{};
         clears[0].color = {{0.0f, 0.0f, 0.0f, 0.0f}};
         clears[1].depthStencil = {1.0f, 0};
@@ -4069,31 +4249,17 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderScene
     float pitchR = camera.pitchDeg * DEG_TO_RAD;
     
     Vec3 position{camera.positionX, camera.positionY, camera.positionZ};
-    Vec3 front{
-        std::cos(yawR) * std::cos(pitchR),
-        std::sin(pitchR),
-        std::sin(yawR) * std::cos(pitchR)
-    };
-    front = vnorm(front);
     const float rollR = camera.rollDeg * DEG_TO_RAD;
     const Mat4 viewFrame = Hephaestus::MakeCameraViewFrame(position, yawR, pitchR, rollR);
-    const Vec3 up = rollR == 0.0f ? Vec3{0.0f, 1.0f, 0.0f} : Vec3{viewFrame.m[4], viewFrame.m[5], viewFrame.m[6]};
     
     UniformBufferObject ubo{};
-    ubo.view = Mat4::LookAt(position, vadd(position, front), up);
-    
     uint32_t safeWidth = std::max(m_swapchain->extent.width, 1u);
     uint32_t safeHeight = std::max(m_swapchain->extent.height, 1u);
     float aspect = static_cast<float>(safeWidth) / static_cast<float>(safeHeight);
-    
-    if (camera.projectionMode == ProjectionMode::Orthographic) {
-        const float halfH = std::max(camera.orthoHalfExtent, 0.01f);
-        const float halfW = halfH * aspect;
-        ubo.proj = Mat4::Orthographic(-halfW, halfW, -halfH, halfH, camera.nearPlane, camera.farPlane);
-    } else {
-        const float fovDeg = (camera.fovDeg > 0.1f) ? camera.fovDeg : 60.0f;
-        ubo.proj = Mat4::Perspective(fovDeg * DEG_TO_RAD, aspect, camera.nearPlane, camera.farPlane);
-    }
+    Hephaestus::MakeCameraViewProjection(position, yawR, pitchR, rollR,
+                                         camera.projectionMode == ProjectionMode::Orthographic, camera.fovDeg,
+                                         camera.orthoHalfExtent, aspect, camera.nearPlane, camera.farPlane, ubo.view,
+                                         ubo.proj);
     ubo.viewPos = position;
     m_view.view = ubo.view;
     m_view.projection = ubo.proj;
@@ -4110,7 +4276,7 @@ void EngineFrameRenderer::updateCameraUBO(uint32_t imageIndex, const RenderScene
         }
     }
     key.position = position;
-    key.forward = front;
+    key.forward = vnorm(Hephaestus::CameraViewForward(yawR, pitchR));
     key.focalScale = std::fabs(ubo.proj.m[5]);
     key.perspective = camera.projectionMode != ProjectionMode::Orthographic;
     m_view.cut = !m_view.hasPrevious || IsCameraCut(m_view.key, key);
@@ -5370,7 +5536,8 @@ void EngineFrameRenderer::markTexturesInUse()
         if (!m_materialRegistry.IsLive(id)) continue;
         const auto& data = *reinterpret_cast<const MaterialUBO*>(m_materialRegistry.Data(id));
         for (const uint32_t slot : {data.albedoTextureIndex, data.normalTextureIndex, data.roughnessTextureIndex,
-                                    data.metallicTextureIndex, data.aoTextureIndex, data.lightmapTextureIndex}) {
+                                    data.metallicTextureIndex, data.aoTextureIndex, data.lightmapTextureIndex,
+                                    data.emissiveTextureIndex}) {
             mark(slot);
         }
         for (const uint32_t slot : data.graphTextureSlots) mark(slot);
@@ -5400,6 +5567,7 @@ void ForEachMaterialTexture(const RenderMaterial& material, Fn&& fn)
     map(material.useMetallicTexture, material.metallicTexturePath, Mask);
     map(material.useAoTexture, material.aoTexturePath, Mask);
     map(material.useLightmap, material.lightmapTexturePath, Colour);
+    map(material.useEmissiveTexture, material.emissiveTexturePath, Colour);
     for (const MaterialLayer& layer : material.layers) {
         for (const std::string& frame : layer.frames) map(true, frame, Colour);
     }
@@ -5565,6 +5733,8 @@ bool EngineFrameRenderer::findTextureSlot(uint32_t& slot)
 uint32_t EngineFrameRenderer::ensureMaterialTextureSlot(const std::string& rawPath, Hephaestus::TextureUsage usage)
 {
     if (rawPath.empty()) return m_defaultMaterialTextureSlot;
+    // shortcut: a render target is sampled sRGB decoded whatever the usage; fine for colour and emissive.
+    if (const uint32_t target = renderTargetMaterialSlot(rawPath); target != kNoMaterialTextureSlot) return target;
     const std::string key = MaterialTextureKey(rawPath, usage);
     if (const auto existing = m_materialTextureLookup.find(key); existing != m_materialTextureLookup.end()) {
         m_materialTextureSlots[existing->second].lastUsedFrame = m_frameSerial;
@@ -5620,6 +5790,14 @@ uint32_t EngineFrameRenderer::commitTexture(const LoadedTexture& loaded)
     newSlot.lastUsedFrame = m_frameSerial;
     if (!newSlot.prepared) requestPreparation(loaded);
 
+    slotIndex = placeTextureSlot(slotIndex, std::move(newSlot));
+    std::cout << "[EngineFrameRenderer] Loaded material texture [" << slotIndex << "]: " << loaded.file << "\n";
+    return slotIndex;
+}
+
+uint32_t EngineFrameRenderer::placeTextureSlot(uint32_t slotIndex, MaterialTextureSlot newSlot)
+{
+    const std::string key = newSlot.key;
     if (slotIndex != kNoMaterialTextureSlot) {
         // The idle texture's view stays alive until every descriptor set has been rewritten to the new one.
         MaterialTextureSlot& old = m_materialTextureSlots[slotIndex];
@@ -5630,15 +5808,13 @@ uint32_t EngineFrameRenderer::commitTexture(const LoadedTexture& loaded)
         slotIndex = static_cast<uint32_t>(m_materialTextureSlots.size());
         m_materialTextureSlots.push_back(std::move(newSlot));
     }
-    m_materialTextureLookup.emplace(loaded.key, slotIndex);
+    m_materialTextureLookup.emplace(key, slotIndex);
 
     // Defer descriptor writes and apply them when each swapchain image is acquired.
     // This avoids updating descriptor sets that may still be in flight on the GPU.
     for (auto& pending : m_pendingTextureSlotUpdates) {
         pending.push_back(slotIndex);
     }
-
-    std::cout << "[EngineFrameRenderer] Loaded material texture [" << slotIndex << "]: " << loaded.file << "\n";
     return slotIndex;
 }
 
@@ -7383,7 +7559,6 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
 {
     const bool cameraView = m_outerSwapchain != nullptr;
     if (!cameraView) {
-        syncRenderTargets();
         serviceScreenshots();
     }
     VkClearValue clearValues[3];

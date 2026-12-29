@@ -438,6 +438,7 @@ add_library(HephaestusFoundation STATIC
     engine/Scene/Json.cpp
     engine/Assets/DerivedDataCache.cpp
     engine/Assets/TextureFormat.cpp
+    engine/Assets/ImageDecode.cpp
     engine/Assets/NativeAssets.cpp
     engine/Assets/MeshLod.cpp
     engine/Assets/DetailBake.cpp
@@ -468,6 +469,10 @@ target_include_directories(HephaestusFoundation PUBLIC
 target_link_libraries(HephaestusFoundation PUBLIC HephaestusPluginCore HephaestusMaterialCore Vulkan::Vulkan glfw ufbx meshoptimizer xatlas)
 # Its block decoders only: a GPU without block-compressed sampling gets prepared textures decompressed (TextureFormat).
 target_link_libraries(HephaestusFoundation PRIVATE CMP_Core)
+# crn_decomp.h (included by ImageDecode) relies on type punning that strict aliasing would break.
+if(NOT MSVC)
+    set_source_files_properties(engine/Assets/ImageDecode.cpp PROPERTIES COMPILE_OPTIONS -fno-strict-aliasing)
+endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(HephaestusFoundation PUBLIC ${CMAKE_DL_LIBS} m pthread)
 endif()
@@ -550,6 +555,8 @@ add_library(HephaestusRuntime STATIC
     engine/UI/HephaestusUI/UIInputRouter.cpp
     engine/UI/HephaestusUI/UILayout.cpp
     engine/UI/HephaestusUI/UIPanel.cpp
+    engine/UI/HephaestusUI/UIPath.cpp
+    engine/UI/HephaestusUI/UICanvasTargets.cpp
     engine/UI/HephaestusUI/UIRenderer.cpp
     engine/UI/HephaestusUI/UIScreen.cpp
     engine/UI/HephaestusUI/UISimpleMenuExample.cpp
@@ -1110,8 +1117,13 @@ if(HEPHAESTUS_USE_QT)
                 COMMAND "${_store_qt_bin}/windeployqt.exe" $<IF:$<CONFIG:Debug>,--debug,--release>
                     --dir "$<TARGET_FILE_DIR:HephaestusStoreBrowser>" --no-compiler-runtime --no-opengl-sw
                     --no-system-d3d-compiler --no-system-dxc-compiler --no-quick-import --no-translations
-                    --skip-plugin-types generic,networkinformation,platforminputcontexts,qmltooling,position,tls
+                    --skip-plugin-types generic,networkinformation,platforminputcontexts,qmltooling,position,tls,vectorimageformats
                     "$<TARGET_FILE:HephaestusStoreBrowser>"
+                # Qt Lottie is GPLv3 or commercial only; also clears copies an earlier deploy left behind.
+                COMMAND ${CMAKE_COMMAND} -E rm -rf
+                    "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/vectorimageformats"
+                    "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/Qt6Lottie.dll"
+                    "$<TARGET_FILE_DIR:HephaestusStoreBrowser>/Qt6LottieVectorImageGenerator.dll"
                 # Chromium falls back to English; the other 50 MB of locales are left out.
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${_store_qt_bin}/../translations/qtwebengine_locales/en-US.pak"
@@ -1984,6 +1996,16 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         COMMAND IniFileTests
     )
 
+    add_executable(ImageDecodeTests
+        engine/Tests/ImageDecodeTests.cpp
+    )
+    target_link_libraries(ImageDecodeTests PRIVATE HephaestusRuntime)
+    target_include_directories(ImageDecodeTests PRIVATE engine extern)
+    add_test(
+        NAME ImageDecode
+        COMMAND ImageDecodeTests
+    )
+
     add_executable(TextureDownscaleTests
         engine/Tests/TextureDownscaleTests.cpp
     )
@@ -2502,6 +2524,12 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     add_test(NAME RenderRegression COMMAND RenderRegressionTests ${CMAKE_CURRENT_SOURCE_DIR}
              WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
     set_tests_properties(RenderRegression PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+
+    add_executable(UIRenderTargetTests engine/Tests/UIRenderTargetTests.cpp)
+    target_link_libraries(UIRenderTargetTests PRIVATE HephaestusRuntime)
+    target_include_directories(UIRenderTargetTests PRIVATE engine extern extern/entt/single_include)
+    add_test(NAME UIRenderTarget COMMAND UIRenderTargetTests WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
+    set_tests_properties(UIRenderTarget PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
     add_executable(AnimationCurveTests
         engine/Tests/AnimationCurveTests.cpp

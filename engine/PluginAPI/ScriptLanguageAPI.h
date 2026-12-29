@@ -79,6 +79,22 @@ typedef struct HPRaycastHit {
     HPEntityId entity; /* 0 when the hit has no entity. */
 } HPRaycastHit;
 
+/* Result of HPScriptHostAPI.meshRaycast: where a ray met a mesh made by
+   meshCreate. `section` is the mesh section hit and `triangle` the triangle
+   within it (its indices are 3 * triangle .. 3 * triangle + 2 of that
+   section's indices); `barycentric` are the weights of its second and third
+   corners and `uv` its texture coordinate there. `normal` is the triangle's
+   world facing (counter-clockwise front), unit length. */
+typedef struct HPMeshHit {
+    HPVec3 point;
+    HPVec3 normal;
+    float distance;
+    uint32_t section;
+    uint32_t triangle;
+    float barycentric[2];
+    float uv[2];
+} HPMeshHit;
+
 /* Lens of a Camera component. Field of view in degrees. */
 typedef struct HPCameraLens {
     float fieldOfView;
@@ -105,7 +121,8 @@ typedef enum HPUIWidgetKind {
     HP_UI_IMAGE = 3,
     HP_UI_VERTICAL_BOX = 4,
     HP_UI_HORIZONTAL_BOX = 5,
-    HP_UI_GRID = 6
+    HP_UI_GRID = 6,
+    HP_UI_PATH = 7 /* filled outlines: uiSetPathContours (check structSize); colour from HP_UI_BACKGROUND_COLOR */
 } HPUIWidgetKind;
 
 /* What HPScriptHostAPI.uiSet changes, one per Lua UI.set* function, with the
@@ -145,7 +162,10 @@ typedef enum HPUIProperty {
     HP_UI_FOCUSED = 31,          /* BOOL, buttons */
     HP_UI_CHILD_ALIGNMENT = 32,  /* STRING, boxes: left, center, right / top, center, bottom */
     HP_UI_IMAGE_SCALE_MODE = 33, /* STRING: stretch, fit, fill, center */
-    HP_UI_IMAGE_TINT = 34        /* VEC4 */
+    HP_UI_IMAGE_TINT = 34,       /* VEC4 */
+    HP_UI_FONT_FAMILY = 35,      /* STRING: a family name, or a .ttf/.otf file (absolute, or under the project, its
+                                    assets or assets/fonts folder); an engine without it returns 0 */
+    HP_UI_LETTER_SPACING = 36    /* NUMBER: extra space after each character in layout units (negative tightens) */
 } HPUIProperty;
 
 /* A vertex of a mesh made at runtime (HPScriptHostAPI.meshCreate). Positions
@@ -575,6 +595,58 @@ typedef struct HPScriptHostAPI {
        upscaler) over the game; the player closes it with Close, Escape or a pad's B. Does nothing where the host
        has no such screen (the editor). */
     void (*graphicsOpenSettings)(void* host);
+    /* Appended; check structSize. Decodes an image file held in memory to RGBA8 (rows top to bottom) and hands the
+       pixels to `sink` once, valid only during the call: CRN (crunch), DDS (BC1 to BC5, BC7, 32-bit RGBA or BGRA) or
+       PNG, JPEG, TGA, BMP, PSD and GIF, recognised by signature. Only the top level of a mipmapped or cube file is
+       decoded, and channels come out as stored (a swizzled format is not unswizzled; BC4 is grey, BC5 has blue 0).
+       Returns 1, or 0 with a message for an unsupported or damaged file. */
+    int32_t (*imageDecode)(void* host, const void* data, size_t size,
+                           void (*sink)(void* user, uint32_t width, uint32_t height, const uint8_t* rgba), void* user,
+                           char* error, size_t errorSize);
+    /* Appended; check structSize. Replaces the outlines of an HP_UI_PATH widget and triangulates them once: contour
+       i is contourSizes[i] points, read in order from `points` as x, y pairs in the widget's local layout units (0, 0
+       is its top-left corner). Each contour is a simple polygon (concave allowed, either winding) filled with the
+       widget's background colour and antialiased; contours do not cut holes in each other unless uiSetPathFillRule
+       says so. Returns 1, or 0 with nothing changed when `widget` is not a path. */
+    int32_t (*uiSetPathContours)(void* host, uint32_t widget, const float* points, const uint32_t* contourSizes,
+                                 uint32_t contourCount);
+    /* Appended; check structSize. UI drawn into a render target. uiScreenSetRenderTarget draws `screen` off-screen
+       into the render target `imageId`, width x height pixels (1 to 4096) laid out one layout unit per pixel, instead
+       of onto the view; it takes no mouse input there. An Image widget whose image id is `imageId` shows it, and so
+       does a material whose base colour or emissive texture path is `imageId` (colours premultiplied by alpha, so
+       transparent parts are black). everyFrame 1 redraws it every frame; 0 draws it at the next update and again
+       after each call, for a picture that changes rarely. NULL or "" puts the screen back on the view. Returns 1, or
+       0 with nothing changed.
+       renderTargetSave writes a render target's picture as a PNG at `path` (UTF-8; its folder is made), with its
+       transparency, once a frame has drawn it: a frame or two later. Returns 1 when asked, 0 for no such target.
+       renderTargetReadPixels asks for a render target's pixels and returns 0 until they are back (call it again on a
+       later frame), then 1 with width * height * 4 bytes copied into `rgba`: RGBA8, rows top to bottom, straight
+       alpha, sRGB colours. It returns -1 for no such target, or with *width and *height set when rgbaSize is too
+       small (the pixels are kept for the next call). Each call after a 1 asks for a new picture. */
+    int32_t (*uiScreenSetRenderTarget)(void* host, uint32_t screen, const char* imageId, uint32_t width,
+                                       uint32_t height, int32_t everyFrame);
+    int32_t (*renderTargetSave)(void* host, const char* imageId, const char* path);
+    int32_t (*renderTargetReadPixels)(void* host, const char* imageId, uint8_t* rgba, size_t rgbaSize,
+                                      uint32_t* width, uint32_t* height);
+    /* Appended; check structSize. Picking. viewRay writes the world ray (engine units, unit-length direction,
+       starting on the near plane) through the point (x, y) of the view in layout units, as uiGetMousePosition
+       gives them, from the camera the view is drawn with this frame. Returns 1, or 0 with nothing written when there
+       is no view.
+       meshRaycast finds the closest hit along origin + t * direction (t in (0, maxDistance], direction normalised
+       first) on the triangles of a mesh made by meshCreate, at its entity's world transform, whether or not it is
+       visible, both sides of each triangle. The first call after meshCreate or meshUpdate builds a search structure
+       over the mesh's triangles; the engine keeps a copy of their positions and texture coordinates for this,
+       about 60 bytes a triangle. Returns 1 with `out` filled, or 0 for a miss, a zero direction or an entity
+       meshCreate did not make. */
+    int32_t (*viewRay)(void* host, float x, float y, HPVec3* origin, HPVec3* direction);
+    int32_t (*meshRaycast)(void* host, HPEntityId entity, HPVec3 origin, HPVec3 direction, float maxDistance,
+                           HPMeshHit* out);
+    /* Appended; check structSize. How an HP_UI_PATH widget's contours fill, as SVG's fill-rule: "nonzero" or
+       "evenodd" let a contour inside another cut a hole (a ring, a dial; one inside the hole fills again), with
+       contours that nest but don't cross; "union", the default, fills every contour on its own. The contours set
+       are triangulated again now. Returns 1, or 0 with nothing changed for another name or a widget that isn't a
+       path. */
+    int32_t (*uiSetPathFillRule)(void* host, uint32_t widget, const char* rule);
 } HPScriptHostAPI;
 
 typedef enum HPTimelineAction {

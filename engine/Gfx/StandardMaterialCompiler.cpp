@@ -156,6 +156,9 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
     uint32_t useLightmap = 0, lightmapSlot = fallback;
     texture(s.lightmap, useLightmap, lightmapSlot);
     out.lightmapTextureIndex = useLightmap ? lightmapSlot : 0u;
+    uint32_t useEmissive = 0, emissiveSlot = fallback;
+    texture(s.emissionTexture, useEmissive, emissiveSlot);
+    out.emissiveTextureIndex = useEmissive ? emissiveSlot : 0u;
     if (blocks && !s.layers.empty()) {
         std::array<LayerValue, kMaxMaterialLayers * kStandardLayerVec4s> packed{};
         out.layerCount = static_cast<uint32_t>(std::min(s.layers.size(), kMaxMaterialLayers));

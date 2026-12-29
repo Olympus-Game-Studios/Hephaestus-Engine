@@ -15,17 +15,21 @@ public:
     [[nodiscard]] float GetPointSize() const { return m_PointSize; }
     [[nodiscard]] bool IsBold() const { return m_Bold; }
     [[nodiscard]] bool IsItalic() const { return m_Italic; }
+    /// Extra space after each character, in layout units (negative tightens).
+    [[nodiscard]] float GetLetterSpacing() const { return m_LetterSpacing; }
 
     void SetFamilyName(std::string familyName) { m_FamilyName = std::move(familyName); }
     void SetPointSize(float pointSize) { m_PointSize = pointSize; }
     void SetBold(bool bold) { m_Bold = bold; }
     void SetItalic(bool italic) { m_Italic = italic; }
+    void SetLetterSpacing(float spacing) { m_LetterSpacing = spacing; }
 
 private:
     std::string m_FamilyName = "Default";
     float m_PointSize = 16.0f;
     bool m_Bold = false;
     bool m_Italic = false;
+    float m_LetterSpacing = 0.0f;
 };
 
 class UIFontRegistry {

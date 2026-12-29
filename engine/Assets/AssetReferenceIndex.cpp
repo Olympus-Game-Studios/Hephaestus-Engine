@@ -79,7 +79,7 @@ AssetReferenceFieldKind FieldKindFromKey(const std::string& key) {
     }
     if (key == "albedoTexturePath" || key == "normalTexturePath" ||
         key == "roughnessTexturePath" || key == "metallicTexturePath" ||
-        key == "aoTexturePath" || key == "lightmapTexturePath") {
+        key == "aoTexturePath" || key == "lightmapTexturePath" || key == "emissiveTexturePath") {
         return AssetReferenceFieldKind::TexturePath;
     }
     if (key == "scriptPath") {
@@ -412,6 +412,7 @@ void CollectFallbackSceneKeys(CollectContext& ctx, const std::string& text) {
         "metallicTexturePath",
         "aoTexturePath",
         "lightmapTexturePath",
+        "emissiveTexturePath",
         "scriptPath",
         "clipPath",
         "hdriPath",

@@ -651,6 +651,8 @@ private:
     bool uploadTexture(VulkanTexture& texture, const LoadedTexture& loaded);
     /// A slot for a new texture: kNoMaterialTextureSlot appends one. False when every slot is in use.
     bool findTextureSlot(uint32_t& slot);
+    /// Puts a texture in the slot findTextureSlot gave, for its key; every image's descriptors follow.
+    uint32_t placeTextureSlot(uint32_t slotIndex, MaterialTextureSlot newSlot);
     uint32_t commitTexture(const LoadedTexture& loaded); ///< the default's slot when it cannot be uploaded
     void replaceWithPrepared(const LoadedTexture& loaded);
     void requestTexture(const std::string& key, const std::string& file, Hephaestus::TextureUsage usage);
@@ -1054,10 +1056,12 @@ private:
         VkImage colour = VK_NULL_HANDLE;
         VmaAllocation colourAllocation = VK_NULL_HANDLE;
         VkImageView colourView = VK_NULL_HANDLE;
+        VkImageView materialView = VK_NULL_HANDLE; // sRGB decoding, for materials: colourView or an sRGB view of it
         VkImage depth = VK_NULL_HANDLE;
         VmaAllocation depthAllocation = VK_NULL_HANDLE;
         VkImageView depthView = VK_NULL_HANDLE;
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
+        bool drawn = false; // has a picture (a new image is transparent)
     };
     struct RenderTargetDraw {
         std::string target;
@@ -1076,8 +1080,13 @@ private:
     void destroyRenderTargetPipeline(); // and every render target
     bool createRenderTarget(const std::string& imageId, uint32_t width, uint32_t height);
     void destroyRenderTarget(const std::string& imageId);
+    // Before this frame's descriptors are written: a target dropped here leaves no material sampling it.
     void syncRenderTargets();
     void collectRenderTargetDraws(const RenderScene& scene, const RenderObject& object);
+    // A material texture slot sampling the render target `imageId`, or kNoMaterialTextureSlot without one.
+    uint32_t renderTargetMaterialSlot(const std::string& imageId);
+    // RenderTargetRequests readbacks of drawn targets, copied and waited for at once (they are rare).
+    void readBackRenderTargets();
     // ScreenshotRequests: one at a time through the frame capture, written when its pixels are back.
     void serviceScreenshots();
     bool m_screenshotCapturing = false;

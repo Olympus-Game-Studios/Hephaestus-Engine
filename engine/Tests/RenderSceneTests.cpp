@@ -128,7 +128,8 @@ void EveryMaterialFieldIsCompared()
         [](MaterialComponent& m) { m.useWorldAlignedTexture = true; }, [](MaterialComponent& m) { m.albedoTexturePath = "a"; },
         [](MaterialComponent& m) { m.normalTexturePath = "a"; }, [](MaterialComponent& m) { m.roughnessTexturePath = "a"; },
         [](MaterialComponent& m) { m.metallicTexturePath = "a"; }, [](MaterialComponent& m) { m.aoTexturePath = "a"; },
-        [](MaterialComponent& m) { m.lightmapTexturePath = "a"; }, [](MaterialComponent& m) { m.layers.resize(1); },
+        [](MaterialComponent& m) { m.lightmapTexturePath = "a"; }, [](MaterialComponent& m) { m.emissiveTexturePath = "a"; },
+        [](MaterialComponent& m) { m.useEmissiveTexture = true; }, [](MaterialComponent& m) { m.layers.resize(1); },
         [](MaterialComponent& m) { m.deformWave.phase = 1.0f; }, [](MaterialComponent& m) { m.deformSpread = 1.0f; }};
     CHECK(MaterialComponent() == MaterialComponent());
     for (const Change change : changes) {

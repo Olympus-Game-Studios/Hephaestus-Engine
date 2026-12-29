@@ -404,6 +404,7 @@ void CollectMaterialTextures(const nlohmann::json& json, std::map<std::string, s
     static const std::pair<const char*, const char*> kKeys[] = {
         {"albedoTexturePath", "Colour"}, {"normalTexturePath", "TangentNormal"}, {"roughnessTexturePath", "Mask"},
         {"metallicTexturePath", "Mask"}, {"aoTexturePath", "Mask"},          {"lightmapTexturePath", "Colour"},
+        {"emissiveTexturePath", "Colour"},
         {"hdriPath", "Environment"}};
     if (json.is_object()) {
         for (const auto& [key, usage] : kKeys) {
