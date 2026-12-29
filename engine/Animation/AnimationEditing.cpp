@@ -684,7 +684,7 @@ bool SameTrack(const AnimationTrack& a, const AnimationTrack& b)
     };
     if (a.kind != b.kind || a.name != b.name || a.slot != b.slot || a.childPath != b.childPath || a.property != b.property ||
         a.muted != b.muted || a.solo != b.solo || a.locked != b.locked || a.colour != b.colour || a.group != b.group ||
-        a.rotationMode != b.rotationMode) {
+        a.rotationMode != b.rotationMode || a.faceTravel != b.faceTravel) {
         return false;
     }
     const MotionSettings &ma = a.motion, &mb = b.motion;
@@ -735,6 +735,41 @@ double LastKeyTime(const AnimationAsset& asset)
 }
 
 // ── Baking and recording ─────────────────────────────────────────────────────
+
+float Smoothing(const AnimationTrack& track)
+{
+    for (const AnimationCurve& curve : track.curves) {
+        for (const CurveModifier& m : curve.modifiers) {
+            if (m.type == CurveModifierType::LegacySmoothing) return m.amount;
+        }
+    }
+    return 0.0f;
+}
+
+bool SetSmoothing(AnimationAsset& asset, uint32_t track, float amount)
+{
+    if (track >= asset.tracks.size()) return false;
+    amount = std::clamp(amount, 0.0f, 100.0f);
+    bool changed = false;
+    for (AnimationCurve& curve : asset.tracks[track].curves) {
+        if (curve.keys.empty()) continue;
+        auto& mods = curve.modifiers;
+        const auto it = std::find_if(mods.begin(), mods.end(), [](const CurveModifier& m) { return m.type == CurveModifierType::LegacySmoothing; });
+        if (amount <= 0.0f) {
+            if (it == mods.end()) continue;
+            mods.erase(it);
+        } else if (it == mods.end()) {
+            // First, so the other modifiers (noise, springs) move the smoothed path rather than being smoothed away.
+            mods.insert(mods.begin(), {CurveModifierType::LegacySmoothing, amount});
+        } else if (it->amount != amount) {
+            it->amount = amount;
+        } else {
+            continue;
+        }
+        changed = true;
+    }
+    return changed;
+}
 
 size_t BakeModifiers(AnimationAsset& asset, uint32_t track, double frameRate, double from, double to)
 {

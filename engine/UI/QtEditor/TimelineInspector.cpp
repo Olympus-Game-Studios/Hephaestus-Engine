@@ -39,10 +39,7 @@ TimelineInspector::TimelineInspector(EditorContext* ctx, entt::entity entity, QW
     m_summary->setWordWrap(true);
     auto* sequencer = new QPushButton(tr("Open in Sequencer"), this);
     sequencer->setToolTip(tr("Animate with the Sequencer: any property of any object, curves, layers and Quick Animate"));
-    auto* open = new QPushButton(tr("Open in Timeline"), this);
-    open->setToolTip(tr("Edit the tracks made with the old Timeline panel (the Sequencer can take them over)"));
-    m_openTimeline = open;
-    for (QWidget* widget : std::initializer_list<QWidget*>{ m_duration, m_speed, m_loop, m_playOnStart, m_startTrigger, m_blockInput, m_skippable, m_summary, sequencer, open }) {
+    for (QWidget* widget : std::initializer_list<QWidget*>{ m_duration, m_speed, m_loop, m_playOnStart, m_startTrigger, m_blockInput, m_skippable, m_summary, sequencer }) {
         layout->addWidget(widget);
     }
 
@@ -81,7 +78,6 @@ TimelineInspector::TimelineInspector(EditorContext* ctx, entt::entity entity, QW
         ForEachTarget<TimelineComponent>([&](TimelineComponent& t, entt::entity) { t.skippable = v; });
         EndEdit();
     });
-    connect(open, &QPushButton::clicked, this, &TimelineInspector::openTimelineRequested);
     connect(sequencer, &QPushButton::clicked, this, &TimelineInspector::openSequencerRequested);
     Refresh();
 }
@@ -110,7 +106,6 @@ void TimelineInspector::Refresh()
         lines << tr("%n old Timeline track(s), ", nullptr, static_cast<int>(first->tracks.size())) + tr("%n key(s)", nullptr, static_cast<int>(keys));
     }
     m_summary->setText(lines.join(QLatin1Char('\n')));
-    if (m_openTimeline) m_openTimeline->setVisible(!first->tracks.empty());
     m_updating = false;
 }
 

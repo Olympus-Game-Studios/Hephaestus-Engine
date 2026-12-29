@@ -170,6 +170,7 @@ Json TrackToJson(const AnimationTrack& t)
     if (t.locked) out["locked"] = true;
     if (t.colour) out["colour"] = t.colour;
     if (!t.group.empty()) out["group"] = t.group;
+    if (t.faceTravel) out["faceTravel"] = true;
     switch (t.kind) {
     case AnimationTrackKind::Property:
     case AnimationTrackKind::Rotation: {
@@ -318,6 +319,7 @@ bool TrackFromJson(const Json& in, AnimationTrack& t, std::string& error)
     t.locked = in.value("locked", false);
     t.colour = in.value("colour", 0u);
     t.group = in.value("group", std::string());
+    t.faceTravel = in.value("faceTravel", false);
     const Json keys = in.value("keys", Json::array());
     switch (t.kind) {
     case AnimationTrackKind::Property:

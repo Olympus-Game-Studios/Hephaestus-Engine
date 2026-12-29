@@ -156,6 +156,8 @@ int main()
     ok &= Check(tracked.Ok() && director.GetComponent<TimelineComponent>().sequence.tracks[1].solo &&
                     director.GetComponent<TimelineComponent>().sequence.tracks[1].group == "Ship",
                 "animation.set_track sets solo, group and colour");
+    ok &= Check(!Call(service, "animation.set_track", {{"entity", directorId}, {"track", 1}, {"faceTravel", true}}).Ok(),
+                "animation.set_track refuses faceTravel on a track that is not Transform.position");
     auto layered = Call(service, "animation.set_layer", {{"entity", directorId}, {"fromTracks", {1}}, {"blend", "additive"}, {"weight", 0.5}});
     ok &= Check(layered.Ok() && director.GetComponent<TimelineComponent>().sequence.layers.size() == 1 &&
                     director.GetComponent<TimelineComponent>().sequence.layers[0].clip->tracks.size() == 1,

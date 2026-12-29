@@ -27,6 +27,8 @@ class KeyDiamond : public QToolButton
 public:
     /// `entity` gives the entity the row edits (it can change as the Inspector's selection does).
     KeyDiamond(std::function<entt::entity()> entity, std::string property, QWidget* parent);
+    /// One diamond for several properties at once (the whole transform).
+    KeyDiamond(std::function<entt::entity()> entity, std::vector<std::string> properties, QWidget* parent);
     QSize sizeHint() const override { return {16, 16}; }
     void UpdateState();
     const std::string& Property() const { return m_property; }
@@ -39,6 +41,7 @@ protected:
 private:
     std::function<entt::entity()> m_entity;
     std::string m_property;
+    std::vector<std::string> m_properties; ///< a group diamond's properties
     int m_state = 0;
     QTimer m_poll;
 };

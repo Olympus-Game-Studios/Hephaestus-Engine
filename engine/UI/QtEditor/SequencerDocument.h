@@ -88,6 +88,8 @@ public:
     /// audio sections in time while previewing (Play itself plays them through the runtime).
     std::function<AudioEngine*()> audio;
     double Duration() const;
+    /// Sets how long the sequence (or the open shot) is: one undo step. Keys after the end stay but do not play.
+    void SetDuration(double seconds);
     double FrameRate() const { return m_asset.frameRate > 0.0 ? m_asset.frameRate : 30.0; }
     double SnapTime(double time) const;
     bool Snapping() const { return m_snap; }
@@ -118,8 +120,14 @@ public:
     bool AutoKey() const { return m_autoKey; }
     void SetAutoKey(bool on);
     KeyState StateOf(entt::entity entity, const std::string& property) const;
+    /// Several properties as one (the whole transform): keyed here when all are, changed when any is.
+    KeyState StateOf(entt::entity entity, const std::vector<std::string>& properties) const;
     /// The Inspector's diamond: keys the property's current value at the playhead, or removes the key there.
     void ToggleKey(entt::entity entity, const std::string& property);
+    /// Keys them all at the playhead as one undo step, or removes their keys there when all are keyed.
+    void ToggleKeys(entt::entity entity, const std::vector<std::string>& properties);
+    /// Keys these properties of the entity at the playhead (one undo step), creating its sequence if needed.
+    void KeyProperties(entt::entity entity, const std::vector<std::string>& properties);
     /// Keys every animated property of the entity, or its transform when none is (the K shortcut).
     void KeySelection();
     bool QuickAnimate(entt::entity entity, AnimationEdit::QuickAnimation kind, QString* error = nullptr);

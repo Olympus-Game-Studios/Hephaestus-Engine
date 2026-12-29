@@ -25,7 +25,6 @@ public:
     void Refresh() override;
 
 signals:
-    void openTimelineRequested();
     void openSequencerRequested();
 
 private:
@@ -37,7 +36,6 @@ private:
     BoolPropertyEditor* m_skippable = nullptr;
     StringPropertyEditor* m_startTrigger = nullptr;
     QLabel* m_summary = nullptr;
-    QPushButton* m_openTimeline = nullptr;
 };
 
 } // namespace QtEditor

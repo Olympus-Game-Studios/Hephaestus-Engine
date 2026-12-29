@@ -83,6 +83,12 @@ void SetExtrapolation(AnimationAsset& asset, uint32_t track, int lane, std::opti
 /// and every local extreme. Returns how many were removed.
 size_t ReduceKeys(AnimationCurve& curve, float tolerance);
 
+/// A track's smoothing (0-100, the LegacySmoothing modifier on its keyed curves): 0 follows the keys, 50 is a smooth
+/// curve through every key, 100 moves straight from the first key to the last. The keys are kept.
+float Smoothing(const AnimationTrack& track);
+/// Sets the smoothing of every keyed curve of `track` (0 removes it). Returns false when nothing changed.
+bool SetSmoothing(AnimationAsset& asset, uint32_t track, float amount);
+
 /// Turns what a track's curve modifiers add into plain keys, one per frame at `frameRate` from `from` to `to` (the
 /// asset's whole length when to <= from), and removes the modifiers. Returns how many curves were baked.
 size_t BakeModifiers(AnimationAsset& asset, uint32_t track, double frameRate, double from = 0.0, double to = 0.0);

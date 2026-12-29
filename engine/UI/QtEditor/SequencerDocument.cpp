@@ -911,10 +911,29 @@ void SequencerDocument::EndTrailDrag(bool commit)
 
 double SequencerDocument::Duration() const
 {
-    const TimelineComponent* timeline = Timeline();
+    // A shot's length is its own; the Timeline's is the whole sequence's. Keys past the end don't stretch it, so a
+    // sequence can be made shorter than its keys.
+    const TimelineComponent* timeline = m_shotStack.empty() ? Timeline() : nullptr;
     double duration = timeline ? timeline->duration : 0.0;
-    duration = std::max({duration, m_previewAsset->duration, AnimationEdit::LastKeyTime(m_asset)});
+    duration = std::max(duration, m_asset.duration);
+    if (duration <= 0.0) duration = std::max(m_previewAsset->duration, AnimationEdit::LastKeyTime(m_asset));
     return std::max(duration, 1.0 / FrameRate());
+}
+
+void SequencerDocument::SetDuration(double seconds)
+{
+    if (!IsOpen()) return;
+    seconds = std::max(seconds, 1.0 / FrameRate());
+    if (std::fabs(seconds - Duration()) < 1e-6) return;
+    Edit(tr("Sequence length"), [&](AnimationAsset& a) {
+        a.duration = seconds;
+        return true;
+    });
+    if (m_shotStack.empty()) {
+        if (TimelineComponent* timeline = Timeline()) timeline->duration = static_cast<float>(seconds);
+    }
+    if (m_time > seconds) SetTime(seconds);
+    emit assetChanged();
 }
 
 double SequencerDocument::SnapTime(double time) const
@@ -1240,16 +1259,44 @@ void SequencerDocument::KeySelection()
 {
     Scene* scene = GetScene();
     if (!scene || !scene->GetRegistry().valid(m_editorSelection)) return;
-    if (!IsOpen() && !CreateTimelineOn(m_editorSelection)) return;
-    const entt::entity entity = m_editorSelection;
-    std::vector<const AnimatableProperty*> properties;
+    std::vector<std::string> names;
     for (const AnimatableProperty* p : AnimatablePropertyRegistry::Instance().All()) {
-        if (TrackFor(entity, p->component + "." + p->path)) properties.push_back(p);
+        const std::string name = p->component + "." + p->path;
+        if (IsOpen() && TrackFor(m_editorSelection, name)) names.push_back(name);
     }
-    if (properties.empty()) {
-        for (const char* name : {"Transform.position", "Transform.rotation", "Transform.scale"}) {
-            properties.push_back(AnimatablePropertyRegistry::Instance().Find(name));
-        }
+    if (names.empty()) names = {"Transform.position", "Transform.rotation", "Transform.scale"};
+    KeyProperties(m_editorSelection, names);
+}
+
+SequencerDocument::KeyState SequencerDocument::StateOf(entt::entity entity, const std::vector<std::string>& properties) const
+{
+    bool any = false, all = !properties.empty();
+    for (const std::string& property : properties) {
+        const KeyState state = StateOf(entity, property);
+        if (state == KeyState::Changed) return KeyState::Changed;
+        any |= state != KeyState::NotAnimated;
+        all &= state == KeyState::KeyHere;
+    }
+    return all ? KeyState::KeyHere : any ? KeyState::Animated : KeyState::NotAnimated;
+}
+
+void SequencerDocument::ToggleKeys(entt::entity entity, const std::vector<std::string>& properties)
+{
+    if (IsOpen() && StateOf(entity, properties) == KeyState::KeyHere) {
+        for (const std::string& property : properties) ToggleKey(entity, property);
+        return;
+    }
+    KeyProperties(entity, properties);
+}
+
+void SequencerDocument::KeyProperties(entt::entity entity, const std::vector<std::string>& names)
+{
+    Scene* scene = GetScene();
+    if (!scene || !scene->GetRegistry().valid(entity)) return;
+    if (!IsOpen() && !CreateTimelineOn(entity)) return;
+    std::vector<const AnimatableProperty*> properties;
+    for (const std::string& name : names) {
+        if (const AnimatableProperty* p = AnimatablePropertyRegistry::Instance().Find(name)) properties.push_back(p);
     }
     const double time = SnapTime(m_time);
     Edit(tr("Key %1").arg(QString::fromStdString(NameOf(*scene, entity))), [&](AnimationAsset& asset) {

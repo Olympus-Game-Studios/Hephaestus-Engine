@@ -76,10 +76,14 @@ For movement, pair the character with a [Character Controller](physics.md#charac
 
 The **Sequencer** (View > Sequencer, and across the bottom in Animation mode) is where you animate. It works on a **Timeline** component: select an object that has one, or select any object and press **Create Sequence**. A Timeline can animate any animatable property of any object: transforms, a light's colour and intensity, a camera's field of view or physical lens (focal length, sensor, aperture, focus distance, shutter angle), an object's material (colour, glow, metallic, roughness, opacity), a particle emitter's rates, sizes and colours, a sound's volume, and the environment's sky and post-processing. Game modules can add their own.
 
+**Length** on the toolbar sets how long the sequence (or the open shot) is; you can also drag the orange end bar in the time ruler. Keys after the end stay but don't play.
+
 ### Keying
 
+- **◆ Key** on the Sequencer's toolbar keys the selected object's position, rotation and scale at the playhead. Its arrow keys just the position, rotation or scale, or everything the object already has animated.
 - **The diamonds in the Inspector.** Every animatable property has one, wherever it shows: on its component's card, or, for properties no card shows (such as ones a plugin adds), in the **Animatable Properties** card at the bottom of the Inspector. Hollow grey means not animated; an amber outline means animated; solid amber means there is a key at the playhead; red means you changed it and have not keyed the change. Click a diamond to key the current value at the playhead (or remove the key that is there). Keying an object with no sequence open gives it its own Timeline.
 - **K** keys the selected object: everything it already has animated, or its transform.
+- **The whole transform at once:** the Transform card's top row has one diamond for position, rotation and scale together.
 - **Auto Key** (Shift+K) records: while it is on, the Sequencer's border turns red with a RECORDING badge, and every change you make to the selected object, with the gizmo or the Inspector, becomes a key at the playhead once you let go.
 - **+ Track** adds a property, an event (a script function to call), an effect (play, stop or burst particles) or a character clip for the selected object.
 - **Quick Animate** (the toolbar, or right-click an object in the Hierarchy or the viewport) adds ready-made motion: Fly-by, Orbit, Spin, Bob, Pulse, Fade and Flicker. They are ordinary keys you can then change.
@@ -91,9 +95,11 @@ The **Sequencer** (View > Sequencer, and across the bottom in Animation mode) is
 - **Curves**: the values over time. Drag keys in time and value; drag the handles of a selected key to shape the curve. Automatic tangents never overshoot your keys; a handle you drag makes the key's tangent your own, which can overshoot on purpose (Alt+drag breaks the two sides apart). Right-click for interpolation, tangent mode, weighted handles, what the curve does before its first and after its last key (hold, continue, cycle, ping-pong), and Reduce Keys. F frames the curves.
 - **Layers**: clips played over the tracks. **Override** blends toward the clip by its weight; **Additive** adds the clip's motion (a bob, a shake) to what the tracks do. Make one from selected tracks, or from a `.heanim` clip.
 
-The track list shows each object with its tracks: **M**ute, **S**olo, **L**ock and a key button on each, and right-click to rename, group, colour or delete a track. A rotation track's menu chooses **Smooth** (the default: the shortest turn between keys, no flips, what you want for a ship banking through a turn) or **Spin** (the angles as typed, so 0 to 720 degrees is two full turns). The Inspector's rotation fields take values past 360 for spins.
+The track list shows each object with its tracks: **M**ute, **S**olo, **L**ock and a key button on each, and right-click to rename, group, colour or delete a track. A rotation track's menu chooses **Smooth** (the default: the shortest turn between keys, no flips, what you want for a ship banking through a turn) or **Spin** (the angles as typed, so 0 to 720 degrees is two full turns). The Inspector's rotation fields take values past 360 for spins. A position track's menu has **Face the Way It Moves**: the object turns along the path its keys make (its +X forward and kept upright; a camera looks along it), so keyed round a circle it turns with the circle instead of always pointing the same way. It overrides the object's rotation keys and keeps its last heading after the last key.
 
 The key bar at the bottom edits the selected key's time, value and interpolation; **Advanced** shows its tangent mode and slopes.
+
+**Smoothing** smooths a whole track's path between its keys: right-click keys > **Smooth Between Keys...**, or a track > **Smoothing...**. 0 follows the keys, 50 is a smooth curve through every key, 100 moves straight from the first key to the last. The keys are kept, and it works with the keys' own interpolation (Smooth, Linear or Step, from the key menu or key bar). Timelines made with the old Timeline panel keep their smoothing here.
 
 ### Reusable clips in a sequence
 
@@ -142,7 +148,7 @@ Shortcuts work while the Sequencer has focus and can be changed (the ⋯ menu > 
 
 The sequence menu (top left) can **Save as Reusable Asset**: a `.hesequence` (objects bound by name and id, played from any Timeline) or a `.heanim` clip (animates the object it plays on and its children, so one clip suits any object built the same way). **Play an Existing Asset** points a Timeline at one. Every Timeline playing a file plays the same animation; editing it in the Sequencer changes the file, and undo puts the file back. A shared sequence's object can be bound differently in one scene (right-click the object's row > Bind in this scene only). Objects are bound by a stable id, so renaming or moving them keeps their animation; an object that is gone shows in red with a way to bind another.
 
-Timelines made with the old Timeline panel keep playing exactly as before. **Use Sequencer tracks** in the Sequencer moves their tracks into the Sequencer. The Timeline panel stays available meanwhile.
+Timelines made with the old Timeline panel keep playing exactly as before. **Use Sequencer tracks** in the Sequencer moves their tracks into the Sequencer. The old Timeline panel has been replaced by the Sequencer.
 
 ### Automation
 

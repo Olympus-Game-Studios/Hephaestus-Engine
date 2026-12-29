@@ -52,6 +52,31 @@ const QColor kLaneColours[4] = {QColor(0xe0, 0x5f, 0x5f), QColor(0x6c, 0xc8, 0x6
 constexpr int kTrackButtons = 4; // mute, solo, lock, key
 constexpr int kButtonWidth = 18;
 
+// Asks for the smoothing of `tracks` (curve tracks; others are left alone) and sets it, as one undo step.
+void AskSmoothing(QWidget* parent, SequencerDocument* doc, const std::set<uint32_t>& tracks)
+{
+    const AnimationAsset& asset = doc->Asset();
+    std::vector<uint32_t> curves;
+    for (uint32_t i : tracks) {
+        if (i < asset.tracks.size() && (asset.tracks[i].kind == AnimationTrackKind::Property || asset.tracks[i].kind == AnimationTrackKind::Rotation)) {
+            curves.push_back(i);
+        }
+    }
+    if (curves.empty()) return;
+    bool ok = false;
+    const int amount = QInputDialog::getInt(parent, QObject::tr("Smoothing"),
+                                            QObject::tr("Smooths the whole path between the keys: 0 follows the keys, 50 is a smooth "
+                                                        "curve through every key, 100 moves straight from the first key to the last. "
+                                                        "The keys are kept."),
+                                            static_cast<int>(std::lround(AnimationEdit::Smoothing(asset.tracks[curves.front()]))), 0, 100, 5, &ok);
+    if (!ok) return;
+    doc->Edit(QObject::tr("Smoothing"), [&](AnimationAsset& a) {
+        bool changed = false;
+        for (uint32_t i : curves) changed |= AnimationEdit::SetSmoothing(a, i, static_cast<float>(amount));
+        return changed;
+    });
+}
+
 QString LaneName(const AnimationTrack& track, int lane)
 {
     const AnimatableProperty* p = AnimatablePropertyRegistry::Instance().Find(track.property);
@@ -527,7 +552,14 @@ SequencerRuler::SequencerRuler(SequencerLayout* layout, QWidget* parent)
 {
     setMinimumHeight(28);
     setCursor(Qt::IBeamCursor);
-    setToolTip(tr("Click or drag to move the playhead. Ctrl+wheel zooms; middle-drag pans."));
+    setMouseTracking(true);
+    setToolTip(tr("Click or drag to move the playhead; drag the end bar to change the sequence's length. Ctrl+wheel zooms; "
+                  "middle-drag pans."));
+}
+
+bool SequencerRuler::NearEnd(int x) const
+{
+    return m_doc->IsOpen() && std::abs(XAt(m_doc->Duration()) - x) <= 5;
 }
 
 void SequencerRuler::paintEvent(QPaintEvent*)
@@ -558,6 +590,22 @@ void SequencerRuler::paintEvent(QPaintEvent*)
         p.setPen(QColor(0x9f, 0xc4, 0xf5));
         p.drawLine(QPointF(x, 2), QPointF(x, height()));
         p.drawText(QPointF(x + 10, 11), QString::fromStdString(m.name));
+    }
+    // The sequence's end: a bar with a grip, dragged to change the length.
+    if (m_doc->IsOpen()) {
+        const double ex = XAt(m_draggingEnd ? m_endPreview : m_doc->Duration());
+        const QColor endColour(0xe8, 0x87, 0x3a);
+        p.setPen(QPen(endColour, 2));
+        p.drawLine(QPointF(ex, 0), QPointF(ex, height()));
+        p.setPen(Qt::NoPen);
+        p.setBrush(endColour);
+        p.drawRect(QRectF(ex - 4, height() - 12, 8, 12));
+        if (m_draggingEnd) {
+            p.setPen(endColour);
+            p.drawText(QPointF(ex + 6, height() - 2),
+                       m_doc->ShowFrames() ? tr("%1 f").arg(std::lround(m_endPreview * m_doc->FrameRate()))
+                                           : tr("%1 s").arg(m_endPreview, 0, 'f', 2));
+        }
     }
     const double x = XAt(m_doc->Time());
     const QColor head = m_doc->AutoKey() ? kRecording : kPlayhead;
@@ -633,6 +681,11 @@ void SequencerRuler::contextMenuEvent(QContextMenuEvent* event)
 void SequencerRuler::mousePressEvent(QMouseEvent* event)
 {
     if (PanEvent(event)) return;
+    if (event->button() == Qt::LeftButton && NearEnd(event->pos().x())) {
+        m_draggingEnd = true;
+        m_endPreview = m_doc->Duration();
+        return;
+    }
     if (event->button() == Qt::LeftButton) {
         m_scrubbing = true;
         m_doc->SetPlaying(false);
@@ -643,12 +696,23 @@ void SequencerRuler::mousePressEvent(QMouseEvent* event)
 void SequencerRuler::mouseMoveEvent(QMouseEvent* event)
 {
     if (PanEvent(event)) return;
+    if (m_draggingEnd) {
+        m_endPreview = std::max(1.0 / m_doc->FrameRate(), m_doc->SnapTime(TimeAt(event->pos().x())));
+        update();
+        return;
+    }
     if (m_scrubbing) m_doc->SetTime(m_doc->SnapTime(TimeAt(event->pos().x())));
+    else setCursor(NearEnd(event->pos().x()) ? Qt::SizeHorCursor : Qt::IBeamCursor);
 }
 
 void SequencerRuler::mouseReleaseEvent(QMouseEvent* event)
 {
     if (PanEvent(event)) return;
+    if (m_draggingEnd) {
+        m_draggingEnd = false;
+        m_doc->SetDuration(m_endPreview);
+        update();
+    }
     m_scrubbing = false;
 }
 
@@ -690,8 +754,9 @@ void SequencerTrackList::paintEvent(QPaintEvent*)
     if (rows.empty()) {
         p.setPen(pal.color(QPalette::PlaceholderText));
         p.drawText(rect().adjusted(10, 10, -10, -10), Qt::AlignTop | Qt::TextWordWrap,
-                   m_doc->IsOpen() ? tr("No tracks yet.\n\nSelect an object and press K, click a diamond beside a property in "
-                                        "the Inspector, or right-click the object > Quick Animate.")
+                   m_doc->IsOpen() ? tr("No keys yet.\n\nTo add keys: select an object, move the playhead, and press "
+                                        "◆ Key on the toolbar (or K). Or click a diamond beside a property in the "
+                                        "Inspector, or turn on Auto Key and just move the object.")
                                    : tr("Select an object with a Timeline, or press Create Sequence."));
         return;
     }
@@ -853,6 +918,19 @@ void SequencerTrackList::ShowTrackMenu(uint32_t track, const QPoint& global)
         });
         menu.addSeparator();
     }
+    if (t.kind == AnimationTrackKind::Property && t.property == "Transform.position") {
+        // Turn along the keyed path (a car round a bend, a ship round a planet) instead of keeping its rotation.
+        QAction* face = menu.addAction(tr("Face the Way It Moves"));
+        face->setCheckable(true);
+        face->setChecked(t.faceTravel);
+        connect(face, &QAction::toggled, this, [this, track](bool on) {
+            m_doc->Edit(on ? tr("Face the way it moves") : tr("Keep its own rotation"), [&](AnimationAsset& a) {
+                a.tracks[track].faceTravel = on;
+                return true;
+            });
+        });
+        menu.addSeparator();
+    }
     menu.addAction(tr("Rename..."), this, [this, track]() {
         bool ok = false;
         const QString name = QInputDialog::getText(this, tr("Rename track"), tr("Name (empty uses the property's name)"),
@@ -878,6 +956,10 @@ void SequencerTrackList::ShowTrackMenu(uint32_t track, const QPoint& global)
     });
     const bool curves = t.kind == AnimationTrackKind::Property || t.kind == AnimationTrackKind::Rotation;
     if (curves) {
+        const float smoothing = AnimationEdit::Smoothing(t);
+        menu.addAction(smoothing > 0.0f ? tr("Smoothing (%1%)...").arg(std::lround(smoothing)) : tr("Smoothing..."), this, [this, track]() {
+            AskSmoothing(this, m_doc, m_doc->SelectedTracks().count(track) ? m_doc->SelectedTracks() : std::set<uint32_t>{track});
+        });
         // Modifiers: live motion on top of the keys, on every channel of the track.
         QMenu* modifiers = menu.addMenu(tr("Modifiers"));
         auto add = [this, track](const QString& label, CurveModifier m, const QString& amountPrompt) {
@@ -1222,6 +1304,8 @@ void SequencerKeyView::DrawRowSpan(QPainter& p, const SequencerRow& row, int y) 
         const auto times = AnimationEdit::LaneTimes(track, lane);
         for (size_t i = 0; i < times.size(); ++i) {
             const double x = XAt(a + (times[i] - first) * scale);
+            const bool picked = !selected && m_doc->IsSelected({row.track, lane, i});
+            p.setPen(picked ? QPen(kPlayhead, 3) : QPen(QColor(0, 0, 0, 150)));
             p.drawLine(QPointF(x, y + 6), QPointF(x, y + h - 6));
             if (lane == kEventLane && track.kind != AnimationTrackKind::Discrete) {
                 p.drawText(QPointF(x + 3, y + h - 7), EventLabel(asset, track, i));
@@ -1689,13 +1773,13 @@ void SequencerKeyView::ShowMediaMenu(const SectionHit& hit, const QPoint& global
     menu.exec(global);
 }
 
-std::optional<SequencerKeyView::Hit> SequencerKeyView::HitAt(const QPoint& pos) const
+std::optional<SequencerKeyView::Hit> SequencerKeyView::HitAt(const QPoint& pos, bool keysOnly) const
 {
     const int index = m_layout->RowAt(pos.y());
     if (index < 0) return std::nullopt;
     const SequencerRow& row = m_layout->Rows()[index];
     const AnimationAsset& asset = m_doc->Asset();
-    if (m_mode == Mode::Sequence && row.kind == SequencerRow::Kind::Track) {
+    if (!keysOnly && m_mode == Mode::Sequence && row.kind == SequencerRow::Kind::Track) {
         double first = 0.0, last = 0.0;
         if (!asset.tracks[row.track].KeyRange(first, last)) return std::nullopt;
         const double a = XAt(first), b = std::max(XAt(last), a + 6.0);
@@ -1745,6 +1829,7 @@ void SequencerKeyView::mousePressEvent(QMouseEvent* event)
     m_pressPos = m_currentPos = event->pos();
     m_pressTime = TimeAt(event->pos().x());
     m_dragStarted = false;
+    m_tickHit.reset();
     if (m_mode == Mode::Sequence) {
         if (const auto section = SectionAt(event->pos())) {
             m_doc->SetSelectedTracks({section->track});
@@ -1765,6 +1850,7 @@ void SequencerKeyView::mousePressEvent(QMouseEvent* event)
         return;
     }
     if (m_mode == Mode::Sequence) {
+        if (!additive && hit->part != Hit::Part::Key) m_tickHit = HitAt(event->pos(), true);
         const uint32_t track = hit->keys.empty() ? 0 : hit->keys.front().track;
         std::set<uint32_t> tracks = additive ? m_doc->SelectedTracks() : std::set<uint32_t>{};
         if (!m_doc->SelectedTracks().count(track) || additive) tracks.insert(track);
@@ -1885,6 +1971,13 @@ void SequencerKeyView::mouseReleaseEvent(QMouseEvent* event)
         update();
         return;
     }
+    if (m_tickHit && !m_dragStarted) {
+        // A click (not a drag) on a key's tick picks that key alone, to delete or edit it; dragging moves the track.
+        m_doc->SetSelectedTracks({});
+        m_doc->SetSelectedKeys(m_tickHit->keys);
+        m_doc->SetTime(m_tickHit->time);
+    }
+    m_tickHit.reset();
     if (!m_dragStarted || m_dragKeys.empty()) {
         update();
         return;
@@ -1955,6 +2048,13 @@ void SequencerKeyView::contextMenuEvent(QContextMenuEvent* event)
         });
     }
     interp->setEnabled(!keys.empty());
+    std::set<uint32_t> keyTracks;
+    for (const KeyRef& k : keys) keyTracks.insert(k.track);
+    const bool smoothable = std::any_of(keyTracks.begin(), keyTracks.end(), [this](uint32_t i) {
+        const AnimationTrackKind kind = m_doc->Asset().tracks[i].kind;
+        return kind == AnimationTrackKind::Property || kind == AnimationTrackKind::Rotation;
+    });
+    menu.addAction(tr("Smooth Between Keys..."), this, [this, keyTracks]() { AskSmoothing(this, m_doc, keyTracks); })->setEnabled(smoothable);
     menu.addAction(tr("Copy"), this, [this]() { m_doc->CopySelection(); }, QKeySequence::Copy)->setEnabled(!keys.empty());
     menu.addAction(tr("Paste at playhead"), this, [this]() { m_doc->Paste(); }, QKeySequence::Paste)->setEnabled(m_doc->CanPaste());
     menu.addAction(tr("Delete"), this, [this]() { m_doc->DeleteSelection(); }, QKeySequence::Delete)->setEnabled(!keys.empty());
