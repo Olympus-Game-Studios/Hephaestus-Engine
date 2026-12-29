@@ -651,15 +651,13 @@ vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
 
 // A glowing rectangle, by representative points: diffuse from the panel's point nearest the surface, specular from the
 // point nearest the reflected view ray, so a panel lights softly and shows as a shape in glossy surfaces.
-vec3 areaLight(GridLight light, vec3 N, vec3 V, vec3 albedo, float metallic, float roughness, vec3 F0) {
+vec3 areaLight(GridLight light, float range, vec3 N, vec3 V, vec3 albedo, float metallic, float roughness, vec3 F0) {
     vec3 center = light.positionRange.xyz;
     vec3 facing = light.directionInner.xyz;
     vec3 right = light.attenuation.xyz;
     vec3 up = cross(facing, right);
     vec2 halfSize = vec2(light.attenuation.w, light.directionInner.w);
-    float range = light.positionRange.w - length(halfSize); // the grid's range reaches past the panel's corners
     vec3 offset = fragWorldPos - center;
-    if (dot(offset, facing) <= 0.0) return vec3(0.0); // behind the panel
     vec2 at = clamp(vec2(dot(offset, right), dot(offset, up)), -halfSize, halfSize);
     vec3 nearest = center + right * at.x + up * at.y;
     vec3 toNearest = nearest - fragWorldPos;
@@ -676,8 +674,7 @@ vec3 areaLight(GridLight light, vec3 N, vec3 V, vec3 albedo, float metallic, flo
     }
     vec3 Ls = normalize(glint - fragWorldPos);
     float emission = max(dot(facing, -Ld), 0.0); // a panel is brightest straight on
-    vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.w * dynamicFalloff(distance, range) * emission *
-                    spotShadow(vec4(light.shadow.xy, range, light.shadow.w), center);
+    vec3 radiance = light.colorIntensity.rgb * light.colorIntensity.w * dynamicFalloff(distance, range) * emission;
     vec3 H = normalize(V + Ls);
     float NdotLs = max(dot(N, Ls), 0.0);
     vec3 F = fresnelSchlick(max(dot(H, V), 0.0), F0);
@@ -767,29 +764,31 @@ void main() {
     uvec2 gridCell = lightGridCell();
     for (uint k = 0u; k < gridCell.y; ++k) {
         GridLight light = gridLights[gridCells[gridCell.x + k]];
-        if (EXTENDED_LIGHTING && light.shadow.z > 2.5) {
-            Lo += areaLight(light, N, V, albedo, metallic, roughness, F0);
-            continue;
-        }
+        bool area = EXTENDED_LIGHTING && light.shadow.z > 2.5;
         vec3 lightPos = light.positionRange.xyz;
         float range = light.positionRange.w;
         vec3 L = lightPos - fragWorldPos;
         float distance = length(L);
         if (distance > range) continue;
         L = L / distance;
-        if (dot(N, L) <= 0.0) continue;
+        // A panel lights only its front, but also surfaces that face away from its middle.
+        if (area ? dot(light.directionInner.xyz, L) >= 0.0 : dot(N, L) <= 0.0) continue;
+        if (area) range -= length(vec2(light.attenuation.w, light.directionInner.w)); // the grid's reaches past the corners
 
+        // One spotShadow call for spot and area lights: a second one, even removed by EXTENDED_LIGHTING, stops the
+        // driver from inlining it and costs every scene with local lights.
         vec4 shadow = vec4(light.shadow.xy, range, light.shadow.w);
         float atten;
         if (light.shadow.z > 1.5) {
-            float cone = calculateSpotlightFalloff(light.directionInner.xyz, -L, light.directionInner.w, light.attenuation.w);
+            float cone = area ? 1.0 : calculateSpotlightFalloff(light.directionInner.xyz, -L, light.directionInner.w, light.attenuation.w);
             if (cone <= 0.0) continue;
-            atten = calculateAttenuation(distance, light.attenuation.xyz) * cone * spotShadow(shadow, lightPos);
+            atten = (area ? 1.0 : calculateAttenuation(distance, light.attenuation.xyz) * cone) * spotShadow(shadow, lightPos);
         } else {
             atten = (light.shadow.z > 0.5 ? dynamicFalloff(distance, range) : calculateAttenuation(distance, light.attenuation.xyz)) *
                     pointShadow(shadow, lightPos);
         }
-        Lo += reflectedLight(N, V, L, albedo, metallic, roughness, F0) * (light.colorIntensity.rgb * light.colorIntensity.w * atten);
+        Lo += (area ? areaLight(light, range, N, V, albedo, metallic, roughness, F0)
+                    : reflectedLight(N, V, L, albedo, metallic, roughness, F0) * light.colorIntensity.rgb * light.colorIntensity.w) * atten;
     }
 
     // ── Ambient Lighting ─────────────────────────────────────
