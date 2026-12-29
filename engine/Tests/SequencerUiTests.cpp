@@ -33,6 +33,7 @@
 #include <QTemporaryDir>
 #include <QVBoxLayout>
 
+#include <array>
 #include <map>
 
 #include <cmath>
@@ -47,7 +48,7 @@ namespace {
 #ifdef NDEBUG
 constexpr double kLimitScale = 1.0;
 #else
-constexpr double kLimitScale = 4.0;
+constexpr double kLimitScale = 2.5;
 #endif
 
 Entity Find(EditorContext& ctx, const char* name) { return ctx.GetActiveScene()->FindEntityByName(name); }
@@ -818,13 +819,14 @@ private slots:
     // A big sequence: 400 tracks of 300 keys each. Painting and editing stay interactive.
     void largeSequenceStaysResponsive()
     {
+        const auto measure = [this](int objects) -> std::array<double, 4> {
         Scene* scene = m_ctx.GetActiveScene();
-        Entity director = scene->CreateEntity("Big director");
+        Entity director = scene->CreateEntity("Big director " + std::to_string(objects));
         auto& timeline = director.AddComponent<TimelineComponent>();
         timeline.duration = 10.0f;
         AnimationAsset& seq = timeline.sequence;
-        for (int e = 0; e < 100; ++e) {
-            Entity prop = scene->CreateEntity("Prop " + std::to_string(e));
+        for (int e = 0; e < objects; ++e) {
+            Entity prop = scene->CreateEntity("Prop " + std::to_string(objects) + "." + std::to_string(e));
             prop.AddComponent<LightComponent>();
             const uint32_t slot = AnimationEdit::BindEntity(seq, *scene, prop, director);
             for (const char* property : {"Transform.position", "Transform.rotation", "Transform.scale", "Light.intensity"}) {
@@ -839,7 +841,7 @@ private slots:
         }
         m_ctx.SelectEntity(director);
         m_panel->SetSelection(director);
-        QCOMPARE(m_doc->Asset().tracks.size(), size_t(400));
+        if (m_doc->Asset().tracks.size() != size_t(4 * objects)) return {1e9, 1e9, 1e9, 1e9};
         m_panel->ShowView(SequencerPanel::View::DopeSheet);
         Layout()->SetView(0.0, 100.0);
         QElapsedTimer timer;
@@ -855,12 +857,20 @@ private slots:
         for (int i = 0; i < 10; ++i) CurrentView()->repaint();
         const double curveMs = timer.nsecsElapsed() / 1e6 / 10.0;
         std::vector<AnimationEdit::KeyRef> keys;
-        for (uint32_t t = 0; t < 400; ++t) keys.push_back({t, 0, 10});
+        for (uint32_t t = 0; t < 4u * objects; ++t) keys.push_back({t, 0, 10});
         timer.restart();
         m_doc->Edit(QStringLiteral("Move keys"), [&](AnimationAsset& a) { AnimationEdit::MoveKeys(a, keys, 0.1, 0.0f); return true; });
         const double editMs = timer.nsecsElapsed() / 1e6;
-        qInfo("400 tracks x 300 keys: dope sheet paint %.1f ms, curve paint %.1f ms, scrub %.1f ms, edit with undo %.1f ms",
+        qInfo("%d tracks x 300 keys: dope sheet paint %.1f ms, curve paint %.1f ms, scrub %.1f ms, edit with undo %.1f ms", 4 * objects,
               paintMs, curveMs, scrubMs, editMs);
+        return {paintMs, curveMs, scrubMs, editMs};
+        };
+        const auto quarter = measure(25);
+        const auto [paintMs, curveMs, scrubMs, editMs] = measure(100);
+        // The same in every configuration: four times the tracks take about four times as long, not sixteen.
+        QVERIFY2(paintMs < quarter[0] * 12.0, qPrintable(QString::number(paintMs / quarter[0])));
+        QVERIFY2(scrubMs < quarter[2] * 12.0, qPrintable(QString::number(scrubMs / quarter[2])));
+        QVERIFY2(editMs < quarter[3] * 12.0, qPrintable(QString::number(editMs / quarter[3])));
         QVERIFY2(paintMs < 20.0 * kLimitScale, qPrintable(QString::number(paintMs)));
         QVERIFY2(curveMs < 50.0 * kLimitScale, qPrintable(QString::number(curveMs)));
         QVERIFY2(scrubMs < 33.0 * kLimitScale, qPrintable(QString::number(scrubMs)));

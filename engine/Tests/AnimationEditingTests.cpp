@@ -10,6 +10,7 @@
 #include <cmath>
 #include <iostream>
 #include <string>
+#include <utility>
 
 using namespace Hephaestus;
 using namespace Hephaestus::AnimationEdit;
@@ -21,8 +22,9 @@ namespace {
 #ifdef NDEBUG
 constexpr double kLimitScale = 1.0;
 #else
-constexpr double kLimitScale = 4.0;
+constexpr double kLimitScale = 2.5;
 #endif
+constexpr double kGrowthLimit = 12.0; // for 4 times the work: linear is about 4, quadratic 16
 
 bool Check(bool condition, const std::string& message) {
     if (!condition) std::cerr << "[FAIL] " << message << '\n';
@@ -330,12 +332,12 @@ int main() {
     }
 
     // Large sequence: 400 tracks x 300 keys evaluates quickly and edits in place.
-    {
+    const auto measure = [](int objects) {
         Scene big("Big");
         Entity director = big.CreateEntity("Director");
         AnimationAsset huge;
         huge.kind = AnimationAssetKind::Sequence;
-        for (int e = 0; e < 100; ++e) {
+        for (int e = 0; e < objects; ++e) {
             Entity target = big.CreateEntity("Prop" + std::to_string(e));
             target.AddComponent<LightComponent>();
             const uint32_t slot = BindEntity(huge, big, target, director);
@@ -353,8 +355,7 @@ int main() {
         const auto start = std::chrono::steady_clock::now();
         for (int frame = 0; frame < 60; ++frame) SequencePlayer::Apply(big, director, huge, frame / 6.0, rest, false);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 60.0;
-        std::cout << "400 tracks, 300,000 keys: " << ms << " ms per evaluation\n";
-        pass &= Check(ms < 8.0 * kLimitScale, "a 400-track, 300,000-key sequence evaluates in under 8 ms (Release) (" + std::to_string(ms) + " ms)");
+        std::cout << 4 * objects << " tracks, " << 3000 * objects << " keys: " << ms << " ms per evaluation\n";
         std::vector<KeyRef> all;
         for (uint32_t t = 0; t < huge.tracks.size(); ++t) {
             for (int lane : Lanes(huge.tracks[t])) {
@@ -365,7 +366,16 @@ int main() {
         MoveKeys(huge, all, 0.01, 0.0f);
         const double editMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - editStart).count();
         std::cout << "moving " << all.size() << " keys: " << editMs << " ms\n";
+        return std::pair{ms, editMs};
+    };
+    {
+        const auto [quarterMs, quarterEditMs] = measure(25);
+        const auto [ms, editMs] = measure(100);
+        pass &= Check(ms < 8.0 * kLimitScale, "a 400-track, 300,000-key sequence evaluates in under 8 ms (Release) (" + std::to_string(ms) + " ms)");
         pass &= Check(editMs < 250.0 * kLimitScale, "moving 30,000 selected keys takes under 250 ms (Release) (" + std::to_string(editMs) + " ms)");
+        // The same in every configuration: four times the work takes about four times as long, not sixteen.
+        pass &= Check(ms < quarterMs * kGrowthLimit, "evaluation time grows with the tracks (" + std::to_string(ms / quarterMs) + " times for 4 times as many)");
+        pass &= Check(editMs < quarterEditMs * kGrowthLimit, "moving keys grows with the keys (" + std::to_string(editMs / quarterEditMs) + " times for 4 times as many)");
     }
 
     std::cout << (pass ? "AnimationEditingTests passed\n" : "AnimationEditingTests FAILED\n");
