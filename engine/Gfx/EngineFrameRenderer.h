@@ -48,6 +48,7 @@
 #include "LightGrid.h"
 #include "EmissiveLights.h"
 #include "LocalShadowTiles.h"
+#include "NearestLights.h"
 #include "MotionVectors.h"
 #include "PostEffects.h"
 #include "RenderProfiling.h"
@@ -903,6 +904,8 @@ private:
     std::vector<LocalShadowJob> m_localShadowJobs;  // filled by updateLightingUBO, one per tile a light uses
     std::vector<uint32_t> m_localShadowDraws;       // of them, the ones drawn this frame: the others' tiles still hold it
     VkRenderPass m_localShadowLoadPass = VK_NULL_HANDLE; // m_directionalShadow's, keeping what the atlas holds
+    NearestLights m_nearestLights[2]; ///< points, and spot and area lights, where the settings limit them
+    NearestLights m_nearestGlows;
     LocalShadowSlots m_shadowSlots;
     LocalShadowTileCache m_shadowTiles;
     bool m_shadowTilesKept = false;                 // some tile outside m_localShadowDraws holds shadows to keep

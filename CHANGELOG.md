@@ -297,6 +297,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 2026-08-28: `PrefabSystemTests` covering save/load, scene instance round-trip, refresh, apply, revert, create-from-selection, unpack, missing assets, and legacy Blueprint loading.
 
 ### Changed
+- 2026-12-30: With more lights than the light limit allows (Standard Performance, or a lower "Local lights" setting), lights no longer appear and disappear whole as the camera moves: a light keeps its place until another is clearly nearer, and one takes over from the other by fading. Never more lights than the limit are lit. A light that is new in the scene, such as a muzzle flash, is still lit at once.
 - 2026-12-30: Shadows of local lights fade in and out over a quarter of a second when more lights want a shadow map than there are, and a light keeps its shadow map until another is clearly more relevant. They used to switch within one frame. Lights whose shadow is set to Always keep theirs, and a camera cut still switches at once.
 - 2026-12-30: Standard Fidelity uses less GPU memory (18 to 35% less than the first Multi-Renderer release at 1080p, 11 to 19% at 4K): the shadow maps of local lights, bloom and the probe GI sun map exist only while something uses them, and large targets no longer leave shared memory blocks partly empty.
 - 2026-12-30: Faster surface shading with many shadowed lights in Standard Fidelity (up to 13% less main pass time, same picture), and less CPU time to synchronise the scene each frame.

@@ -14,7 +14,7 @@ It is not a quality profile. Everything in the first table below holds at every 
 | Local shadow filter | 9 filtered taps in linear depth | the same four gathers, compared in stored depth | texture fetches in the main pass |
 | Cascade fitting | room for the blend band and the wide filter | no band, a 6 texel margin instead of 34 | shadow casters per cascade, and resolution: more of the map covers the view |
 | Ray tracing | when the device has ray queries | never: the tracer, its pipelines, acceleration structures and ray traced shaders are not created | start-up work, memory, package size |
-| Lights over the limit | the first 16 of each type in scene order | the nearest ones, up to the `localLights` setting | keeps a low light budget usable |
+| Lights over the limit | the first 16 of each type in scene order | the nearest ones, up to the `localLights` setting; one takes over from another by fading (`NearestLights`) | keeps a low light budget usable |
 
 Pass selection is the consequence of the target rule. A pass whose target does not exist is not recorded.
 

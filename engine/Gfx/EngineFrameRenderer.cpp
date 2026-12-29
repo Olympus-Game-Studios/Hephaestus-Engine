@@ -4388,40 +4388,38 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
     const bool canTrace = m_probeGI.HardwareRayTracingAvailable() && m_quality.rayTracing;
     // A scene with more lights than a setting allows keeps the nearest ones. Standard Fidelity at the full limits
     // keeps the first in scene order instead, as it always has. Area lights count as spot lights.
-    std::vector<const RenderLightRecord*> chosen[2]; // [spot]; empty: no selection needed
-    bool limited[2] = {};
+    const bool limited = m_quality.localLights != kMaxLocalLights || m_features.nearestLights;
+    const uint32_t mostLights = std::min(m_quality.localLights, kMaxLocalLights); // also for lights that share an id
+    constexpr float kLightFadeSeconds = 0.25f; // of a light or a shadow taking over from another
+    const float fade = m_view.cut ? 1.0f : deltaTime / kLightFadeSeconds;
     if (scene) {
         const LightView view = lightView(camera);
         for (const bool spot : {false, true}) {
-            auto& list = chosen[spot];
             std::vector<const RenderLightRecord*> casters;
-            for (const RenderLightRecord& light : scene->Lights()) {
-                const LightType type = light.light.type;
-                if (!light.light.enabled || type == LightType::Directional || (type != LightType::Point) != spot) continue;
-                list.push_back(&light);
+            std::vector<NearestLights::Candidate> candidates;
+            const auto each = [&](const auto& visit) {
+                for (const RenderLightRecord& light : scene->Lights()) {
+                    const LightType type = light.light.type;
+                    if (light.light.enabled && type != LightType::Directional && (type != LightType::Point) == spot) visit(light);
+                }
+            };
+            if (limited) {
+                each([&](const RenderLightRecord& light) {
+                    const Vec3 d = vsub(light.position, view.position);
+                    candidates.push_back({light.entityId, vdot(d, d)});
+                });
+                m_nearestLights[spot].Select(candidates, m_quality.localLights, fade);
             }
-            if (list.size() > m_quality.localLights && (m_quality.localLights != kMaxLocalLights || m_features.nearestLights)) {
-                const auto distance = [&](const RenderLightRecord* light) {
-                    const Vec3 d = vsub(light->position, view.position);
-                    return vdot(d, d);
-                };
-                std::stable_sort(list.begin(), list.end(),
-                                 [&](const RenderLightRecord* a, const RenderLightRecord* b) { return distance(a) < distance(b); });
-                list.resize(m_quality.localLights);
-                std::sort(list.begin(), list.end()); // by address: keeps() searches it
-                limited[spot] = true;
-            }
-            for (const RenderLightRecord* light : list) {
-                if (light->light.castShadows && !(canTrace && light->light.rayTracedShadows)) casters.push_back(light);
-            }
-            constexpr float kShadowFadeSeconds = 0.25f;
-            m_shadowSlots.Assign(!spot, casters, spot ? m_quality.shadowedSpotLights : m_quality.shadowedPointLights, view,
-                                 m_view.cut ? 1.0f : deltaTime / kShadowFadeSeconds);
+            each([&](const RenderLightRecord& light) {
+                if (limited && m_nearestLights[spot].Strength(light.entityId) <= 0.0f) return;
+                if (light.light.castShadows && !(canTrace && light.light.rayTracedShadows)) casters.push_back(&light);
+            });
+            m_shadowSlots.Assign(!spot, casters, spot ? m_quality.shadowedSpotLights : m_quality.shadowedPointLights, view, fade);
         }
     }
-    const auto keeps = [&](const RenderLightRecord& light) {
-        const bool spot = light.light.type != LightType::Point;
-        return !limited[spot] || std::binary_search(chosen[spot].begin(), chosen[spot].end(), &light);
+    // How brightly a light lights: less than fully while it takes over from another; 0: not at all.
+    const auto strength = [&](const RenderLightRecord& light) {
+        return limited ? m_nearestLights[light.light.type != LightType::Point].Strength(light.entityId) : 1.0f;
     };
     constexpr float kLocalShadowNear = 0.05f;
     auto addShadowTile = [&](uint32_t tile, const Vec3& pos, const Vec3& forward, const Vec3& up, float fovY, float range,
@@ -4482,10 +4480,11 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
         };
 
         for (const RenderLightRecord& renderLight : scene->Lights()) {
-            const RenderLight& light = renderLight.light;
-            
             // Skip disabled lights
-            if (!light.enabled) continue;
+            if (!renderLight.light.enabled) continue;
+            const float lit = renderLight.light.type == LightType::Directional ? 1.0f : strength(renderLight);
+            RenderLight light = renderLight.light;
+            light.intensity *= lit;
 
             // Match runtime semantics: directional and spot lights point along transformed local -Z.
             Vec3 lightPos{0.0f, 0.0f, 0.0f};
@@ -4571,7 +4570,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                     lightUBO.dirShadowParams = Vec4(light.shadowBias, light.shadowStrength,
                                                     cascadeTexelSize, 1.0f);
                 }
-            } else if (light.type == LightType::Point && points < kMaxLocalLights && keeps(renderLight)) {
+            } else if (light.type == LightType::Point && points < mostLights && lit > 0.0f) {
                 Vec4 shadow(-1.0f, 0.0f, 0.0f, 0.0f);
                 if (light.castShadows && canTrace && light.rayTracedShadows) {
                     shadow = Vec4(-2.0f, light.shadowStrength, light.range, 0.0f);
@@ -4596,7 +4595,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                 }
                 ++points;
                 addGridLight(light, lightPos, lightDir, shadow, light.addsToBakedLight ? kGridBaked : kGridPoint);
-            } else if (light.type == LightType::Spot && spots + areas < kMaxLocalLights && keeps(renderLight)) {
+            } else if (light.type == LightType::Spot && spots + areas < mostLights && lit > 0.0f) {
                 // outerConeAngle is the full aperture; pad it so filtering at the cone edge stays in the tile.
                 const Vec4 shadow = coneShadow(renderLight, std::min(light.outerConeAngle + 0.1f, 2.8f));
                 if (spots < kUniformLights) {
@@ -4609,7 +4608,7 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
                 }
                 ++spots;
                 addGridLight(light, lightPos, lightDir, shadow, kGridSpot);
-            } else if (light.type == LightType::Area && spots + areas < kMaxLocalLights && keeps(renderLight)) {
+            } else if (light.type == LightType::Area && spots + areas < mostLights && lit > 0.0f) {
                 // Only in the grid: the probes see the uniforms' points and spots. Its shadow is a spot shadow from the
                 // panel's middle over the half-space it lights.
                 addGridLight(light, lightPos, lightDir, coneShadow(renderLight, 2.8f), kGridArea);
@@ -4627,24 +4626,27 @@ void EngineFrameRenderer::updateLightingUBO(uint32_t imageIndex, const RenderSce
 
         // Glowing meshes: the nearest when there are more than the setting allows.
         const std::vector<GridLight>& glows = glowingLights(*scene, playing);
+        const std::vector<RenderObjectId>& owners = m_emissiveLights.Owners();
         const size_t firstGlow = m_gridLights.size();
-        for (const GridLight& glow : glows) {
-            if (glow.positionRange.w > 0.0f) m_gridLights.push_back(glow);
+        uint32_t glowsThere = 0;
+        if (limited) {
+            std::vector<NearestLights::Candidate> candidates;
+            for (size_t i = 0; i < glows.size(); ++i) {
+                const Vec4& at = glows[i].positionRange;
+                const Vec3 d(at.x - camera.positionX, at.y - camera.positionY, at.z - camera.positionZ);
+                if (at.w > 0.0f) candidates.push_back({owners[i].index, vdot(d, d)});
+            }
+            m_nearestGlows.Select(candidates, m_quality.localLights, fade);
         }
-        uint32_t glowing = static_cast<uint32_t>(m_gridLights.size() - firstGlow), glowsDropped = 0;
-        if (glowing > m_quality.localLights) {
-            const auto distance = [&](const GridLight& light) {
-                const Vec3 d(light.positionRange.x - camera.positionX, light.positionRange.y - camera.positionY,
-                             light.positionRange.z - camera.positionZ);
-                return vdot(d, d);
-            };
-            std::nth_element(m_gridLights.begin() + firstGlow, m_gridLights.begin() + firstGlow + m_quality.localLights,
-                             m_gridLights.end(),
-                             [&](const GridLight& a, const GridLight& b) { return distance(a) < distance(b); });
-            glowsDropped = glowing - m_quality.localLights;
-            glowing = m_quality.localLights;
-            m_gridLights.resize(firstGlow + glowing);
+        for (size_t i = 0; i < glows.size(); ++i) {
+            if (glows[i].positionRange.w <= 0.0f) continue;
+            ++glowsThere;
+            const float lit = limited ? m_nearestGlows.Strength(owners[i].index) : 1.0f;
+            if (lit <= 0.0f || m_gridLights.size() - firstGlow >= m_quality.localLights) continue;
+            m_gridLights.push_back(glows[i]);
+            m_gridLights.back().colorIntensity.w *= lit;
         }
+        const uint32_t glowing = static_cast<uint32_t>(m_gridLights.size() - firstGlow), glowsDropped = glowsThere - glowing;
 
         lightUBO.pointLightCount = static_cast<int>(std::min(points, kUniformLights));
         lightUBO.spotLightCount = static_cast<int>(std::min(spots, kUniformLights));

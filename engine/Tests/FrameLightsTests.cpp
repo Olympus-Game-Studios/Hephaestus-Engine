@@ -2,6 +2,7 @@
 // drawing them again would, and the lights of glowing meshes. No GPU needed.
 #include "Gfx/EmissiveLights.h"
 #include "Gfx/LocalShadowTiles.h"
+#include "Gfx/NearestLights.h"
 #include "Scene/Components.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneSync.h"
@@ -75,6 +76,67 @@ void Importance()
     low.light.shadowPriority = LightComponent::ShadowPriority::Low;
     always.light.shadowPriority = LightComponent::ShadowPriority::Always;
     CHECK(of(low) < near && of(always) > 1e10f);
+}
+
+/// More lights than a setting allows: never more lit, none appears or goes whole, similar ones do not trade places.
+void NearestLightsFade()
+{
+    std::vector<NearestLights::Candidate> lights;
+    const auto from = [&](float camera, int count) {
+        lights.clear();
+        for (int i = 0; i < count; ++i) lights.push_back({uint32_t(i), (i - camera) * (i - camera)});
+    };
+    NearestLights nearest;
+    from(0.0f, 4);
+    nearest.Select(lights, 4, 0.1f);
+    for (uint32_t i = 0; i < 4; ++i) CHECK(nearest.Strength(i) == 1.0f); // a scene's first lights are simply on
+
+    from(0.0f, 40); // the others come into the scene farther away
+    nearest.Select(lights, 4, 0.1f);
+    CHECK(nearest.Strength(3) == 1.0f && nearest.Strength(4) == 0.0f);
+
+    std::vector<float> before(40), now(40);
+    for (int i = 0; i < 40; ++i) before[i] = nearest.Strength(i);
+    int lit = 0;
+    for (int frame = 0; frame <= 400; ++frame) { // walk along them
+        from(std::min(frame * 0.1f, 30.0f), 40);
+        nearest.Select(lights, 4, 0.1f);
+        lit = 0;
+        for (int i = 0; i < 40; ++i) {
+            now[i] = nearest.Strength(i);
+            lit += now[i] > 0.0f;
+            CHECK(std::fabs(now[i] - before[i]) < 0.1001f);
+        }
+        CHECK(lit <= 4);
+        before = now;
+    }
+    CHECK(lit == 4 && before[29] == 1.0f && before[30] == 1.0f && before[31] == 1.0f);
+
+    // Two lights at nearly the same distance: the camera swaying between them changes nothing.
+    NearestLights pair;
+    for (int frame = 0; frame < 100; ++frame) {
+        const float sway = frame % 2 ? 0.2f : -0.2f;
+        const NearestLights::Candidate two[] = {{7, 9.0f + sway}, {8, 9.0f - sway}};
+        pair.Select(two, 1, 0.1f);
+        CHECK(pair.Strength(7) == 1.0f && pair.Strength(8) == 0.0f);
+    }
+
+    from(0.0f, 4);
+    NearestLights flash;
+    flash.Select(lights, 4, 0.1f);
+    lights.push_back({99, 0.0f}); // new and near: lit in the frame it appears, in the place of the farthest
+    flash.Select(lights, 4, 0.1f);
+    CHECK(flash.Strength(99) == 1.0f && flash.Strength(3) == 0.0f && flash.Strength(0) == 1.0f);
+    lights.pop_back();
+    flash.Select(lights, 4, 0.1f);
+    CHECK(flash.Strength(99) == 0.0f && flash.Strength(3) > 0.0f && flash.Strength(3) < 0.2f);
+    flash.Select(lights, 4, 1.0f); // a cut
+    CHECK(flash.Strength(3) == 1.0f);
+    flash.Select(lights, 2, 0.1f);
+    CHECK(flash.Strength(0) == 1.0f && flash.Strength(1) == 1.0f && flash.Strength(2) == 0.0f);
+    flash.Select({}, 2, 0.1f);
+    flash.Select(lights, 0, 0.1f);
+    CHECK(flash.Strength(0) == 0.0f);
 }
 
 void SlotsAreKept()
@@ -363,6 +425,7 @@ void GlowFollowsTheChangeLists()
 int main()
 {
     Importance();
+    NearestLightsFade();
     SlotsAreKept();
     ShadowsFade();
     KeptTilesAreRight();

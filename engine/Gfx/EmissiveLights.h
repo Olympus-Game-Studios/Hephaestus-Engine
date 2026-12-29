@@ -35,6 +35,8 @@ public:
                 const std::function<Glow(const RenderObject&)>& resolve);
     /// One light per glowing record, in no particular order; range 0 while its mesh is not there.
     const std::vector<GridLight>& Lights() const { return m_lights; }
+    /// The records of Lights(), in the same order.
+    const std::vector<RenderObjectId>& Owners() const { return m_owners; }
     /// Records the last Update read again.
     uint32_t LastRead() const { return m_read; }
 
