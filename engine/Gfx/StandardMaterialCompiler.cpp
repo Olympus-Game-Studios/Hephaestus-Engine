@@ -179,6 +179,10 @@ bool CompileStandardMaterial(const UniversalMaterial* material, const CompiledMa
         out.deformBase = blocks->Acquire(packed, kStandardDeformVec4s);
     }
     if (out.layerCount || useLightmap || out.blendMode == 2 || out.blendMode >= 4) out.textureChannels |= kStandardUnlit;
+    const bool cutOut = out.opacity < out.opacityMask && out.opacity < 1.0f && out.opacityMask > 0.0f;
+    if (out.blendMode == 0 && !(out.textureChannels & kStandardUnlit) && !useEmissive && !cutOut) {
+        out.textureChannels |= kStandardCommon;
+    }
     return complete;
 }
 

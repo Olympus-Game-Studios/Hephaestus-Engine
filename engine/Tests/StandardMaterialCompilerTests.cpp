@@ -125,6 +125,8 @@ void NormalizeLegacy(const MaterialComponent* v, MaterialUBO& legacy)
     if (!v || !drawn(v->useMetallicTexture, v->metallicTexturePath)) legacy.textureChannels &= ~(3u << 2);
     if (!v || !drawn(v->useAoTexture, v->aoTexturePath)) legacy.textureChannels &= ~(3u << 4);
     if (legacy.blendMode == 2) legacy.textureChannels |= kStandardUnlit;
+    const bool cutOut = legacy.opacity < legacy.opacityMask && legacy.opacity < 1.0f && legacy.opacityMask > 0.0f;
+    if (legacy.blendMode == 0 && !cutOut) legacy.textureChannels |= kStandardCommon;
 }
 
 std::string WordDifferences(const MaterialUBO& a, const MaterialUBO& b)
@@ -287,6 +289,7 @@ void DefaultsBlendModesParticles()
     FakeSlots a, b;
     MaterialUBO legacy;
     LegacyPack(nullptr, nullptr, a, legacy);
+    legacy.textureChannels |= kStandardCommon;
     CHECK(Same(Compile(nullptr, b), legacy));
     const UniversalMaterial defaults;
     CHECK(Same(Compile(&defaults, b), legacy)); // no material and default semantics draw the same
@@ -373,7 +376,7 @@ void ChannelsCompletenessDeterminism()
     a.useRoughnessTexture = b.useRoughnessTexture = true;
     a.roughnessTexturePath = b.roughnessTexturePath = "textures/orm.png";
     const UniversalMaterial ta = LowerMaterial(a), tb = LowerMaterial(b);
-    CHECK(Compile(&ta, slots).textureChannels == 1u && Compile(&tb, slots).textureChannels == 3u);
+    CHECK((Compile(&ta, slots).textureChannels & 63u) == 1u && (Compile(&tb, slots).textureChannels & 63u) == 3u);
 
     MaterialComponent missing;
     missing.useAlbedoTexture = true;

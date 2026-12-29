@@ -79,6 +79,8 @@ static_assert(offsetof(MaterialUBO, layerBase) == 220 && sizeof(MaterialUBO) == 
 /// Bit of MaterialUBO::textureChannels: no dynamic light reaches the surface (layers, a lightmap, additive or multiply
 /// blending), so triangle.frag draws it with unlitColor.
 inline constexpr uint32_t kStandardUnlit = 0x100;
+/// Another: IsStandardCommonSurface. Kept beside blendMode, which every draw reads anyway; no shader reads it.
+inline constexpr uint32_t kStandardCommon = 0x200;
 
 /// MaterialUBO::surfaceDetail: the low 16 bits hold the slot of the mesh's detail normals (DetailBake.h).
 inline constexpr uint32_t kSurfaceDetailNormals = 0x10000; ///< draw with the map's normals (a simpler version is drawn)
@@ -111,11 +113,7 @@ inline bool IsStandardTranslucent(uint32_t blendMode) { return blendMode != 0 &&
 
 /// Whether the surface shader draws the material without its layer, lightmap, glow map, unlit, cut-out and blending code
 /// (triangle.frag COMMON_SURFACE) and gives the same picture. Not for materials with a graph program.
-inline bool IsStandardCommonSurface(const MaterialUBO& material)
-{
-    return material.blendMode == 0 && material.emissiveTextureIndex == 0 && (material.textureChannels & kStandardUnlit) == 0 &&
-           (material.opacity >= material.opacityMask || material.opacity >= 1.0f || material.opacityMask <= 0.0f);
-}
+inline bool IsStandardCommonSurface(const MaterialUBO& material) { return (material.textureChannels & kStandardCommon) != 0; }
 
 /// Compiles material (null: the default material) for the Standard shaders. program: the Material Graph bindings the
 /// material is drawn with, whose textures fill graphTextureSlots; null when it draws with the surface shader.
