@@ -556,6 +556,32 @@ void LightmapLayersAndOldPrograms()
     CHECK(out.albedoTextureIndex == a);
 }
 
+// Which materials the lighter surface pipeline draws: opaque, lit, and never cut out.
+void CommonSurfaces()
+{
+    FakeSlots slots;
+    const auto common = [&](auto&& edit) {
+        MaterialComponent material;
+        edit(material);
+        const UniversalMaterial lowered = LowerMaterial(material);
+        RenderParameterBlocks blocks;
+        MaterialUBO data;
+        CompileStandardMaterial(&lowered, nullptr, slots, data, 0, &blocks);
+        return IsStandardCommonSurface(data);
+    };
+    CHECK(common([](MaterialComponent&) {}));
+    CHECK(common([](MaterialComponent& m) { m.emissive = Vec3(1, 1, 1); m.emissiveStrength = 3.0f; m.metallic = 1.0f; }));
+    CHECK(common([](MaterialComponent& m) { m.opacity = 0.5f; m.opacityMask = 0.4f; }));
+    CHECK(!common([](MaterialComponent& m) { m.opacity = 0.3f; m.opacityMask = 0.4f; })); // cut out whole
+    CHECK(!common([](MaterialComponent& m) { m.layers.emplace_back(); }));
+    for (MaterialBlendMode mode : {MaterialBlendMode::AlphaBlend, MaterialBlendMode::Additive, MaterialBlendMode::Masked,
+                                   MaterialBlendMode::Multiply, MaterialBlendMode::Multiply2x}) {
+        CHECK(!common([&](MaterialComponent& m) { m.blendMode = mode; }));
+    }
+    slots.slots[{"textures/light.png", Hephaestus::TextureUsage::Colour}] = 7;
+    CHECK(!common([](MaterialComponent& m) { m.useLightmap = true; m.lightmapTexturePath = "textures/light.png"; }));
+}
+
 int main(int argc, char** argv)
 {
     const fs::path repo = argc > 1 ? fs::path(argv[1]) : fs::current_path();
@@ -566,6 +592,7 @@ int main(int argc, char** argv)
     Extensions();
     ParameterBlocks();
     LightmapLayersAndOldPrograms();
+    CommonSurfaces();
     ChannelsCompletenessDeterminism();
     if (const char* bench = std::getenv("HEPHAESTUS_MATERIAL_BENCH"); bench && std::string(bench) == "1") Bench();
     if (g_failures) {

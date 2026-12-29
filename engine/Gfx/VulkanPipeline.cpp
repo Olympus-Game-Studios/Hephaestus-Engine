@@ -196,13 +196,15 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
 
     VkShaderModule fragShader = createShaderModule(fragCode);
     SurfacePipelines surface;
-    const bool built = buildSurfacePipelines(fragShader, enableWireframe, surface);
+    const bool built = buildSurfacePipelines(fragShader, true, enableWireframe, surface);
     vkDestroyShaderModule(device, fragShader, nullptr);
     if (!built) {
         throw std::runtime_error("Failed to create graphics pipeline");
     }
     pipeline = surface.opaque;
     pipelineBackface = surface.opaqueBackface;
+    pipelineCommon = surface.common;
+    pipelineCommonBackface = surface.commonBackface;
     pipelineWireframe = surface.wireframe;
     pipelineWireframeBackface = surface.wireframeBackface;
     pipelineAlphaBlend = surface.alphaBlend;
@@ -211,7 +213,7 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     pipelineMultiply2x = surface.multiply2x;
 }
 
-bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wireframe, SurfacePipelines& out)
+bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool engineShader, bool wireframe, SurfacePipelines& out)
 {
     out = {};
     VkShaderModule vertShader = createShaderModule(m_vertexCode);
@@ -326,6 +328,16 @@ bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wiref
 
     out.opaque = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_FILL);
     out.opaqueBackface = buildPipeline(VK_CULL_MODE_FRONT_BIT, VK_POLYGON_MODE_FILL);
+    if (engineShader) {
+        SurfaceConstants common = constants;
+        common.commonSurface = VK_TRUE;
+        VkSpecializationInfo specialization = m_specialization;
+        specialization.pData = &common;
+        stages[1].pSpecializationInfo = &specialization;
+        out.common = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_FILL);
+        out.commonBackface = buildPipeline(VK_CULL_MODE_FRONT_BIT, VK_POLYGON_MODE_FILL);
+        stages[1].pSpecializationInfo = &m_specialization;
+    }
 
     if (wireframe) {
         out.wireframe = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_LINE);
@@ -374,7 +386,7 @@ bool VulkanPipeline::CreateSurfacePipelines(const std::vector<std::uint32_t>& fr
     // Called from preparation worker threads too: a failed vertex module is a failed build, never an escaping throw.
     bool built = false;
     try {
-        built = buildSurfacePipelines(fragShader, false, out);
+        built = buildSurfacePipelines(fragShader, false, false, out);
     } catch (const std::exception&) {
         built = false;
     }
@@ -384,7 +396,8 @@ bool VulkanPipeline::CreateSurfacePipelines(const std::vector<std::uint32_t>& fr
 
 void VulkanPipeline::DestroySurfacePipelines(SurfacePipelines& pipelines) const
 {
-    for (VkPipeline* handle : {&pipelines.opaque, &pipelines.opaqueBackface, &pipelines.wireframe,
+    for (VkPipeline* handle : {&pipelines.opaque, &pipelines.opaqueBackface, &pipelines.common,
+                               &pipelines.commonBackface, &pipelines.wireframe,
                                &pipelines.wireframeBackface, &pipelines.alphaBlend, &pipelines.additive,
                                &pipelines.multiply, &pipelines.multiply2x}) {
         if (*handle != VK_NULL_HANDLE) {
@@ -408,10 +421,10 @@ void VulkanPipeline::Cleanup()
         vkDestroyPipeline(device, pipelineAdditive, nullptr);
         pipelineAdditive = VK_NULL_HANDLE;
     }
-    for (VkPipeline* multiply : {&pipelineMultiply, &pipelineMultiply2x}) {
-        if (*multiply) {
-            vkDestroyPipeline(device, *multiply, nullptr);
-            *multiply = VK_NULL_HANDLE;
+    for (VkPipeline* handle : {&pipelineMultiply, &pipelineMultiply2x, &pipelineCommon, &pipelineCommonBackface}) {
+        if (*handle) {
+            vkDestroyPipeline(device, *handle, nullptr);
+            *handle = VK_NULL_HANDLE;
         }
     }
     if (pipelineWireframe) {

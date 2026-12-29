@@ -109,6 +109,14 @@ protected:
 uint32_t StandardBlendMode(MaterialCoverage coverage);
 inline bool IsStandardTranslucent(uint32_t blendMode) { return blendMode != 0 && blendMode != 3; }
 
+/// Whether the surface shader draws the material without its layer, lightmap, unlit, cut-out and blending code
+/// (triangle.frag COMMON_SURFACE) and gives the same picture. Not for materials with a graph program.
+inline bool IsStandardCommonSurface(const MaterialUBO& material)
+{
+    return material.blendMode == 0 && (material.textureChannels & kStandardUnlit) == 0 &&
+           (material.opacity >= material.opacityMask || material.opacity >= 1.0f || material.opacityMask <= 0.0f);
+}
+
 /// Compiles material (null: the default material) for the Standard shaders. program: the Material Graph bindings the
 /// material is drawn with, whose textures fill graphTextureSlots; null when it draws with the surface shader.
 /// graphParameterBase: where the renderer placed the program's parameter values (CompiledMaterialShader::parameters)

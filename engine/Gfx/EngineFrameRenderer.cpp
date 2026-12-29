@@ -6816,6 +6816,11 @@ void EngineFrameRenderer::prepareDrawLists(const RenderScene* scene, const Frame
                                   << " has a compiled graph program, but skinned meshes have no graph permutation; "
                                      "drawn with the standard surface shader\n";
                     }
+                    if (!skinned && !resolved.program && config.shadingMode == ViewShadingMode::Lit &&
+                        IsStandardCommonSurface(
+                            *reinterpret_cast<const MaterialUBO*>(m_materialRegistry.Data(resolved.entry)))) {
+                        surfacePipeline = m_pipeline->GetCommonPipeline(backfaceCulling);
+                    }
                     Hephaestus::DrawItem item;
                     item.key.layer = static_cast<uint32_t>(depthLayer);
                     item.key.material = resolved.entry;

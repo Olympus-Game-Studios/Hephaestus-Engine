@@ -132,6 +132,9 @@ layout(constant_id = 0) const bool FAST_SHADOWS = false;
 // and the editor's Levels and Light cost views. False when none of them is on, so the driver removes their code
 // (VulkanPipeline::extendedLighting).
 layout(constant_id = 1) const bool EXTENDED_LIGHTING = false;
+// The material is opaque, lit and never cut out, so the driver removes the code for everything else; without a discard it
+// also writes depth before shading (VulkanPipeline::SurfaceConstants::commonSurface, IsStandardCommonSurface).
+layout(constant_id = 2) const bool COMMON_SURFACE = false;
 
 // ═══════════════════════════════════════════════════════════════
 // PBR FUNCTIONS
@@ -704,7 +707,9 @@ void main() {
     Surface surface = evaluateSurfaceCoverage(N);
     vec3 albedo = surface.albedo;
     float opacity = clamp(surface.opacity, 0.0, 1.0);
-    if (material.blendMode == 3u) {
+    if (COMMON_SURFACE) {
+        // nothing to cut out or blend
+    } else if (material.blendMode == 3u) {
         if (opacity * surface.textureAlpha < clamp(surface.clipThreshold, 0.0, 1.0)) {
             discard;
         }
@@ -719,7 +724,7 @@ void main() {
     }
     // One test for everything without dynamic lighting: testing for each kind here cost lit materials up to 6% of their
     // GPU time.
-    if ((material.textureChannels & 0x100u) != 0u || ubo.shadingMode > 0.5) {
+    if (!COMMON_SURFACE && ((material.textureChannels & 0x100u) != 0u || ubo.shadingMode > 0.5)) {
         outColor = unlitColor(albedo, surface.emissive, opacity);
         return;
     }
