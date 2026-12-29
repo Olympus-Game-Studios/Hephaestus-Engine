@@ -1258,6 +1258,7 @@ CodeEditorPanel::CodeEditorPanel(QWidget* parent)
     m_emptyState = new QLabel(tr("Double-click a script in the Content Browser to edit it here."), m_stack);
     m_emptyState->setObjectName(QStringLiteral("CodeEmptyState"));
     static_cast<QLabel*>(m_emptyState)->setAlignment(Qt::AlignCenter);
+    static_cast<QLabel*>(m_emptyState)->setWordWrap(true); // else the text sets the window's smallest width
     m_stack->addWidget(m_emptyState);
     layout->addWidget(m_stack, 1);
 

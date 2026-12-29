@@ -448,7 +448,7 @@ EditorMainWindow::EditorMainWindow(QWidget* parent,
 
     // Set window properties
     setWindowTitle("Hephaestus Engine Editor (Qt)");
-    resize(1280, 720);
+    resize(screen()->availableSize() * 0.8);
 
     // Setup UI components (Vulkan is started after show() via StartEngine)
     setupMenuBar();
@@ -538,6 +538,8 @@ EditorMainWindow::EditorMainWindow(QWidget* parent,
         const QByteArray geometry = settings.value(QStringLiteral("mainWindow/geometry")).toByteArray();
         if (!geometry.isEmpty()) {
             restoreGeometry(geometry);
+        } else if (screen()->availableSize().width() < 1600) {
+            setWindowState(Qt::WindowMaximized); // the panels need nearly all of a small screen
         }
         const int savedMode = settings.value(QStringLiteral("mainWindow/mode"), 0).toInt();
         m_mode = savedMode >= 0 && savedMode < kEditorModeCount ? static_cast<EditorMode>(savedMode) : EditorMode::Default;
@@ -570,6 +572,9 @@ EditorMainWindow::~EditorMainWindow()
     if (m_pluginSystem) {
         m_pluginSystem->UnloadAll();
     }
+    // It gives the scene back as it was before its preview, so it goes while the scene still exists.
+    delete m_sequencerPanel;
+    m_sequencerPanel = nullptr;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1978,13 +1983,16 @@ void EditorMainWindow::setupTopToolbar()
             { EditorMode::Programmer, "code", QT_TR_NOOP("Programmer"), QT_TR_NOOP("Project files, viewport, Inspector, Console and build output") },
             { EditorMode::Animation, "keyframe", QT_TR_NOOP("Animation"), QT_TR_NOOP("Viewport, Hierarchy and Inspector over a full-width Timeline") },
         };
+        // With its labels the header needs 1510 pixels, more than a laptop at 150% has.
+        // shortcut: decided once from the screen the editor starts on, follow the window if people report a cramped header
+        const bool iconsOnly = screen()->availableSize().width() < 1600;
         for (const auto& entry : modes) {
             auto* button = new QToolButton(modeSwitch);
             button->setObjectName(QStringLiteral("ModeButton"));
             button->setIcon(Theme::Icon(QString::fromLatin1(entry.icon)));
             button->setText(tr(entry.label));
-            button->setToolTip(tr(entry.tip));
-            button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            button->setToolTip(iconsOnly ? tr(entry.label) + QStringLiteral(": ") + tr(entry.tip) : tr(entry.tip));
+            button->setToolButtonStyle(iconsOnly ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
             button->setCheckable(true);
             button->setFocusPolicy(Qt::NoFocus);
             m_modeButtons->addButton(button, static_cast<int>(entry.mode));
@@ -2333,6 +2341,16 @@ void EditorMainWindow::setupTopToolbar()
     }
 
     m_topToolbar->addSeparator()->setObjectName(QStringLiteral("PluginToolbarSlot"));
+}
+
+// The widest and tallest panels scroll in a small dock. Without this the whole window could not be smaller than they are.
+static QScrollArea* ScrollWhenSmall(QWidget* panel)
+{
+    auto* area = new QScrollArea(panel->parentWidget());
+    area->setFrameShape(QFrame::NoFrame);
+    area->setWidgetResizable(true);
+    area->setWidget(panel);
+    return area;
 }
 
 void EditorMainWindow::setupDockWidgets()
@@ -3380,7 +3398,7 @@ void EditorMainWindow::setupDockWidgets()
         connect(doc, &SequencerDocument::assetChanged, refresh, qOverload<>(&QTimer::start));
         connect(doc, &SequencerDocument::stateChanged, refresh, qOverload<>(&QTimer::start));
     }
-    m_sequencerDock->setWidget(m_sequencerPanel);
+    m_sequencerDock->setWidget(ScrollWhenSmall(m_sequencerPanel));
     InstallDockTitleBar(m_sequencerDock);
     addDockWidget(Qt::BottomDockWidgetArea, m_sequencerDock);
     tabifyDockWidget(m_assetBrowserDock, m_sequencerDock);
@@ -3397,7 +3415,7 @@ void EditorMainWindow::setupDockWidgets()
     m_debuggerDock = new QDockWidget(tr("Debugger"), this);
     m_debuggerDock->setObjectName("DebuggerDock");
     m_debuggerPanel = new DebuggerPanel(m_debuggerDock);
-    m_debuggerDock->setWidget(m_debuggerPanel);
+    m_debuggerDock->setWidget(ScrollWhenSmall(m_debuggerPanel));
     InstallDockTitleBar(m_debuggerDock);
     addDockWidget(Qt::BottomDockWidgetArea, m_debuggerDock);
     m_debuggerDock->hide();
@@ -5243,15 +5261,18 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         addDockWidget(area, dock);
         dock->show();
     };
+    // Tabbed before it is shown: docks shown side by side would widen the window for good.
+    auto placeTab = [this](QDockWidget* group, QDockWidget* dock) {
+        addDockWidget(Qt::BottomDockWidgetArea, dock);
+        tabifyDockWidget(group, dock);
+        dock->show();
+    };
     // Default, Artist and Animation: Content Browser, Timeline, Console, Output, Search, Debugger as one tab group.
-    auto placeBottomTabs = [this, &place]() {
-        for (QDockWidget* dock : { m_assetBrowserDock, m_sequencerDock, m_timelineDock, m_consoleDock, m_buildOutputDock,
-                                   m_searchDock, m_debuggerDock }) {
-            place(dock, Qt::BottomDockWidgetArea);
-        }
+    auto placeBottomTabs = [this, &place, &placeTab]() {
+        place(m_assetBrowserDock, Qt::BottomDockWidgetArea);
         for (QDockWidget* dock : { m_sequencerDock, m_timelineDock, m_consoleDock, m_buildOutputDock, m_searchDock,
                                    m_debuggerDock }) {
-            tabifyDockWidget(m_assetBrowserDock, dock);
+            placeTab(m_assetBrowserDock, dock);
         }
         m_assetBrowserDock->raise();
     };
@@ -5308,12 +5329,9 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         m_assetBrowserDock->raise();
         place(m_detailsDock, Qt::RightDockWidgetArea);
         place(m_consoleDock, Qt::BottomDockWidgetArea);
-        place(m_buildOutputDock, Qt::BottomDockWidgetArea);
-        place(m_searchDock, Qt::BottomDockWidgetArea);
-        place(m_debuggerDock, Qt::BottomDockWidgetArea);
-        tabifyDockWidget(m_consoleDock, m_buildOutputDock);
-        tabifyDockWidget(m_consoleDock, m_searchDock);
-        tabifyDockWidget(m_consoleDock, m_debuggerDock);
+        placeTab(m_consoleDock, m_buildOutputDock);
+        placeTab(m_consoleDock, m_searchDock);
+        placeTab(m_consoleDock, m_debuggerDock);
         m_consoleDock->raise();
         addDockWidget(Qt::BottomDockWidgetArea, m_timelineDock);
         tabifyDockWidget(m_consoleDock, m_timelineDock);
