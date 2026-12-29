@@ -16,6 +16,14 @@ using namespace Hephaestus::AnimationEdit;
 
 namespace {
 
+// The speed limits are the Release build's. Unoptimised code with checked iterators is 7 to 30 times slower than Release,
+// so Debug only guards against runaway work.
+#ifdef NDEBUG
+constexpr double kLimitScale = 1.0;
+#else
+constexpr double kLimitScale = 4.0;
+#endif
+
 bool Check(bool condition, const std::string& message) {
     if (!condition) std::cerr << "[FAIL] " << message << '\n';
     return condition;
@@ -346,7 +354,7 @@ int main() {
         for (int frame = 0; frame < 60; ++frame) SequencePlayer::Apply(big, director, huge, frame / 6.0, rest, false);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() / 60.0;
         std::cout << "400 tracks, 300,000 keys: " << ms << " ms per evaluation\n";
-        pass &= Check(ms < 8.0, "a 400-track, 300,000-key sequence evaluates in under 8 ms (" + std::to_string(ms) + " ms)");
+        pass &= Check(ms < 8.0 * kLimitScale, "a 400-track, 300,000-key sequence evaluates in under 8 ms (Release) (" + std::to_string(ms) + " ms)");
         std::vector<KeyRef> all;
         for (uint32_t t = 0; t < huge.tracks.size(); ++t) {
             for (int lane : Lanes(huge.tracks[t])) {
@@ -357,7 +365,7 @@ int main() {
         MoveKeys(huge, all, 0.01, 0.0f);
         const double editMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - editStart).count();
         std::cout << "moving " << all.size() << " keys: " << editMs << " ms\n";
-        pass &= Check(editMs < 250.0, "moving 30,000 selected keys takes under 250 ms (" + std::to_string(editMs) + " ms)");
+        pass &= Check(editMs < 250.0 * kLimitScale, "moving 30,000 selected keys takes under 250 ms (Release) (" + std::to_string(editMs) + " ms)");
     }
 
     std::cout << (pass ? "AnimationEditingTests passed\n" : "AnimationEditingTests FAILED\n");

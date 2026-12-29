@@ -42,6 +42,14 @@ using namespace Hephaestus::QtEditor;
 
 namespace {
 
+// The speed limits are the Release build's. Unoptimised code with checked iterators is 7 to 30 times slower than Release,
+// so Debug only guards against runaway work.
+#ifdef NDEBUG
+constexpr double kLimitScale = 1.0;
+#else
+constexpr double kLimitScale = 4.0;
+#endif
+
 Entity Find(EditorContext& ctx, const char* name) { return ctx.GetActiveScene()->FindEntityByName(name); }
 
 KeyDiamond* DiamondFor(QWidget* root, const std::string& property)
@@ -853,10 +861,10 @@ private slots:
         const double editMs = timer.nsecsElapsed() / 1e6;
         qInfo("400 tracks x 300 keys: dope sheet paint %.1f ms, curve paint %.1f ms, scrub %.1f ms, edit with undo %.1f ms",
               paintMs, curveMs, scrubMs, editMs);
-        QVERIFY2(paintMs < 20.0, qPrintable(QString::number(paintMs)));
-        QVERIFY2(curveMs < 50.0, qPrintable(QString::number(curveMs)));
-        QVERIFY2(scrubMs < 33.0, qPrintable(QString::number(scrubMs)));
-        QVERIFY2(editMs < 100.0, qPrintable(QString::number(editMs))); // no whole-scene snapshot for key edits
+        QVERIFY2(paintMs < 20.0 * kLimitScale, qPrintable(QString::number(paintMs)));
+        QVERIFY2(curveMs < 50.0 * kLimitScale, qPrintable(QString::number(curveMs)));
+        QVERIFY2(scrubMs < 33.0 * kLimitScale, qPrintable(QString::number(scrubMs)));
+        QVERIFY2(editMs < 100.0 * kLimitScale, qPrintable(QString::number(editMs))); // no whole-scene snapshot for key edits
         QTest::keyClick(m_panel, Qt::Key_Escape);
     }
 

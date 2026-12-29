@@ -387,6 +387,9 @@ void ApplyInto(Scene& scene, Entity owner, const AnimationAsset& asset, double t
 {
     const AnimatablePropertyRegistry& registry = AnimatablePropertyRegistry::Instance();
     const bool anySolo = std::any_of(asset.tracks.begin(), asset.tracks.end(), [](const AnimationTrack& t) { return t.solo; });
+    // Finding an object searches the scene; an object's tracks usually follow each other.
+    const AnimationTrack* found = nullptr;
+    Entity foundTarget;
     for (const AnimationTrack& track : asset.tracks) {
         if (track.muted || (anySolo && !track.solo)) continue;
         if (track.kind == AnimationTrackKind::CharacterClip) {
@@ -405,7 +408,11 @@ void ApplyInto(Scene& scene, Entity owner, const AnimationAsset& asset, double t
         }
         const AnimatableProperty* property = registry.Find(track.property);
         if (!property) continue;
-        Entity target = TrackTarget(scene, owner, asset, track.slot, track.childPath);
+        if (!found || found->slot != track.slot || found->childPath != track.childPath) {
+            foundTarget = TrackTarget(scene, owner, asset, track.slot, track.childPath);
+            found = &track;
+        }
+        Entity target = foundTarget;
         if (!target) continue;
         if (track.kind == AnimationTrackKind::Discrete) {
             ApplyDiscrete(target, track, *property, time);
