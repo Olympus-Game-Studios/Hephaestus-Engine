@@ -189,6 +189,7 @@ bool VulkanTexture::LoadFromDecoded(VmaAllocator allocator, VkDevice device, VkP
     void* data;
     vmaMapMemory(allocator, stagingBuffer.allocation, &data);
     memcpy(data, source, static_cast<size_t>(imageSize));
+    Hephaestus::Costs().resourceBytes += imageSize;
     vmaUnmapMemory(allocator, stagingBuffer.allocation);
 
     // Create image
@@ -432,6 +433,7 @@ bool VulkanTexture::LoadLevels(VmaAllocator allocator, VkDevice device, VkPhysic
     void* data;
     vmaMapMemory(allocator, stagingBuffer.allocation, &data);
     memcpy(data, bytes, static_cast<size_t>(imageSize));
+    Hephaestus::Costs().resourceBytes += imageSize;
     vmaUnmapMemory(allocator, stagingBuffer.allocation);
 
     VkImageCreateInfo imageInfo{};

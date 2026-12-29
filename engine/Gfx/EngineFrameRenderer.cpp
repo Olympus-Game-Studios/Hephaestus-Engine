@@ -1507,6 +1507,8 @@ bool EngineFrameRenderer::RenderFrame(const RenderScene* scene, const RenderCame
     sample.accelerationStructureBuilds = counters.accelerationStructureBuilds;
     sample.indexedTriangles = counters.indexedTriangles;
     sample.uploadBytes = counters.uploadBytes;
+    const uint64_t resourceBytes = Hephaestus::Costs().resourceBytes;
+    sample.resourceUploadBytes = resourceBytes - std::exchange(m_resourceBytes, resourceBytes);
     if (scene) {
         const RenderSceneStats& sceneStats = scene->Stats();
         sample.sceneSyncMs = sceneStats.syncMs;

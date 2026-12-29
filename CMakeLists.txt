@@ -452,6 +452,7 @@ add_library(HephaestusFoundation STATIC
     engine/Gfx/RenderProfiling.cpp
     engine/Gfx/RendererDiagnostics.cpp
     engine/Render/RenderScene.cpp
+    engine/Render/FrameSync.cpp
     engine/Render/RenderVisibility.cpp
     engine/Render/RenderBatching.cpp
     engine/Render/RenderPreparation.cpp
@@ -1857,6 +1858,17 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
         extern/entt/single_include
     )
     add_test(NAME RenderScene COMMAND RenderSceneTests)
+
+    add_executable(FrameSyncTests engine/Tests/FrameSyncTests.cpp)
+    target_link_libraries(FrameSyncTests PRIVATE HephaestusRuntime)
+    target_include_directories(FrameSyncTests PRIVATE engine extern extern/entt/single_include)
+    add_test(NAME FrameSync COMMAND FrameSyncTests)
+
+    # Foundation alone, on purpose: what an application without the game runtime links.
+    add_executable(StandaloneHostTests engine/Tests/StandaloneHostTests.cpp)
+    target_link_libraries(StandaloneHostTests PRIVATE HephaestusFoundation)
+    add_test(NAME StandaloneHost COMMAND StandaloneHostTests WORKING_DIRECTORY ${CMAKE_BINARY_DIR}/$<CONFIG>)
+    set_tests_properties(StandaloneHost PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
     add_executable(RenderVisibilityTests
         engine/Tests/RenderVisibilityTests.cpp

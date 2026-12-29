@@ -83,6 +83,7 @@ Json ToJson(const FrameSample& s)
             {"vmaBytes", s.vmaBytes},
             {"vmaUsedBytes", s.vmaUsedBytes},
             {"uploadBytes", s.uploadBytes},
+            {"resourceUploadBytes", s.resourceUploadBytes},
             {"renderScene",
              {{"syncMs", s.sceneSyncMs},
               {"objects", s.sceneObjects},
@@ -654,6 +655,8 @@ Json SummarizeRendererProfile(const EngineFrameRenderer& renderer, uint64_t firs
         ToJson(column([](const FrameSample& s) { return s.accelerationStructureBuilds; }));
     out["indexedTriangles"] = ToJson(column([](const FrameSample& s) { return static_cast<double>(s.indexedTriangles); }));
     out["uploadBytes"] = ToJson(column([](const FrameSample& s) { return static_cast<double>(s.uploadBytes); }));
+    out["resourceUploadBytes"] =
+        ToJson(column([](const FrameSample& s) { return static_cast<double>(s.resourceUploadBytes); }));
     out["renderScene"] = {
         {"syncMs", ToJson(column([](const FrameSample& s) { return s.sceneSyncMs; }))},
         {"objects", ToJson(column([](const FrameSample& s) { return s.sceneObjects; }))},

@@ -1090,6 +1090,7 @@ private:
     // ScreenshotRequests: one at a time through the frame capture, written when its pixels are back.
     void serviceScreenshots();
     bool m_screenshotCapturing = false;
+    uint64_t m_resourceBytes = 0; ///< Costs().resourceBytes at the last frame
     std::string m_screenshotPath;
     uint32_t m_screenshotMaxWidth = 0;
     void recordRenderTargets(VkCommandBuffer cmd, uint32_t imageIndex);

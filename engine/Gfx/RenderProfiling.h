@@ -64,6 +64,7 @@ struct FrameSample {
     uint32_t localShadowTiles = 0; ///< spot and point light shadow views
     uint32_t localShadowTilesCached = 0; ///< of them, kept from an earlier frame instead of drawn
     uint64_t uploadBytes = 0;      ///< per-frame scene data written for the GPU: camera, lighting, material, bone uniforms
+    uint64_t resourceUploadBytes = 0; ///< geometry and textures since the previous frame, uploads between frames included
     // Shared render scene synchronization that preceded this frame (host side, before RenderFrame).
     float sceneSyncMs = -1.0f;     ///< negative when the frame had no render scene
     uint32_t sceneObjects = 0;
@@ -241,6 +242,7 @@ struct RenderCosts {
     std::atomic<bool> pipelineFeedback{false}; ///< creation feedback is requested (device supports Vulkan 1.3)
     RenderCost textureLoads;   ///< decode, mips and upload of image files
     RenderCost meshUploads;    ///< static, skinned and dynamic mesh buffers
+    std::atomic<uint64_t> resourceBytes{0}; ///< geometry and texture bytes copied for the GPU
 };
 RenderCosts& Costs();
 

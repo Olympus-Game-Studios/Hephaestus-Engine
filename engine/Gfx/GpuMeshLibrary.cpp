@@ -345,6 +345,7 @@ MeshGPU GpuMeshLibrary::uploadStatic(const std::string& name, PreparedMesh prepa
     vmaMapMemory(allocator, stagingVB.allocation, &mapped);
     std::memcpy(mapped, vertices.data(), static_cast<size_t>(vbSize));
     vmaUnmapMemory(allocator, stagingVB.allocation);
+    Costs().resourceBytes += vbSize + ibSize;
 
     VulkanBuffer stagingIB;
     stagingIB.Create(allocator, ibSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_CPU_ONLY);
@@ -433,6 +434,7 @@ size_t GpuMeshLibrary::UploadDynamicMesh(size_t handle, const std::string& name,
                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT | rayTracingUsage, VMA_MEMORY_USAGE_CPU_TO_GPU,
                             const_cast<uint32_t*>(data.indices.data()));
 
+    Costs().resourceBytes += data.vertices.size() * sizeof(Vertex) + data.indices.size() * sizeof(uint32_t);
     ++m_boundsRevision;
     if (handle < m_meshes.size()) {
         retire(std::move(m_meshes[handle]));
@@ -536,6 +538,7 @@ size_t GpuMeshLibrary::AddSkinnedMesh(const std::string& name, const std::vector
                            VMA_MEMORY_USAGE_CPU_TO_GPU);
     if (vmaMapMemory(m_device->allocator, mesh.boneBuffer.allocation, &mapped) == VK_SUCCESS) {
         std::memcpy(mapped, palette.data(), static_cast<size_t>(kSkinBoneUboSize));
+        Costs().resourceBytes += vbSize + ibSize + kSkinBoneUboSize;
         vmaFlushAllocation(m_device->allocator, mesh.boneBuffer.allocation, 0, VK_WHOLE_SIZE);
         vmaUnmapMemory(m_device->allocator, mesh.boneBuffer.allocation);
     }
