@@ -630,9 +630,9 @@ vec3 glow(Surface surface) {
 
 // Surfaces the scene's lights do not shade: texture layers, baked lightmaps, additive and multiply blending, and the
 // unlit view. Lights that add to baked light still brighten the first two.
-vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
+vec4 unlitColor(vec3 albedo, Surface surface, float opacity) {
     bool additive = material.blendMode == 2u, multiply = material.blendMode >= 4u;
-    vec3 color = albedo + emissive;
+    vec3 color;
     if (material.layerCount > 0u) {
         // Layers make the whole colour, lighting included (a lightmap is one of the layers).
         vec4 layered = evaluateLayers();
@@ -645,7 +645,9 @@ vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
     } else if (material.lightmapTextureIndex != 0u && !additive && ubo.shadingMode <= 0.5) {
         // Baked lighting replaces every light, ambient and probe term.
         vec3 baked = texture(materialTextures[material.lightmapTextureIndex % MAX_TEXTURE_SLOTS], fragLightmapUV).rgb;
-        color = albedo * (baked + bakedDynamicLight()) + emissive;
+        color = albedo * (baked + bakedDynamicLight()) + glow(surface);
+    } else {
+        color = albedo + glow(surface);
     }
     if (multiply) return vec4(multiplyColor(color, opacity), 1.0);
     return vec4(additive ? color * opacity : color, opacity);
@@ -731,7 +733,7 @@ void main() {
     // One test for everything without dynamic lighting: testing for each kind here cost lit materials up to 6% of their
     // GPU time.
     if (!COMMON_SURFACE && ((material.textureChannels & 0x100u) != 0u || ubo.shadingMode > 0.5)) {
-        outColor = unlitColor(albedo, glow(surface), opacity);
+        outColor = unlitColor(albedo, surface, opacity);
         return;
     }
 
