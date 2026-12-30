@@ -470,6 +470,11 @@ target_include_directories(HephaestusFoundation PUBLIC
 target_link_libraries(HephaestusFoundation PUBLIC HephaestusPluginCore HephaestusMaterialCore Vulkan::Vulkan glfw ufbx meshoptimizer xatlas)
 # Its block decoders only: a GPU without block-compressed sampling gets prepared textures decompressed (TextureFormat).
 target_link_libraries(HephaestusFoundation PRIVATE CMP_Core)
+# The engine and its games need AVX2 anyway (Jolt passes it on to all of Runtime): without it here the renderer's CPU
+# work is slower. An application that adds the engine as a subproject keeps its own minimum CPU.
+if(PROJECT_IS_TOP_LEVEL)
+    target_compile_options(HephaestusFoundation PRIVATE $<TARGET_PROPERTY:Jolt,INTERFACE_COMPILE_OPTIONS>)
+endif()
 # crn_decomp.h (included by ImageDecode) relies on type punning that strict aliasing would break.
 if(NOT MSVC)
     set_source_files_properties(engine/Assets/ImageDecode.cpp PROPERTIES COMPILE_OPTIONS -fno-strict-aliasing)
