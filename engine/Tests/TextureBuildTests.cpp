@@ -13,10 +13,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Hephaestus;
@@ -163,6 +165,30 @@ int main(int argc, char** argv)
 
     std::string message;
     PreparedTexture t;
+
+    // Packaging and import compress many textures at once. Before anything else here, so that they are the first of the process.
+    {
+        std::vector<uint8_t> checks(static_cast<size_t>(w) * h * 4, 255);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const uint8_t light[3] = {240, 217, 181}, dark[3] = {200, 120, 60};
+                std::memcpy(&checks[(static_cast<size_t>(y) * w + x) * 4], (x / 32 + y / 32) % 2 ? light : dark, 3);
+            }
+        }
+        stbi_write_png((dir / "checks.png").string().c_str(), w, h, 4, checks.data(), w * 4);
+        std::vector<PreparedTexture> all(16);
+        std::vector<std::thread> threads;
+        for (PreparedTexture& one : all) {
+            threads.emplace_back([&] { std::string e; BuildPreparedTexture(dir / "checks.png", TextureUsage::Colour, {}, one, e); });
+        }
+        for (std::thread& thread : threads) thread.join();
+        PreparedTexture alone;
+        BuildPreparedTexture(dir / "checks.png", TextureUsage::Colour, {}, alone, message);
+        const auto wrong = std::count_if(all.begin(), all.end(), [&](const PreparedTexture& one) { return one.data != alone.data; });
+        ok &= Check(!alone.data.empty() && wrong == 0,
+                    "textures compressed at the same time equal one compressed alone; different: " + std::to_string(wrong) + " of 16");
+    }
+
     const auto start = std::chrono::steady_clock::now();
     ok &= Check(BuildPreparedTexture(dir / "colour.png", TextureUsage::Colour, {}, t, message) && t.format == TextureFormat::Bc7Srgb &&
                     t.levels == 9 && t.width == 256 && t.data.size() == TextureBytes(t.format, 256, 128, 9),

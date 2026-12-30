@@ -95,6 +95,14 @@ void CompressLevel(const Level& level, TextureUsage usage, TextureFormat format,
     const uint32_t bw = (level.width + 3) / 4, bh = (level.height + 3) / 4;
     const size_t blockBytes = format == TextureFormat::Bc4Unorm ? 8 : 16;
     const std::vector<uint8_t> rgba8 = format == TextureFormat::Bc6hUfloat ? std::vector<uint8_t>() : ToRgba8(level, usage);
+    // The encoder fills tables of the whole process with the first BC7 options and calls them ready before they are, so
+    // textures compressed at the same time got wrong blocks.
+    [[maybe_unused]] static const bool tablesReady = [] {
+        void* first = nullptr;
+        CreateOptionsBC7(&first);
+        DestroyOptionsBC7(first);
+        return true;
+    }();
     void* options = nullptr;
     switch (format) {
     case TextureFormat::Bc4Unorm: CreateOptionsBC4(&options); SetQualityBC4(options, quality); break;

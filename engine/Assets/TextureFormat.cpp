@@ -17,7 +17,7 @@
 namespace Hephaestus {
 namespace {
 
-constexpr uint32_t kBuildVersion = 1; // changes how textures are prepared: every cached one is made again
+constexpr uint32_t kBuildVersion = 2; // changes how textures are prepared: every cached one is made again
 
 bool IsTextureAsset(const std::filesystem::path& path)
 {
