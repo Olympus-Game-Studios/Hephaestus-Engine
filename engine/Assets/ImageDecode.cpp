@@ -4,6 +4,7 @@
 
 #include <cmp_core.h>
 
+#include <cstring> // crn_decomp.h uses memcpy and memset without including it
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #endif
@@ -14,7 +15,6 @@
 
 #include <algorithm>
 #include <climits>
-#include <cstring>
 #include <utility>
 
 namespace Hephaestus {

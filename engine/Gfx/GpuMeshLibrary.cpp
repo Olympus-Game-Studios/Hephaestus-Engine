@@ -18,6 +18,13 @@ namespace Hephaestus {
 
 namespace {
 
+// generic_string() makes builtin:/cube of builtin://cube on Linux, and built-in meshes are found by their name.
+std::string SourceKey(const std::filesystem::path& path)
+{
+    std::string key = path.string();
+    return key.rfind("builtin://", 0) == 0 ? key : path.generic_string();
+}
+
 // Merges vertices that are the same in every bit. Importers write one per triangle corner, several times what a mesh
 // needs; every pass and ray-traced pose then shades and stores the copies. Triangles keep their order.
 template <typename Vertex>
@@ -172,7 +179,7 @@ void GpuMeshLibrary::SetDerivedDataRoot(const std::filesystem::path& root, bool 
 
 std::filesystem::path GpuMeshLibrary::modelPath(const std::filesystem::path& sourcePath) const
 {
-    if (sourcePath.empty() || sourcePath.generic_string().rfind("builtin://", 0) == 0) return {};
+    if (sourcePath.empty() || SourceKey(sourcePath).rfind("builtin://", 0) == 0) return {};
     return sourcePath.is_relative() && !m_derivedRoot.empty() ? m_derivedRoot / sourcePath : sourcePath;
 }
 
@@ -305,7 +312,7 @@ MeshGPU GpuMeshLibrary::uploadStatic(const std::string& name, PreparedMesh prepa
     MeshGPU mesh{};
     mesh.name = name;
     mesh.sourcePath = sourcePath;
-    mesh.sourceKey = sourcePath.generic_string();
+    mesh.sourceKey = SourceKey(sourcePath);
     mesh.indexCount = static_cast<uint32_t>(data.indices.size());
     mesh.submeshes = data.submeshes;
     mesh.bounds = VertexBounds(data.vertices);
@@ -490,7 +497,7 @@ size_t GpuMeshLibrary::AddSkinnedMesh(const std::string& name, const std::vector
 
     mesh.name = name;
     mesh.sourcePath = sourcePath;
-    mesh.sourceKey = sourcePath.generic_string();
+    mesh.sourceKey = SourceKey(sourcePath);
     mesh.vertexCount = static_cast<uint32_t>(vertices.size());
     mesh.indexCount = static_cast<uint32_t>(sourceIndices.size());
     mesh.submeshes = submeshes;
