@@ -77,6 +77,8 @@ quality = High         # Automatic, Fast, High or Uncompressed
 maxSize = 2048         # the largest side in the package; 0 keeps the source size
 ```
 
+**Packages made in December 2026.** Engine builds from the development branches between 2 and 31 December 2026 could store a few damaged spots in compressed textures, visible in flat areas. If you packaged a game with one of them, package it again with a current build and replace the whole folder. You don't need to clear anything in the project: textures compressed by those builds are not used again. Your source images were never touched.
+
 **Leaving out the originals.** Your models and images are packaged as Hephaestus assets. By default the original files ship too, because a game module or plugin might open them directly. If yours don't, turn on **Leave Out Imported Sources** under **Project Settings > Build**: the originals stay in your project but not in the game, and the package gets much smaller. List anything that must still ship under **Runtime Files**, either files or folders ending in `/`. Then test the package once on a computer, or in a folder, that doesn't have your project.
 
 Only builds from the editor compress textures. The command-line tool warns that it can't, and those packages load the source textures the old way.

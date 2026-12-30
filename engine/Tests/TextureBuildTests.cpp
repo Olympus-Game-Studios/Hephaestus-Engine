@@ -13,10 +13,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <latch>
 #include <string>
 #include <thread>
 #include <vector>
@@ -166,7 +169,8 @@ int main(int argc, char** argv)
     std::string message;
     PreparedTexture t;
 
-    // Packaging and import compress many textures at once. Before anything else here, so that they are the first of the process.
+    // Packaging and the editor's background work compress many textures at once. Before anything else here, so that they
+    // are the first of the process: the encoder's shared tables were once used half filled.
     {
         std::vector<uint8_t> checks(static_cast<size_t>(w) * h * 4, 255);
         for (int y = 0; y < h; ++y) {
@@ -175,18 +179,53 @@ int main(int argc, char** argv)
                 std::memcpy(&checks[(static_cast<size_t>(y) * w + x) * 4], (x / 32 + y / 32) % 2 ? light : dark, 3);
             }
         }
-        stbi_write_png((dir / "checks.png").string().c_str(), w, h, 4, checks.data(), w * 4);
-        std::vector<PreparedTexture> all(16);
+        const fs::path project = dir / "project", package = dir / "package";
+        fs::create_directories(project);
+        fs::create_directories(package);
+        std::vector<std::string> names, errors(16);
+        for (size_t i = 0; i < errors.size(); ++i) {
+            names.push_back("checks" + std::to_string(i) + ".png");
+            stbi_write_png((project / names[i]).string().c_str(), w, h, 4, checks.data(), w * 4);
+        }
+        // Read once without compressing, and started together: a slow first read would let one of them fill the tables alone.
+        TextureSettings plain;
+        plain.quality = TextureQuality::Uncompressed;
+        PreparedTexture alone;
+        for (const std::string& name : names) BuildPreparedTexture(project / name, TextureUsage::Colour, plain, alone, message);
+        std::latch start(static_cast<std::ptrdiff_t>(names.size()));
         std::vector<std::thread> threads;
-        for (PreparedTexture& one : all) {
-            threads.emplace_back([&] { std::string e; BuildPreparedTexture(dir / "checks.png", TextureUsage::Colour, {}, one, e); });
+        for (size_t i = 0; i < names.size(); ++i) {
+            threads.emplace_back([&, i] { start.arrive_and_wait(); CookPackagedTexture(project / names[i], "Colour", project, package / names[i], errors[i]); });
         }
         for (std::thread& thread : threads) thread.join();
-        PreparedTexture alone;
-        BuildPreparedTexture(dir / "checks.png", TextureUsage::Colour, {}, alone, message);
-        const auto wrong = std::count_if(all.begin(), all.end(), [&](const PreparedTexture& one) { return one.data != alone.data; });
-        ok &= Check(!alone.data.empty() && wrong == 0,
-                    "textures compressed at the same time equal one compressed alone; different: " + std::to_string(wrong) + " of 16");
+        BuildPreparedTexture(project / names[0], TextureUsage::Colour, {}, alone, message);
+        int different = 0, worst = 0;
+        for (const std::string& name : names) {
+            PreparedTexture packaged;
+            const bool loaded = LoadPackagedTexture(package / name, TextureUsage::Colour, packaged);
+            different += !loaded || packaged.data != alone.data;
+            const std::vector<uint8_t> pixels = loaded ? Level0(packaged) : std::vector<uint8_t>();
+            if (pixels.size() != checks.size()) worst = 255;
+            else for (size_t i = 0; i < pixels.size(); ++i) worst = std::max(worst, std::abs(int(pixels[i]) - int(checks[i])));
+        }
+        ok &= Check(!alone.data.empty() && different == 0,
+                    "textures packaged at the same time equal one compressed alone; different: " + std::to_string(different) + " of 16");
+        ok &= Check(worst == 0, "and show exactly the source image's pixels; furthest: " + std::to_string(worst) + " of 255");
+
+        // What encoder version 1 left in a project's derived data may hold those blocks: never read again.
+        const fs::path source = project / names[0];
+        const auto keyOf = [&](int version) {
+            char hex[17];
+            std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(std::hash<std::string>{}(
+                fs::absolute(source).lexically_normal().generic_string() + "|" + std::to_string(fs::file_size(source)) + "|" +
+                std::to_string(fs::last_write_time(source).time_since_epoch().count()) + "|Colour|" +
+                TextureQualityName(TextureSettings{}.quality) + "|" + std::to_string(TextureSettings{}.maxSize) + "|" + std::to_string(version))));
+            return std::string("texture/") + hex;
+        };
+        const std::string key = PreparedTextureCacheKey(source, TextureUsage::Colour, {});
+        int version = 1;
+        while (version < 1000 && key != keyOf(version)) ++version;
+        ok &= Check(version >= 2 && version < 1000, "textures cached before the fix are made again (version " + std::to_string(version) + ")");
     }
 
     const auto start = std::chrono::steady_clock::now();
