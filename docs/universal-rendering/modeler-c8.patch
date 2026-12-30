@@ -1,5 +1,21 @@
+diff --git a/src/app/MainWindow.cpp b/src/app/MainWindow.cpp
+index df488d2..2019e17 100644
+--- a/src/app/MainWindow.cpp
++++ b/src/app/MainWindow.cpp
+@@ -207,6 +207,11 @@ void MainWindow::BuildMenus()
+     localSpace->setToolTip("Orient the gizmo to the active object (world when off)");
+     connect(localSpace, &QAction::toggled, m_viewport, &ViewportWidget::SetLocalSpace);
+     m_viewMenu->addAction(localSpace);
++    QAction* rayTraced = MakeAction("&Ray-Traced Lighting", {}, [] {});
++    rayTraced->setCheckable(true);
++    connect(rayTraced, &QAction::toggled, m_viewport, &ViewportWidget::SetRayTracedLighting);
++    connect(m_viewMenu, &QMenu::aboutToShow, this, [this, rayTraced] { rayTraced->setEnabled(m_viewport->RayTracedLightingAvailable()); });
++    m_viewMenu->addAction(rayTraced);
+     m_viewMenu->addSeparator();
+     m_viewMenu->addAction(MakeViewportAction("&Frame Selection", "F", [this] { m_viewport->FrameSelection(); }));
+     m_viewMenu->addAction(MakeViewportAction("Frame &All", "Home", [this] { m_viewport->FrameAll(); }));
 diff --git a/src/app/ViewportWidget.cpp b/src/app/ViewportWidget.cpp
-index 98392de..2d887ea 100644
+index 98392de..ce61518 100644
 --- a/src/app/ViewportWidget.cpp
 +++ b/src/app/ViewportWidget.cpp
 @@ -4,10 +4,12 @@
@@ -57,7 +73,15 @@ index 98392de..2d887ea 100644
              EngineLog::Error("Viewport: the frame renderer failed to initialise");
              return false;
          }
-@@ -268,8 +274,9 @@ void ViewportWidget::RenderFrame()
+@@ -196,6 +202,7 @@ bool ViewportWidget::InitializeRenderer()
+         EngineLog::Error(std::string("Viewport: ") + e.what());
+         return false;
+     }
++    SetRayTracedLighting(m_rayTracedLighting);
+     EngineLog::Info("Viewport: renderer ready");
+     return true;
+ }
+@@ -268,8 +275,9 @@ void ViewportWidget::RenderFrame()
  
      Document& document = m_session.document;
      const Selection& selection = m_session.selection;
@@ -68,7 +92,7 @@ index 98392de..2d887ea 100644
  
      Hephaestus::FrameRenderConfig config;
      config.isEditorMode = true;
-@@ -314,14 +321,14 @@ void ViewportWidget::RenderFrame()
+@@ -314,14 +322,14 @@ void ViewportWidget::RenderFrame()
      DMat4 gizmo;
      const bool showGizmo = GizmoTarget(gizmo) || m_drag == Drag::Gizmo;
      if (m_drag == Drag::Gizmo) gizmo = m_gizmo.startGizmo;
@@ -88,7 +112,7 @@ index 98392de..2d887ea 100644
                                           0, 0);
          }
      }
-@@ -329,7 +336,7 @@ void ViewportWidget::RenderFrame()
+@@ -329,7 +337,7 @@ void ViewportWidget::RenderFrame()
      const qint64 now = m_clock.nsecsElapsed();
      const float dt = m_lastFrameNs ? static_cast<float>((now - m_lastFrameNs) / 1.0e9) : 0.016f;
      m_lastFrameNs = now;
@@ -97,7 +121,7 @@ index 98392de..2d887ea 100644
          if (m_renderer->HasDeviceLost()) {
              m_ready = false;
              m_timer.stop();
-@@ -407,9 +414,9 @@ void ViewportWidget::HandleInput(const InputEvent& event)
+@@ -407,9 +415,9 @@ void ViewportWidget::HandleInput(const InputEvent& event)
          case Drag::None: {
              DMat4 target;
              int axis = -1;
@@ -109,7 +133,30 @@ index 98392de..2d887ea 100644
              }
              if (axis == m_hoverAxis) return;
              m_hoverAxis = axis;
-@@ -631,8 +638,8 @@ void ViewportWidget::OnDocumentReplaced()
+@@ -613,6 +621,22 @@ void ViewportWidget::ToggleOrthographic()
+     RequestRedraw();
+ }
+ 
++void ViewportWidget::SetRayTracedLighting(bool on)
++{
++    m_rayTracedLighting = on;
++    if (!m_renderer) return; // InitializeRenderer applies it
++    Hephaestus::RendererQualitySettings quality = m_renderer->GetQuality();
++    quality.temporal = on;
++    quality.dynamicGi = quality.rayTracedReflections = on ? 1 : 0;
++    m_renderer->SetQuality(quality);
++    RequestRedraw();
++}
++
++bool ViewportWidget::RayTracedLightingAvailable() const
++{
++    return m_device && m_device->SupportsRayQuery();
++}
++
+ void ViewportWidget::SetLocalSpace(bool local)
+ {
+     m_localSpace = local;
+@@ -631,8 +655,8 @@ void ViewportWidget::OnDocumentReplaced()
      m_modal = {};
      m_gizmo = {};
      if (m_renderer) {
@@ -120,7 +167,7 @@ index 98392de..2d887ea 100644
      }
      m_scene.ResetForNewDocument();
      emit editModeChanged(EditMode::Object);
-@@ -769,13 +776,13 @@ void ViewportWidget::BoxSelect(int modifiers)
+@@ -769,13 +793,13 @@ void ViewportWidget::BoxSelect(int modifiers)
  bool ViewportWidget::BeginGizmoDrag(double px, double py)
  {
      DMat4 target;
@@ -137,7 +184,7 @@ index 98392de..2d887ea 100644
          return false;
  
      Document& document = m_session.document;
-@@ -807,7 +814,7 @@ bool ViewportWidget::BeginGizmoDrag(double px, double py)
+@@ -807,7 +831,7 @@ bool ViewportWidget::BeginGizmoDrag(double px, double py)
          m_session.commands.BeginTransaction(names[GizmoMode(m_tool)]);
      }
      const DRay ray = m_camera.RayThroughPixel(px, py, size.width, size.height);
@@ -146,7 +193,7 @@ index 98392de..2d887ea 100644
      m_drag = Drag::Gizmo;
      return true;
  }
-@@ -817,9 +824,9 @@ void ViewportWidget::UpdateGizmoDrag(double px, double py)
+@@ -817,9 +841,9 @@ void ViewportWidget::UpdateGizmoDrag(double px, double py)
      const ViewportSize size = Size();
      const DVec3 origin = m_camera.RenderOrigin();
      const DRay ray = m_camera.RayThroughPixel(px, py, size.width, size.height);
@@ -158,7 +205,7 @@ index 98392de..2d887ea 100644
      const DMat4 delta = FromRenderMatrix(result, origin) * m_gizmo.startGizmo.Inverse();
      Document& document = m_session.document;
      if (m_gizmo.component) {
-@@ -853,8 +860,8 @@ void ViewportWidget::UpdateGizmoDrag(double px, double py)
+@@ -853,8 +877,8 @@ void ViewportWidget::UpdateGizmoDrag(double px, double py)
  void ViewportWidget::EndGizmoDrag(bool commit)
  {
      m_drag = Drag::None;
@@ -170,7 +217,7 @@ index 98392de..2d887ea 100644
          if (commit && m_gizmo.hasPreview) {
              m_session.commands.Push(std::make_unique<MeshEditCommand>("Move components", m_gizmo.object, m_gizmo.preview, true));
 diff --git a/src/app/ViewportWidget.h b/src/app/ViewportWidget.h
-index 737d578..d8d7416 100644
+index 737d578..1536a9e 100644
 --- a/src/app/ViewportWidget.h
 +++ b/src/app/ViewportWidget.h
 @@ -7,6 +7,7 @@
@@ -189,7 +236,18 @@ index 737d578..d8d7416 100644
  namespace QtEditor {
  class QtViewportWindow;
  struct InputEvent;
-@@ -135,7 +135,8 @@ private:
+@@ -54,6 +54,10 @@ public slots:
+     void SetViewPreset(Modeler::ViewPreset preset);
+     void ToggleOrthographic();
+     void SetLocalSpace(bool local);
++    /// Ray-traced global illumination and reflections, accumulated over frames. Off while modelling: surfaces look even
++    /// and the viewport stays light.
++    void SetRayTracedLighting(bool on);
++    bool RayTracedLightingAvailable() const;
+     void BeginOperation(Modeler::Operation operation);
+     void SelectAll();
+     void DeleteSelection();
+@@ -135,7 +139,8 @@ private:
      VkInstance m_instance = VK_NULL_HANDLE;
      std::unique_ptr<VulkanDevice> m_device;
      std::unique_ptr<VulkanSwapchain> m_swapchain;
@@ -199,7 +257,7 @@ index 737d578..d8d7416 100644
      bool m_ready = false;
      bool m_failed = false;
      bool m_resizePending = false;
-@@ -149,6 +150,7 @@ private:
+@@ -149,9 +154,11 @@ private:
  
      ViewportScene m_scene;
      Hephaestus::FrameScene m_frame;
@@ -207,6 +265,10 @@ index 737d578..d8d7416 100644
      OrbitCamera m_camera;
      Tool m_tool = Tool::Move;
      bool m_localSpace = false;
++    bool m_rayTracedLighting = false;
+     EditMode m_lastComponentMode = EditMode::Vertex;
+ 
+     Drag m_drag = Drag::None;
 diff --git a/src/viewport/Camera.h b/src/viewport/Camera.h
 index 8b45d3e..317655b 100644
 --- a/src/viewport/Camera.h
