@@ -190,7 +190,7 @@ std::string RewriteQuotedPaths(const fs::path& root, const fs::path& file, const
                 target = RenamedTarget(root, part, natives);
                 map = &natives;
             }
-            const std::string oldName = fs::path(part).filename().string();
+            const std::string oldName = part.substr(part.find_last_of("/\\") + 1); // a Windows path on any system
             if (!target.empty() && !oldName.empty()) {
                 const std::string newName = fs::path(map->at(target)).filename().string();
                 const size_t at = Lower(raw).find(Lower(oldName), rawSearch);

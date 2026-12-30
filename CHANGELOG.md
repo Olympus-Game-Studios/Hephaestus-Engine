@@ -380,6 +380,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 2026-08-28: Prefab Editor Inspector is no longer read-only labels; it hosts the same component inspectors as the Scene Editor against the preview entity and syncs edits back into the `PrefabAsset`.
 
 ### Fixed
+- 2026-12-31: Upgrading a project on Linux also rewrites paths with backslashes, as projects made on Windows have them. They kept their old names and pointed to files that were renamed.
 - 2026-12-31: Compressed textures no longer have a few wrong blocks (up to 75 of 255 off in flat areas). It happened to the first textures a program compressed at the same time, so packages and the texture cache could contain them, different ones each time. Cached textures are made again; **package released games again** to replace theirs.
 - 2026-12-31: The engine builds on Linux again, and built-in cubes, planes and spheres are drawn there. Their names (`builtin://cube`) lost a slash on Linux, so nothing found them.
 - 2026-12-31: Graphics drivers that allow fewer textures for each shader than the material texture array has (200 images or 64 samplers on some, 16 samplers on others) are used within their limits, through update-after-bind descriptor pools. The engine went past those limits before, which Vulkan does not define.

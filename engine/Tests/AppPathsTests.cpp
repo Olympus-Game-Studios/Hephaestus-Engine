@@ -63,8 +63,13 @@ int main()
     ok &= Expect(engine.name == HEPHAESTUS_APP_NAME, "the default identity is not the engine's name");
     ok &= Expect(engine.version == HEPHAESTUS_VERSION_STRING, "the default identity is not the engine's version");
     ok &= Expect(engine.logFileName == "hephaestus.log", "the engine log file name changed");
+#ifdef _WIN32
     ok &= Expect(engine.dataDirectory == LocalAppDataFor(HEPHAESTUS_ORGANIZATION),
                  "the engine data folder is not %LOCALAPPDATA%/<organization>");
+#else
+    ok &= Expect(engine.dataDirectory == UserDataFor(HEPHAESTUS_ORGANIZATION) / HEPHAESTUS_APP_NAME,
+                 "the engine data folder is not <user data>/<organization>/<name>");
+#endif
     if (!engine.dataDirectory.empty()) {
         ok &= Expect(engine.logDirectory == engine.dataDirectory / "Logs", "the engine log folder changed");
     } else {
