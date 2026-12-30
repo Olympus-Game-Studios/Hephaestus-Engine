@@ -273,12 +273,12 @@ int main()
     ok &= Check(play.RequestSceneReload(other.string()) && play.ProcessSceneReload() && loadedPath == other.string(),
                 "Scene.load passes the requested scene to the host");
     ok &= Check(static_cast<bool>(scene.FindEntityByName("OnlyInOther")) &&
-                    fs::path(scene.GetSourceAssetPath()) == other,
+                    fs::path(scene.GetSourceAssetPath()) == fs::weakly_canonical(other),
                 "the requested scene replaces the current one");
 
     play.StopPlayMode();
     ok &= Check(play.IsRealtime(), "Editor Stop restores realtime execution semantics");
-    ok &= Check(fs::path(scene.GetSourceAssetPath()) == source && static_cast<bool>(scene.FindEntityByName("Player")),
+    ok &= Check(fs::path(scene.GetSourceAssetPath()) == fs::weakly_canonical(source) && static_cast<bool>(scene.FindEntityByName("Player")),
                 "Stop restores the edited scene and its own source path after a Scene.load");
 
     // Entering and leaving Play repeatedly, with a scene change each time (activated from a copy read ahead, as the
@@ -292,7 +292,7 @@ int main()
                         fs::path(scene.GetSourceAssetPath()) == fs::weakly_canonical(other),
                     "activating a scene read ahead replaces the running one and leaves the copy empty");
         play.StopPlayMode();
-        ok &= Check(fs::path(scene.GetSourceAssetPath()) == source && EntityCount(scene) == 2 &&
+        ok &= Check(fs::path(scene.GetSourceAssetPath()) == fs::weakly_canonical(source) && EntityCount(scene) == 2 &&
                         static_cast<bool>(scene.FindEntityByName("Player")),
                     "leave Play: the edited scene is back (round " + std::to_string(round) + ")");
     }

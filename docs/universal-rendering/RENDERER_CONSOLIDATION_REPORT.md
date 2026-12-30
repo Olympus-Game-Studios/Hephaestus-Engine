@@ -39,7 +39,7 @@
 | Purpose | Ready? | Why, and what is missing |
 |---|---|---|
 | **Continued engine development** | **Yes** | Both histories are one engine, all tests pass, and the performance limits are met but for the listed exceptions |
-| **Merging into main** | **Yes, after CI has passed** | main has no commits of its own since the branches split, so there are no conflicts. CI has not run on this branch yet, see [CI](#20-closeout-ci) |
+| **Merging into main** | **Yes, after CI has passed** | main has no commits of its own since the branches split, so there are no conflicts. See [CI](#20-closeout-ci) |
 | **Internal game production** | **Yes, on Windows with NVIDIA cards** | Old projects open and package. Teams with other cards should first run the [validation package](#10-hardware) |
 | **External developer testing** | **Not yet** | Needs one passing run each of the validation package on AMD, on Intel and on a card with 8 GB or less |
 | **Public release** | **No** | As above, and in addition: Linux on a real graphics card and macOS tested or declared unsupported, a processor without AVX2 refused with a message, and a person's judgement of the pictures in real game content |
@@ -368,7 +368,7 @@ Two entries of the first version are gone: the growing GPU memory was not a defe
 
 ## 13. Performance exceptions
 
-**Provisionally accepted** on 31 December 2026, on condition that they stay documented here with threshold, absolute cost, cause and justification. The thresholds were not changed and still apply to later work. The figures come from the repeated runs.
+**Accepted** on 31 December 2026. They stay documented here with threshold, absolute cost, cause and justification. The thresholds were not changed and still apply to later work. The figures come from the repeated runs.
 
 The original thresholds, against Universal: GPU frame, frame time, main pass and render CPU +3%, slowest 1% of frames and GPU memory +5%.
 
@@ -480,7 +480,7 @@ Room in memory: Fidelity at 4K uses 352 to 392 MB, 49 to 82 MB less than Univers
 
 ## 20. Closeout: CI
 
-**CI has not run on this branch yet.** The commits are pushed, but the pull request needs a GitHub login that this computer did not have. CI starts by itself when the pull request is opened. **The merge waits for it.**
+The result is on [pull request 26](https://github.com/Olympus-Game-Studios/Hephaestus-Engine/pull/26). **The merge waits for both jobs.** The first run on 31 December 2026 did not start: GitHub reported that the account is locked because of a billing issue.
 
 **What the configuration covers.** `.github/workflows/ci.yml` has two jobs on windows-2022, for main and for pull requests to it:
 
@@ -491,7 +491,7 @@ Room in memory: Fidelity at 4K uses 352 to 392 MB, 49 to 82 MB less than Univers
 
 - **Four tests skip themselves there** because the machines have no GPU: StandaloneHost, TemporalMotion, RenderRegression and UIRenderTarget. CI therefore says nothing about pictures. They were run on this computer and on Linux with a software driver.
 - **Debug, Linux and packaging are not in CI.** Debug and Linux were tested by hand.
-- **Main itself is red:** its last runs, on 18 November 2026, failed in both jobs in the step *Test*. The last success was on 7 November. That is older than this branch.
+- **Main itself is red:** its last runs, on 18 November 2026, failed in both jobs in the step *Test*. The last success was on 7 November. The cause is one test, RuntimeSceneLifecycle, which this branch still had: the temporary folder of the CI machine has a short name (`RUNNER~1`), scenes store the full one on purpose, and three checks compared the two. They now expect the full path, as the others in that test do. With such a folder all tests pass here, 130 and 135.
 
 **The same configurations on this computer**
 
@@ -614,7 +614,7 @@ Large scenes and thousands of materials are covered by the benchmark scenes in [
 
 ## 25. Recommendation and tasks after the merge
 
-**Merge into main as soon as both CI jobs pass,** with a merge commit. Nothing found in the closeout speaks against it: the two growing memory figures are explained and are not leaks, dynamic resolution works, projects from main open, play and package, and the performance exceptions are provisionally accepted.
+**Merge into main as soon as both CI jobs pass,** with a merge commit. Nothing found in the closeout speaks against it: the two growing memory figures are explained and are not leaks, dynamic resolution works, projects from main open, play and package, and the four performance exceptions are accepted.
 
 **This does not make the engine ready for a public release.** It has run on one graphics card.
 
