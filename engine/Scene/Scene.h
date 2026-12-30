@@ -5,6 +5,7 @@
 #include <optional>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include "Entity.h"
 #include "Components.h"
 
@@ -58,6 +59,8 @@ public:
     const std::string& GetSourceAssetPath() const { return m_SourceAssetPath; }
     bool IsReloadable() const { return !m_SourceAssetPath.empty(); }
     std::uint64_t GetIdentity() const { return m_SceneIdentity; }
+    /// Expires when this scene is destroyed, for data kept by scene address: the next scene can get the same address.
+    std::weak_ptr<const void> Lifetime() const { return m_Lifetime; }
     std::uint64_t GetRuntimeGeneration() const { return m_RuntimeGeneration; }
     void MarkReconstructedFromSource() { ++m_RuntimeGeneration; }
     /// Changes whenever the scene is cleared (reloaded, undone): entity handles from before may name other entities.
@@ -118,6 +121,7 @@ private:
     std::string m_Name;
     std::string m_SourceAssetPath;
     std::uint64_t m_SceneIdentity = 0;
+    std::shared_ptr<const void> m_Lifetime = std::make_shared<char>();
     std::uint64_t m_RuntimeGeneration = 1;
     entt::registry m_Registry;
     entt::entity m_PrimarySelected{ entt::null };

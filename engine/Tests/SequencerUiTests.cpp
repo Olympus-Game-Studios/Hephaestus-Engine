@@ -258,6 +258,18 @@ private slots:
         QCOMPARE(TrackOf(m_doc->Asset(), "Light.color")->curves[0].keys.back().time, 2.5);
     }
 
+    // A closed scene takes its undo steps along: kept by address, a later scene at that address could undo into it.
+    void undoStepsEndWithTheirScene()
+    {
+        EditorContext ctx;
+        for (int i = 0; i < 50; ++i) {
+            ctx.NewScene("Level");
+            QVERIFY(!EditorUndoManager::CanUndo(&ctx));
+            EditorUndoManager::PushSnapshot(&ctx, "Edit");
+            QVERIFY(EditorUndoManager::CanUndo(&ctx));
+        }
+    }
+
     // Key edits record only what changed; they undo and redo in order with whole-scene steps around them.
     void granularUndoInterleavesWithSceneSteps()
     {

@@ -50,6 +50,21 @@ static std::unordered_map<const Scene*, EditorUndoManager::CustomPushHandler>& G
     return s_handlers;
 }
 
+// The scene to work on, after forgetting the steps of scenes that were closed.
+static Scene* ActiveScene(EditorContext* ctx)
+{
+    static std::unordered_map<const Scene*, std::weak_ptr<const void>> s_scenes;
+    std::erase_if(s_scenes, [](const auto& known) {
+        if (!known.second.expired()) return false;
+        GetUndoStacks().erase(known.first);
+        GetRedoStacks().erase(known.first);
+        return true;
+    });
+    Scene* scene = ctx->GetActiveScene();
+    s_scenes.try_emplace(scene, scene->Lifetime());
+    return scene;
+}
+
 static void TrimStack(std::vector<UndoSnapshot>& stack)
 {
     while (stack.size() > MAX_UNDO_SNAPSHOTS) {
@@ -127,7 +142,7 @@ void EditorUndoManager::PushSnapshot(EditorContext* ctx, const std::string& labe
     if (!ctx || !ctx->HasActiveScene()) {
         return;
     }
-    Scene* scene = ctx->GetActiveScene();
+    Scene* scene = ActiveScene(ctx);
     auto handlerIt = GetCustomHandlers().find(scene);
     if (handlerIt != GetCustomHandlers().end() && handlerIt->second) {
         handlerIt->second(label);
@@ -149,7 +164,7 @@ void EditorUndoManager::PushSnapshot(EditorContext* ctx, const std::string& labe
 void EditorUndoManager::PushAction(EditorContext* ctx, const std::string& label, std::shared_ptr<EditorUndoAction> action)
 {
     if (!ctx || !ctx->HasActiveScene() || !action) return;
-    Scene* scene = ctx->GetActiveScene();
+    Scene* scene = ActiveScene(ctx);
     UndoSnapshot snap;
     snap.label = label;
     snap.action = std::move(action);
@@ -194,7 +209,7 @@ bool EditorUndoManager::Undo(EditorContext* ctx, std::string& outError)
         return false;
     }
 
-    Scene* scene = ctx->GetActiveScene();
+    Scene* scene = ActiveScene(ctx);
     auto handlerIt = GetCustomHandlers().find(scene);
     if (handlerIt != GetCustomHandlers().end()) {
         outError = "Use the Prefab Editor undo command.";
@@ -245,7 +260,7 @@ bool EditorUndoManager::Redo(EditorContext* ctx, std::string& outError)
         return false;
     }
 
-    Scene* scene = ctx->GetActiveScene();
+    Scene* scene = ActiveScene(ctx);
     if (GetCustomHandlers().count(scene) > 0) {
         outError = "Use the Prefab Editor redo command.";
         return false;
@@ -293,7 +308,7 @@ bool EditorUndoManager::CanUndo(EditorContext* ctx)
     if (!ctx || !ctx->HasActiveScene()) {
         return false;
     }
-    Scene* scene = ctx->GetActiveScene();
+    Scene* scene = ActiveScene(ctx);
     if (GetCustomHandlers().count(scene) > 0) {
         return false;
     }
@@ -306,7 +321,7 @@ bool EditorUndoManager::CanRedo(EditorContext* ctx)
     if (!ctx || !ctx->HasActiveScene()) {
         return false;
     }
-    Scene* scene = ctx->GetActiveScene();
+    Scene* scene = ActiveScene(ctx);
     if (GetCustomHandlers().count(scene) > 0) {
         return false;
     }
@@ -319,7 +334,7 @@ void EditorUndoManager::DiscardLastSnapshot(EditorContext* ctx)
     if (!ctx || !ctx->HasActiveScene()) {
         return;
     }
-    Scene* scene = ctx->GetActiveScene();
+    Scene* scene = ActiveScene(ctx);
     if (GetCustomHandlers().count(scene) > 0) {
         return;
     }
@@ -336,7 +351,7 @@ bool EditorUndoManager::RestoreAndDiscardLastSnapshot(EditorContext* ctx,
         outError = "No active scene";
         return false;
     }
-    Scene* scene = ctx->GetActiveScene();
+    Scene* scene = ActiveScene(ctx);
     auto& stack = GetUndoStacks()[scene];
     if (stack.empty()) {
         outError = "Nothing to cancel";
