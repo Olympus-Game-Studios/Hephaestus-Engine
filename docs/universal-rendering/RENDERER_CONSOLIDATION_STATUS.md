@@ -12,7 +12,8 @@ Updated 2026-12-30. Companion to the [integration design](RENDERER_CONSOLIDATION
 | C5 Merge to 24a4174 | Done: c4f1f69, improvements up to f9672c1. See [C5](#c5) |
 | C6 Merge to 754fa92 | Done: 902d536, improvements up to 2d68168. See [C6](#c6) |
 | C7 Merge to cfc083a | Done: 5b09af7, improvements up to 7f0da39. See [C7](#c7) |
-| C8 and C9 | Not started. Work is stopped for review |
+| C8 Foundation, Modeler, surface variant | Done: 9a63f2d to 73bb0fd. See [C8](#c8) |
+| C9 | Not started. Work is stopped for review |
 
 ## Approved decisions
 
@@ -988,3 +989,391 @@ Correctness checks are the same in every configuration, and Release limits are u
 3. Find the cause of the two speeds of the sun shadow pass at 1080p.
 4. Fade whole lights at the limit of 16 per type in Standard Performance.
 5. Run one round on Linux, on an AMD or Intel GPU and on an 8 GB GPU before C9.
+
+# C8
+
+The rest of Foundations (971d813) is merged, so both histories are now one engine. `HephaestusFoundation` owns the renderers, applications without an ECS draw through `SyncFrameScene`, and Hephaestus Modeler runs on it in a clone. One surface shader variant was tried and kept. Work is stopped before C9.
+
+| Commit | Change |
+|---|---|
+| 9a63f2d, dc2806b, cd31e10 | The surface shader variant, and its CPU cost taken back |
+| 2cb27e6 | Merge: the Sequencer replaces the Timeline panel |
+| b51e681 | Merge: the Foundation library and the Qt viewport for hosts |
+| 58bb710 | Merge: UI render targets, glow maps, image decoding |
+| 20c76c1 | FrameScene input for applications without an ECS |
+| b7f920c | Lights over the light limit fade instead of switching |
+| 31a8c4e | Two faults found with Modeler: pipeline cache folder, light gizmo |
+| 265aea6 | Glow map read where it is added: 9 MB less driver memory |
+| 0bb7c84 | [Modeler report and patch](MODELER_C8.md) |
+| 73bb0fd | Foundation compiled with AVX2 again |
+
+Measurements are packaged Release, RTX 4090, driver 621.47, native resolution, quality High and medians of interleaved rounds (4 at 1080p, 3 at 1440p and 4K). Universal was measured twice. Tables show C8, then its difference to Universal and to C7.
+
+## Against the original thresholds
+
+Cases over a frame time limit in the tables below were repeated with 8 rounds, and this table uses the repeated values. In short series single cases move by up to 9%: Outdoor in Performance at 1440p was +5.4% with 3 rounds, and +1.5% with 8. The thresholds are those of the plan, and the baseline is still 19839aa. Mix and Complex are new scenes (5,000 materials with layers, cut-outs and blending) and are judged separately below, because Universal does not draw material layers.
+
+| Requirement | C7 | C8 | Met |
+|---|---|---|---|
+| GPU frame, 3% | Outdoor +11% at 1080p | -33 to +1.9%; Mixed 5,000 at 1080p was +4.2% in one of three series, see the sun shadow pass | **Yes** |
+| Main pass, 3%, Performance | up to +10% | -15 to +3%; Mixed 5,000 at 1080p +5%, 0.001 ms | **Yes**, but for Mixed 5,000 at 1080p |
+| Frame time, 3% | up to +2.1% | -48 to +2.9% | **Yes** |
+| Slowest 1% of frames, 5% | up to +3.7% | up to +4.3% | **Yes** |
+| GPU memory, 5% | -8 to -35% | -8 to -35%, equal to C7 | **Yes** |
+| Scene synchronisation, 3% | -16 to 0% | -17 to +0.8% | **Yes** |
+| Render CPU without synchronisation, 3% | up to +5.5%, small scenes +21% | up to +7.6%: Static +0.004 ms, Materials up to +0.018 ms, Outdoor up to +0.036 ms at 4K | **No** |
+| Render CPU and synchronisation together | +0.3 to +1.8% in Outdoor | at most +2.7% | for information |
+| Pipelines built while drawing, 0 | 0 | 0, checked by test when materials change their kind | **Yes** |
+
+**Exceptions, and why they stay:**
+
+- **Render CPU alone.** The renderer now does work that synchronisation did before. Together they are within 3% of Universal, and nothing was moved between the two to satisfy a limit.
+- **Mix and Complex** need up to 11% more frame time than Universal (up to 13% for the slowest 1%), all of it CPU: C8 compares, sorts and draws material layers, which Universal ignores. Their GPU frame is 2 to 8% lower. The same 5,000 materials without layers (Materials) take no longer than in Universal.
+- **Main pass of Mixed 5,000** in Performance at 1080p: 0.001 ms above Universal, repeated.
+
+## The surface shader variant: kept
+
+A specialization constant removes the layer, lightmap, unlit, glow map, cut-out and blending code from `triangle.frag`. The material compiler sets one bit for materials that need none of it, and the renderer picks the pipeline from that bit. Everything else uses the general pipeline. Authoring, material identity, GPU records and SPIR-V files are unchanged, and both pipelines exist from the start.
+
+Main pass against C7, from the experiment itself (3 rounds, 2 at 1440p):
+
+| Scene | Fidelity 1080p / 1440p / 4K | Performance 1080p / 1440p / 4K |
+|---|---|---|
+| Static | -7.1 / -10.3 / -4.5% | 0.0 / -3.8 / -1.9% |
+| Lighting | -18.6 / -8.3 / -3.5% | -20.5 / -11.1 / -4.0% |
+| ShadowLights 10,000 | -12.2 / -13.9 / -16.4% | -10.7 / -12.9 / -15.0% |
+| Mix | +1.2 / -1.6 / -2.4% | -8.1 / -7.7 / -7.7% |
+| Complex (every material is complex) | 0.0 / +1.6 / +0.8% | -2.7 / -1.0 / -1.1% |
+
+| Cost | C7 | C8 |
+|---|---|---|
+| Graphics pipelines at the start | 20 | 22 (one of the two is for UI render targets) |
+| Pipeline cache file, Fidelity / Performance | 991 / 836 KB | 1,155 / 975 KB |
+| Start with a warm cache, Fidelity / Performance | 0.445 / 0.434 s | 0.446 / 0.440 s |
+| First start ever, driver compiles everything | 1.52 / 1.18 s | 1.66 / 1.28 s |
+| Shader files and build time | one program | the same program |
+| Draw calls in Mix, Complex | 1,603, 2,163 | the same |
+| Package without scenes | 27.43 MB | 27.57 MB |
+| Render CPU in Mix | – | first +9 to +11%, now equal |
+
+- The first version cost CPU time, because alternating pipelines made the batches need sorting. They are now dealt out by layer and pipeline instead.
+- **Pictures are identical to C7** in all 20 comparisons (10 scenes, both renderers).
+- A test switches materials between the two pipelines and back: the same picture, and no pipeline compiled.
+- **No more variants are recommended.** This one removed the known cause of the main pass excess.
+
+For volumetrics: the variant is chosen in one place from the material, and lighting code is shared, so fog in the surface shader would be written once.
+
+## Regressions found and fixed in C8
+
+- **The renderer was compiled without AVX2.** Runtime gets that option through Jolt; when the renderer moved to Foundation it lost it. Synchronisation in Animated was 15% slower than in C7 and is now within the noise. It applies only when the engine is the top project. Modeler keeps the processor requirement it had.
+- **9 MB more driver memory in Fidelity**, in every scene. The glow map was read early and kept across the ray queries. Reading it where it is added gives the memory back, and glow maps now also reach materials with a compiled graph.
+- **CPU time with mixed materials**, see above.
+
+## Sun shadow timing
+
+Same program, same scene, different start: the sun shadow pass takes one of a few fixed times. In ShadowLights the C7 program alone was measured between 0.350 and 0.437 ms in Fidelity over several sessions, and Universal between 0.365 and 0.422 ms. Within one start it is steady to 1%.
+
+- C8 and C7 always get the same time in the same session (within 1%), so C8 changed nothing here.
+- Against Universal it is -15% at 1080p and +18% at 4K in the same series. A real cost would not change its sign with a resolution that does not affect shadow maps.
+- Giving the shadow map its own memory block made no difference in 10 runs each, so that change was not kept.
+- The likely cause is where the driver places the shadow map in memory. This was not proven. The frame as a whole stays below Universal.
+
+## Lights over the limit
+
+Standard Performance lights the 16 nearest of each type. Now a light keeps its place until another is about 10% nearer, then fades out over a quarter of a second before the other fades in. The limit is never exceeded, and new lights (a muzzle flash) and camera cuts act at once.
+
+With 100 lights and a moving camera, sudden changes of more than 8 of 255 fell from 924 to 11, and the largest from 72 to 12. Known limit: during a trade the place is briefly darker, because both lights are never lit together.
+
+## Foundation
+
+```mermaid
+flowchart TD
+  Plugin[HephaestusPluginCore] --> Material[HephaestusMaterialCore]
+  Material --> Foundation["HephaestusFoundation<br/>RenderScene, FrameSync, renderers,<br/>meshes, textures, Vulkan"]
+  Foundation --> Runtime["HephaestusRuntime<br/>ECS, SceneSync, physics,<br/>scripting, audio, game UI"]
+  Runtime --> Editor[HephaestusEditorCore]
+  Runtime --> Game[HephaestusGame]
+  Editor --> Engine[HephaestusEngine]
+  Viewport["HephaestusQtViewport<br/>(Qt only)"] --> Engine
+  Foundation --> Modeler[Hephaestus Modeler]
+  Viewport --> Modeler
+```
+
+Arrows point from a library to what uses it.
+
+- **One scene:** `RenderScene` is the only thing renderers draw. `SceneSync` fills it from the ECS, `SyncFrameScene` from a `FrameScene`, both through the same writer. The engine never builds a `FrameScene`. See [how a scene reaches the renderer](../code-notes/frame-scene.md).
+- **Checked by tests:** no Foundation source includes the ECS, physics, scripting, game UI or Qt, and an application that links Foundation alone draws in both renderers.
+- **Renderers** are created through the registry, so a later one can be left out of a build. Fidelity and Performance share one implementation and always come together.
+- **Size:** Modeler's program grows from 2.10 to 2.88 MB, its deployment from 30.9 to 31.7 MB, with the same DLLs. Diagnostics (228 KB) and material graphs (250 KB) are the largest parts a host may not need. They were not split off.
+
+## FrameScene adapter
+
+| Case | Result |
+|---|---|
+| Unchanged scene | No geometry, texture or material uploaded, no record changed. About 8 KB per frame for camera, lights and instance lists (22 KB with 1,024 objects) |
+| Move an object | One transform |
+| Change a material | One record, no mesh, no pipeline |
+| Edit a mesh | That mesh only; history is kept |
+| Duplicate | Geometry is shared, nothing uploaded |
+| Delete, replace the document | Records go; memory does not grow over 60 replacements |
+| Cost of describing 5,000 / 20,000 unchanged objects | 0.156 / 0.646 ms |
+
+The described data is read only during the call. The test frees it before the renderer draws. Known limits: every object is compared every frame, and an edited mesh is uploaded whole (3.7 MB per frame at 16,000 faces).
+
+## Modeler
+
+It builds and runs on the consolidated engine with [50 added and 41 removed lines](modeler-c8.patch), made in a clone. All 46 checks of a test that uses its real window pass, with validation too, and its own tests pass. It needs less CPU and GPU time and 67 to 72% less GPU memory. **One visible difference needs a decision:** the original draws with ray-traced global illumination, the consolidated High preset does not. Details are in [MODELER_C8.md](MODELER_C8.md).
+
+## Checks
+
+| Check | Result |
+|---|---|
+| Release and Debug test suites | 135 of 135 in both |
+| Modeler's tests | 2 of 2, Release and Debug |
+| Vulkan and synchronisation validation: 10 scenes in both renderers, two projects in the editor, their packages, Modeler | No messages |
+| Two older projects, opened as they are and upgraded | Open, play and package. Packages of both kinds draw the same (at most 2 of 255) |
+| Personal pipeline cache and settings | Not touched: tests used their own folders |
+
+## Frame time
+
+Milliseconds. Against Foundations (one round, before the last two fixes): 1080p: -96% (ShadowLights 10,000) to -18% (Animated, Performance); 4K: -94% (ShadowLights 10,000) to -27% (Static, Performance).
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.306 (-1.4, -0.9%) | 0.331 (-2.1, -1.3%) | 0.427 (-1.5, -1.2%) |
+| Fidelity | Lighting | 0.320 (-9.8, -3.6%) | 0.364 (-9.3, -2.0%) | 0.503 (-6.0, -1.3%) |
+| Fidelity | Materials 5,000 | 0.485 (-0.1, +0.2%) | 0.462 (-7.8, -2.4%) | 0.479 (+1.1, -3.0%) |
+| Fidelity | ShadowLights 10,000 | 0.961 (-46.1, +3.6%) | 0.935 (-47.5, -0.9%) | 1.167 (-34.9, -5.9%) |
+| Fidelity | Outdoor 10,000 | 0.950 (+2.2, -1.0%) | 0.946 (+0.0, -0.5%) | 0.909 (-3.6, -5.5%) |
+| Fidelity | Animated | 0.450 (-1.1, +1.4%) | – | – |
+| Fidelity | Transparent | 0.322 (-1.7, -1.1%) | – | – |
+| Fidelity | Mixed 5,000 | 1.119 (-0.8, +2.3%) | – | – |
+| Fidelity | Mix | 0.659 (+6.3, -0.2%) | 0.664 (+5.7, +1.1%) | 0.663 (+5.8, -2.3%) |
+| Fidelity | Complex | 0.736 (+7.2, -1.9%) | 0.760 (+10.7, +0.9%) | 0.757 (+11.1, -2.1%) |
+| Performance | Static | 0.289 (-0.6, -0.4%) | 0.309 (-0.7, -0.4%) | 0.385 (-0.4, -0.4%) |
+| Performance | Lighting | 0.303 (-4.4, -2.9%) | 0.337 (-3.2, -1.9%) | 0.449 (-1.6, -1.3%) |
+| Performance | Materials 5,000 | 0.441 (-3.6, +0.2%) | 0.466 (-1.3, -0.9%) | 0.452 (-2.9, -4.3%) |
+| Performance | ShadowLights 10,000 | 0.882 (-32.1, -0.7%) | 0.887 (-31.3, +6.2%) | 0.903 (-29.2, -0.5%) |
+| Performance | Outdoor 10,000 | 0.898 (+1.5, +0.9%) | 0.935 (+5.4, -0.1%) | 0.898 (+2.7, -1.3%) |
+| Performance | Animated | 0.470 (+0.8, -0.0%) | – | – |
+| Performance | Transparent | 0.303 (-1.0, -1.1%) | – | – |
+| Performance | Mixed 5,000 | 1.100 (+1.1, +0.7%) | – | – |
+| Performance | Mix | 0.611 (+6.5, -2.9%) | 0.614 (-0.5, -2.7%) | 0.625 (+10.2, -2.5%) |
+| Performance | Complex | 0.695 (+9.9, +0.1%) | 0.695 (+9.6, -1.4%) | 0.680 (+9.1, -3.4%) |
+
+### Slowest 1%
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.452 (-4.2, -1.4%) | 0.492 (-1.5, -0.7%) | 0.782 (+0.6, +0.4%) |
+| Fidelity | Lighting | 0.473 (-5.2, -0.1%) | 0.524 (-6.7, -1.0%) | 0.828 (+4.6, +1.5%) |
+| Fidelity | Materials 5,000 | 0.640 (+1.2, +0.5%) | 0.617 (-3.5, -0.3%) | 0.626 (-1.3, -2.1%) |
+| Fidelity | ShadowLights 10,000 | 1.240 (-41.3, +3.2%) | 1.554 (-25.6, +2.0%) | 1.415 (-33.0, -2.9%) |
+| Fidelity | Outdoor 10,000 | 1.257 (+6.9, +1.4%) | 1.229 (+2.9, +0.8%) | 1.183 (-2.7, -2.1%) |
+| Fidelity | Animated | 0.664 (-0.5, -0.4%) | – | – |
+| Fidelity | Transparent | 0.475 (+0.8, -0.6%) | – | – |
+| Fidelity | Mixed 5,000 | 1.620 (-1.2, -0.3%) | – | – |
+| Fidelity | Mix | 0.836 (+6.8, -1.8%) | 0.865 (+7.0, +1.1%) | 0.849 (+7.4, -0.8%) |
+| Fidelity | Complex | 0.960 (+12.2, -3.8%) | 0.959 (+12.3, -1.3%) | 0.950 (+11.9, -0.3%) |
+| Performance | Static | 0.472 (+8.3, +4.5%) | 0.469 (+0.1, +0.4%) | 0.783 (+1.6, -0.4%) |
+| Performance | Lighting | 0.451 (-2.4, -1.1%) | 0.494 (-2.3, -1.1%) | 0.751 (-3.3, -4.7%) |
+| Performance | Materials 5,000 | 0.609 (-2.2, +0.6%) | 0.618 (-0.7, +0.7%) | 0.614 (-0.7, +1.5%) |
+| Performance | ShadowLights 10,000 | 1.161 (-26.5, +0.9%) | 1.175 (-26.5, +5.3%) | 1.314 (-17.1, -13.1%) |
+| Performance | Outdoor 10,000 | 1.184 (+4.8, +1.7%) | 1.233 (+8.6, +1.3%) | 1.166 (+3.7, +0.7%) |
+| Performance | Animated | 0.658 (+0.6, -1.5%) | – | – |
+| Performance | Transparent | 0.450 (-1.0, -1.0%) | – | – |
+| Performance | Mixed 5,000 | 1.621 (+0.3, +1.3%) | – | – |
+| Performance | Mix | 0.788 (+7.0, -4.9%) | 0.818 (+6.5, +0.1%) | 0.797 (+5.7, -1.8%) |
+| Performance | Complex | 0.918 (+12.4, +0.6%) | 0.916 (+13.1, +1.7%) | 0.885 (+11.3, -1.8%) |
+
+### GPU frame
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.054 (-7.3, -5.1%) | 0.075 (-6.5, -5.4%) | 0.142 (-3.5, -3.0%) |
+| Fidelity | Lighting | 0.070 (-32.9, -14.3%) | 0.106 (-23.6, -6.7%) | 0.216 (-12.3, -2.7%) |
+| Fidelity | Materials 5,000 | 0.057 (-5.3, -1.0%) | 0.073 (-4.4, -1.3%) | 0.127 (-2.4, -0.6%) |
+| Fidelity | ShadowLights 10,000 | 0.503 (-24.1, -3.9%) | 0.656 (-12.3, +1.2%) | 0.873 (-13.2, -7.8%) |
+| Fidelity | Outdoor 10,000 | 0.251 (-7.8, -1.6%) | 0.325 (+1.9, -2.8%) | 0.458 (-1.4, -3.2%) |
+| Fidelity | Animated | 0.081 (-27.6, -1.0%) | – | – |
+| Fidelity | Transparent | 0.071 (-7.0, -4.9%) | – | – |
+| Fidelity | Mixed 5,000 | 0.160 (-9.4, +0.7%) | – | – |
+| Fidelity | Mix | 0.090 (-2.4, +0.1%) | 0.116 (-3.4, -0.3%) | 0.195 (-4.2, -0.9%) |
+| Fidelity | Complex | 0.089 (-2.7, +0.5%) | 0.116 (-2.4, +1.3%) | 0.197 (-3.2, +1.7%) |
+| Performance | Static | 0.039 (-3.4, -1.7%) | 0.054 (-4.3, -3.2%) | 0.101 (-1.3, -1.5%) |
+| Performance | Lighting | 0.052 (-20.6, -14.6%) | 0.081 (-11.5, -7.2%) | 0.165 (-4.0, -3.1%) |
+| Performance | Materials 5,000 | 0.039 (-5.9, -1.6%) | 0.051 (-5.0, -1.9%) | 0.090 (-3.7, -1.9%) |
+| Performance | ShadowLights 10,000 | 0.386 (-10.2, -2.7%) | 0.428 (-11.7, -4.5%) | 0.568 (-9.5, -7.3%) |
+| Performance | Outdoor 10,000 | 0.199 (-1.8, -2.9%) | 0.231 (-2.2, -3.1%) | 0.312 (-2.3, -4.1%) |
+| Performance | Animated | 0.066 (-29.1, -1.4%) | – | – |
+| Performance | Transparent | 0.053 (-5.6, -5.9%) | – | – |
+| Performance | Mixed 5,000 | 0.135 (-0.7, +1.1%) | – | – |
+| Performance | Mix | 0.063 (-7.1, -3.8%) | 0.083 (-8.3, -5.8%) | 0.142 (-6.1, -4.4%) |
+| Performance | Complex | 0.067 (-3.9, -1.8%) | 0.089 (-3.8, -1.7%) | 0.148 (-3.5, -2.1%) |
+
+### Main pass
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.027 (-10.3, -7.1%) | 0.040 (-11.4, -9.3%) | 0.087 (-5.6, -4.5%) |
+| Fidelity | Lighting | 0.049 (-18.6, -18.6%) | 0.079 (-11.0, -9.4%) | 0.169 (-7.8, -3.5%) |
+| Fidelity | Materials 5,000 | 0.019 (+0.0, +0.0%) | 0.029 (-3.4, -3.4%) | 0.062 (-1.6, -1.6%) |
+| Fidelity | ShadowLights 10,000 | 0.134 (-20.1, -12.1%) | 0.206 (-22.7, -12.2%) | 0.407 (-23.9, -16.1%) |
+| Fidelity | Outdoor 10,000 | 0.118 (-2.9, -4.5%) | 0.164 (-3.6, -5.9%) | 0.274 (-4.4, -5.3%) |
+| Fidelity | Animated | 0.034 (-2.9, -2.9%) | – | – |
+| Fidelity | Transparent | 0.052 (-7.3, -5.6%) | – | – |
+| Fidelity | Mixed 5,000 | 0.029 (+0.0, +0.0%) | – | – |
+| Fidelity | Mix | 0.045 (-1.1, +1.2%) | 0.063 (-3.1, -1.6%) | 0.123 (-6.3, -1.6%) |
+| Fidelity | Complex | 0.044 (-2.3, +0.0%) | 0.063 (-3.1, +1.6%) | 0.125 (-4.3, +2.5%) |
+| Performance | Static | 0.017 (+0.0, +0.0%) | 0.026 (-3.8, -3.8%) | 0.052 (-1.9, -3.8%) |
+| Performance | Lighting | 0.036 (-14.6, -20.5%) | 0.057 (-5.1, -11.1%) | 0.122 (+0.4, -4.0%) |
+| Performance | Materials 5,000 | 0.011 (-8.3, -8.3%) | 0.017 (+0.0, +0.0%) | 0.036 (-2.8, -2.8%) |
+| Performance | ShadowLights 10,000 | 0.102 (+3.1, -9.1%) | 0.132 (-6.2, -12.8%) | 0.250 (-8.6, -15.3%) |
+| Performance | Outdoor 10,000 | 0.098 (+2.1, -5.9%) | 0.121 (+0.0, -4.8%) | 0.182 (-1.7, -6.8%) |
+| Performance | Animated | 0.022 (+0.0, -4.5%) | – | – |
+| Performance | Transparent | 0.037 (-7.7, -7.7%) | – | – |
+| Performance | Mixed 5,000 | 0.023 (+6.5, +2.3%) | – | – |
+| Performance | Mix | 0.035 (-10.5, -8.1%) | 0.048 (-11.3, -9.6%) | 0.087 (-8.6, -6.6%) |
+| Performance | Complex | 0.036 (-7.9, -5.4%) | 0.051 (-5.7, -3.8%) | 0.090 (-5.9, -4.3%) |
+
+### Sun shadow pass
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.017 (-6.6, -2.7%) | 0.018 (-1.7, +0.2%) | 0.019 (+0.2, +0.2%) |
+| Fidelity | Lighting | 0.010 (-4.0, +0.0%) | 0.010 (-4.4, +0.0%) | 0.011 (-7.6, +0.0%) |
+| Fidelity | Materials 5,000 | 0.027 (-8.9, -0.1%) | 0.027 (-8.6, -0.1%) | 0.027 (-7.7, -0.3%) |
+| Fidelity | ShadowLights 10,000 | 0.358 (-14.8, -0.5%) | 0.431 (+7.9, +9.0%) | 0.436 (+18.2, +0.1%) |
+| Fidelity | Outdoor 10,000 | 0.123 (-12.4, +1.2%) | 0.143 (+9.7, -0.0%) | 0.146 (+4.5, +0.0%) |
+| Fidelity | Animated | 0.037 (-44.2, +0.0%) | – | – |
+| Fidelity | Transparent | 0.009 (-6.3, +0.0%) | – | – |
+| Fidelity | Mixed 5,000 | 0.118 (-13.2, +0.4%) | – | – |
+| Fidelity | Mix | 0.035 (-3.9, +0.0%) | 0.034 (-5.7, -0.1%) | 0.035 (-4.6, -0.2%) |
+| Fidelity | Complex | 0.034 (-4.9, +0.0%) | 0.035 (-3.1, +0.2%) | 0.035 (-3.5, -0.1%) |
+| Performance | Static | 0.011 (-7.7, -0.6%) | 0.011 (-7.5, -0.3%) | 0.012 (-8.3, -0.3%) |
+| Performance | Lighting | 0.006 (-6.6, +0.1%) | 0.006 (-7.3, +0.0%) | 0.006 (-6.5, -0.5%) |
+| Performance | Materials 5,000 | 0.017 (-9.1, +0.0%) | 0.017 (-10.5, -0.4%) | 0.018 (-9.8, +0.0%) |
+| Performance | ShadowLights 10,000 | 0.274 (-6.5, +0.0%) | 0.279 (-6.5, -0.1%) | 0.281 (-3.3, +0.0%) |
+| Performance | Outdoor 10,000 | 0.091 (-5.9, -0.0%) | 0.093 (-5.9, +0.0%) | 0.093 (-4.6, +0.0%) |
+| Performance | Animated | 0.034 (-44.4, -0.1%) | – | – |
+| Performance | Transparent | 0.006 (+2.3, +0.0%) | – | – |
+| Performance | Mixed 5,000 | 0.099 (-2.5, +1.5%) | – | – |
+| Performance | Mix | 0.018 (-4.9, +1.1%) | 0.018 (-5.9, +0.2%) | 0.018 (-3.9, +0.0%) |
+| Performance | Complex | 0.020 (-1.7, -0.0%) | 0.020 (-2.8, -0.2%) | 0.021 (-0.5, +0.2%) |
+
+### Synchronisation
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.017 (-14.0, -4.0%) | 0.018 (-11.3, -1.7%) | 0.017 (-12.5, -4.4%) |
+| Fidelity | Lighting | 0.011 (-12.2, -4.3%) | 0.011 (-15.5, -2.7%) | 0.011 (-15.1, -2.7%) |
+| Fidelity | Materials 5,000 | 0.207 (-8.8, -1.0%) | 0.200 (-12.0, -2.6%) | 0.200 (-11.1, -2.8%) |
+| Fidelity | ShadowLights 10,000 | 0.296 (-2.9, +6.0%) | 0.293 (-4.2, +2.1%) | 0.270 (-12.0, -2.3%) |
+| Fidelity | Outdoor 10,000 | 0.296 (-2.5, -1.7%) | 0.291 (-6.2, -0.8%) | 0.292 (-5.0, -0.1%) |
+| Fidelity | Animated | 0.108 (-2.9, +3.0%) | – | – |
+| Fidelity | Transparent | 0.025 (-12.8, -4.5%) | – | – |
+| Fidelity | Mixed 5,000 | 0.395 (-4.8, +3.7%) | – | – |
+| Fidelity | Mix | 0.255 (+12.2, -1.0%) | 0.260 (+13.5, +2.8%) | 0.243 (+8.2, -5.8%) |
+| Fidelity | Complex | 0.276 (+19.7, -2.9%) | 0.294 (+28.5, +4.1%) | 0.277 (+22.0, -0.8%) |
+| Performance | Static | 0.017 (-12.2, -0.3%) | 0.018 (-10.9, -2.2%) | 0.017 (-13.9, -2.9%) |
+| Performance | Lighting | 0.011 (-13.9, +1.8%) | 0.011 (-16.7, -2.8%) | 0.011 (-12.3, -4.5%) |
+| Performance | Materials 5,000 | 0.200 (-11.4, -1.2%) | 0.207 (-9.1, -1.1%) | 0.203 (-10.3, -1.4%) |
+| Performance | ShadowLights 10,000 | 0.279 (-6.1, -2.7%) | 0.280 (-9.9, +2.4%) | 0.284 (-4.5, -7.2%) |
+| Performance | Outdoor 10,000 | 0.319 (+0.1, +4.5%) | 0.328 (+8.6, +2.0%) | 0.290 (-4.3, +1.0%) |
+| Performance | Animated | 0.120 (+7.1, +4.4%) | – | – |
+| Performance | Transparent | 0.025 (-13.1, -3.0%) | – | – |
+| Performance | Mixed 5,000 | 0.398 (-3.4, +1.8%) | – | – |
+| Performance | Mix | 0.249 (+10.7, -5.7%) | 0.245 (-2.0, -3.3%) | 0.247 (+9.6, -5.2%) |
+| Performance | Complex | 0.278 (+22.5, -0.2%) | 0.284 (+24.5, +1.5%) | 0.268 (+19.0, -3.1%) |
+
+### Render CPU without synchronisation
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.064 (+3.1, -5.7%) | 0.072 (+5.7, -0.3%) | 0.064 (+4.9, -12.0%) |
+| Fidelity | Lighting | 0.059 (-60.5, -1.7%) | 0.054 (-65.0, -3.6%) | 0.059 (-61.6, +1.4%) |
+| Fidelity | Materials 5,000 | 0.254 (+5.7, +1.8%) | 0.240 (-2.7, -2.2%) | 0.251 (+7.6, -4.8%) |
+| Fidelity | ShadowLights 10,000 | 0.643 (-55.8, +2.0%) | 0.626 (-57.1, -1.8%) | 0.600 (-59.0, -0.4%) |
+| Fidelity | Outdoor 10,000 | 0.629 (+3.7, -1.9%) | 0.633 (+2.7, -0.5%) | 0.597 (-3.2, -7.0%) |
+| Fidelity | Animated | 0.100 (+1.3, +0.9%) | – | – |
+| Fidelity | Transparent | 0.080 (+5.5, -2.6%) | – | – |
+| Fidelity | Mixed 5,000 | 0.334 (+1.2, +1.9%) | – | – |
+| Fidelity | Mix | 0.379 (+1.2, -1.5%) | 0.386 (+1.8, +0.4%) | 0.402 (+4.7, -0.9%) |
+| Fidelity | Complex | 0.438 (+0.2, -1.9%) | 0.447 (+2.2, -0.9%) | 0.463 (+6.7, -0.9%) |
+| Performance | Static | 0.066 (+15.8, +7.9%) | 0.069 (+21.7, +0.7%) | 0.061 (+6.7, +0.7%) |
+| Performance | Lighting | 0.067 (-36.1, +25.2%) | 0.053 (-46.6, +2.8%) | 0.056 (-39.6, +1.4%) |
+| Performance | Materials 5,000 | 0.221 (+1.9, -0.6%) | 0.236 (+5.0, -0.4%) | 0.229 (+3.0, -3.3%) |
+| Performance | ShadowLights 10,000 | 0.584 (-40.4, -0.1%) | 0.589 (-38.6, +9.8%) | 0.598 (-37.4, +2.1%) |
+| Performance | Outdoor 10,000 | 0.561 (+2.9, -0.8%) | 0.587 (+4.3, -0.4%) | 0.590 (+6.4, -1.7%) |
+| Performance | Animated | 0.092 (-3.0, -0.9%) | – | – |
+| Performance | Transparent | 0.073 (+6.8, -0.7%) | – | – |
+| Performance | Mixed 5,000 | 0.307 (+4.0, +0.3%) | – | – |
+| Performance | Mix | 0.341 (+2.4, -2.1%) | 0.346 (-2.3, -3.5%) | 0.350 (+6.0, -0.6%) |
+| Performance | Complex | 0.389 (+0.3, -1.3%) | 0.394 (+1.9, -2.0%) | 0.393 (+2.3, -1.7%) |
+
+### Render CPU and synchronisation
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 0.081 (-1.1, -5.4%) | 0.090 (+1.9, -0.6%) | 0.081 (+0.7, -10.6%) |
+| Fidelity | Lighting | 0.070 (-56.8, -2.2%) | 0.065 (-61.1, -3.4%) | 0.070 (-58.0, +0.7%) |
+| Fidelity | Materials 5,000 | 0.461 (-1.3, -0.0%) | 0.439 (-7.5, -2.7%) | 0.447 (-2.5, -4.6%) |
+| Fidelity | ShadowLights 10,000 | 0.939 (-46.6, +3.2%) | 0.910 (-48.3, -0.7%) | 0.878 (-50.4, -2.8%) |
+| Fidelity | Outdoor 10,000 | 0.923 (+1.4, -1.5%) | 0.925 (-0.2, -0.5%) | 0.888 (-3.7, -5.4%) |
+| Fidelity | Animated | 0.208 (-1.4, +2.0%) | – | – |
+| Fidelity | Transparent | 0.106 (+0.5, -3.2%) | – | – |
+| Fidelity | Mixed 5,000 | 0.728 (-2.1, +2.9%) | – | – |
+| Fidelity | Mix | 0.634 (+5.4, -1.3%) | 0.646 (+6.2, +1.3%) | 0.645 (+5.8, -1.8%) |
+| Fidelity | Complex | 0.713 (+6.8, -2.4%) | 0.744 (+11.5, +1.4%) | 0.733 (+11.1, -1.6%) |
+| Performance | Static | 0.083 (+8.6, +6.1%) | 0.087 (+13.9, +0.2%) | 0.078 (+1.4, -0.1%) |
+| Performance | Lighting | 0.078 (-33.6, +21.2%) | 0.064 (-43.2, +1.8%) | 0.067 (-36.4, +0.5%) |
+| Performance | Materials 5,000 | 0.421 (-5.0, -1.1%) | 0.440 (-2.5, -2.4%) | 0.433 (-3.7, -2.4%) |
+| Performance | ShadowLights 10,000 | 0.863 (-32.4, -0.9%) | 0.870 (-31.3, +7.4%) | 0.886 (-29.3, -0.2%) |
+| Performance | Outdoor 10,000 | 0.880 (+1.5, +1.0%) | 0.911 (+5.1, -0.0%) | 0.877 (+2.5, -1.3%) |
+| Performance | Animated | 0.215 (+2.6, +1.4%) | – | – |
+| Performance | Transparent | 0.098 (+1.0, -1.3%) | – | – |
+| Performance | Mixed 5,000 | 0.705 (-0.3, +1.1%) | – | – |
+| Performance | Mix | 0.589 (+5.5, -3.4%) | 0.591 (-2.1, -3.4%) | 0.595 (+7.1, -4.4%) |
+| Performance | Complex | 0.670 (+8.9, -0.3%) | 0.674 (+9.7, -1.1%) | 0.661 (+8.4, -2.8%) |
+
+### GPU memory of the process, MB
+
+| Renderer | Scene | 1080p | 1440p | 4K |
+|---|---|---|---|---|
+| Fidelity | Static | 187 (-30.5, +0.0%) | 233 (-26.1, +0.0%) | 352 (-18.9, +0.0%) |
+| Fidelity | Lighting | 220 (-18.2, +0.0%) | 266 (-15.6, +0.0%) | 385 (-11.3, +0.0%) |
+| Fidelity | Materials 5,000 | 194 (-29.8, +0.0%) | 240 (-25.5, +0.0%) | 359 (-18.6, +0.0%) |
+| Fidelity | ShadowLights 10,000 | 227 (-17.8, +0.0%) | 273 (-15.3, +0.0%) | 392 (-11.1, +0.0%) |
+| Fidelity | Outdoor 10,000 | 194 (-29.8, +0.0%) | 240 (-25.5, +0.0%) | 359 (-18.6, +0.0%) |
+| Fidelity | Animated | 194 (-34.6, +0.0%) | – | – |
+| Fidelity | Transparent | 187 (-30.5, +0.0%) | – | – |
+| Fidelity | Mixed 5,000 | 194 (-34.6, +0.0%) | – | – |
+| Fidelity | Mix | 194 (-29.8, +0.0%) | 240 (-25.5, +0.0%) | 359 (-18.6, +0.0%) |
+| Fidelity | Complex | 194 (-29.8, +0.0%) | 240 (-25.5, +0.0%) | 359 (-18.6, +0.0%) |
+| Performance | Static | 129 (-15.8, +0.0%) | 168 (-12.5, +0.0%) | 270 (-8.2, +0.0%) |
+| Performance | Lighting | 137 (-15.0, +0.0%) | 176 (-12.0, +0.0%) | 278 (-8.0, +0.0%) |
+| Performance | Materials 5,000 | 135 (-15.1, +0.0%) | 175 (-12.1, +0.0%) | 277 (-8.0, +0.0%) |
+| Performance | ShadowLights 10,000 | 152 (-9.3, +5.9%) | 183 (-11.6, +0.0%) | 285 (-7.8, +0.0%) |
+| Performance | Outdoor 10,000 | 135 (-15.1, +0.0%) | 175 (-12.1, +0.0%) | 277 (-8.0, +0.0%) |
+| Performance | Animated | 135 (-24.6, +0.0%) | – | – |
+| Performance | Transparent | 129 (-15.8, +0.0%) | – | – |
+| Performance | Mixed 5,000 | 135 (-24.6, +0.0%) | – | – |
+| Performance | Mix | 135 (-15.1, +0.0%) | 175 (-12.1, +0.0%) | 277 (-8.0, +0.0%) |
+| Performance | Complex | 135 (-15.1, +0.0%) | 175 (-12.1, +0.0%) | 277 (-8.0, +0.0%) |
+
+## Not checked
+
+- Linux, macOS, AMD, Intel, and GPUs with less memory.
+- The first start with a processor without AVX2: the engine and games need it, as before.
+- Glow maps on a compiled material graph were checked in the code, not in a picture.
+- Modeler with a person working in it for longer.
+
+Glow maps have gaps that came with Foundations: they are not saved for materials set on an entity itself, not available through automation, and not imported from glTF.
+
+## Recommendations for C9
+
+1. Run one round on Linux, on an AMD or Intel GPU and on an 8 GB GPU. The sun shadow timing should be looked at there too.
+2. Decide how Modeler should light its view (as before with ray-traced light, or the even High preset), then move it to this engine with the patch.
+3. Close the glow map gaps before calling the feature complete.
+4. Upload only the changed part of an edited mesh if Modeler is to work on dense meshes.
+5. Review and merge the branch as a whole. Keep the performance tables here as the baseline for volumetrics.
