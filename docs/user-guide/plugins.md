@@ -41,11 +41,11 @@ Imported models remember their materials (in a small `.hpmesh` file beside the m
 
 When you package a game, the **content** of every enabled plugin (scripts, prefabs, UI, meshes and so on) goes in with it, along with any scripting language the plugin provides. Editor only parts of a plugin stay behind, since they're no use to players.
 
-Scripts can `require` modules from enabled plugins, and assets inside a plugin use paths like `plugin://com.example.tools/Prefabs/Thing.hpprefab`. If a project uses a plugin that isn't installed, packaging stops and tells you which one is missing, rather than shipping a broken game.
+Scripts can `require` modules from enabled plugins, and assets inside a plugin use paths like `plugin://com.example.tools/Prefabs/Thing.heprefab`. If a project uses a plugin that isn't installed, packaging stops and tells you which one is missing, rather than shipping a broken game.
 
 ## Making your own
 
-A plugin is a folder with a `.hpplugin` manifest (a small JSON file naming the plugin and what it contains) plus a native library built in C++. That means writing plugins needs a C++ compiler and the Hephaestus plugin headers, which live in the engine's source repository on GitHub, not in the Steam install. The repository has the details:
+A plugin is a folder with a `.heplugin` manifest (a small JSON file naming the plugin and what it contains) plus a native library built in C++. That means writing plugins needs a C++ compiler and the Hephaestus plugin headers, which live in the engine's source repository on GitHub, not in the Steam install. The repository has the details:
 
 - `docs/plugins/plugin-manifest.md` for the manifest
 - `docs/plugins/plugin-api.md` for the editor plugin API

@@ -33,6 +33,14 @@ void UIRenderer::DrawText(const UIDrawTextCommand& command) {
     scaled.rect = Scaled(command.rect, m_Scale);
     scaled.fontSize = command.fontSize * m_Scale;
     scaled.shadowOffset = {command.shadowOffset.x * m_Scale, command.shadowOffset.y * m_Scale};
+    scaled.letterSpacing = command.letterSpacing * m_Scale;
+    m_Commands.emplace_back(std::move(scaled));
+}
+
+void UIRenderer::DrawPath(const UIDrawPathCommand& command) {
+    UIDrawPathCommand scaled = command;
+    scaled.origin = {command.origin.x * m_Scale, command.origin.y * m_Scale};
+    scaled.scale = command.scale * m_Scale;
     m_Commands.emplace_back(std::move(scaled));
 }
 

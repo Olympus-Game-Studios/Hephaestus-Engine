@@ -1,10 +1,12 @@
 #include "LuaScriptEngine.h"
+#include "../Assets/AssetTypes.h"
 #include "LuaScriptComponent.h"
 #include "PluginScriptHost.h"
 #include "ScriptLanguageRegistry.h"
 #include "LuaDebugger.h"
 #include "../Audio/AudioEngine.h"
 #include "../Scene/ParticleSimulation.h"
+#include "../Animation/Timeline.h"
 #include "../Analysis/LevelChecks.h"
 #include "../Analysis/Playtest.h"
 #include "../Navigation/NavMesh.h"
@@ -16,6 +18,7 @@
 #include "../UI/HephaestusUI/UIHorizontalBox.h"
 #include "../UI/HephaestusUI/UIImage.h"
 #include "../UI/HephaestusUI/UIPanel.h"
+#include "../UI/HephaestusUI/UIPath.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
 #include "../UI/HephaestusUI/UIScreen.h"
 #include "../UI/HephaestusUI/UISimpleMenuExample.h"
@@ -36,13 +39,14 @@
 #include "../Assets/AssetMountRegistry.h"
 #include "../Assets/AssetPathPolicy.h"
 #include "../Assets/CharacterRuntime.h"
-#include "../Gfx/EngineFrameRenderer.h"
+#include "../Render/Renderer.h"
 #include "../Animation/CharacterPlayback.h"
 #include "../Scene/CharacterComponent.h"
 #include "../Core/EngineLog.h"
 #include "../Core/IniFile.h"
 #include "../Core/Math.h"
 #include "../Input/InputSystem.h"
+#include "../Gfx/EngineFrameRenderer.h"
 #include <iostream>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -331,7 +335,7 @@ void LuaScriptEngine::SetProjectRoot(const std::filesystem::path& rootPath) {
     RebuildSearchPaths();
 }
 
-void LuaScriptEngine::SetFrameRenderer(Hephaestus::EngineFrameRenderer* renderer) {
+void LuaScriptEngine::SetFrameRenderer(Hephaestus::Renderer* renderer) {
     m_FrameRenderer = renderer;
 }
 
@@ -1168,13 +1172,14 @@ void LuaScriptEngine::RegisterBindings() {
     RegisterTransformBindings();
     RegisterMeshBindings();
     RegisterParticleBindings();
+    RegisterTimelineBindings();
     RegisterNavBindings();
     RegisterInputBindings();
     RegisterUtilityBindings();
     RegisterExposeBindings();
     RegisterApplicationBindings();
-    RegisterCameraBindings();
     RegisterGraphicsBindings();
+    RegisterCameraBindings();
     RegisterPhysicsBindings();
     RegisterCharacterBindings();
     RegisterAudioBindings();
@@ -1261,6 +1266,169 @@ void LuaScriptEngine::RegisterParticleBindings() {
     lua_pushcfunction(m_State, Lua_Particles_count);
     lua_setfield(m_State, -2, "count");
     lua_setglobal(m_State, "Particles");
+#endif
+}
+
+void LuaScriptEngine::RegisterTimelineBindings() {
+#if LUA_AVAILABLE
+    lua_newtable(m_State);
+    lua_pushcfunction(m_State, Lua_Timeline_play);
+    lua_setfield(m_State, -2, "play");
+    lua_pushcfunction(m_State, Lua_Timeline_stop);
+    lua_setfield(m_State, -2, "stop");
+    lua_pushcfunction(m_State, Lua_Timeline_isPlaying);
+    lua_setfield(m_State, -2, "isPlaying");
+    lua_pushcfunction(m_State, Lua_Timeline_time);
+    lua_setfield(m_State, -2, "time");
+    lua_pushcfunction(m_State, Lua_Timeline_pause);
+    lua_setfield(m_State, -2, "pause");
+    lua_pushcfunction(m_State, Lua_Timeline_resume);
+    lua_setfield(m_State, -2, "resume");
+    lua_pushcfunction(m_State, Lua_Timeline_seek);
+    lua_setfield(m_State, -2, "seek");
+    lua_pushcfunction(m_State, Lua_Timeline_skip);
+    lua_setfield(m_State, -2, "skip");
+    lua_pushcfunction(m_State, Lua_Timeline_isCinematicActive);
+    lua_setfield(m_State, -2, "isCinematicActive");
+    lua_setglobal(m_State, "Timeline");
+#endif
+}
+
+Hephaestus::TimelineComponent* LuaScriptEngine::LuaTimelineArg(lua_State* L, int& arg) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine || !engine->m_Scene) return nullptr;
+    entt::entity handle = entt::null;
+    if (lua_type(L, arg) == LUA_TSTRING) {
+        handle = engine->m_Scene->FindEntityByName(lua_tostring(L, arg));
+        ++arg;
+    } else if (engine->CurrentEntityValid()) {
+        handle = static_cast<entt::entity>(engine->m_CurrentEntityId);
+    }
+    auto& registry = engine->m_Scene->GetRegistry();
+    if (handle == entt::null || !registry.valid(handle)) return nullptr;
+    return registry.try_get<Hephaestus::TimelineComponent>(handle);
+#else
+    (void)L;
+    (void)arg;
+    return nullptr;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_play(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Play(*timeline, static_cast<float>(luaL_optnumber(L, arg, 0.0)));
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_stop(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Stop(*timeline);
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_isPlaying(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    lua_pushboolean(L, timeline && timeline->playing);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_time(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (!timeline) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushnumber(L, timeline->time);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_pause(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Pause(*timeline);
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_resume(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Resume(*timeline);
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_seek(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Seek(*timeline, static_cast<float>(luaL_optnumber(L, arg, 0.0)));
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_skip(lua_State* L) {
+#if LUA_AVAILABLE
+    int arg = 1;
+    Hephaestus::TimelineComponent* timeline = LuaTimelineArg(L, arg);
+    if (timeline) Hephaestus::Timeline::Skip(*timeline);
+    lua_pushboolean(L, timeline != nullptr);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Timeline_isCinematicActive(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_pushboolean(L, engine && engine->m_Scene && Hephaestus::Timeline::IsCinematicActive(*engine->m_Scene));
+    return 1;
+#else
+    (void)L;
+    return 0;
 #endif
 }
 
@@ -1546,6 +1714,22 @@ void LuaScriptEngine::RegisterGraphicsBindings() {
     lua_setfield(m_State, -2, "getMaxTextureSize");
     lua_pushcfunction(m_State, Lua_Graphics_setScopeLens);
     lua_setfield(m_State, -2, "setScopeLens");
+    const luaL_Reg quality[] = {{"getRenderer", Lua_Graphics_getRenderer},
+                                {"getRenderers", Lua_Graphics_getRenderers},
+                                {"setRenderer", Lua_Graphics_setRenderer},
+                                {"getQualityProfile", Lua_Graphics_getQualityProfile},
+                                {"setQualityProfile", Lua_Graphics_setQualityProfile},
+                                {"getQualitySettings", Lua_Graphics_getQualitySettings},
+                                {"setQualitySetting", Lua_Graphics_setQualitySetting},
+                                // Names from before renderers could be chosen: "Low" to "Ultra" for the quality profiles.
+                                {"getQuality", Lua_Graphics_getQuality},
+                                {"setQuality", Lua_Graphics_setQuality},
+                                {"isRayTracingAvailable", Lua_Graphics_isRayTracingAvailable},
+                                {"setUpscaling", Lua_Graphics_setUpscaling},
+                                {"getUpscaling", Lua_Graphics_getUpscaling},
+                                {"openSettings", Lua_Graphics_openSettings},
+                                {nullptr, nullptr}};
+    luaL_setfuncs(m_State, quality, 0);
     lua_setglobal(m_State, "Graphics");
 #endif
 }
@@ -1577,10 +1761,166 @@ int LuaScriptEngine::Lua_Graphics_getMaxTextureSize(lua_State* L) {
 #endif
 }
 
+#if LUA_AVAILABLE
+int LuaScriptEngine::applyGraphicsChoice(lua_State* L) {
+    lua_newtable(L);
+    if (!m_Graphics || !m_FrameRenderer) return 1;
+    std::vector<std::string> messages;
+    const std::vector<std::string> restart = Hephaestus::ApplyGraphicsChoice(*m_Graphics, *m_FrameRenderer, messages);
+    for (const std::string& message : messages) {
+        Hephaestus::EngineLog::Write(Hephaestus::EngineLogLevel::Warning, message, "Graphics");
+    }
+    for (size_t i = 0; i < restart.size(); ++i) {
+        lua_pushstring(L, restart[i].c_str());
+        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1));
+    }
+    return 1;
+}
+#endif
+
+int LuaScriptEngine::Lua_Graphics_getRenderer(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_pushstring(L, engine && engine->m_FrameRenderer ? engine->m_FrameRenderer->Profile().id.c_str() : "");
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_getRenderers(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_newtable(L);
+    if (!engine || !engine->m_Graphics) return 1;
+    lua_Integer index = 0;
+    const Hephaestus::GraphicsRequest& request = engine->m_Graphics->request;
+    for (const std::string& id : request.config.allowedRenderers) {
+        const Hephaestus::RendererProfile* profile = Hephaestus::FindRendererProfile(id);
+        if (!profile) continue;
+        const std::string why = Hephaestus::WhyRendererUnavailable(*profile, request.config, request.device);
+        lua_newtable(L);
+        lua_pushstring(L, profile->id.c_str());
+        lua_setfield(L, -2, "id");
+        lua_pushstring(L, profile->name.c_str());
+        lua_setfield(L, -2, "name");
+        lua_pushboolean(L, why.empty());
+        lua_setfield(L, -2, "available");
+        lua_pushstring(L, why.c_str());
+        lua_setfield(L, -2, "reason");
+        lua_rawseti(L, -2, ++index);
+    }
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setRenderer(lua_State* L) {
+#if LUA_AVAILABLE
+    const char* id = luaL_checkstring(L, 1);
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine || !engine->m_Graphics) return engine ? engine->applyGraphicsChoice(L) : 0;
+    Hephaestus::GraphicsRequest& request = engine->m_Graphics->request;
+    const Hephaestus::RendererProfile* profile = Hephaestus::FindRendererProfile(id);
+    const auto& allowed = request.config.allowedRenderers;
+    if (*id && (!profile || std::find(allowed.begin(), allowed.end(), profile->id) == allowed.end())) {
+        return luaL_error(L, "Graphics.setRenderer: \"%s\" is not a renderer this game supports", id);
+    }
+    request.user.renderer = *id ? profile->id : std::string();
+    return engine->applyGraphicsChoice(L);
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_getQualityProfile(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_pushstring(L, engine && engine->m_Graphics ? engine->m_Graphics->profile.c_str() : "");
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setQualityProfile(lua_State* L) {
+#if LUA_AVAILABLE
+    const char* profile = luaL_checkstring(L, 1);
+    if (!Hephaestus::IsQualityProfile(profile)) {
+        return luaL_error(L, "Graphics.setQualityProfile: \"%s\" is not low, medium, high, ultra or custom", profile);
+    }
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) return 0;
+    if (engine->m_Graphics) engine->m_Graphics->profile = engine->m_Graphics->request.user.profile = profile;
+    return engine->applyGraphicsChoice(L);
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_getQualitySettings(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    lua_newtable(L);
+    if (!engine || !engine->m_FrameRenderer) return 1;
+    const Hephaestus::RendererQualitySettings& settings = engine->m_FrameRenderer->GetQuality();
+    for (const Hephaestus::QualitySettingInfo& info : Hephaestus::QualitySettings()) {
+        const double value = info.get(settings);
+        if (info.kind == Hephaestus::QualitySettingKind::Toggle) lua_pushboolean(L, value != 0.0);
+        else if (info.kind == Hephaestus::QualitySettingKind::Scale) lua_pushnumber(L, value);
+        else lua_pushinteger(L, static_cast<lua_Integer>(value));
+        lua_setfield(L, -2, info.key);
+    }
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setQualitySetting(lua_State* L) {
+#if LUA_AVAILABLE
+    const char* key = luaL_checkstring(L, 1);
+    const Hephaestus::QualitySettingInfo* info = Hephaestus::FindQualitySetting(key);
+    if (!info) return luaL_error(L, "Graphics.setQualitySetting: there is no setting \"%s\"", key);
+    const bool toggle = info->kind == Hephaestus::QualitySettingKind::Toggle;
+    if (toggle) luaL_checktype(L, 2, LUA_TBOOLEAN);
+    const double value = toggle ? lua_toboolean(L, 2) : luaL_checknumber(L, 2);
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) return 0;
+    if (engine->m_Graphics && engine->m_FrameRenderer) {
+        Hephaestus::UserGraphicsSettings& user = engine->m_Graphics->request.user;
+        // The custom profile starts from what is on screen now, with everything but this setting unchanged.
+        std::vector<std::string> ignored;
+        Hephaestus::RendererQualitySettings settings = Hephaestus::ResolveQuality(
+            engine->m_Graphics->request.config, engine->m_FrameRenderer->Profile(), engine->m_Graphics->profile,
+            user, ignored);
+        Hephaestus::ApplyQualityOverrides(settings, engine->m_Graphics->request.settingOverrides, ignored);
+        Hephaestus::SetQualitySetting(settings, *info, value);
+        user.custom = Hephaestus::QualityToJson(settings);
+        user.always.clear(); // part of the custom profile now
+        engine->m_Graphics->request.settingOverrides.clear();
+        // What this renderer never provides is not the player's choice for another one.
+        for (const std::string& missing : engine->m_FrameRenderer->Profile().unsupportedSettings) user.custom.erase(missing);
+        engine->m_Graphics->profile = user.profile = Hephaestus::kCustomQualityProfile;
+    }
+    return engine->applyGraphicsChoice(L);
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
 int LuaScriptEngine::Lua_Graphics_setScopeLens(lua_State* L) {
 #if LUA_AVAILABLE
     LuaScriptEngine* engine = GetInstance();
-    Hephaestus::EngineFrameRenderer::ScopeLens lens;
+    Hephaestus::ScopeLens lens;
     if (!lua_isnoneornil(L, 1)) {
         luaL_checktype(L, 1, LUA_TTABLE);
         auto number = [L](const char* key, float& out) {
@@ -1611,6 +1951,133 @@ int LuaScriptEngine::Lua_Graphics_setScopeLens(lua_State* L) {
 #endif
     return 0;
 }
+
+int LuaScriptEngine::Lua_Graphics_getQuality(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine || !engine->m_Graphics) {
+        lua_pushnil(L);
+        return 1;
+    }
+    std::string name = engine->m_Graphics->profile;
+    if (!name.empty()) name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
+    lua_pushstring(L, name.c_str());
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setUpscaling(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const char* name = luaL_checkstring(L, 1);
+    const Hephaestus::UpscalingMode* mode = Hephaestus::FindUpscalingMode(name);
+    if (!mode) {
+        return luaL_error(L, "Graphics.setUpscaling: unknown mode '%s' (use Native, NativeAA, Quality, Balanced, Performance or Dynamic)", name);
+    }
+    Hephaestus::Upscaler upscaler = Hephaestus::Upscaler::Engine;
+    const bool named = lua_isstring(L, 3) != 0;
+    if (named && !Hephaestus::ParseUpscaler(lua_tostring(L, 3), upscaler)) {
+        return luaL_error(L, "Graphics.setUpscaling: unknown upscaler '%s' (use Engine, FSR1 or FSR3)", lua_tostring(L, 3));
+    }
+    const bool applied = engine && engine->m_Graphics && engine->m_FrameRenderer;
+    if (applied) {
+        // Kept apart from the quality profile, so choosing another one leaves it as it is.
+        nlohmann::json& always = engine->m_Graphics->request.user.always;
+        Hephaestus::SetUpscalingMode(always, *mode);
+        if (lua_isnumber(L, 2)) always["targetFps"] = static_cast<uint32_t>(std::clamp(lua_tonumber(L, 2), 20.0, 360.0));
+        if (named) always["upscaler"] = static_cast<uint32_t>(upscaler);
+        engine->m_Graphics->request.settingOverrides.clear();
+        engine->applyGraphicsChoice(L);
+    }
+    lua_pushboolean(L, applied);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_openSettings(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const bool open = engine && engine->m_OpenGraphicsSettingsCallback;
+    if (open) engine->m_OpenGraphicsSettingsCallback();
+    lua_pushboolean(L, open ? 1 : 0);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_getUpscaling(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine || !engine->m_FrameRenderer) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const Hephaestus::RendererQualitySettings& settings = engine->m_FrameRenderer->GetQuality();
+    const Hephaestus::UpscalingMode* mode = Hephaestus::UpscalingModeOf(settings);
+    const Hephaestus::UpscalingStatus status = engine->m_FrameRenderer->GetUpscalingStatus();
+    lua_pushstring(L, mode ? mode->name : "Custom");
+    lua_pushinteger(L, static_cast<lua_Integer>(settings.targetFps));
+    lua_pushnumber(L, status.scale);
+    lua_pushinteger(L, static_cast<lua_Integer>(status.width));
+    lua_pushinteger(L, static_cast<lua_Integer>(status.height));
+    lua_pushstring(L, status.upscaler.c_str());
+    lua_pushboolean(L, status.fsr3Available);
+    return 7;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_isRayTracingAvailable(lua_State* L) {
+#if LUA_AVAILABLE
+    // On this device, with the renderer in use.
+    LuaScriptEngine* engine = GetInstance();
+    bool available = engine && engine->m_Graphics && engine->m_FrameRenderer &&
+                     (engine->m_Graphics->device.capabilities & uint32_t(Hephaestus::DeviceCapability::RayQuery)) != 0;
+    if (available) {
+        const auto& missing = engine->m_FrameRenderer->Profile().unsupportedSettings;
+        available = std::find(missing.begin(), missing.end(), "rayTracing") == missing.end();
+    }
+    lua_pushboolean(L, available);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_Graphics_setQuality(lua_State* L) {
+#if LUA_AVAILABLE
+    std::string name = luaL_checkstring(L, 1);
+    std::erase_if(name, [](unsigned char c) { return std::isspace(c) != 0; });
+    std::transform(name.begin(), name.end(), name.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!Hephaestus::IsQualityProfile(name) || name == Hephaestus::kCustomQualityProfile) {
+        return luaL_error(L, "Graphics.setQuality: unknown quality '%s' (use Low, Medium, High or Ultra)", lua_tostring(L, 1));
+    }
+    LuaScriptEngine* engine = GetInstance();
+    const bool applied = engine && engine->m_Graphics && engine->m_FrameRenderer;
+    if (applied) {
+        engine->m_Graphics->profile = engine->m_Graphics->request.user.profile = name;
+        engine->applyGraphicsChoice(L);
+    }
+    lua_pushboolean(L, applied);
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
 
 void LuaScriptEngine::RegisterCameraBindings() {
 #if LUA_AVAILABLE
@@ -4418,11 +4885,12 @@ std::filesystem::path LuaScriptEngine::ResolvePrefabPath(const std::string& pref
 
     fs::path path(prefabPath);
     std::error_code ec;
-    if (path.is_absolute() && fs::exists(path, ec)) {
-        return path.lexically_normal();
+    if (path.is_absolute() && fs::exists(ResolveNativeAssetPath(path), ec)) {
+        return ResolveNativeAssetPath(path).lexically_normal();
     }
 
-    auto tryPath = [&](const fs::path& candidate) -> fs::path {
+    auto tryPath = [&](const fs::path& named) -> fs::path {
+        const fs::path candidate = ResolveNativeAssetPath(named); // scripts may name a prefab's legacy extension
         if (!candidate.empty() && fs::exists(candidate, ec)) {
             return candidate.lexically_normal();
         }
@@ -4696,7 +5164,7 @@ void LuaScriptEngine::EndScriptPass(Scene& scene) {
     // upload inside Scene.instantiate (Director onUpdate) can abort the spawn.
     if (!m_ProjectRoot.empty()) {
         try {
-            Hephaestus::CharacterRuntime::BindScene(scene, m_ProjectRoot, m_FrameRenderer);
+            Hephaestus::CharacterRuntime::BindScene(scene, m_ProjectRoot, m_FrameRenderer ? &m_FrameRenderer->Meshes() : nullptr);
         } catch (const std::exception& ex) {
             std::cerr << "[Lua] Character bind after spawn failed: " << ex.what() << "\n";
         } catch (...) {
@@ -6856,6 +7324,18 @@ void LuaScriptEngine::RegisterUIBindings() {
     lua_pushcfunction(m_State, Lua_UI_createGrid);
     lua_setfield(m_State, -2, "createGrid");
 
+    lua_pushcfunction(m_State, Lua_UI_createPath);
+    lua_setfield(m_State, -2, "createPath");
+
+    lua_pushcfunction(m_State, Lua_UI_setPathContours);
+    lua_setfield(m_State, -2, "setPathContours");
+
+    lua_pushcfunction(m_State, Lua_UI_setPathFillRule);
+    lua_setfield(m_State, -2, "setPathFillRule");
+
+    lua_pushcfunction(m_State, Lua_UI_setScreenRenderTarget);
+    lua_setfield(m_State, -2, "setScreenRenderTarget");
+
     lua_pushcfunction(m_State, Lua_UI_setGridColumns);
     lua_setfield(m_State, -2, "setGridColumns");
 
@@ -6900,6 +7380,12 @@ void LuaScriptEngine::RegisterUIBindings() {
 
     lua_pushcfunction(m_State, Lua_UI_setFontSize);
     lua_setfield(m_State, -2, "setFontSize");
+
+    lua_pushcfunction(m_State, Lua_UI_setFontFamily);
+    lua_setfield(m_State, -2, "setFontFamily");
+
+    lua_pushcfunction(m_State, Lua_UI_setLetterSpacing);
+    lua_setfield(m_State, -2, "setLetterSpacing");
 
     lua_pushcfunction(m_State, Lua_UI_setFontBold);
     lua_setfield(m_State, -2, "setFontBold");
@@ -7616,6 +8102,7 @@ Hephaestus::HephaestusUI::UIStyle StyleFromFields(const PropertyValue::Object& f
     number("fontSize", style.fontSize);
     flag("fontBold", style.fontBold);
     flag("fontItalic", style.fontItalic);
+    number("letterSpacing", style.letterSpacing);
     if (const PropertyValue* v = field("padding")) ReadSpacing(*v, style.padding);
     number("opacity", style.opacity);
     number("scale", style.scale);
@@ -7681,12 +8168,54 @@ uint32_t LuaScriptEngine::UICreateScreen(const std::string& name) {
     return RegisterUIScreenHandle(screen);
 }
 
+bool LuaScriptEngine::UISetScreenRenderTarget(uint32_t screenHandle, const std::string& imageId, uint32_t width,
+                                              uint32_t height, bool everyFrame) {
+    const std::shared_ptr<Hephaestus::HephaestusUI::UIScreen> screen = ResolveUIScreen(screenHandle);
+    if (!screen || !screen->SetRenderTarget(imageId, width, height, everyFrame)) {
+        return false;
+    }
+    if (imageId.empty() && m_UIContext) {
+        screen->SetViewportSize(m_UIContext->GetLayoutSize()); // back on the screen at the view's size
+    }
+    return true;
+}
+
 uint32_t LuaScriptEngine::UIGetRoot(uint32_t screenHandle) {
     const std::shared_ptr<Hephaestus::HephaestusUI::UIScreen> screen = ResolveUIScreen(screenHandle);
     if (!screen || !screen->GetRootCanvas()) {
         return 0;
     }
     return RegisterUIElementHandle(screen->GetRootCanvas());
+}
+
+bool LuaScriptEngine::UISetPathFillRule(uint32_t handle, const std::string& rule) {
+    using namespace Hephaestus::HephaestusUI;
+    auto* path = dynamic_cast<UIPath*>(ResolveUIElement(handle));
+    if (!path) {
+        return false;
+    }
+    if (rule == "union") path->SetFillRule(UIFillRule::Union);
+    else if (rule == "nonzero") path->SetFillRule(UIFillRule::NonZero);
+    else if (rule == "evenodd") path->SetFillRule(UIFillRule::EvenOdd);
+    else return false;
+    return true;
+}
+
+bool LuaScriptEngine::UISetPathContours(uint32_t handle, std::vector<std::vector<Vec2>> contours) {
+    using namespace Hephaestus::HephaestusUI;
+    auto* path = dynamic_cast<UIPath*>(ResolveUIElement(handle));
+    if (!path) {
+        return false;
+    }
+    std::vector<std::vector<UIVec2>> outlines;
+    outlines.reserve(contours.size());
+    for (const std::vector<Vec2>& contour : contours) {
+        std::vector<UIVec2>& outline = outlines.emplace_back();
+        outline.reserve(contour.size());
+        for (const Vec2& point : contour) outline.push_back({point.x, point.y});
+    }
+    path->SetContours(std::move(outlines));
+    return true;
 }
 
 uint32_t LuaScriptEngine::UICreateWidget(uint32_t parentHandle, UIWidgetKind kind, const std::string& text) {
@@ -7704,6 +8233,7 @@ uint32_t LuaScriptEngine::UICreateWidget(uint32_t parentHandle, UIWidgetKind kin
         case UIWidgetKind::VerticalBox: element = std::make_unique<UIVerticalBox>(); break;
         case UIWidgetKind::HorizontalBox: element = std::make_unique<UIHorizontalBox>(); break;
         case UIWidgetKind::Grid: element = std::make_unique<UIGridLayout>(); break;
+        case UIWidgetKind::Path: element = std::make_unique<UIPath>(); break;
     }
     if (!element) {
         return 0;
@@ -7752,6 +8282,18 @@ bool LuaScriptEngine::UISetViewportSize(float width, float height) {
         }
     }
     return true;
+}
+
+bool LuaScriptEngine::UIGetLayoutSize(float& width, float& height) const {
+    if (!m_UIContext) return false;
+    const Hephaestus::HephaestusUI::UIVec2 size = m_UIContext->GetLayoutSize();
+    width = size.x;
+    height = size.y;
+    return true;
+}
+
+float LuaScriptEngine::UIGetScale() const {
+    return m_UIContext ? m_UIContext->GetScale() : 0.0f;
 }
 
 size_t LuaScriptEngine::UIGetDrawCommandCount() const {
@@ -7914,6 +8456,10 @@ bool LuaScriptEngine::UISet(uint32_t handle, UIWidgetProperty property, const Pr
                 button->SetNormalStyle(style);
                 return true;
             }
+            if (auto* path = dynamic_cast<UIPath*>(element); path && property == UIWidgetProperty::BackgroundColor) {
+                path->SetFillColor(color);
+                return true;
+            }
             return false;
         }
         case UIWidgetProperty::CornerRadius:
@@ -7948,13 +8494,18 @@ bool LuaScriptEngine::UISet(uint32_t handle, UIWidgetProperty property, const Pr
             return false;
         case UIWidgetProperty::FontSize:
         case UIWidgetProperty::FontBold:
-        case UIWidgetProperty::FontItalic: {
-            if (property == UIWidgetProperty::FontSize ? !number : !flag) return false;
+        case UIWidgetProperty::FontItalic:
+        case UIWidgetProperty::FontFamily:
+        case UIWidgetProperty::LetterSpacing: {
+            const bool wantsNumber = property == UIWidgetProperty::FontSize || property == UIWidgetProperty::LetterSpacing;
+            if (property == UIWidgetProperty::FontFamily ? !text : wantsNumber ? !number : !flag) return false;
             auto* textElement = dynamic_cast<UIText*>(element);
             if (!textElement) return false;
             auto font = textElement->GetFont();
             if (property == UIWidgetProperty::FontSize) font.SetPointSize(f);
             else if (property == UIWidgetProperty::FontBold) font.SetBold(*flag);
+            else if (property == UIWidgetProperty::FontFamily) font.SetFamilyName(text->empty() ? "Default" : *text);
+            else if (property == UIWidgetProperty::LetterSpacing) font.SetLetterSpacing(f);
             else font.SetItalic(*flag);
             textElement->SetFont(font);
             return true;
@@ -8233,7 +8784,33 @@ uint32_t LuaScriptEngine::UIDisplay(const std::string& filePath, std::string& ou
 }
 
 bool LuaScriptEngine::UIDestroy(uint32_t screenHandle) {
-    return destroyHUI(screenHandle);
+    if (destroyHUI(screenHandle)) return true;
+    // A screen made in code (UICreateScreen): drop it and the handles of everything on it, so the next
+    // UICreateScreen of its name makes a new, empty one.
+    const std::shared_ptr<Hephaestus::HephaestusUI::UIScreen> screen = ResolveUIScreen(screenHandle);
+    if (!screen) return false;
+    std::vector<Hephaestus::HephaestusUI::UIElement*> pending{screen->GetRootCanvas()};
+    while (!pending.empty()) {
+        Hephaestus::HephaestusUI::UIElement* element = pending.back();
+        pending.pop_back();
+        if (!element) continue;
+        for (const auto& child : element->GetChildren()) pending.push_back(child.get());
+        const auto handle = m_UIElementReverseHandles.find(element);
+        if (handle == m_UIElementReverseHandles.end()) continue;
+#if LUA_AVAILABLE
+        for (auto* callbacks : {&m_UIButtonClickCallbacks, &m_UIHoverCallbacks}) {
+            const auto callback = callbacks->find(handle->second);
+            if (callback == callbacks->end()) continue;
+            if (m_State) luaL_unref(m_State, LUA_REGISTRYINDEX, callback->second);
+            callbacks->erase(callback);
+        }
+#endif
+        m_UIElementHandles.erase(handle->second);
+        m_UIElementReverseHandles.erase(handle);
+    }
+    if (m_UISystem) m_UISystem->RemoveScreen(screen);
+    m_UIScreenHandles.erase(screenHandle);
+    return true;
 }
 
 bool LuaScriptEngine::UIDestroyCurrent() {
@@ -8292,6 +8869,112 @@ int LuaScriptEngine::Lua_UI_createGrid(lua_State* L) {
     }
     const uint32_t parentHandle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
     lua_pushinteger(L, static_cast<lua_Integer>(engine->UICreateWidget(parentHandle, UIWidgetKind::Grid, "")));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_UI_createPath(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) {
+        lua_pushinteger(L, 0);
+        return 1;
+    }
+    const uint32_t parentHandle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushinteger(L, static_cast<lua_Integer>(engine->UICreateWidget(parentHandle, UIWidgetKind::Path, "")));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+// UI.setPathContours(widget, {{x1, y1, x2, y2, ...}, ...}), or one contour as a flat {x1, y1, ...}.
+// UI.setPathFillRule(path, "union" | "nonzero" | "evenodd")
+int LuaScriptEngine::Lua_UI_setPathFillRule(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    const char* rule = luaL_checkstring(L, 2);
+    lua_pushboolean(L, engine && engine->UISetPathFillRule(handle, rule));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_UI_setPathContours(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    luaL_checktype(L, 2, LUA_TTABLE);
+    const auto readContour = [L](int index) {
+        std::vector<Vec2> points;
+        const lua_Integer count = static_cast<lua_Integer>(lua_rawlen(L, index));
+        for (lua_Integer i = 1; i + 1 <= count; i += 2) {
+            lua_rawgeti(L, index, i);
+            lua_rawgeti(L, index, i + 1);
+            if (!lua_isnumber(L, -2) || !lua_isnumber(L, -1)) {
+                luaL_error(L, "UI.setPathContours: contour entries must be numbers (x1, y1, x2, y2, ...)");
+            }
+            points.emplace_back(static_cast<float>(lua_tonumber(L, -2)), static_cast<float>(lua_tonumber(L, -1)));
+            lua_pop(L, 2);
+        }
+        return points;
+    };
+    std::vector<std::vector<Vec2>> contours;
+    lua_rawgeti(L, 2, 1);
+    const bool single = lua_isnumber(L, -1) != 0;
+    lua_pop(L, 1);
+    if (single) {
+        contours.push_back(readContour(2));
+    } else {
+        const lua_Integer count = static_cast<lua_Integer>(lua_rawlen(L, 2));
+        for (lua_Integer c = 1; c <= count; ++c) {
+            lua_rawgeti(L, 2, c);
+            if (!lua_istable(L, -1)) {
+                luaL_error(L, "UI.setPathContours: expected a table of contours");
+            }
+            contours.push_back(readContour(lua_gettop(L)));
+            lua_pop(L, 1);
+        }
+    }
+    lua_pushboolean(L, engine->UISetPathContours(handle, std::move(contours)));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+// UI.setScreenRenderTarget(screen, imageId, width, height [, everyFrame]); an empty or nil imageId puts it back.
+int LuaScriptEngine::Lua_UI_setScreenRenderTarget(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    const auto screen = engine ? engine->ScreenFromArgument(L, 1) : nullptr;
+    if (!screen) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const std::string imageId = luaL_optstring(L, 2, "");
+    const lua_Integer width = luaL_optinteger(L, 3, 0);
+    const lua_Integer height = luaL_optinteger(L, 4, 0);
+    const bool everyFrame = lua_toboolean(L, 5) != 0;
+    if (!imageId.empty() && (width < 1 || width > 4096 || height < 1 || height > 4096)) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    lua_pushboolean(L, engine->UISetScreenRenderTarget(engine->RegisterUIScreenHandle(screen), imageId,
+                                                       static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+                                                       everyFrame));
     return 1;
 #else
     (void)L;
@@ -8568,6 +9251,40 @@ int LuaScriptEngine::Lua_UI_setFontSize(lua_State* L) {
 #endif
 }
 
+// UI.setFontFamily(widget, family): a family name, or a .ttf/.otf file (absolute, or under the project or its
+// assets or assets/fonts folders).
+int LuaScriptEngine::Lua_UI_setFontFamily(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, engine->UISet(handle, UIWidgetProperty::FontFamily, PropertyValue(std::string(luaL_checkstring(L, 2)))));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
+int LuaScriptEngine::Lua_UI_setLetterSpacing(lua_State* L) {
+#if LUA_AVAILABLE
+    LuaScriptEngine* engine = GetInstance();
+    if (!engine) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+    const uint32_t handle = static_cast<uint32_t>(luaL_checkinteger(L, 1));
+    lua_pushboolean(L, engine->UISet(handle, UIWidgetProperty::LetterSpacing, PropertyValue(static_cast<double>(static_cast<float>(luaL_checknumber(L, 2))))));
+    return 1;
+#else
+    (void)L;
+    return 0;
+#endif
+}
+
 int LuaScriptEngine::Lua_UI_setFontBold(lua_State* L) {
 #if LUA_AVAILABLE
     LuaScriptEngine* engine = GetInstance();
@@ -8627,8 +9344,9 @@ int LuaScriptEngine::Lua_UI_measureText(lua_State* L) {
     if (lua_isstring(L, 4)) {
         key.family = lua_tostring(L, 4);
     }
+    const float letterSpacing = static_cast<float>(luaL_optnumber(L, 5, 0.0));
     const std::string root = engine ? engine->m_ProjectRoot.generic_string() : std::string();
-    const auto measure = Hephaestus::HephaestusUI::MeasureHUIText(root, text, key);
+    const auto measure = Hephaestus::HephaestusUI::MeasureHUIText(root, text, key, letterSpacing);
     lua_pushnumber(L, measure.width);
     lua_pushnumber(L, measure.inkLeft);
     lua_pushnumber(L, measure.inkRight);
@@ -9167,6 +9885,19 @@ int LuaScriptEngine::Lua_Scene_Reload(lua_State* L) {
     (void)L;
     return 0;
 #endif
+}
+
+bool LuaScriptEngine::RequestSceneLoad(const std::string& scenePath)
+{
+    if (!m_SceneReloadCallback || scenePath.empty()) return false;
+    try {
+        if (!m_SceneReloadCallback(scenePath)) return false;
+    } catch (const std::exception& exception) {
+        LogBindingError(nullptr, std::string("Loading scene '") + scenePath + "' failed: " + exception.what());
+        return false;
+    }
+    m_SceneReloadRequested = true;
+    return true;
 }
 
 int LuaScriptEngine::Lua_Scene_Load(lua_State* L) {

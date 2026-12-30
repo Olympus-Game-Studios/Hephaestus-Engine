@@ -39,5 +39,6 @@ I've tried to keep it honest. Hephaestus is young and moving quickly, so whereve
 ## Extending and shipping
 
 - [Plugins](plugins.md): what ships with Hephaestus and how plugins work.
+- [Renderers and graphics quality](graphics-settings.md): the two renderers, quality profiles and a graphics menu for players.
 - [Packaging and shipping](packaging.md): turning your project into a game other people can play, plus the licence basics.
 - [What's not there yet](whats-not-there-yet.md): the honest list.

@@ -280,7 +280,12 @@ public:
 #endif
         // Qt WebEngine and its helper process ship in this plugin's bin folder, not beside the editor.
         const QDir bin(QDir(QString::fromUtf8(context.Project().PluginRoot())).filePath("bin"));
-        qputenv("QTWEBENGINEPROCESS_PATH", bin.filePath("QtWebEngineProcess.exe").toLocal8Bit());
+#ifdef QT_DEBUG
+        const QString webEngineProcess = QStringLiteral("QtWebEngineProcessd.exe");
+#else
+        const QString webEngineProcess = QStringLiteral("QtWebEngineProcess.exe");
+#endif
+        qputenv("QTWEBENGINEPROCESS_PATH", bin.filePath(webEngineProcess).toLocal8Bit());
         qputenv("QTWEBENGINE_RESOURCES_PATH", bin.filePath("resources").toLocal8Bit());
         qputenv("QTWEBENGINE_LOCALES_PATH", bin.filePath("translations/qtwebengine_locales").toLocal8Bit());
 

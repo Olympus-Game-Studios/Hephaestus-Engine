@@ -1,40 +1,14 @@
 #include "VulkanGizmo.h"
+#include "RenderProfiling.h"
 #include "VulkanBuffer.h"
 #include "VulkanSwapchain.h"
+#include "ShaderBinaries.h"
 #include "GizmoGeometry.h"
 #include <iostream>
 #include <cmath>
-#include <fstream>
 #include <stdexcept>
 #include <algorithm>
 #include <limits>
-
-// Helper functions (could be moved to a common utility file)
-static std::vector<char> readFile(const std::string& filename) {
-    std::ifstream file(filename, std::ios::ate | std::ios::binary);
-    if (!file.is_open()) {
-        throw std::runtime_error("failed to open file: " + filename);
-    }
-    size_t fileSize = (size_t)file.tellg();
-    std::vector<char> buffer(fileSize);
-    file.seekg(0);
-    file.read(buffer.data(), fileSize);
-    file.close();
-    return buffer;
-}
-
-static VkShaderModule createShaderModule(VkDevice device, const std::vector<char>& code) {
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = code.size();
-    createInfo.pCode = reinterpret_cast<const uint32_t*>(code.data());
-
-    VkShaderModule shaderModule;
-    if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-        throw std::runtime_error("failed to create shader module!");
-    }
-    return shaderModule;
-}
 
 namespace {
 
@@ -339,11 +313,13 @@ bool VulkanGizmo::IntersectPlane(const Ray& ray, const Vec3& planeOrigin, const 
 void VulkanGizmo::CreatePipeline(VkDevice device, VkRenderPass renderPass,
                                  VkExtent2D extent, VkDescriptorSetLayout cameraDescriptorLayout) {
     // Load and compile shaders
-    auto vertCode = readFile("shaders/gizmo.vert.spv");
-    auto fragCode = readFile("shaders/gizmo.frag.spv");
-
-    VkShaderModule vertShader = createShaderModule(device, vertCode);
-    VkShaderModule fragShader = createShaderModule(device, fragCode);
+    VkShaderModule vertShader = Hephaestus::LoadShaderModule(device, "gizmo.vert.spv");
+    VkShaderModule fragShader = Hephaestus::LoadShaderModule(device, "gizmo.frag.spv");
+    if (vertShader == VK_NULL_HANDLE || fragShader == VK_NULL_HANDLE) {
+        if (vertShader) vkDestroyShaderModule(device, vertShader, nullptr);
+        if (fragShader) vkDestroyShaderModule(device, fragShader, nullptr);
+        throw std::runtime_error("VulkanGizmo: missing gizmo shaders");
+    }
 
     VkPipelineShaderStageCreateInfo vertStage{};
     vertStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -446,7 +422,7 @@ void VulkanGizmo::CreatePipeline(VkDevice device, VkRenderPass renderPass,
     dynamicStateInfo.pDynamicStates = dynamicStates;
     pci.pDynamicState = &dynamicStateInfo;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_Pipeline) != VK_SUCCESS)
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pci, nullptr, &m_Pipeline) != VK_SUCCESS)
         throw std::runtime_error("Failed to create gizmo graphics pipeline");
 
     vkDestroyShaderModule(device, vertShader, nullptr);
@@ -501,6 +477,7 @@ void VulkanGizmo::DrawRange(VkCommandBuffer cmd, const GeometryBuffers& geo, Ind
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &geo.vertexBuffer->buffer, &offset);
     vkCmdBindIndexBuffer(cmd, geo.indexBuffer->buffer, 0, VK_INDEX_TYPE_UINT16);
+    Hephaestus::CountIndexedDraw(range.count, 1);
     vkCmdDrawIndexed(cmd, range.count, 1, range.first, 0, 0);
 }
 

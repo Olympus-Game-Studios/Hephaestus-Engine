@@ -1,30 +1,18 @@
 ﻿#include "VulkanPipeline.h"
+#include "RenderProfiling.h"
+#include "MaterialTextureSlots.h"
 #include "VulkanSwapchain.h"
-#include <fstream>
+#include "ShaderBinaries.h"
 #include <stdexcept>
 #include <iostream>
 
-std::vector<char> VulkanPipeline::readFile(const std::string& filename)
+std::vector<char> VulkanPipeline::readShader(const std::string& name)
 {
-    std::ifstream file(filename, std::ios::ate | std::ios::binary);
-
-    if (!file.is_open()) {
-        // Try to load from project root instead of working directory
-        std::string alt = "../" + filename;
-        file.open(alt, std::ios::ate | std::ios::binary);
-
-        if (!file.is_open()) {
-            std::cerr << "Tried both: " << filename << " and " << alt << std::endl;
-            throw std::runtime_error("Failed to open file: " + filename);
-        }
+    std::vector<char> code = Hephaestus::ReadShaderBinary(name);
+    if (code.empty()) {
+        throw std::runtime_error("Missing compiled shader " + name);
     }
-
-    size_t fileSize = (size_t)file.tellg();
-    std::vector<char> buffer(fileSize);
-    file.seekg(0);
-    file.read(buffer.data(), fileSize);
-    file.close();
-    return buffer;
+    return code;
 }
 
 
@@ -37,29 +25,36 @@ VkShaderModule VulkanPipeline::createShaderModule(const std::vector<char>& code)
     ci.pCode = reinterpret_cast<const uint32_t*>(code.data());
 
     VkShaderModule module;
-    if (vkCreateShaderModule(device, &ci, nullptr, &module) != VK_SUCCESS)
+    if (Hephaestus::CreateShaderModuleCounted(device, &ci, nullptr, &module) != VK_SUCCESS)
         throw std::runtime_error("Failed to create shader module");
     return module;
 }
 
 void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool enableWireframe,
-                          const std::vector<VkDescriptorSetLayout>& extraSetLayouts, const std::string& fragmentShader)
+                          const std::vector<VkDescriptorSetLayout>& extraSetLayouts, const std::string& fragmentShader,
+                          bool updateAfterBindSets)
 {
     device = dev;
     renderPass = rp;
     extent = ext;
     ownsDescriptorSetLayout = true;
 
-    constexpr uint32_t kTextureArraySize = 128; // Keep in sync with main texture slot count
+    constexpr uint32_t kTextureArraySize = kMaxMaterialTextureSlots;
 
-    // Create descriptor set layout with 6 bindings:
+    // Create descriptor set layout with 13 bindings:
     // - binding 0: UBO (view/proj matrices + camera position)
     // - binding 1: Material UBO
     // - binding 2: Lighting UBO
     // - binding 3: Combined image sampler array for material textures
     // - binding 4: Directional shadow map sampler
     // - binding 5: Environment reflection texture
-    VkDescriptorSetLayoutBinding bindings[7] = {};
+    // - binding 6: Point/spot light shadow atlas
+    // - binding 7: Instance rows (storage buffer, shaders/instance_common.glsl)
+    // - binding 8: Instance stream (storage buffer)
+    // - binding 9: Material Graph parameter blocks (storage buffer, read by compiled graphs: shaders/triangle.frag)
+    // - binding 10: the view's previous HDR frame (screen-space reflections; a placeholder while they are off)
+    // - bindings 11-12: the frame's point and spot lights and the world-space grid that finds them (storage buffers)
+    VkDescriptorSetLayoutBinding bindings[13] = {};
     
     // Binding 0: Camera/View UBO
     bindings[0].binding = 0;
@@ -71,7 +66,7 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     bindings[1].binding = 1;
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     bindings[1].descriptorCount = 1;
-    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT; // triangle.vert's deform
     
     // Binding 2: Lighting UBO
     bindings[2].binding = 2;
@@ -103,47 +98,45 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     bindings[6].descriptorCount = 1;
     bindings[6].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    // Bindings 7-8: per-instance rows and the stream an instanced draw's gl_InstanceIndex reads
+    for (uint32_t binding = 7; binding <= 8; ++binding) {
+        bindings[binding].binding = binding;
+        bindings[binding].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[binding].descriptorCount = 1;
+        bindings[binding].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    }
+
+    bindings[9].binding = 9;
+    bindings[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[9].descriptorCount = 1;
+    bindings[9].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    bindings[10].binding = 10;
+    bindings[10].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[10].descriptorCount = 1;
+    bindings[10].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    // Bindings 11-12: the light grid's lights and cells (triangle.frag)
+    for (uint32_t binding = 11; binding <= 12; ++binding) {
+        bindings[binding].binding = binding;
+        bindings[binding].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[binding].descriptorCount = 1;
+        bindings[binding].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    setInfo.bindingCount = 7;
+    if (updateAfterBindSets) setInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+    setInfo.bindingCount = 13;
     setInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &descriptorSetLayout) != VK_SUCCESS)
         throw std::runtime_error("Failed to create descriptor set layout");
 
-    // Try a few likely shader locations
-    std::vector<std::string> candidates = {
-        "shaders/triangle.vert.spv",
-        "../shaders/triangle.vert.spv",
-        "build/Release/shaders/triangle.vert.spv",
-        "../build/Release/shaders/triangle.vert.spv"
-    };
-    std::vector<std::string> candidatesFrag = {
-        "shaders/" + fragmentShader,
-        "../shaders/" + fragmentShader,
-        "build/Release/shaders/" + fragmentShader,
-        "../build/Release/shaders/" + fragmentShader
-    };
-    std::vector<char> vertCode;
-    std::vector<char> fragCode;
-    bool loaded = false;
-    for (size_t i = 0; i < candidates.size() && i < candidatesFrag.size(); ++i) {
-        try {
-            vertCode = readFile(candidates[i]);
-            fragCode = readFile(candidatesFrag[i]);
-            loaded = true;
-            break;
-        } catch (...) {
-            // try next
-        }
-    }
-    if (!loaded) {
-        // Final attempt, throw a more descriptive error
-        vertCode = readFile("shaders/triangle.vert.spv");
-        fragCode = readFile("shaders/" + fragmentShader);
-    }
+    const std::vector<char> vertCode = readShader("triangle.vert.spv");
+    const std::vector<char> fragCode = readShader(fragmentShader);
 
     m_vertexCode = vertCode;
 
-    // Push constant for model matrix (64 bytes = 4x4 float matrix)
+    // Push constant: the depth-layer transform applied after each instance's model matrix (64 bytes)
     VkPushConstantRange pushConstantRange{};
     pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushConstantRange.offset = 0;
@@ -162,20 +155,24 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
 
     VkShaderModule fragShader = createShaderModule(fragCode);
     SurfacePipelines surface;
-    const bool built = buildSurfacePipelines(fragShader, enableWireframe, surface);
+    const bool built = buildSurfacePipelines(fragShader, true, enableWireframe, surface);
     vkDestroyShaderModule(device, fragShader, nullptr);
     if (!built) {
         throw std::runtime_error("Failed to create graphics pipeline");
     }
     pipeline = surface.opaque;
     pipelineBackface = surface.opaqueBackface;
+    pipelineCommon = surface.common;
+    pipelineCommonBackface = surface.commonBackface;
     pipelineWireframe = surface.wireframe;
     pipelineWireframeBackface = surface.wireframeBackface;
     pipelineAlphaBlend = surface.alphaBlend;
     pipelineAdditive = surface.additive;
+    pipelineMultiply = surface.multiply;
+    pipelineMultiply2x = surface.multiply2x;
 }
 
-bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wireframe, SurfacePipelines& out)
+bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool engineShader, bool wireframe, SurfacePipelines& out)
 {
     out = {};
     VkShaderModule vertShader = createShaderModule(m_vertexCode);
@@ -191,6 +188,8 @@ bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wiref
     fragStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     fragStage.module = fragShader;
     fragStage.pName = "main";
+    fragStage.pSpecializationInfo = &m_specialization;
+    vertStage.pSpecializationInfo = &m_specialization;
 
     VkPipelineShaderStageCreateInfo stages[] = { vertStage, fragStage };
 
@@ -280,7 +279,7 @@ bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wiref
         pipelineCI.pRasterizationState = &raster;
 
         VkPipeline handle = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &handle) != VK_SUCCESS) {
+        if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &handle) != VK_SUCCESS) {
             ok = false;
         }
         return handle;
@@ -288,6 +287,16 @@ bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wiref
 
     out.opaque = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_FILL);
     out.opaqueBackface = buildPipeline(VK_CULL_MODE_FRONT_BIT, VK_POLYGON_MODE_FILL);
+    if (engineShader) {
+        SurfaceConstants common = constants;
+        common.commonSurface = VK_TRUE;
+        VkSpecializationInfo specialization = m_specialization;
+        specialization.pData = &common;
+        stages[1].pSpecializationInfo = &specialization;
+        out.common = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_FILL);
+        out.commonBackface = buildPipeline(VK_CULL_MODE_FRONT_BIT, VK_POLYGON_MODE_FILL);
+        stages[1].pSpecializationInfo = &m_specialization;
+    }
 
     if (wireframe) {
         out.wireframe = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_LINE);
@@ -307,6 +316,12 @@ bool VulkanPipeline::buildSurfacePipelines(VkShaderModule fragShader, bool wiref
     colorAttach.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
     colorAttach.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
     out.additive = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_FILL);
+    // Multiply: destination times source. Multiply 2x: plus source times destination again.
+    colorAttach.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+    colorAttach.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    out.multiply = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_FILL);
+    colorAttach.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+    out.multiply2x = buildPipeline(VK_CULL_MODE_NONE, VK_POLYGON_MODE_FILL);
 
     vkDestroyShaderModule(device, vertShader, nullptr);
     if (!ok) {
@@ -324,18 +339,26 @@ bool VulkanPipeline::CreateSurfacePipelines(const std::vector<std::uint32_t>& fr
     ci.codeSize = fragmentSpirv.size() * sizeof(std::uint32_t);
     ci.pCode = fragmentSpirv.data();
     VkShaderModule fragShader = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(device, &ci, nullptr, &fragShader) != VK_SUCCESS) {
+    if (Hephaestus::CreateShaderModuleCounted(device, &ci, nullptr, &fragShader) != VK_SUCCESS) {
         return false;
     }
-    const bool built = buildSurfacePipelines(fragShader, false, out);
+    // Called from preparation worker threads too: a failed vertex module is a failed build, never an escaping throw.
+    bool built = false;
+    try {
+        built = buildSurfacePipelines(fragShader, false, false, out);
+    } catch (const std::exception&) {
+        built = false;
+    }
     vkDestroyShaderModule(device, fragShader, nullptr);
     return built;
 }
 
 void VulkanPipeline::DestroySurfacePipelines(SurfacePipelines& pipelines) const
 {
-    for (VkPipeline* handle : {&pipelines.opaque, &pipelines.opaqueBackface, &pipelines.wireframe,
-                               &pipelines.wireframeBackface, &pipelines.alphaBlend, &pipelines.additive}) {
+    for (VkPipeline* handle : {&pipelines.opaque, &pipelines.opaqueBackface, &pipelines.common,
+                               &pipelines.commonBackface, &pipelines.wireframe,
+                               &pipelines.wireframeBackface, &pipelines.alphaBlend, &pipelines.additive,
+                               &pipelines.multiply, &pipelines.multiply2x}) {
         if (*handle != VK_NULL_HANDLE) {
             vkDestroyPipeline(device, *handle, nullptr);
             *handle = VK_NULL_HANDLE;
@@ -343,127 +366,8 @@ void VulkanPipeline::DestroySurfacePipelines(SurfacePipelines& pipelines) const
     }
 }
 
-void VulkanPipeline::CreateOutlinePipeline()
-{
-    if (device == VK_NULL_HANDLE || renderPass == VK_NULL_HANDLE || descriptorSetLayout == VK_NULL_HANDLE) {
-        throw std::runtime_error("VulkanPipeline must be initialized before creating outline pipeline");
-    }
-
-    // Load outline shaders
-    std::vector<char> vertCode = readFile("shaders/outline.vert.spv");
-    std::vector<char> fragCode = readFile("shaders/outline.frag.spv");
-
-    VkShaderModule vertShader = createShaderModule(vertCode);
-    VkShaderModule fragShader = createShaderModule(fragCode);
-
-    VkPipelineShaderStageCreateInfo vertStage{};
-    vertStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    vertStage.stage = VK_SHADER_STAGE_VERTEX_BIT;
-    vertStage.module = vertShader;
-    vertStage.pName = "main";
-
-    VkPipelineShaderStageCreateInfo fragStage{};
-    fragStage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    fragStage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    fragStage.module = fragShader;
-    fragStage.pName = "main";
-
-    VkPipelineShaderStageCreateInfo stages[] = { vertStage, fragStage };
-
-    auto bindingDesc = Vertex::getBindingDescription();
-    auto attribs = Vertex::getAttributeDescriptions();
-
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vertexInput.vertexBindingDescriptionCount = 1;
-    vertexInput.pVertexBindingDescriptions = &bindingDesc;
-    vertexInput.vertexAttributeDescriptionCount = (uint32_t)attribs.size();
-    vertexInput.pVertexAttributeDescriptions = attribs.data();
-
-    VkPipelineInputAssemblyStateCreateInfo inputAsm{};
-    inputAsm.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAsm.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-
-    VkPipelineViewportStateCreateInfo viewportState{};
-    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-    viewportState.viewportCount = 1;
-    viewportState.pViewports = nullptr; // dynamic
-    viewportState.scissorCount = 1;
-    viewportState.pScissors = nullptr; // dynamic
-
-    VkPipelineRasterizationStateCreateInfo raster{};
-    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    raster.polygonMode = VK_POLYGON_MODE_FILL;
-    raster.cullMode = VK_CULL_MODE_FRONT_BIT; // Cull front faces so only silhouette (back faces) remains
-    raster.frontFace = VK_FRONT_FACE_CLOCKWISE;
-    raster.lineWidth = 1.0f;
-    raster.depthBiasEnable = VK_FALSE;
-
-    VkPipelineMultisampleStateCreateInfo ms{};
-    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-    VkPipelineDepthStencilStateCreateInfo depth{};
-    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    depth.depthTestEnable = VK_FALSE;  // Disable depth test so outline renders on top of all geometry
-    depth.depthWriteEnable = VK_FALSE; // Don't write to depth buffer
-    depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-    depth.depthBoundsTestEnable = VK_FALSE;
-    depth.stencilTestEnable = VK_FALSE;
-
-    VkPipelineColorBlendAttachmentState colorAttach{};
-    colorAttach.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
-                                 VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    colorAttach.blendEnable = VK_FALSE;
-
-    VkPipelineColorBlendStateCreateInfo blend{};
-    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    blend.attachmentCount = 1;
-    blend.pAttachments = &colorAttach;
-
-    // Push constant for model matrix (same as main pipeline)
-    VkPushConstantRange pushConstantRange{};
-    pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
-    pushConstantRange.offset = 0;
-    pushConstantRange.size = 64; // sizeof(Mat4)
-
-    // Dynamic states: viewport & scissor
-    VkDynamicState dynamics[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
-    VkPipelineDynamicStateCreateInfo dyn{};
-    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dyn.dynamicStateCount = 2;
-    dyn.pDynamicStates = dynamics;
-
-    VkGraphicsPipelineCreateInfo pipelineCI{};
-    pipelineCI.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineCI.stageCount = 2;
-    pipelineCI.pStages = stages;
-    pipelineCI.pVertexInputState = &vertexInput;
-    pipelineCI.pInputAssemblyState = &inputAsm;
-    pipelineCI.pViewportState = &viewportState;
-    pipelineCI.pRasterizationState = &raster;
-    pipelineCI.pMultisampleState = &ms;
-    pipelineCI.pDepthStencilState = &depth;
-    pipelineCI.pColorBlendState = &blend;
-    pipelineCI.pDynamicState = &dyn;
-    pipelineCI.layout = layout; // Use the same layout as the main pipeline
-    pipelineCI.renderPass = renderPass;
-    pipelineCI.subpass = VulkanSwapchain::kOverlaySubpass;
-
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipelineCI, nullptr, &outlinePipeline) != VK_SUCCESS) {
-        throw std::runtime_error("Failed to create outline graphics pipeline");
-    }
-
-    vkDestroyShaderModule(device, vertShader, nullptr);
-    vkDestroyShaderModule(device, fragShader, nullptr);
-}
-
 void VulkanPipeline::Cleanup()
 {
-    if (outlinePipeline) {
-        vkDestroyPipeline(device, outlinePipeline, nullptr);
-        outlinePipeline = VK_NULL_HANDLE;
-    }
     if (pipelineWireframeBackface) {
         vkDestroyPipeline(device, pipelineWireframeBackface, nullptr);
         pipelineWireframeBackface = VK_NULL_HANDLE;
@@ -475,6 +379,12 @@ void VulkanPipeline::Cleanup()
     if (pipelineAdditive) {
         vkDestroyPipeline(device, pipelineAdditive, nullptr);
         pipelineAdditive = VK_NULL_HANDLE;
+    }
+    for (VkPipeline* handle : {&pipelineMultiply, &pipelineMultiply2x, &pipelineCommon, &pipelineCommonBackface}) {
+        if (*handle) {
+            vkDestroyPipeline(device, *handle, nullptr);
+            *handle = VK_NULL_HANDLE;
+        }
     }
     if (pipelineWireframe) {
         vkDestroyPipeline(device, pipelineWireframe, nullptr);
@@ -501,7 +411,12 @@ void VulkanPipeline::Cleanup()
 
 VkPipeline VulkanPipeline::GetTranslucentPipeline(uint32_t blendMode) const
 {
-    return blendMode == 2 ? pipelineAdditive : pipelineAlphaBlend;
+    switch (blendMode) {
+    case 2: return pipelineAdditive;
+    case 4: return pipelineMultiply;
+    case 5: return pipelineMultiply2x;
+    default: return pipelineAlphaBlend;
+    }
 }
 
 VkPipeline VulkanPipeline::GetPipeline(bool backfaceCullingEnabled, bool wireframe) const
@@ -530,8 +445,8 @@ void VulkanPipeline::CreateBillboardPipeline(VkDevice dev, VkRenderPass rp, VkEx
     ownsDescriptorSetLayout = false;
 
     // Load billboard shaders
-    auto vertCode = readFile("shaders/billboard.vert.spv");
-    auto fragCode = readFile("shaders/billboard.frag.spv");
+    auto vertCode = readShader("billboard.vert.spv");
+    auto fragCode = readShader("billboard.frag.spv");
 
     VkShaderModule vertShader = createShaderModule(vertCode);
     VkShaderModule fragShader = createShaderModule(fragCode);
@@ -670,7 +585,7 @@ void VulkanPipeline::CreateBillboardPipeline(VkDevice dev, VkRenderPass rp, VkEx
     pci.renderPass = renderPass;
     pci.subpass = VulkanSwapchain::kOverlaySubpass;
 
-    if (vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline) != VK_SUCCESS)
+    if (Hephaestus::CreateGraphicsPipelinesCounted(device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline) != VK_SUCCESS)
         throw std::runtime_error("Failed to create billboard graphics pipeline");
 
     vkDestroyShaderModule(device, vertShader, nullptr);

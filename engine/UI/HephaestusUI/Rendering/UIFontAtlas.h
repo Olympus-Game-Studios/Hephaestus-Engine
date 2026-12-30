@@ -91,7 +91,8 @@ public:
     /**
      * Resolve a font file for a family/weight/style.
      * Search order:
-     *   1. A literal file matching <family> (.ttf/.otf) in any search path.
+     *   1. The file <family> names: an absolute path, or a file in any search path, as given or with
+     *      .ttf/.otf added, or with its letters and digits lowercased.
      *   2. The bundled Roboto font (assets/fonts) for common families.
      *   3. Platform system font directories.
      * Returns an empty string when nothing can be resolved.
@@ -117,8 +118,9 @@ public:
      */
     const UIGlyphInfo* GetGlyph(uint32_t codepoint);
 
-    /** Layout text into wrapped, aligned lines of positioned glyphs. */
-    UITextLayoutResult LayoutText(const std::string& text, float maxWidth, bool wordWrap);
+    /** Layout text into wrapped, aligned lines of positioned glyphs, with `letterSpacing` pixels added after each
+     *  character but the last of a line. */
+    UITextLayoutResult LayoutText(const std::string& text, float maxWidth, bool wordWrap, float letterSpacing = 0.0f);
 
     // Atlas state
     [[nodiscard]] const uint8_t* GetPixels() const { return m_Pixels.get(); }

@@ -35,6 +35,7 @@
 !/editor/**
 !/shaders/
 !/shaders/**
+/shaders/*.spv
 !/assets_raw/
 !/assets_raw/**
 !/assets_cooked/
@@ -60,3 +61,6 @@ logs/
 docs/plans/
 
 *.DS_Store
+# Python bytecode caches
+__pycache__/
+*.pyc

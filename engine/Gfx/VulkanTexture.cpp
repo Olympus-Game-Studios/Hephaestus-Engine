@@ -1,5 +1,8 @@
 #include "VulkanTexture.h"
+#include "RenderProfiling.h"
 #include "../Gfx/VulkanBuffer.h"
+#include "HdrImage.h"
+#include "../Assets/NativeAssets.h"
 
 // STB Image for texture loading
 #define STB_IMAGE_IMPLEMENTATION
@@ -10,8 +13,29 @@
 #include <cmath>
 #include <algorithm>
 
+static TextureUploadBatch* s_uploadBatch = nullptr;
+
+void SetTextureUploadBatch(TextureUploadBatch* batch)
+{
+    s_uploadBatch = batch;
+}
+
+TextureUploadBatch* GetTextureUploadBatch() { return s_uploadBatch; }
+
+// A staging buffer whose copy may not have run yet: the batch frees it later, else it is freed now.
+static void ReleaseStaging(VulkanBuffer& staging, VmaAllocator allocator)
+{
+    if (s_uploadBatch) {
+        s_uploadBatch->staging.push_back(staging);
+        staging = {};
+        return;
+    }
+    staging.Destroy(allocator);
+}
+
 static VkCommandBuffer BeginSingleTimeCommands(VkDevice device, VkCommandPool commandPool)
 {
+    if (s_uploadBatch) return s_uploadBatch->cmd;
     VkCommandBufferAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -31,6 +55,7 @@ static VkCommandBuffer BeginSingleTimeCommands(VkDevice device, VkCommandPool co
 
 static void EndSingleTimeCommands(VkDevice device, VkCommandPool commandPool, VkQueue graphicsQueue, VkCommandBuffer commandBuffer)
 {
+    if (s_uploadBatch && commandBuffer == s_uploadBatch->cmd) return; // submitted with the batch
     vkEndCommandBuffer(commandBuffer);
 
     VkSubmitInfo submitInfo{};
@@ -91,6 +116,24 @@ bool DownscaleRgba8ToFit(const unsigned char* pixels, uint32_t width, uint32_t h
     return true;
 }
 
+bool VulkanTexture::DecodeFile(const std::string& filepath, uint32_t maxDimension, DecodedImage& out)
+{
+    int texWidth = 0, texHeight = 0, texChannels = 0;
+    // A texture asset (.hetexture) is read from its payload image.
+    stbi_uc* pixels = stbi_load(Hephaestus::NativeAssets::TextureImagePath(filepath).string().c_str(), &texWidth, &texHeight,
+                                &texChannels, STBI_rgb_alpha);
+    if (!pixels) {
+        return false;
+    }
+    out.sourceWidth = out.width = static_cast<uint32_t>(texWidth);
+    out.sourceHeight = out.height = static_cast<uint32_t>(texHeight);
+    if (!DownscaleRgba8ToFit(pixels, out.width, out.height, maxDimension, out.pixels, out.width, out.height)) {
+        out.pixels.assign(pixels, pixels + static_cast<size_t>(out.width) * out.height * 4);
+    }
+    stbi_image_free(pixels);
+    return true;
+}
+
 bool VulkanTexture::LoadFromFile(
     VmaAllocator allocator,
     VkDevice device,
@@ -102,25 +145,28 @@ bool VulkanTexture::LoadFromFile(
     bool srgb,
     uint32_t maxDimension)
 {
+    Hephaestus::ScopedRenderCost cost(Hephaestus::Costs().textureLoads);
+    DecodedImage decoded;
+    return DecodeFile(filepath, maxDimension, decoded) &&
+           LoadFromDecoded(allocator, device, physicalDevice, commandPool, graphicsQueue, decoded, generateMipmaps, srgb);
+}
+
+bool VulkanTexture::LoadFromDecoded(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                                    VkCommandPool commandPool, VkQueue graphicsQueue, const DecodedImage& decoded,
+                                    bool generateMipmaps, bool srgb)
+{
+    Hephaestus::ScopedRenderCost cost(Hephaestus::Costs().textureLoads);
     const VkFormat format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
-    // Load image using stb_image
-    int texWidth, texHeight, texChannels;
-    stbi_uc* pixels = stbi_load(filepath.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
-    
-    if (!pixels) {
+    if (decoded.pixels.size() < static_cast<size_t>(decoded.width) * decoded.height * 4 || decoded.width == 0) {
         return false;
     }
+    this->format = srgb ? Hephaestus::TextureFormat::Rgba8Srgb : Hephaestus::TextureFormat::Rgba8Unorm;
+    width = decoded.width;
+    height = decoded.height;
+    sourceWidth = decoded.sourceWidth;
+    sourceHeight = decoded.sourceHeight;
+    const unsigned char* source = decoded.pixels.data();
 
-    width = static_cast<uint32_t>(texWidth);
-    height = static_cast<uint32_t>(texHeight);
-    sourceWidth = width;
-    sourceHeight = height;
-    std::vector<unsigned char> halved;
-    const stbi_uc* source = pixels;
-    if (DownscaleRgba8ToFit(pixels, width, height, maxDimension, halved, width, height)) {
-        source = halved.data();
-    }
-    
     // Calculate mip levels
     if (generateMipmaps) {
         mipLevels = static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1;
@@ -143,11 +189,8 @@ bool VulkanTexture::LoadFromFile(
     void* data;
     vmaMapMemory(allocator, stagingBuffer.allocation, &data);
     memcpy(data, source, static_cast<size_t>(imageSize));
+    Hephaestus::Costs().resourceBytes += imageSize;
     vmaUnmapMemory(allocator, stagingBuffer.allocation);
-
-    stbi_image_free(pixels);
-    halved.clear();
-    halved.shrink_to_fit();
 
     // Create image
     VkImageCreateInfo imageInfo{};
@@ -183,7 +226,7 @@ bool VulkanTexture::LoadFromFile(
     // Copy buffer to image
     CopyBufferToImage(device, commandPool, graphicsQueue, stagingBuffer.buffer, width, height);
 
-    stagingBuffer.Destroy(allocator);
+    ReleaseStaging(stagingBuffer, allocator);
 
     // Generate mipmaps or transition to shader read
     if (generateMipmaps) {
@@ -213,15 +256,22 @@ bool VulkanTexture::LoadHDRFromFile(
     std::vector<float>* outPixels,
     bool generateMipmaps)
 {
-    // Load HDR image using stbi_loadf (returns float data)
-    int texWidth, texHeight, texChannels;
-    stbi_set_flip_vertically_on_load(true);
-    float* pixels = stbi_loadf(filepath.c_str(), &texWidth, &texHeight, &texChannels, STBI_rgb_alpha);
-    
-    if (!pixels) {
-        stbi_set_flip_vertically_on_load(false);
+    Hephaestus::ScopedRenderCost cost(Hephaestus::Costs().textureLoads);
+    // Radiance .hdr through stbi_loadf, OpenEXR through tinyexr (LoadExrRgba); both as RGBA floats, bottom row first.
+    int texWidth = 0, texHeight = 0;
+    std::vector<float> source;
+    if (!Hephaestus::LoadHdrImageRgba(filepath, source, texWidth, texHeight)) {
         return false;
     }
+    return LoadHDRFromPixels(allocator, device, physicalDevice, commandPool, graphicsQueue, source.data(), texWidth,
+                             texHeight, outPixels, generateMipmaps);
+}
+
+bool VulkanTexture::LoadHDRFromPixels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                                      VkCommandPool commandPool, VkQueue graphicsQueue, const float* pixels, int texWidth,
+                                      int texHeight, std::vector<float>* outPixels, bool generateMipmaps)
+{
+    if (!pixels || texWidth <= 0 || texHeight <= 0) return false;
 
     width = static_cast<uint32_t>(texWidth);
     height = static_cast<uint32_t>(texHeight);
@@ -270,7 +320,105 @@ bool VulkanTexture::LoadHDRFromFile(
         }
     }
 
-    VkDeviceSize imageSize = levels.size() * sizeof(float);
+    // Half floats: plenty for a sky, and half the memory (an 8k sky's mip chain was 683 MB as 32-bit floats).
+    std::vector<uint16_t> halves(levels.size());
+    for (size_t i = 0; i < levels.size(); ++i) halves[i] = Hephaestus::FloatToHalf(levels[i]);
+    if (outPixels) {
+        outPixels->assign(pixels, pixels + static_cast<size_t>(width) * height * 4);
+    }
+    return LoadHalfLevels(allocator, device, physicalDevice, commandPool, graphicsQueue, halves.data(), halves.size(),
+                          width, height, mipLevels);
+}
+
+bool VulkanTexture::LoadHalfLevels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                                   VkCommandPool commandPool, VkQueue graphicsQueue, const uint16_t* halves, size_t count,
+                                   uint32_t levelWidth0, uint32_t levelHeight0, uint32_t levels)
+{
+    return LoadLevels(allocator, device, physicalDevice, commandPool, graphicsQueue, Hephaestus::TextureFormat::Rgba16Float,
+                      reinterpret_cast<const uint8_t*>(halves), count * sizeof(uint16_t), levelWidth0, levelHeight0, levels);
+}
+
+static VkFormat VulkanFormat(Hephaestus::TextureFormat format)
+{
+    using F = Hephaestus::TextureFormat;
+    switch (format) {
+    case F::Rgba8Srgb: return VK_FORMAT_R8G8B8A8_SRGB;
+    case F::Rgba8Unorm: return VK_FORMAT_R8G8B8A8_UNORM;
+    case F::Rgba16Float: return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case F::Bc4Unorm: return VK_FORMAT_BC4_UNORM_BLOCK;
+    case F::Bc5Unorm: return VK_FORMAT_BC5_UNORM_BLOCK;
+    case F::Bc6hUfloat: return VK_FORMAT_BC6H_UFLOAT_BLOCK;
+    case F::Bc7Srgb: return VK_FORMAT_BC7_SRGB_BLOCK;
+    case F::Bc7Unorm: return VK_FORMAT_BC7_UNORM_BLOCK;
+    }
+    return VK_FORMAT_UNDEFINED;
+}
+
+bool VulkanTexture::CanSample(VkPhysicalDevice physicalDevice, Hephaestus::TextureFormat format)
+{
+    VkFormatProperties properties{};
+    vkGetPhysicalDeviceFormatProperties(physicalDevice, VulkanFormat(format), &properties);
+    const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    return (properties.optimalTilingFeatures & needed) == needed;
+}
+
+bool VulkanTexture::LoadPrepared(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                                 VkCommandPool commandPool, VkQueue graphicsQueue, const Hephaestus::PreparedTexture& texture,
+                                 uint32_t maxDimension)
+{
+    if (!CanSample(physicalDevice, texture.format)) {
+        // No block-compressed sampling: the same levels uncompressed, HDR as RGBA16F.
+        const Hephaestus::PreparedTexture plain = Hephaestus::DecompressPreparedTexture(texture);
+        return plain.format != texture.format &&
+               LoadPrepared(allocator, device, physicalDevice, commandPool, graphicsQueue, plain, maxDimension);
+    }
+    // The size cap skips the largest levels rather than shrinking anything.
+    uint32_t w = texture.width, h = texture.height, levels = texture.levels;
+    size_t offset = 0;
+    while (maxDimension > 0 && std::max(w, h) > maxDimension && levels > 1) {
+        offset += Hephaestus::TextureLevelBytes(texture.format, w, h);
+        w = std::max(1u, w / 2);
+        h = std::max(1u, h / 2);
+        --levels;
+    }
+    if (offset > texture.data.size()) return false;
+    sourceWidth = texture.sourceWidth;
+    sourceHeight = texture.sourceHeight;
+    // A grey mask kept in one channel reads as grey in every channel, as its source did.
+    const VkComponentMapping swizzle = texture.format == Hephaestus::TextureFormat::Bc4Unorm
+        ? VkComponentMapping{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ONE}
+        : VkComponentMapping{};
+    return LoadLevels(allocator, device, physicalDevice, commandPool, graphicsQueue, texture.format,
+                      texture.data.data() + offset, texture.data.size() - offset, w, h, levels, swizzle);
+}
+
+bool VulkanTexture::LoadLevels(VmaAllocator allocator, VkDevice device, VkPhysicalDevice physicalDevice,
+                               VkCommandPool commandPool, VkQueue graphicsQueue, Hephaestus::TextureFormat textureFormat,
+                               const uint8_t* bytes, size_t count, uint32_t levelWidth0, uint32_t levelHeight0,
+                               uint32_t levels, VkComponentMapping swizzle)
+{
+    // Every level one after another, each half the size of the one before (at least 1x1).
+    std::vector<VkBufferImageCopy> regions;
+    size_t offset = 0;
+    for (uint32_t level = 0, w = levelWidth0, h = levelHeight0; level < levels; ++level) {
+        VkBufferImageCopy region{};
+        region.bufferOffset = static_cast<VkDeviceSize>(offset);
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.mipLevel = level;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = {w, h, 1};
+        regions.push_back(region);
+        offset += Hephaestus::TextureLevelBytes(textureFormat, w, h);
+        w = std::max(1u, w / 2);
+        h = std::max(1u, h / 2);
+    }
+    if (!bytes || levels == 0 || offset > count) return false;
+    const VkFormat format = VulkanFormat(textureFormat);
+    this->format = textureFormat;
+    width = levelWidth0;
+    height = levelHeight0;
+    mipLevels = levels;
+    VkDeviceSize imageSize = offset;
 
     // Create staging buffer
     VulkanBuffer stagingBuffer;
@@ -284,16 +432,10 @@ bool VulkanTexture::LoadHDRFromFile(
     // Copy pixel data to staging buffer
     void* data;
     vmaMapMemory(allocator, stagingBuffer.allocation, &data);
-    memcpy(data, levels.data(), static_cast<size_t>(imageSize));
+    memcpy(data, bytes, static_cast<size_t>(imageSize));
+    Hephaestus::Costs().resourceBytes += imageSize;
     vmaUnmapMemory(allocator, stagingBuffer.allocation);
 
-    if (outPixels) {
-        outPixels->assign(pixels, pixels + static_cast<size_t>(width) * height * 4);
-    }
-    stbi_image_free(pixels);
-    stbi_set_flip_vertically_on_load(false);
-
-    // Create image with float format
     VkImageCreateInfo imageInfo{};
     imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     imageInfo.imageType = VK_IMAGE_TYPE_2D;
@@ -302,7 +444,7 @@ bool VulkanTexture::LoadHDRFromFile(
     imageInfo.extent.depth = 1;
     imageInfo.mipLevels = mipLevels;
     imageInfo.arrayLayers = 1;
-    imageInfo.format = VK_FORMAT_R32G32B32A32_SFLOAT; // Float format for HDR
+    imageInfo.format = format;
     imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -318,7 +460,7 @@ bool VulkanTexture::LoadHDRFromFile(
     }
 
     // Transition image layout for transfer
-    TransitionImageLayout(device, commandPool, graphicsQueue, 
+    TransitionImageLayout(device, commandPool, graphicsQueue,
         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 
     {
@@ -328,18 +470,14 @@ bool VulkanTexture::LoadHDRFromFile(
         EndSingleTimeCommands(device, commandPool, graphicsQueue, commandBuffer);
     }
 
-    stagingBuffer.Destroy(allocator);
+    ReleaseStaging(stagingBuffer, allocator);
 
     // Transition to shader read
     TransitionImageLayout(device, commandPool, graphicsQueue,
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    // Create image view
-    CreateImageView(device, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_ASPECT_COLOR_BIT);
-
-    // Create sampler
+    CreateImageView(device, format, VK_IMAGE_ASPECT_COLOR_BIT, swizzle);
     CreateSampler(device, physicalDevice);
-
     return true;
 }
 
@@ -476,11 +614,12 @@ bool VulkanTexture::Create(
     return true;
 }
 
-bool VulkanTexture::CreateImageView(VkDevice device, VkFormat format, VkImageAspectFlags aspectFlags)
+bool VulkanTexture::CreateImageView(VkDevice device, VkFormat format, VkImageAspectFlags aspectFlags, VkComponentMapping swizzle)
 {
     VkImageViewCreateInfo viewInfo{};
     viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     viewInfo.image = image;
+    viewInfo.components = swizzle;
     viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
     viewInfo.format = format;
     viewInfo.subresourceRange.aspectMask = aspectFlags;
@@ -503,9 +642,9 @@ bool VulkanTexture::CreateSampler(VkDevice device, VkPhysicalDevice physicalDevi
     samplerInfo.minFilter = VK_FILTER_LINEAR;
     // Use REPEAT mode to enable UV tiling - textures will repeat instead of stretching
     // when UV coordinates go beyond the 0-1 range
-    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeU = addressMode;
+    samplerInfo.addressModeV = addressMode;
+    samplerInfo.addressModeW = addressMode;
     samplerInfo.anisotropyEnable = VK_TRUE;
     samplerInfo.maxAnisotropy = properties.limits.maxSamplerAnisotropy;
     samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;

@@ -83,6 +83,7 @@ struct EditorViewportSettings {
     bool showShadows = true;
     bool showSkybox = true;
     bool showLightBillboards = true;
+    bool showGIProbes = false;  // the finest camera-following GI grid's probes
     int shadingMode = 0; // 0=Lit, 1=Unlit, 2=Wireframe (matches ViewShadingMode)
 };
 
@@ -121,7 +122,7 @@ public:
 
     /**
      * @brief Load a scene from file.
-     * @param filepath Path to the scene file (.hpscene)
+     * @param filepath Path to the scene file (.hescene)
      * @return true if loading succeeded
      */
     bool LoadScene(const std::string& filepath);

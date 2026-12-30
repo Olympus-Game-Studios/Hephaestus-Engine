@@ -56,7 +56,7 @@ The `Transform` table has the same as functions for the script's own entity: `ge
 | `Scene.FindFirstCamera()` / `Scene.FindCameras()` | Find camera entities. |
 | `Scene.GetActiveCamera()` / `Scene.SetActiveCamera(entity)` | Which camera the player sees through. |
 | `Scene.reload()` | Restart the current scene from its saved file (at a safe point after this frame). |
-| `Scene.load(path)` | Switch to another saved scene, such as `"assets/scenes/Level1.hpscene"`, at the same safe point. In the editor, stopping Play goes back to the scene you were editing. |
+| `Scene.load(path)` | Switch to another saved scene, such as `"assets/scenes/Level1.hescene"`, at the same safe point. In the editor, stopping Play goes back to the scene you were editing. |
 
 ## Mesh
 
@@ -74,6 +74,22 @@ For the script's own Particle Emitter.
 | `Particles.burst(count)` | Emit `count` particles at once (the emitter's Burst if left out), playing or not. |
 | `Particles.setRate(perSecond)` | Change how many particles a second it emits while playing. |
 | `Particles.isPlaying()` / `Particles.count()` | Whether it is emitting, and how many particles are alive. |
+
+## Timeline
+
+Plays an entity's Timeline component (made in the Timeline panel). Each call acts on the calling entity's timeline, or on the timeline of the entity named by a leading string, such as `Timeline.play("Intro Cutscene")`.
+
+| Call | What it does |
+| --- | --- |
+| `Timeline.play([name], [fromSeconds])` | Play from the start, or from `fromSeconds`. Keys at that time fire too. Returns false when there is no such timeline. |
+| `Timeline.stop([name])` | Stop where it is; transforms keep their last pose. |
+| `Timeline.isPlaying([name])` / `Timeline.time([name])` | Whether it is playing, and its time in seconds (nil without a timeline). |
+| `Timeline.pause([name])` / `Timeline.resume([name])` | Hold it where it is (its sounds too) and carry on. |
+| `Timeline.seek([name], seconds)` | Move it to a time without firing the keys in between. |
+| `Timeline.skip([name])` | End it as watching would: essential events run, its skip (or next) scene loads. |
+| `Timeline.isCinematicActive()` | Whether a cinematic holds the screen (for keeping a game's own menus and HUD out of its way). |
+
+Event keys call a function, with no arguments, on the script of the track's target entity (Lua, or a game module's script).
 
 ## Time and application
 
@@ -146,6 +162,16 @@ If the script's entity has a Camera component, these move that entity instead.
 | --- | --- |
 | `Graphics.setMaxTextureSize(pixels)` / `Graphics.getMaxTextureSize()` | Loads material textures at most this many pixels on their longer side, halving larger ones (0, the default, keeps every texture at its full size). Textures already loaded are reloaded at the new size, which takes a moment, so call it from a settings change rather than every frame. For a texture quality setting. |
 | `Graphics.setScopeLens(options)` / `Graphics.setScopeLens(nil)` | Draws a full-screen rifle scope over the view: the scene through a round lens with barrel distortion, colour fringing and darker edges, a dark tube around it, black outside and a mil-dot reticle with a red centre dot. `options`: `radius` (lens radius as a fraction of the screen height, 0.45), `distortion` (0.12), `aberration` (0.006), `edgeDarkening` (0.45), `ringWidth` (tube width as a fraction of the radius, 0.14), `opacity` (0 to 1, to fade it in and out), `reticle` (true). `nil` turns it off; it also goes when the scene changes or play stops. Zoom with the camera's field of view. |
+| `Graphics.getRenderer()` | The id of the renderer drawing the game, `"standard.fidelity"` or `"standard.performance"`. |
+| `Graphics.getRenderers()` | The renderers this game supports: a list of `id`, `name`, `available` (it runs on this PC) and `reason` (why not). |
+| `Graphics.setRenderer(id)` | Saves the player's renderer for the next start; `""` returns to the game's own choice. An error for a renderer the game doesn't support. Returns the changes that wait for a restart. |
+| `Graphics.getQualityProfile()` / `Graphics.setQualityProfile(name)` | The quality profile: `"low"`, `"medium"`, `"high"`, `"ultra"` or `"custom"`. Setting one applies it at once and saves it for the next start. Returns a list of what waits for a restart (`"rayTracing"`, `"renderer"`), empty when everything is applied. |
+| `Graphics.getQuality()` / `Graphics.setQuality(name)` | The same profile by its older names: `"Low"`, `"Medium"`, `"High"` or `"Ultra"` (`"Custom"` when the player changed a setting). Setting returns `true` when it was applied. |
+| `Graphics.isRayTracingAvailable()` | `true` when this PC and the renderer in use can ray trace. |
+| `Graphics.getQualitySettings()` | A table of every quality setting in use. The names are in [Renderers and graphics quality](graphics-settings.md#quality-profiles). |
+| `Graphics.setQualitySetting(name, value)` | Changes one setting, keeps the others as they are, and switches to the custom profile. Values outside a setting's range are clamped. Returns what waits for a restart. Changing shadow sizes or texture size pauses for a moment, so call it from a settings menu. |
+
+Quality choices made while playing in the editor end when Play stops.
 
 ## Physics
 
@@ -238,16 +264,17 @@ Showing and removing `.hui` layouts:
 
 Changing widgets (each takes the widget first):
 
-- **Content:** `setText`, `setImage`, `setImageTint`, `setImageScaleMode`
+- **Content:** `setText`, `setImage`, `setImageTint`, `setImageScaleMode`, `setPathContours(path, {{x1, y1, x2, y2, ...}, ...})` (a path's outlines in its own units, or one outline as a flat list; returns false for another widget), `setPathFillRule(path, "union" | "nonzero" | "evenodd")` (holes as SVG's fill-rule; union, the default, fills each outline on its own). A path's colour is `setBackgroundColor`.
 - **Visibility and order:** `setVisible`, `setOpacity`, `setZOrder`, `setEnabled`, `setFocused`
 - **Placement:** `setPosition`, `setSize`, `setMinSize`, `setMaxSize`, `setAnchor`, `setAlignment`, `setPadding`, `setMargin`, `setSpacing`, `setChildAlignment`, `setGridColumns`, `setGridSpacing`
-- **Look:** `setBackgroundColor`, `setBorderColor`, `setBorderWidth`, `setCornerRadius`, `setTextColor`, `setFontSize`, `setFontBold`, `setFontItalic`, `setTextAlignment`, `setTextShadow`, `setWordWrap`, `setStyle`, `setButtonStyle`, `registerThemeStyle`, `applyThemeStyle`
+- **Look:** `setBackgroundColor`, `setBorderColor`, `setBorderWidth`, `setCornerRadius`, `setTextColor`, `setFontSize`, `setFontBold`, `setFontItalic`, `setFontFamily`, `setLetterSpacing`, `setTextAlignment`, `setTextShadow`, `setWordWrap`, `setStyle`, `setButtonStyle`, `registerThemeStyle`, `applyThemeStyle`
 - **Layout size:** `UI.getLayoutSize()` returns the width and height of the screen in game UI units: 1080 tall at 100% UI size, less when the player makes the UI bigger (720 at 150%), so screens can fit what is left.
-- **Measure:** `UI.measureText(text, size, bold, family)` returns the width in pixels the text takes on one line, then the left and right edges of its drawn pixels (`width, inkLeft, inkRight`), for sizing panels around labels with even padding.
+- **Fonts:** `UI.setFontFamily(text, family)` takes a family name or a font file in the project, such as `"fonts/Panel.ttf"` for `assets/fonts/Panel.ttf` (absolute paths and files under the project root or `assets` work too), so each text can have its own font. `UI.setLetterSpacing(text, spacing)` adds that many layout units after each character (negative tightens); style tables take `fontFamily` and `letterSpacing` too.
+- **Measure:** `UI.measureText(text, size, bold, family, letterSpacing)` returns the width in pixels the text takes on one line, then the left and right edges of its drawn pixels (`width, inkLeft, inkRight`), for sizing panels around labels with even padding.
 - **Size:** game UI is laid out for a screen 1080 units tall and scaled to the real one, so a HUD keeps its proportions at any resolution and in any size of Editor Play viewport. Positions and sizes you give are in those units, and mouse positions reach widgets in them too. `UI.setScale(scale)` makes all of it bigger or smaller on top of that (0.5 to 2, for a player's UI size setting), and `UI.getScale()` returns it.
 - **Events:** `setOnClick(widget, function)`, `setOnHover(widget, function(isHovered))`
 
-Building UI in code: `UI.createScreen`, `UI.getRoot`, `UI.createPanel`, `UI.createText`, `UI.createButton`, `UI.createImage`, `UI.createVerticalBox`, `UI.createHorizontalBox`, `UI.createGrid`, `UI.setScreenVisible`, `UI.setScreenActive`, `UI.clearScreens` and `UI.getScreenCount`. `UI.setScreenVisible(screen, visible)` and `UI.setScreenActive(screen, active)` take the handle `UI.createScreen` returns, or a screen's name. `UI.loadHUI(path)` loads a layout without the bookkeeping `display.ui` does.
+Building UI in code: `UI.createScreen`, `UI.getRoot`, `UI.createPanel`, `UI.createText`, `UI.createButton`, `UI.createImage`, `UI.createVerticalBox`, `UI.createHorizontalBox`, `UI.createGrid`, `UI.createPath` (filled shapes, see [Game UI](game-ui.md#shapes)), `UI.setScreenVisible`, `UI.setScreenActive`, `UI.clearScreens` and `UI.getScreenCount`. `UI.setScreenVisible(screen, visible)` and `UI.setScreenActive(screen, active)` take the handle `UI.createScreen` returns, or a screen's name. `UI.setScreenRenderTarget(screen, imageId, width, height, everyFrame)` draws a screen (handle or name) into an image a material or Image widget can show instead of onto the view, redrawn every frame or at each call; an empty `imageId` puts it back (see [Game UI](game-ui.md#ui-on-surfaces)). It returns false for no screen or a size outside 1 to 4096. `UI.loadHUI(path)` loads a layout without the bookkeeping `display.ui` does.
 
 Constants: `UIAnchor` (`TopLeft`, `TopCenter`, `TopRight`, `CenterLeft`, `Center`, `CenterRight`, `BottomLeft`, `BottomCenter`, `BottomRight`, `Stretch`), `UIAlign` (`Left`, `Center`, `Right`, `Top`, `Bottom`, `Stretch`), `UIScaleMode` (`Stretch`, `Fit`, `Fill`, `Center`) and `CursorMode` (`Game`, `UI`).
 

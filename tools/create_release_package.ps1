@@ -105,7 +105,7 @@ $qtTargets = @((Join-Path $OutputPath "HephaestusEngine.exe"), (Join-Path $Outpu
       Where-Object { $_.FullName -notlike "*\Plugins\StoreBrowser\*" } | ForEach-Object FullName)
 & $WinDeployQt --release --dir $OutputPath --no-translations --no-compiler-runtime `
     --no-system-d3d-compiler --no-system-dxc-compiler --no-opengl-sw `
-    --skip-plugin-types generic,networkinformation $qtTargets
+    --skip-plugin-types generic,networkinformation,vectorimageformats $qtTargets
 if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
 # The Sketchfab plugin's HTTPS uses Windows' own TLS (Schannel); the OpenSSL backend would need OpenSSL DLLs.
 Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $OutputPath "tls\qopensslbackend.dll"), (Join-Path $OutputPath "tls\qcertonlybackend.dll")
@@ -123,7 +123,7 @@ foreach ($required in @("HephaestusLauncher.exe", "HephaestusEngine.exe", "Hepha
                         "editor", "assets", "shaders", "shaders\source\triangle.frag", ".engine\meshes", ".engine\hdris", "Plugins")) {
     if (-not (Test-Path (Join-Path $OutputPath $required))) { $problems += "missing $required" }
 }
-$problems += @(Get-ChildItem $OutputPath -Recurse -File -Include *.pdb, vc_redist*, msvcp*.dll, vcruntime*.dll, icu*.dll, dxcompiler.dll, qopensslbackend.dll |
+$problems += @(Get-ChildItem $OutputPath -Recurse -File -Include *.pdb, vc_redist*, msvcp*.dll, vcruntime*.dll, icu*.dll, dxcompiler.dll, qopensslbackend.dll, *lottie* |
     ForEach-Object { "unexpected $($_.FullName)" })
 foreach ($plugin in $ExcludedPlugins) {
     if (Test-Path (Join-Path $OutputPath "Plugins\$plugin")) { $problems += "excluded plugin $plugin is present" }

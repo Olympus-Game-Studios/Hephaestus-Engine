@@ -1,9 +1,12 @@
 #include "../UI/MaterialEditor/MaterialAssetSerializer.h"
-#include "../UI/MaterialEditor/MaterialGraphEvaluator.h"
-#include "../UI/MaterialEditor/MaterialNodeDefinitions.h"
+#include "../Material/MaterialAsset.h"
+#include "../Material/MaterialGraphEvaluator.h"
+#include "../Material/MaterialNodeDefinitions.h"
 #include "../UI/MaterialEditor/MaterialShaderCompiler.h"
 #include "../UI/MaterialEditor/MaterialShaderGenerator.h"
+#include "../Material/UniversalMaterial.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <filesystem>
@@ -405,6 +408,42 @@ bool TestMaskedBlendModeRoundtrip(const fs::path& outDir) {
     return ok;
 }
 
+bool TestEmissiveTextureRoundtrip(const fs::path& outDir) {
+    MaterialComponent material;
+    material.emissive = Vec3(1.0f, 1.0f, 1.0f);
+    material.emissiveStrength = 2.0f;
+    material.useEmissiveTexture = true;
+    material.emissiveTexturePath = "assets/textures/glow.png";
+    Graph graph;
+    BuildMinimalGraphFromLegacyPbr(material, graph);
+    const fs::path output = outDir / "emissive.saved.hematerial";
+    std::string error;
+    bool ok = Check(SaveMaterialAssetCompat(output, material, "Glow", graph, {}, error), "save emissive: " + error);
+    const json saved = LoadJson(output);
+    ok &= Check(saved.value("useEmissiveTexture", false) && saved.value("emissiveTexturePath", std::string()) ==
+                                                                  "assets/textures/glow.png",
+                "an emissive texture is saved");
+    MaterialComponent loaded;
+    std::string displayName;
+    Graph loadedGraph;
+    ok &= Check(LoadMaterialAssetCompat(output, loaded, displayName, loadedGraph, error) && loaded.useEmissiveTexture &&
+                    loaded.emissiveTexturePath == "assets/textures/glow.png",
+                "an emissive texture loads back");
+    // Evaluating the material's graph (what the editor does on compile) keeps it, since no node drives it.
+    MaterialComponent evaluated = loaded;
+    ok &= Check(EvaluateGraph(loadedGraph, evaluated, error) && evaluated.useEmissiveTexture &&
+                    evaluated.emissiveTexturePath == "assets/textures/glow.png",
+                "graph evaluation keeps the emissive texture: " + error);
+    MaterialComponent plain;
+    Graph plainGraph;
+    BuildMinimalGraphFromLegacyPbr(plain, plainGraph);
+    const fs::path plainOutput = outDir / "plain.saved.hematerial";
+    ok &= Check(SaveMaterialAssetCompat(plainOutput, plain, "Plain", plainGraph, {}, error) &&
+                    !LoadJson(plainOutput).contains("emissiveTexturePath"),
+                "a material without one writes no emissive texture keys");
+    return ok;
+}
+
 bool TestProjectMaterialsMigrate(const fs::path& folder) {
     bool ok = true;
     int checked = 0;
@@ -480,6 +519,7 @@ bool TestCompiledMaterialShaders(const fs::path& root, const fs::path& outDir) {
     Node& scale = graph.CreateNode(NodeType::Vector2Parameter);
     scale.color = Float3{4.0f, 2.0f, 0.0f};
     const PinID scaleOut = scale.outputs[0];
+    const NodeID scaleId = scale.id;
     Node& sample = graph.CreateNode(NodeType::TextureSample);
     sample.resourcePath = "assets/textures/bark.png";
     const std::vector<PinID> sampleIn = sample.inputs;
@@ -492,6 +532,7 @@ bool TestCompiledMaterialShaders(const fs::path& root, const fs::path& outDir) {
     ok &= Check(time && noise && noise->type == NodeType::Custom && noiseIn.size() == 2, "plugin nodes get their pins");
     Node& tint = graph.CreateNode(NodeType::ConstantVec3);
     tint.color = Float3{1.0f, 0.5f, 0.25f};
+    const NodeID tintId = tint.id;
     const PinID tintOut = tint.outputs[0];
     Node& multiply = graph.CreateNode(NodeType::Multiply);
     const std::vector<PinID> multiplyIn = multiply.inputs;
@@ -527,6 +568,63 @@ bool TestCompiledMaterialShaders(const fs::path& root, const fs::path& outDir) {
                     loaded.spirvRayTraced == compiled.shader.spirvRayTraced && loaded.textures == compiled.shader.textures &&
                     loaded.sourceHash == compiled.shader.sourceHash,
                 ".hemshader round trips: " + error);
+    ok &= Check(compiled.shader.parameters.size() == 1 && compiled.shader.parameters[0].components == 2 &&
+                    compiled.shader.parameters[0].value[0] == 4.0f && compiled.shader.parameters[0].value[1] == 2.0f &&
+                    compiled.shader.surfaceHash != 0,
+                "the runtime parameter is a binding with its value, not baked into the program");
+    ok &= Check(loaded.interfaceVersion == Hephaestus::kMaterialShaderInterfaceVersion &&
+                    loaded.parameters == compiled.shader.parameters && loaded.surfaceHash == compiled.shader.surfaceHash,
+                ".hemshader round trips parameters and the surface hash");
+    {
+        Hephaestus::CompiledMaterialShader v1 = compiled.shader;
+        v1.interfaceVersion = 1;
+        const fs::path v1Path = outDir / "v1.hemshader";
+        Hephaestus::CompiledMaterialShader v1Loaded;
+        ok &= Check(Hephaestus::WriteCompiledMaterialShader(v1Path, v1, error) &&
+                        Hephaestus::ReadCompiledMaterialShader(v1Path, v1Loaded, error) && v1Loaded.interfaceVersion == 1 &&
+                        v1Loaded.spirv == v1.spirv && v1Loaded.textures == v1.textures && v1Loaded.parameters.empty(),
+                    "a version 1 .hemshader (values baked) still loads: " + error);
+    }
+    {
+        Hephaestus::CompiledMaterialShader v2 = compiled.shader;
+        v2.interfaceVersion = 2;
+        const fs::path v2Path = outDir / "v2.hemshader";
+        Hephaestus::CompiledMaterialShader v2Loaded;
+        ok &= Check(Hephaestus::WriteCompiledMaterialShader(v2Path, v2, error) &&
+                        Hephaestus::ReadCompiledMaterialShader(v2Path, v2Loaded, error) && v2Loaded.interfaceVersion == 2 &&
+                        v2Loaded.spirv == v2.spirv && v2Loaded.parameters == v2.parameters,
+                    "a version 2 .hemshader still loads: " + error);
+        // The Foundations branch wrote the version 1 layout under the number 2, with another MaterialUBO.
+        v2.interfaceVersion = 1;
+        ok &= Check(Hephaestus::WriteCompiledMaterialShader(v2Path, v2, error), "write the v1 layout: " + error);
+        {
+            std::fstream file(v2Path, std::ios::in | std::ios::out | std::ios::binary);
+            const std::uint32_t two = 2;
+            file.seekp(4);
+            file.write(reinterpret_cast<const char*>(&two), sizeof(two));
+        }
+        ok &= Check(!Hephaestus::ReadCompiledMaterialShader(v2Path, v2Loaded, error) &&
+                        error.find("incompatible engine build") != std::string::npos,
+                    "the other branch's version 2 .hemshader is rejected with what to do: " + error);
+    }
+    {
+        const MaterialShaderCompileStats before = GetMaterialShaderCompileStats();
+        graph.FindNode(scaleId)->color = Float3{8.0f, 1.0f, 0.0f};
+        const MaterialShaderCompileResult edited = CompileMaterialGraph(graph, root / "shaders");
+        const MaterialShaderCompileStats afterValue = GetMaterialShaderCompileStats();
+        ok &= Check(edited.ok && edited.shader.spirv == compiled.shader.spirv && edited.shader.parameters.size() == 1 &&
+                        edited.shader.parameters[0].value[0] == 8.0f && afterValue.compiled == before.compiled &&
+                        afterValue.reused == before.reused + 1,
+                    "a parameter value change reuses the program and only changes the binding");
+        graph.FindNode(tintId)->color = Float3{0.25f, 0.5f, 1.0f};
+        const MaterialShaderCompileResult structural = CompileMaterialGraph(graph, root / "shaders");
+        const MaterialShaderCompileStats afterConstant = GetMaterialShaderCompileStats();
+        ok &= Check(structural.ok && structural.shader.sourceHash != compiled.shader.sourceHash &&
+                        afterConstant.compiled == afterValue.compiled + 1,
+                    "a constant (compile-time) change compiles a new program");
+        graph.FindNode(tintId)->color = Float3{1.0f, 0.5f, 0.25f};
+        graph.FindNode(scaleId)->color = Float3{4.0f, 2.0f, 0.0f};
+    }
 
     ok &= Check(CompileMaterialGraph(graph, root / "missing-folder").diagnostics.size() > 0,
                 "a missing shader source folder is reported, not ignored");
@@ -536,6 +634,16 @@ bool TestCompiledMaterialShaders(const fs::path& root, const fs::path& outDir) {
     MaterialComponent material;
     ok &= Check(SaveMaterialAssetCompat(pluginMaterial, material, "PluginNodes", graph, {}, error),
                 "save a material using plugin nodes: " + error);
+    {
+        Hephaestus::MaterialAssetDocument document;
+        ok &= Check(Hephaestus::ReadMaterialAsset(pluginMaterial, document, error), "read it back: " + error);
+        const Hephaestus::UniversalMaterial universal = Hephaestus::LowerMaterialAsset(document);
+        const auto found = std::find_if(universal.parameters.begin(), universal.parameters.end(),
+                                        [&](const Hephaestus::MaterialParameter& p) { return p.node == scaleId; });
+        ok &= Check(found != universal.parameters.end() && found->type == Hephaestus::MaterialParameter::Type::Float2 &&
+                        !found->compileTime && found->value == nlohmann::json::array({4.0f, 2.0f}),
+                    "lowering declares the graph's runtime parameter with its node identity and value");
+    }
     UnregisterCustomNodes("test.plugin");
     MaterialComponent reloaded;
     std::string displayName;
@@ -580,6 +688,7 @@ int main(int argc, char** argv) {
     ok &= TestExpandedNodesAndShaderGeneration();
     ok &= TestDefaultGraphIsLossless();
     ok &= TestMaskedBlendModeRoundtrip(outDir);
+    ok &= TestEmissiveTextureRoundtrip(outDir);
     ok &= TestCompiledMaterialShaders(root, outDir);
     if (argc > 2) {
         ok &= TestProjectMaterialsMigrate(fs::path(argv[2]));

@@ -137,7 +137,7 @@ void MeshCollisionSystem::Update(Scene& scene, float /*deltaTime*/)
         auto& transform = entity.GetComponent<TransformComponent>();
         auto& renderer = entity.GetComponent<MeshRendererComponent>();
 
-        AABB worldBounds = renderer.GetWorldBounds(transform);
+        AABB worldBounds = renderer.GetWorldBounds(transform.GetLocalMatrix());
 
         ColliderEntry entry;
         entry.entity = entity;

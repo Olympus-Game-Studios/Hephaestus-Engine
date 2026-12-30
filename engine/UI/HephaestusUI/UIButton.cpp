@@ -126,6 +126,7 @@ void UIButton::OnUpdateLayout() {
         font.SetPointSize(style.fontSize);
         font.SetBold(style.fontBold);
         font.SetItalic(style.fontItalic);
+        font.SetLetterSpacing(style.letterSpacing);
         m_Label->SetFont(font);
     }
 }

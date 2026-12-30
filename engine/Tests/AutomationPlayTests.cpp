@@ -159,8 +159,9 @@ int main()
                 "Input injection outside Play Mode is rejected");
 
     auto start = Call(service, "play.start");
-    ok &= Check(start.Ok() && backend.startCalls == 1 && backend.state == Hephaestus::PlayState::Playing,
-                "play.start enters Play Mode");
+    ok &= Check(start.Ok() && backend.startCalls == 1 && backend.state == Hephaestus::PlayState::Playing &&
+                    start.value["state"] == "playing",
+                "play.start enters Play Mode and reports the state it reached");
 
     auto manual = Call(service, "play.set_realtime", {{"enabled", false}});
     ok &= Check(manual.Ok() && manual.value["realtime"] == false && !backend.IsRealtime(),
@@ -241,9 +242,21 @@ int main()
                 "input.clear_overrides clears injected input");
 
     auto stop = Call(service, "play.stop");
-    ok &= Check(stop.Ok() && backend.stopCalls == 1 && backend.state == Hephaestus::PlayState::Editor,
-                "play.stop exits Play Mode");
+    ok &= Check(stop.Ok() && backend.stopCalls == 1 && backend.state == Hephaestus::PlayState::Editor &&
+                    stop.value["state"] == "editor" && stop.value["stopPending"] == false,
+                "play.stop exits Play Mode and reports the state it reached");
     ok &= Check(backend.IsRealtime(), "play.stop restores realtime mode for the next Play session");
+
+    auto restart = Call(service, "play.start");
+    auto queuedStop = service.Post({"play.stop", Automation::Json::object()});
+    auto queuedStart = service.Post({"play.start", Automation::Json::object()});
+    service.Tick();
+    const auto queuedStopResult = queuedStop.result.get();
+    const auto queuedStartResult = queuedStart.result.get();
+    ok &= Check(restart.Ok() && queuedStopResult.Ok() && queuedStartResult.Ok() &&
+                    backend.state == Hephaestus::PlayState::Playing,
+                "An editor-only call queued right after play.stop runs against the stopped state");
+    ok &= Check(Call(service, "play.stop").Ok(), "play.stop after the queued sequence");
 
     service.Shutdown();
     if (ok) {

@@ -22,7 +22,7 @@ If a project shows up as broken, its `project.heproject` file is damaged or unre
 
 Click **New project**, give it a **Name** and a **Location** (it defaults to `Documents\HephaestusProjects`) and hit **Create**.
 
-Leave **Create a default scene** ticked unless you have a reason not to. It gives you a `default.hpscene` with a sun, the starter sky, a floor and a camera, and sets it as the scene your game starts in, so you can press Play straight away and see something. The floor has a collider, so anything you give a Rigid Body lands on it instead of falling forever.
+Leave **Create a default scene** ticked unless you have a reason not to. It gives you a `default.hescene` with a sun, the starter sky, a floor and a camera, and sets it as the scene your game starts in, so you can press Play straight away and see something. The floor has a collider, so anything you give a Rigid Body lands on it instead of falling forever.
 
 ## Default, Artist or Programmer?
 
@@ -42,17 +42,19 @@ Everything in a Hephaestus project is a plain file you can read, back up and put
 MyGame/
 ├── project.heproject        Project name, version and the startup scene
 ├── assets/
-│   ├── scenes/              Your levels (.hpscene)
+│   ├── scenes/              Your levels (.hescene)
 │   ├── materials/           Materials (.hematerial)
 │   ├── textures/
 │   ├── scripts/             Lua scripts
-│   ├── prefabs/             Reusable entity setups (.hpprefab)
+│   ├── prefabs/             Reusable entity setups (.heprefab)
 │   ├── ui/                  Game UI layouts (.hui)
-│   └── input/Default.hpinput    Your input actions and axes
+│   └── input/Default.heinput    Your input actions and axes
 ├── .engine/hdris/           A starter sky, copied in for you
 ├── .hephaestus/             Editor state and project settings
 └── Plugins/                 Optional plugins just for this project
 ```
+
+Hephaestus's own files all end in `.he…`: `.hescene`, `.heprefab`, `.hematerial`, `.hecharacter`, `.hekit`, `.heanim`, `.hesequence`, `.heinput` and `.heplugin`, plus `.hui` for game UI. Projects made with older versions used `.hp…` names (`.hpscene`, `.hpprefab` and so on). Those files still open and save as they are, and new files always get the `.he…` names. A path in a script that names a file by its other spelling still finds it, and the log says which path to update. When you open an older project, Hephaestus offers to upgrade it: it renames those files and updates every path to them. It keeps a backup in `.hephaestus/transactions/`, and if anything goes wrong, it puts every file back. Anything it can't change by itself, such as paths in C++ code or Python tools, is listed in `.hephaestus/upgrade.json`. The upgrade also turns your models and images into Hephaestus assets (see [Models and textures](content-browser.md#models-and-textures)).
 
 A few things worth knowing about `.hephaestus/`:
 

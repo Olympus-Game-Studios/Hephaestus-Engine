@@ -365,6 +365,9 @@ Camera.setRotation(math.rad(0.0), math.rad(180.0), 0.0)
 ### Graphics
 
 - `Graphics.setMaxTextureSize(pixels)` / `Graphics.getMaxTextureSize()` → largest material texture side in pixels (0 = full size); loaded textures reload at the new size
+- `Graphics.getRenderer()`, `Graphics.getRenderers()`, `Graphics.setRenderer(id)` → renderer in use, renderers this game supports (`id`, `name`, `available`, `reason`), and the player's choice for the next start
+- `Graphics.getQualityProfile()` / `Graphics.setQualityProfile(name)` → `"low"`, `"medium"`, `"high"`, `"ultra"` or `"custom"`; returns a list of what waits for a restart
+- `Graphics.getQualitySettings()` / `Graphics.setQualitySetting(name, value)` → every quality setting, and one changed in the custom profile (names in `docs/user-guide/graphics-settings.md`)
 - `Graphics.setScopeLens({ radius, distortion, aberration, edgeDarkening, ringWidth, opacity, reticle })` → full-screen scope lens drawn over the view; `Graphics.setScopeLens(nil)` removes it
 
 ### Audio
@@ -395,6 +398,23 @@ Available helpers:
 - `Audio.setVolume(handle, volume)` → `boolean` (`0.0..1.0`)
 - `Audio.isPlaying(handle)` → `boolean`
 - `Audio.stopAll()`
+
+### Graphics
+
+Use these to build a graphics settings menu. The visual quality tier chooses the whole lighting path: High and Ultra use ray-traced lighting on GPUs that support it, while Medium and Low use baked probe GI and shadow maps.
+
+```lua
+if Graphics.isRayTracingAvailable() then
+    Graphics.setQuality("High")
+end
+print(Graphics.getQuality())  -- "Low", "Medium", "High" or "Ultra"
+```
+
+- `Graphics.getQuality()` → `string`, the tier the player chose (on a GPU without ray tracing, High and Ultra still light like Medium)
+- `Graphics.setQuality(name)` → `boolean`; `name` is `"Low"`, `"Medium"`, `"High"` or `"Ultra"` (any case), anything else raises an error. It takes effect on the next frame. Packaged games save the choice per player in `%APPDATA%/<project name>/graphics.ini` (`~/.config/<project name>/graphics.ini` elsewhere); the project default (Project Settings → Rendering → Default Visual Quality) applies until the player picks one.
+- `Graphics.isRayTracingAvailable()` → `boolean`
+- `Graphics.openSettings()` → opens the engine's own graphics screen (visual quality, resolution, upscaler and the dynamic resolution target and minimum; keyboard, mouse and gamepad). It saves each change to the player's `graphics.json`, so a game needs no menu code of its own: call this from a pause-menu button, or bind an input action named `GraphicsSettings` and the screen opens on it.
+- `Graphics.setUpscaling(mode, targetFps, upscaler)` / `Graphics.getUpscaling()` → for a game that builds its own menu instead. `mode` is `"Native"`, `"NativeAA"`, `"Quality"`, `"Balanced"`, `"Performance"` or `"Dynamic"`; `upscaler` is `"Engine"`, `"FSR1"` or `"FSR3"`. The getter returns the mode, the target, the current scale, the drawn size, the upscaler in use and whether FSR 3.1 is available.
 
 ### Time
 

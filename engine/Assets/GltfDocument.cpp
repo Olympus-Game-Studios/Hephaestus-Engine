@@ -4,6 +4,7 @@
  */
 
 #include "GltfDocument.h"
+#include "Core/ApplicationIdentity.h"
 
 #include <algorithm>
 #include <cctype>
@@ -515,7 +516,7 @@ bool WriteGlb(const std::filesystem::path& path, const MeshData& mesh, const std
     }
     while (bin.size() % 4) bin.push_back(0);
     const json root = {
-        {"asset", {{"version", "2.0"}, {"generator", "Hephaestus Engine"}}},
+        {"asset", {{"version", "2.0"}, {"generator", CurrentApplicationIdentity().name}}},
         {"scene", 0},
         {"scenes", {{{"nodes", {0}}}}},
         {"nodes", {{{"mesh", 0}}}},

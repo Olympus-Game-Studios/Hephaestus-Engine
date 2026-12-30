@@ -2,6 +2,7 @@
 
 #include "UIStyle.h"
 
+#include <memory>
 #include <string>
 #include <variant>
 #include <vector>
@@ -45,6 +46,19 @@ struct UIDrawTextCommand {
     bool shadow = false;
     UIColor shadowColor = {0.0f, 0.0f, 0.0f, 0.5f};
     UIVec2 shadowOffset = {1.0f, 1.0f};
+    float letterSpacing = 0.0f; // extra space after each character, pixels like fontSize
+};
+
+struct UIPathGeometry;
+
+/// Filled outlines (UIPath): geometry points are drawn at origin + point * scale, in viewport pixels.
+struct UIDrawPathCommand {
+    std::shared_ptr<const UIPathGeometry> geometry;
+    UIVec2 origin;
+    float scale = 1.0f;
+    UIColor color = UIColor::White();
+    float opacity = 1.0f;
+    int zOrder = 0;
 };
 
 struct UIPushClipRectCommand {
@@ -57,7 +71,8 @@ using UIDrawCommand = std::variant<UIDrawRectCommand,
                                    UIDrawImageCommand,
                                    UIDrawTextCommand,
                                    UIPushClipRectCommand,
-                                   UIPopClipRectCommand>;
+                                   UIPopClipRectCommand,
+                                   UIDrawPathCommand>;
 
 class UIRenderer {
 public:
@@ -69,6 +84,7 @@ public:
     void DrawRect(const UIDrawRectCommand& command);
     void DrawImage(const UIDrawImageCommand& command);
     void DrawText(const UIDrawTextCommand& command);
+    void DrawPath(const UIDrawPathCommand& command);
     void PushClipRect(const UIRect& rect);
     void PopClipRect();
 

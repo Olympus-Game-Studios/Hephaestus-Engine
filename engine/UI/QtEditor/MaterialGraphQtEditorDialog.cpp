@@ -5,8 +5,10 @@
 #include "EditorTheme.h"
 
 #include "../MaterialEditor/MaterialAssetSerializer.h"
-#include "../MaterialEditor/MaterialGraphEvaluator.h"
-#include "../MaterialEditor/MaterialNodeDefinitions.h"
+#include "../../Material/MaterialCompatibility.h"
+#include "../../Material/MaterialGraphEvaluator.h"
+#include "../../Material/MaterialGraphIR.h"
+#include "../../Material/MaterialNodeDefinitions.h"
 #include "../MaterialEditor/MaterialShaderCompiler.h"
 #include "../MaterialEditor/MaterialShaderGenerator.h"
 #include "../MaterialEditor/TextureDiscovery.h"
@@ -294,9 +296,7 @@ GraphValidationResult ValidateGraph(const Graph& graph) {
     }
 
     for (const Node& node : graph.GetNodes()) {
-        if (!NodeAffectsRenderedMaterial(node.type)) {
-            result.issues.push_back({QObject::tr("%1 does not affect the rendered material yet. Its output is ignored.").arg(QString::fromStdString(node.displayName)), node.id, GraphIssue::Severity::Warning});
-        }
+        // Unimplemented operations (Transform, Refraction) are reported by the compatibility check (A4.6).
         if (node.type == NodeType::Unknown) {
             result.issues.push_back({QObject::tr("%1 is not a node this editor knows (a plugin node whose plugin is off?). It is kept in the file but does nothing.").arg(QString::fromStdString(node.serializedType.empty() ? node.displayName : node.serializedType)), node.id, GraphIssue::Severity::Warning});
         }
@@ -1819,10 +1819,14 @@ private:
         m_blendModeCombo->addItem(QObject::tr("Masked"), static_cast<int>(MaterialBlendMode::Masked));
         m_blendModeCombo->addItem(QObject::tr("Translucent"), static_cast<int>(MaterialBlendMode::AlphaBlend));
         m_blendModeCombo->addItem(QObject::tr("Additive"), static_cast<int>(MaterialBlendMode::Additive));
+        m_blendModeCombo->addItem(QObject::tr("Multiply"), static_cast<int>(MaterialBlendMode::Multiply));
+        m_blendModeCombo->addItem(QObject::tr("Multiply 2x"), static_cast<int>(MaterialBlendMode::Multiply2x));
         m_blendModeCombo->setItemData(0, QObject::tr("Solid surface. Writes depth and casts shadows."), Qt::ToolTipRole);
         m_blendModeCombo->setItemData(1, QObject::tr("Cut out where Opacity times the base color texture's alpha is below Opacity Mask Clip. Casts cut-out shadows; use for foliage, fences and grates."), Qt::ToolTipRole);
         m_blendModeCombo->setItemData(2, QObject::tr("Blended by Opacity times the base color texture's alpha, drawn after solid surfaces, furthest first. Casts no shadows; use for glass and decals."), Qt::ToolTipRole);
         m_blendModeCombo->setItemData(3, QObject::tr("Unlit, added to the image. Casts no shadows; use for flashes, sparks and glows."), Qt::ToolTipRole);
+        m_blendModeCombo->setItemData(4, QObject::tr("Unlit, darkens what is behind by the colour; white leaves it unchanged. Casts no shadows; use for stains and fake shadows."), Qt::ToolTipRole);
+        m_blendModeCombo->setItemData(5, QObject::tr("Unlit, scales what is behind by twice the colour; mid grey leaves it unchanged. Casts no shadows; use for scorch marks and other decals."), Qt::ToolTipRole);
         m_blendModeCombo->setCurrentIndex(m_blendModeCombo->findData(static_cast<int>(m_material.blendMode)));
         materialForm->addRow(QObject::tr("Blend Mode"), m_blendModeCombo);
         inspectorLayout->addWidget(materialSection);
@@ -2407,7 +2411,7 @@ private:
             auto& registry = m_previewScene->GetRegistry();
             if (registry.valid(m_previewEntity) && registry.all_of<MaterialComponent>(m_previewEntity)) {
                 registry.replace<MaterialComponent>(m_previewEntity, m_previewMaterial);
-                updatePreviewShader(registry.get<MaterialComponent>(m_previewEntity));
+                updatePreviewShader();
             }
         }
         if (m_previewPlaceholderLabel && m_previewPlaceholderLabel->isVisible()) {
@@ -2415,25 +2419,41 @@ private:
         }
     }
 
-    void updatePreviewShader(const MaterialComponent& previewComponent) {
-        EngineFrameRenderer* renderer = m_previewEngine ? m_previewEngine->GetFrameRenderer() : nullptr;
+    void updatePreviewShader() {
+        Hephaestus::RendererEditorFeatures* renderer = m_previewEngine ? m_previewEngine->GetRendererEditorFeatures() : nullptr;
         if (!renderer) {
             return;
         }
         const bool ownShader = m_graph.HasSourceGraph() && !m_graph.IsLegacyMode() && GraphNeedsCompiledShader(m_graph);
-        const std::uint64_t hash = ownShader
-            ? Hephaestus::HashMaterialShaderSource(BuildMaterialGraphSource(GenerateMaterialShader(m_graph)))
-            : 0;
+        if (!ownShader) {
+            if (m_previewShaderHash != 0) {
+                renderer->SetMaterialShaderOverride(static_cast<Hephaestus::RenderId>(m_previewEntity), nullptr);
+            }
+            m_previewShaderHash = 0;
+            m_previewShader = {};
+            return;
+        }
+        const MaterialShaderGenerationResult generated = GenerateMaterialShader(m_graph);
+        const std::uint64_t hash = Hephaestus::HashMaterialShaderSource(BuildMaterialGraphSource(generated));
         if (hash == m_previewShaderHash) {
+            // Same program (texture paths and parameter values are bindings, not part of it): a texture or parameter
+            // change only rebinds, without compiling.
+            std::vector<Hephaestus::CompiledMaterialShader::Texture> textures;
+            for (const GeneratedSamplerBinding& sampler : generated.samplers) {
+                textures.push_back({sampler.resourcePath, sampler.linear});
+            }
+            if (!m_previewShader.spirv.empty() &&
+                (textures != m_previewShader.textures || generated.parameters != m_previewShader.parameters)) {
+                m_previewShader.textures = std::move(textures);
+                m_previewShader.parameters = generated.parameters;
+                renderer->SetMaterialShaderOverride(static_cast<Hephaestus::RenderId>(m_previewEntity), &m_previewShader);
+            }
             return;
         }
         m_previewShaderHash = hash;
-        if (!ownShader) {
-            renderer->SetMaterialShaderOverride(&previewComponent, nullptr);
-            return;
-        }
-        const MaterialShaderCompileResult compiled = CompileMaterialGraph(m_graph, FindMaterialShaderSourceDirectory());
-        renderer->SetMaterialShaderOverride(&previewComponent, compiled.ok ? &compiled.shader : nullptr);
+        const MaterialShaderCompileResult compiled = CompileMaterialShader(generated, FindMaterialShaderSourceDirectory());
+        m_previewShader = compiled.ok ? compiled.shader : Hephaestus::CompiledMaterialShader{};
+        renderer->SetMaterialShaderOverride(static_cast<Hephaestus::RenderId>(m_previewEntity), compiled.ok ? &compiled.shader : nullptr);
     }
 
     std::string previewMeshKey() const {
@@ -3041,8 +3061,39 @@ private:
         showNodeSearchPopup(m_addNodeButton->mapToGlobal(QPoint(0, m_addNodeButton->height())), graphViewCenter());
     }
 
+    /// Compatibility of the graph being edited with the running renderer (A4.6), attributed to nodes. Graph errors are reported by
+    /// validation and compilation, and missing plugins by validation, so neither is repeated here. Returns whether
+    /// the material is portable.
+    bool appendCompatibilityIssues(std::vector<GraphIssue>& issues) const {
+        using namespace Hephaestus;
+        UniversalMaterial universal = LowerMaterial(m_material);
+        if (!m_graph.HasSourceGraph() || m_graph.IsLegacyMode()) return universal.Portable();
+        const MaterialGraphIR ir = LowerMaterialGraph(m_graph);
+        ApplyMaterialGraphRequirements(ir, universal.requirements);
+        MaterialCompatibilityRequest request;
+        request.material = &universal;
+        request.graph = &ir;
+        const Renderer* renderer = m_previewEngine ? m_previewEngine->GetFrameRenderer() : nullptr;
+        request.renderer = renderer ? &renderer->Profile() : &StandardRendererProfile();
+        request.graphNeedsProgram = GraphNeedsCompiledShader(m_graph);
+        request.programAvailable = true; // compiled for the preview and on save
+        const MaterialCompatibility result = EvaluateMaterialCompatibility(request);
+        for (const CompatibilityIssue& issue : result.issues) {
+            const Node* node = issue.node ? m_graph.FindNode(issue.node) : nullptr;
+            if (issue.level == CompatibilityLevel::Invalid || (node && node->type == NodeType::Unknown)) continue;
+            GraphIssue::Severity severity = GraphIssue::Severity::Warning;
+            if (issue.level == CompatibilityLevel::RendererSpecific) severity = GraphIssue::Severity::Info;
+            if (issue.level >= CompatibilityLevel::Unsupported) severity = GraphIssue::Severity::Error;
+            QString text = QString::fromStdString(issue.message);
+            if (!issue.suggestion.empty()) text += QStringLiteral(" ") + QString::fromStdString(issue.suggestion);
+            issues.push_back({text, NodeID(issue.node), severity});
+        }
+        return result.portable;
+    }
+
     void compileAndApply() {
         GraphValidationResult validation = ValidateGraph(m_graph);
+        const bool portable = !validation.ok || appendCompatibilityIssues(validation.issues);
         m_errorList->clear();
         for (const GraphIssue& issue : validation.issues) {
             addIssueItem(issue.message, issue.nodeId, issue.severity);
@@ -3079,7 +3130,8 @@ private:
         }
 
         const bool ownShader = m_graph.HasSourceGraph() && !m_graph.IsLegacyMode() && GraphNeedsCompiledShader(m_graph);
-        refreshStatus(ownShader ? QObject::tr("Compiled to its own shader") : QObject::tr("Compiled"), true);
+        const QString compiledText = ownShader ? QObject::tr("Compiled to its own shader") : QObject::tr("Compiled");
+        refreshStatus(compiledText + (portable ? QObject::tr(" · portable") : QObject::tr(" · not portable")), true);
         schedulePreviewUpdate();
     }
 
@@ -3197,6 +3249,7 @@ private:
     QTimer* m_previewUpdateTimer = nullptr;
     MaterialComponent m_previewMaterial;
     std::uint64_t m_previewShaderHash = 0;
+    Hephaestus::CompiledMaterialShader m_previewShader; // the preview's program, kept to rebind textures
     std::unique_ptr<Scene> m_previewScene;
     entt::entity m_previewEntity = entt::null;
     entt::entity m_previewEnvironmentEntity = entt::null;

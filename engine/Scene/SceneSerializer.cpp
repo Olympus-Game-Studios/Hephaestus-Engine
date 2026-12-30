@@ -1,13 +1,17 @@
 #include "SceneSerializer.h"
+#include "SceneLifecycleTrace.h"
+#include "../Assets/AssetTypes.h"
 
 #include "Scene.h"
 #include "Components.h"
 #include "Json.h"
+#include "MaterialLayersJson.h"
 #include "PrefabSerializer.h"
 #include "PrefabInstantiator.h"
 #include "PrefabOverrideSystem.h"
 #include "PrefabComponentIO.h"
 #include "../Assets/AssetPathPolicy.h"
+#include "../Animation/Timeline.h"
 #include "../Construction/ConstructionShape.h"
 #include "../Scripting/ScriptComponent.h"
 #include "../Scripting/ScriptRegistry.h"
@@ -15,7 +19,10 @@
 #include <entt/entt.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -27,6 +34,7 @@
 #include <locale>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -73,20 +81,39 @@ std::string EscapeString(const std::string& value)
     return escaped;
 }
 
+// Same text as `stream << std::fixed << std::setprecision(6)` in the classic locale, without a stream per value.
+void AppendFloat(std::string& out, float value)
+{
+    if (!std::isfinite(value)) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << std::fixed << std::setprecision(6) << value;
+        out += oss.str();
+        return;
+    }
+    char buffer[64];
+    const auto result = std::to_chars(buffer, buffer + sizeof(buffer), static_cast<double>(value),
+                                      std::chars_format::fixed, 6);
+    out.append(buffer, result.ptr);
+}
+
 std::string FormatFloat(float value)
 {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << std::fixed << std::setprecision(6) << value;
-    return oss.str();
+    std::string text;
+    AppendFloat(text, value);
+    return text;
 }
 
 std::string FormatVec3(const Vec3& v)
 {
-    std::ostringstream oss;
-    oss.imbue(std::locale::classic());
-    oss << "[" << FormatFloat(v.x) << ", " << FormatFloat(v.y) << ", " << FormatFloat(v.z) << "]";
-    return oss.str();
+    std::string text = "[";
+    AppendFloat(text, v.x);
+    text += ", ";
+    AppendFloat(text, v.y);
+    text += ", ";
+    AppendFloat(text, v.z);
+    text += "]";
+    return text;
 }
 
 void WritePropertyValue(std::ostream& stream, const PropertyValue& value)
@@ -235,6 +262,18 @@ bool ApplyCharacterControllerJson(CharacterControllerComponent& component, const
         }
     }
     return true;
+}
+
+std::string WriteKeyValuesJson(const KeyValuesComponent& keyValues)
+{
+    std::ostringstream oss;
+    oss << "        \"KeyValues\": {\n          \"values\": [";
+    for (size_t i = 0; i < keyValues.values.size(); ++i) {
+        oss << (i == 0 ? "\n" : ",\n") << "            [\"" << EscapeString(keyValues.values[i].first) << "\", \""
+            << EscapeString(keyValues.values[i].second) << "\"]";
+    }
+    oss << (keyValues.values.empty() ? "]\n" : "\n          ]\n") << "        }";
+    return oss.str();
 }
 
 std::string WriteCharacterComponentJson(const CharacterComponent& character)
@@ -481,6 +520,8 @@ const char* LightTypeToString(LightType type)
         return "Directional";
     case LightType::Spot:
         return "Spot";
+    case LightType::Area:
+        return "Area";
     case LightType::Point:
     default:
         return "Point";
@@ -584,6 +625,18 @@ static std::string NormalizeAssetPathForSave(const std::string& rawPath)
     return std::filesystem::path(rawPath).filename().generic_string();
 }
 
+// Empties a reused stream and restores a fresh stream's formatting (WritePropertyValue changes precision).
+std::ostringstream& ResetStream(std::ostringstream& stream)
+{
+    stream.str(std::string());
+    stream.clear();
+    stream.flags(std::ios_base::skipws | std::ios_base::dec);
+    stream.precision(6);
+    stream.width(0);
+    stream.fill(' ');
+    return stream;
+}
+
 std::string WritePostProcessJson(const EnvironmentComponent::PostProcess& post)
 {
     std::ostringstream oss;
@@ -600,6 +653,68 @@ std::string WritePostProcessJson(const EnvironmentComponent::PostProcess& post)
     oss << "            \"bloomThreshold\": " << FormatFloat(post.bloomThreshold) << ",\n";
     oss << "            \"bloomRadius\": " << FormatFloat(post.bloomRadius) << "\n";
     oss << "          }\n";
+    return oss.str();
+}
+
+std::string WriteTimelineJson(const Hephaestus::TimelineComponent& timeline)
+{
+    using namespace Hephaestus;
+    auto vec3 = [](const Vec3& v) {
+        return "[" + FormatFloat(v.x) + ", " + FormatFloat(v.y) + ", " + FormatFloat(v.z) + "]";
+    };
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << "        \"Timeline\": {\n";
+    oss << "          \"duration\": " << FormatFloat(timeline.duration) << ",\n";
+    oss << "          \"speed\": " << FormatFloat(timeline.speed) << ",\n";
+    oss << "          \"playOnStart\": " << (timeline.playOnStart ? "true" : "false") << ",\n";
+    oss << "          \"loop\": " << (timeline.loop ? "true" : "false") << ",\n";
+    if (timeline.blockInput) oss << "          \"blockInput\": true,\n";
+    if (timeline.skippable) oss << "          \"skippable\": true,\n";
+    if (!timeline.startTrigger.empty()) oss << "          \"startTrigger\": \"" << EscapeString(timeline.startTrigger) << "\",\n";
+    oss << "          \"tracks\": [";
+    for (size_t t = 0; t < timeline.tracks.size(); ++t) {
+        const TimelineTrack& track = timeline.tracks[t];
+        oss << (t == 0 ? "\n" : ",\n") << "            {\"type\": \"" << TimelineTrackTypeName(track.type)
+            << "\", \"target\": \"" << EscapeString(track.target) << "\", \"muted\": "
+            << (track.muted ? "true" : "false");
+        if (track.type == TimelineTrackType::Transform) oss << ", \"smoothing\": " << FormatFloat(track.smoothing);
+        oss << ", \"keys\": [";
+        for (size_t k = 0; k < track.keys.size(); ++k) {
+            const TimelineKey& key = track.keys[k];
+            oss << (k == 0 ? "\n" : ",\n") << "              {\"time\": " << FormatFloat(key.time);
+            if (track.type == TimelineTrackType::Transform) {
+                oss << ", \"position\": " << vec3(key.position) << ", \"rotation\": " << vec3(key.rotation)
+                    << ", \"scale\": " << vec3(key.scale) << ", \"ease\": \"" << TimelineEaseName(key.ease) << "\"";
+            } else if (track.type == TimelineTrackType::Effect) {
+                oss << ", \"action\": \"" << TimelineEffectActionName(key.action) << "\", \"value\": "
+                    << FormatFloat(key.value);
+            } else {
+                oss << ", \"text\": \"" << EscapeString(key.text) << "\"";
+                if (track.type == TimelineTrackType::Animation) oss << ", \"value\": " << FormatFloat(key.value);
+            }
+            oss << "}";
+        }
+        oss << (track.keys.empty() ? "]}" : "\n            ]}");
+    }
+    oss << (timeline.tracks.empty() ? "]" : "\n          ]");
+    if (!timeline.sequence.tracks.empty() || !timeline.sequence.layers.empty() || !timeline.sequence.bindings.empty() ||
+        timeline.sequence.letterbox > 0.0f || !timeline.sequence.nextScene.empty() || !timeline.sequence.skipScene.empty()) {
+        oss << ",\n          \"sequence\": " << WriteAnimationAsset(timeline.sequence);
+    }
+    if (!timeline.animationPath.empty()) {
+        oss << ",\n          \"animationPath\": \"" << EscapeString(NormalizeAssetPathForSave(timeline.animationPath)) << "\"";
+    }
+    if (!timeline.bindingOverrides.empty()) {
+        oss << ",\n          \"bindingOverrides\": [";
+        for (size_t i = 0; i < timeline.bindingOverrides.size(); ++i) {
+            const BindingSlot& b = timeline.bindingOverrides[i];
+            oss << (i ? ", " : "") << "{\"name\": \"" << EscapeString(b.name) << "\", \"stableId\": \"" << b.stableId
+                << "\", \"path\": \"" << EscapeString(b.path) << "\", \"self\": " << (b.self ? "true" : "false") << "}";
+        }
+        oss << "]";
+    }
+    oss << "\n        }";
     return oss.str();
 }
 
@@ -673,6 +788,9 @@ static LightType ParseLightType(const JsonValue& value, std::string& errorOut)
     }
     if (typeStr == "Spot") {
         return LightType::Spot;
+    }
+    if (typeStr == "Area") {
+        return LightType::Area;
     }
     if (typeStr == "Point") {
         return LightType::Point;
@@ -794,466 +912,18 @@ bool SceneSerializer::Serialize(const std::filesystem::path& filepath, std::stri
         }
     }
 
+    const std::string text = SerializeToString();
     std::ofstream stream(filepath, std::ios::binary | std::ios::trunc);
     if (!stream.is_open()) {
         outError = "unable to open '" + filepath.string() + "' for writing";
         return false;
     }
-    stream.imbue(std::locale::classic());
-
-    const entt::registry& registry = m_Scene.GetRegistry();
-    std::vector<entt::entity> entities;
-    auto taggedEntities = registry.view<TagComponent>();
-    for (entt::entity entity : taggedEntities) {
-        if (registry.any_of<PrefabNodeComponent, EditorOnlyComponent>(entity)) {
-            continue;
-        }
-        entities.push_back(entity);
-    }
-
-    std::sort(entities.begin(), entities.end(), [&](entt::entity a, entt::entity b) {
-        const TagComponent* tagA = registry.try_get<TagComponent>(a);
-        const TagComponent* tagB = registry.try_get<TagComponent>(b);
-
-        std::string nameA = tagA ? tagA->tag : std::string();
-        std::string nameB = tagB ? tagB->tag : std::string();
-        if (nameA == nameB) {
-            return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
-        }
-        return nameA < nameB;
-    });
-
-    stream << "{\n";
-    stream << "  \"schema\": \"HephaestusScene\",\n";
-    stream << "  \"version\": 1,\n";
-    stream << "  \"name\": \"" << EscapeString(m_Scene.GetName()) << "\",\n";
-    stream << "  \"entityCount\": " << entities.size() << ",\n";
-
-    std::vector<entt::entity> prefabInstances;
-    auto prefabView = registry.view<PrefabInstanceComponent>();
-    for (entt::entity entity : prefabView) {
-        prefabInstances.push_back(entity);
-    }
-    std::sort(prefabInstances.begin(), prefabInstances.end(), [](entt::entity a, entt::entity b) {
-        return static_cast<uint32_t>(a) < static_cast<uint32_t>(b);
-    });
-
-    stream << "  \"prefabInstanceCount\": " << prefabInstances.size() << ",\n";
-    stream << "  \"prefabInstances\": [\n";
-    for (size_t instanceIndex = 0; instanceIndex < prefabInstances.size(); ++instanceIndex) {
-        entt::entity handle = prefabInstances[instanceIndex];
-        const PrefabInstanceComponent* instance = registry.try_get<PrefabInstanceComponent>(handle);
-        if (!instance) {
-            continue;
-        }
-
-        WritePrefabInstance(stream, *instance);
-        if (instanceIndex + 1 < prefabInstances.size()) {
-            stream << ",\n";
-        } else {
-            stream << "\n";
-        }
-    }
-    stream << "  ],\n";
-
-    stream << "  \"entities\": [\n";
-
-    for (size_t entityIndex = 0; entityIndex < entities.size(); ++entityIndex) {
-        entt::entity handle = entities[entityIndex];
-
-        const TagComponent* tag = registry.try_get<TagComponent>(handle);
-    const TransformComponent* transform = registry.try_get<TransformComponent>(handle);
-    const MeshRendererComponent* mesh = registry.try_get<MeshRendererComponent>(handle);
-    const MeshColliderComponent* collider = registry.try_get<MeshColliderComponent>(handle);
-        const PhysicsShapeComponent* physicsShape = registry.try_get<PhysicsShapeComponent>(handle);
-        const RigidBodyComponent* rigidBody = registry.try_get<RigidBodyComponent>(handle);
-        const MaterialComponent* material = registry.try_get<MaterialComponent>(handle);
-        const LightComponent* light = registry.try_get<LightComponent>(handle);
-        const CameraComponent* camera = registry.try_get<CameraComponent>(handle);
-        const ScriptComponent* scriptComponent = registry.try_get<ScriptComponent>(handle);
-        const LuaScriptComponent* script = registry.try_get<LuaScriptComponent>(handle);
-        const AudioSourceComponent* audio = registry.try_get<AudioSourceComponent>(handle);
-        const ParticleEmitterComponent* particles = registry.try_get<ParticleEmitterComponent>(handle);
-        const CharacterComponent* character = registry.try_get<CharacterComponent>(handle);
-        const CharacterControllerComponent* characterController = registry.try_get<CharacterControllerComponent>(handle);
-        const ProbeVolumeComponent* probeVolume = registry.try_get<ProbeVolumeComponent>(handle);
-        const ConstructionShapeComponent* construction = registry.try_get<ConstructionShapeComponent>(handle);
-        const SelectionComponent* selection = registry.try_get<SelectionComponent>(handle);
-        const FolderComponent* folder = registry.try_get<FolderComponent>(handle);
-        const EnvironmentComponent* environment = registry.try_get<EnvironmentComponent>(handle);
-
-        stream << "    {\n";
-        stream << "      \"id\": " << static_cast<uint32_t>(handle) << ",\n";
-        stream << "      \"name\": \"" << EscapeString(tag ? tag->tag : std::string("Entity")) << "\",\n";
-
-        stream << "      \"parent\": ";
-        if (transform && transform->parent != entt::null) {
-            stream << static_cast<uint32_t>(transform->parent) << ",\n";
-        } else {
-            stream << "null,\n";
-        }
-
-    std::vector<std::string> componentBlocks;
-    componentBlocks.reserve(8);
-
-        if (transform) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"Transform\": {\n";
-            oss << "          \"position\": " << FormatVec3(transform->position) << ",\n";
-            oss << "          \"rotation\": " << FormatVec3(transform->rotation) << ",\n";
-            oss << "          \"scale\": " << FormatVec3(transform->scale) << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (mesh && !IsRuntimeGeneratedVisual(mesh)) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"MeshRenderer\": {\n";
-            oss << "          \"visible\": " << (mesh->visible ? "true" : "false") << ",\n";
-            oss << "          \"hideInGame\": " << (mesh->hideInGame ? "true" : "false") << ",\n";
-            if (mesh->viewModel) {
-                oss << "          \"viewModel\": true,\n";
-            }
-            if (mesh->drawOverWorld) {
-                oss << "          \"drawOverWorld\": true,\n";
-            }
-            if (!mesh->castShadows) {
-                oss << "          \"castShadows\": false,\n";
-            }
-            oss << "          \"showHiddenOutline\": " << (mesh->showHiddenOutline ? "true" : "false") << ",\n";
-            oss << "          \"mesh\": ";
-            if (mesh->HasValidMesh()) {
-                oss << static_cast<uint64_t>(mesh->meshHandle) << ",\n";
-            } else {
-                oss << "null,\n";
-            }
-            oss << "          \"meshSource\": ";
-            if (!mesh->meshAssetPath.empty()) {
-                oss << "\"" << EscapeString(NormalizeAssetPathForSave(mesh->meshAssetPath)) << "\"";
-            } else {
-                oss << "null";
-            }
-            oss << ",\n";
-            oss << "          \"meshImported\": " << (mesh->meshImported ? "true" : "false") << ",\n";
-            oss << "          \"submeshCount\": " << mesh->submeshCount << ",\n";
-            oss << "          \"materialIndices\": [";
-            for (size_t i = 0; i < mesh->materialIndices.size(); ++i) {
-                if (i) oss << ", ";
-                oss << mesh->materialIndices[i];
-            }
-            oss << "],\n";
-            oss << "          \"appliedMaterialPaths\": [";
-            for (size_t i = 0; i < mesh->appliedMaterialPaths.size(); ++i) {
-                if (i) oss << ", ";
-                oss << "\"" << EscapeString(NormalizeAssetPathForSave(mesh->appliedMaterialPaths[i])) << "\"";
-            }
-            oss << "],\n";
-            oss << "          \"backfaceCulling\": " << (mesh->backfaceCulling ? "true" : "false") << ",\n";
-            oss << "          \"localBounds\": {\n";
-            oss << "            \"min\": " << FormatVec3(mesh->localBounds.min) << ",\n";
-            oss << "            \"max\": " << FormatVec3(mesh->localBounds.max) << "\n";
-            oss << "          }\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (collider) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"MeshCollider\": {\n";
-            oss << "          \"enabled\": " << (collider->enabled ? "true" : "false") << ",\n";
-            oss << "          \"isStatic\": " << (collider->isStatic ? "true" : "false") << ",\n";
-            oss << "          \"isTrigger\": " << (collider->isTrigger ? "true" : "false") << ",\n";
-            oss << "          \"debugDraw\": " << (collider->debugDraw ? "true" : "false") << ",\n";
-            oss << "          \"useComplexCollision\": " << (collider->useComplexCollision ? "true" : "false") << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (physicsShape) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"PhysicsShape\": {\n";
-            oss << "          \"type\": \"" << PhysicsShapeTypeToString(physicsShape->type) << "\",\n";
-            oss << "          \"extents\": " << FormatVec3(physicsShape->extents) << ",\n";
-            oss << "          \"radius\": " << FormatFloat(physicsShape->radius) << ",\n";
-            oss << "          \"height\": " << FormatFloat(physicsShape->height) << ",\n";
-            if (!physicsShape->points.empty()) {
-                oss << "          \"points\": [";
-                for (size_t n = 0; n < physicsShape->points.size(); ++n) {
-                    oss << (n ? ", " : "") << FormatVec3(physicsShape->points[n]);
-                }
-                oss << "],\n";
-            }
-            oss << "          \"offset\": " << FormatVec3(physicsShape->offset) << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (rigidBody) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"RigidBody\": {\n";
-            oss << "          \"mass\": " << FormatFloat(rigidBody->mass) << ",\n";
-            oss << "          \"motion\": \"" << rigidBody->MotionTypeName() << "\",\n";
-            oss << "          \"layer\": " << rigidBody->layer << ",\n";
-            oss << "          \"isStatic\": " << (rigidBody->motion == RigidBodyMotion::Static ? "true" : "false") << ",\n";
-            oss << "          \"isTrigger\": " << (rigidBody->isTrigger ? "true" : "false") << ",\n";
-            oss << "          \"useGravity\": " << (rigidBody->useGravity ? "true" : "false") << ",\n";
-            oss << "          \"freezeRotation\": " << (rigidBody->freezeRotation ? "true" : "false") << ",\n";
-            oss << "          \"linearDamping\": " << FormatFloat(rigidBody->linearDamping) << ",\n";
-            oss << "          \"angularDamping\": " << FormatFloat(rigidBody->angularDamping) << ",\n";
-            oss << "          \"friction\": " << FormatFloat(rigidBody->friction) << ",\n";
-            oss << "          \"restitution\": " << FormatFloat(rigidBody->restitution) << ",\n";
-            oss << "          \"linearVelocity\": " << FormatVec3(rigidBody->linearVelocity) << ",\n";
-            oss << "          \"angularVelocity\": " << FormatVec3(rigidBody->angularVelocity) << ",\n";
-            oss << "          \"debugDraw\": " << (rigidBody->debugDraw ? "true" : "false") << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (material) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"Material\": {\n";
-            oss << "          \"albedo\": " << FormatVec3(material->albedo) << ",\n";
-            oss << "          \"metallic\": " << FormatFloat(material->metallic) << ",\n";
-            oss << "          \"roughness\": " << FormatFloat(material->roughness) << ",\n";
-            oss << "          \"ao\": " << FormatFloat(material->ao) << ",\n";
-            oss << "          \"emissive\": " << FormatVec3(material->emissive) << ",\n";
-            oss << "          \"emissiveStrength\": " << FormatFloat(material->emissiveStrength) << ",\n";
-            oss << "          \"reflectionStrength\": " << FormatFloat(material->reflectionStrength) << ",\n";
-            oss << "          \"specular\": " << FormatFloat(material->specular) << ",\n";
-            oss << "          \"opacity\": " << FormatFloat(material->opacity) << ",\n";
-            oss << "          \"opacityMask\": " << FormatFloat(material->opacityMask) << ",\n";
-            oss << "          \"blendMode\": \"" << MaterialBlendModeName(material->blendMode) << "\",\n";
-            oss << "          \"useAlbedoTexture\": " << (material->useAlbedoTexture ? "true" : "false") << ",\n";
-            oss << "          \"albedoTexturePath\": \"" << EscapeString(NormalizeAssetPathForSave(material->albedoTexturePath)) << "\",\n";
-            oss << "          \"useNormalTexture\": " << (material->useNormalTexture ? "true" : "false") << ",\n";
-            oss << "          \"normalTexturePath\": \"" << EscapeString(NormalizeAssetPathForSave(material->normalTexturePath)) << "\",\n";
-            oss << "          \"useRoughnessTexture\": " << (material->useRoughnessTexture ? "true" : "false") << ",\n";
-            oss << "          \"roughnessTexturePath\": \"" << EscapeString(NormalizeAssetPathForSave(material->roughnessTexturePath)) << "\",\n";
-            oss << "          \"useMetallicTexture\": " << (material->useMetallicTexture ? "true" : "false") << ",\n";
-            oss << "          \"metallicTexturePath\": \"" << EscapeString(NormalizeAssetPathForSave(material->metallicTexturePath)) << "\",\n";
-            oss << "          \"useAoTexture\": " << (material->useAoTexture ? "true" : "false") << ",\n";
-            oss << "          \"aoTexturePath\": \"" << EscapeString(NormalizeAssetPathForSave(material->aoTexturePath)) << "\",\n";
-            for (const auto& [key, channel] : {std::pair{"roughnessChannel", material->roughnessChannel},
-                                               std::pair{"metallicChannel", material->metallicChannel},
-                                               std::pair{"aoChannel", material->aoChannel}}) {
-                if (channel != 0) {
-                    oss << "          \"" << key << "\": " << channel << ",\n";
-                }
-            }
-            oss << "          \"useWorldAlignedTexture\": " << (material->useWorldAlignedTexture ? "true" : "false") << ",\n";
-            oss << "          \"worldTextureScale\": " << FormatFloat(material->worldTextureScale) << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (light) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"Light\": {\n";
-            oss << "          \"type\": \"" << LightTypeToString(light->type) << "\",\n";
-            oss << "          \"enabled\": " << (light->enabled ? "true" : "false") << ",\n";
-            oss << "          \"color\": " << FormatVec3(light->color) << ",\n";
-            oss << "          \"intensity\": " << FormatFloat(light->intensity) << ",\n";
-            oss << "          \"range\": " << FormatFloat(light->range) << ",\n";
-            oss << "          \"attenuation\": {\n";
-            oss << "            \"constant\": " << FormatFloat(light->constant) << ",\n";
-            oss << "            \"linear\": " << FormatFloat(light->linear) << ",\n";
-            oss << "            \"quadratic\": " << FormatFloat(light->quadratic) << "\n";
-            oss << "          },\n";
-            oss << "          \"spotAngles\": {\n";
-            oss << "            \"inner\": " << FormatFloat(light->innerConeAngle) << ",\n";
-            oss << "            \"outer\": " << FormatFloat(light->outerConeAngle) << "\n";
-            oss << "          },\n";
-            oss << "          \"direction\": " << FormatVec3(light->direction) << ",\n";
-            oss << "          \"shadow\": {\n";
-            oss << "            \"castShadows\": " << (light->castShadows ? "true" : "false") << ",\n";
-            oss << "            \"autoFit\": " << (light->shadowAutoFit ? "true" : "false") << ",\n";
-            oss << "            \"bias\": " << FormatFloat(light->shadowBias) << ",\n";
-            oss << "            \"normalBias\": " << FormatFloat(light->shadowNormalBias) << ",\n";
-            oss << "            \"strength\": " << FormatFloat(light->shadowStrength) << ",\n";
-            oss << "            \"distance\": " << FormatFloat(light->shadowDistance) << ",\n";
-            oss << "            \"extent\": " << FormatFloat(light->shadowExtent) << ",\n";
-            oss << "            \"maxDistance\": " << FormatFloat(light->shadowMaxDistance) << ",\n";
-            oss << "            \"sunSize\": " << FormatFloat(light->sunAngularDiameter) << ",\n";
-            oss << "            \"rayTraced\": " << (light->rayTracedShadows ? "true" : "false") << "\n";
-            oss << "          }\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (camera) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"Camera\": {\n";
-            oss << "          \"fov\": " << FormatFloat(camera->fov) << ",\n";
-            oss << "          \"near\": " << FormatFloat(camera->nearPlane) << ",\n";
-            oss << "          \"far\": " << FormatFloat(camera->farPlane) << ",\n";
-            if (camera->viewModelFov > 0.0f) {
-                oss << "          \"viewModelFov\": " << FormatFloat(camera->viewModelFov) << ",\n";
-            }
-            oss << "          \"projection\": \"" << (camera->projection == CameraProjection::Orthographic ? "Orthographic" : "Perspective") << "\",\n";
-            oss << "          \"isActive\": " << (camera->isActive ? "true" : "false") << ",\n";
-            oss << "          \"isPrimary\": " << (camera->isPrimary || camera->isActive ? "true" : "false") << ",\n";
-            oss << "          \"showEditorMesh\": " << (camera->showEditorMesh ? "true" : "false") << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (scriptComponent && !scriptComponent->scriptNames.empty()) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"Scripts\": {\n";
-            oss << "          \"names\": [";
-            for (size_t i = 0; i < scriptComponent->scriptNames.size(); ++i) {
-                oss << "\"" << EscapeString(scriptComponent->scriptNames[i]) << "\"";
-                if (i + 1 < scriptComponent->scriptNames.size()) {
-                    oss << ", ";
-                }
-            }
-            oss << "]\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (script) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"LuaScript\": {\n";
-            oss << "          \"scriptPath\": \"" << EscapeString(NormalizeAssetPathForSave(script->scriptPath)) << "\",\n";
-            oss << "          \"scriptSource\": \"" << EscapeString(script->scriptSource) << "\",\n";
-            oss << "          \"functionOnAwake\": \"" << EscapeString(script->functionOnAwake) << "\",\n";
-            oss << "          \"functionOnUpdate\": \"" << EscapeString(script->functionOnUpdate) << "\",\n";
-            oss << "          \"functionOnDestroy\": \"" << EscapeString(script->functionOnDestroy) << "\",\n";
-            oss << "          \"enabled\": " << (script->enabled ? "true" : "false") << ",\n";
-            oss << "          \"variables\": {";
-            size_t varIndex = 0;
-            for (const auto& [key, value] : script->variables) {
-                if (varIndex++) {
-                    oss << ", ";
-                }
-                oss << "\"" << EscapeString(key) << "\": ";
-                WritePropertyValue(oss, value);
-            }
-            oss << "},\n";
-            oss << "          \"authoredVariables\": ";
-            WriteStringSet(oss, script->authoredVariables);
-            oss << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (audio) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"AudioSource\": {\n";
-            oss << "          \"clipPath\": \"" << EscapeString(NormalizeAssetPathForSave(audio->clipPath)) << "\",\n";
-            oss << "          \"enabled\": " << (audio->enabled ? "true" : "false") << ",\n";
-            oss << "          \"playOnStart\": " << (audio->playOnStart ? "true" : "false") << ",\n";
-            oss << "          \"loop\": " << (audio->loop ? "true" : "false") << ",\n";
-            oss << "          \"volume\": " << FormatFloat(audio->volume) << ",\n";
-            oss << "          \"bus\": \"" << EscapeString(audio->bus) << "\",\n";
-            oss << "          \"spatial\": " << (audio->spatial ? "true" : "false") << ",\n";
-            oss << "          \"minDistance\": " << FormatFloat(audio->minDistance) << ",\n";
-            oss << "          \"maxDistance\": " << FormatFloat(audio->maxDistance) << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (character) {
-            componentBlocks.push_back(WriteCharacterComponentJson(*character));
-        }
-
-        if (characterController) {
-            componentBlocks.push_back(WriteCharacterControllerJson(*characterController));
-        }
-
-        if (particles) {
-            componentBlocks.push_back(WriteParticleEmitterJson(*particles));
-        }
-
-        if (probeVolume) {
-            componentBlocks.push_back(WriteProbeVolumeJson(*probeVolume));
-        }
-
-        if (construction) {
-            componentBlocks.push_back(Hephaestus::Construction::WriteShapeJson(*construction, "        "));
-        }
-
-        if (selection) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"Selection\": {\n";
-            oss << "          \"selected\": " << (selection->selected ? "true" : "false") << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (folder) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"Folder\": {\n";
-            oss << "          \"isFolder\": " << (folder->isFolder ? "true" : "false") << "\n";
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (environment) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
-            oss << "        \"Environment\": {\n";
-            oss << "          \"type\": \"" << BackgroundTypeToString(environment->type) << "\",\n";
-            oss << "          \"solidColor\": " << FormatVec3(environment->solidColor) << ",\n";
-            oss << "          \"hdriPath\": \"" << EscapeString(NormalizeAssetPathForSave(environment->hdriPath)) << "\",\n";
-            oss << "          \"hdriIntensity\": " << FormatFloat(environment->hdriIntensity) << ",\n";
-            oss << "          \"rotationYaw\": " << FormatFloat(environment->rotationYaw) << ",\n";
-            oss << "          \"useAsIBL\": " << (environment->useAsIBL ? "true" : "false") << ",\n";
-            oss << "          \"reflectionIntensity\": " << FormatFloat(environment->reflectionIntensity) << ",\n";
-            oss << "          \"enableRenderDistance\": " << (environment->enableRenderDistance ? "true" : "false") << ",\n";
-            oss << "          \"renderDistance\": " << FormatFloat(environment->renderDistance) << ",\n";
-            oss << "          \"infiniteRenderDistance\": " << (environment->infiniteRenderDistance ? "true" : "false") << ",\n";
-            oss << WritePostProcessJson(environment->post);
-            oss << "        }";
-            componentBlocks.push_back(oss.str());
-        }
-
-        if (componentBlocks.empty()) {
-            stream << "      \"components\": {}\n";
-        } else {
-            stream << "      \"components\": {\n";
-            for (size_t compIndex = 0; compIndex < componentBlocks.size(); ++compIndex) {
-                stream << componentBlocks[compIndex];
-                if (compIndex + 1 < componentBlocks.size()) {
-                    stream << ",\n";
-                } else {
-                    stream << "\n";
-                }
-            }
-            stream << "      }\n";
-        }
-
-        stream << "    }";
-        if (entityIndex + 1 < entities.size()) {
-            stream << ",\n";
-        } else {
-            stream << "\n";
-        }
-    }
-
-    stream << "  ]\n";
-    stream << "}\n";
-
+    stream.write(text.data(), static_cast<std::streamsize>(text.size()));
     stream.flush();
     if (!stream.good()) {
         outError = "failed while writing '" + filepath.string() + "'";
         return false;
     }
-
     return true;
 }
 
@@ -1263,30 +933,47 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
     return Deserialize(scene, filepath, ignored);
 }
 
-bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& filepath, std::string& outError)
+static bool ReadSceneFile(const std::filesystem::path& filepath, std::string& outContents, std::string& outError)
 {
-    namespace fs = std::filesystem;
-
-    outError.clear();
-
-    std::ifstream stream(filepath, std::ios::binary);
+    Hephaestus::SceneLifecycleStage stage("read");
+    std::ifstream stream(ResolveNativeAssetPath(filepath), std::ios::binary | std::ios::ate);
     if (!stream.is_open()) {
         outError = "unable to open '" + filepath.string() + "'";
         return false;
     }
-
-    std::ostringstream buffer;
-    buffer << stream.rdbuf();
-    if (!stream.good() && !stream.eof()) {
+    const std::streamoff size = stream.tellg();
+    if (size < 0) {
         outError = "failed while reading '" + filepath.string() + "'";
         return false;
     }
-    std::string contents = buffer.str();
-
-    JsonParser parser(contents);
-    JsonValue root;
-    if (!parser.Parse(root, outError)) {
+    outContents.resize(static_cast<size_t>(size));
+    stream.seekg(0);
+    if (size > 0 && !stream.read(outContents.data(), size)) {
+        outError = "failed while reading '" + filepath.string() + "'";
         return false;
+    }
+    return true;
+}
+
+// Rebuilds the scene from scene JSON. fallbackName names a document without "name"; sourcePath, when not
+// empty, becomes the scene's authored source.
+static bool DeserializeSceneText(Scene& scene, std::string_view contents, const std::string& fallbackName,
+                                 const std::filesystem::path& sourcePath, std::string& outError)
+{
+    namespace fs = std::filesystem;
+    using Hephaestus::SceneLifecycleNowNs;
+    using Hephaestus::SceneLifecycleStage;
+    using Hephaestus::SceneLifecycleTrace;
+
+    outError.clear();
+
+    JsonValue root;
+    {
+        SceneLifecycleStage stage("parse");
+        JsonParser parser(contents);
+        if (!parser.Parse(root, outError)) {
+            return false;
+        }
     }
 
     if (!root.IsObject()) {
@@ -1299,7 +986,7 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
     if (nameValue && nameValue->IsString()) {
         sceneName = nameValue->AsString();
     } else {
-        sceneName = filepath.stem().string();
+        sceneName = fallbackName;
     }
 
     const JsonValue* entitiesValue = root.Find("entities");
@@ -1308,8 +995,13 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
         return false;
     }
 
-    scene.Clear();
+    {
+        SceneLifecycleStage stage("clear");
+        scene.Clear();
+    }
     scene.SetName(sceneName);
+    const int64_t entitiesStartNs = SceneLifecycleNowNs();
+    int64_t createNs = 0;
 
     // Parse root-level "environment" block (legacy format) into an Environment entity
     if (const JsonValue* rootEnvObj = root.Find("environment")) {
@@ -1346,6 +1038,7 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
     }
 
     std::unordered_map<uint32_t, entt::entity> idToEntity;
+    std::unordered_set<std::uint64_t> stableIds;
     std::vector<std::pair<entt::entity, uint32_t>> pendingParents;
     entt::entity selectedHandle = entt::null;
 
@@ -1372,8 +1065,22 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
         // Serialized ids are only scene-local keys for parent/component links.
         // Reusing them as live EnTT handles would make stale Lua userdata from
         // a prior reconstruction valid again when an authored id is repeated.
+        const int64_t createStartNs = SceneLifecycleNowNs();
         Entity entity = scene.CreateEntity(entityName);
         idToEntity[entityId] = static_cast<entt::entity>(entity);
+        createNs += SceneLifecycleNowNs() - createStartNs;
+
+        if (const JsonValue* stableValue = entityValue.Find("stableId"); stableValue && stableValue->IsString()) {
+            std::uint64_t stableId = 0;
+            const std::string& text = stableValue->AsString();
+            std::from_chars(text.data(), text.data() + text.size(), stableId);
+            if (stableId != 0 && !stableIds.insert(stableId).second) {
+                std::cerr << "[SceneSerializer] '" << entityName << "' repeats stable id " << stableId
+                          << "; it gets a new one, so sequences bound to the first keep their binding.\n";
+                stableId = Scene::NewStableId();
+            }
+            if (stableId != 0) entity.AddComponent<StableIdComponent>().id = stableId;
+        }
 
         const JsonValue* parentValue = entityValue.Find("parent");
         if (parentValue && parentValue->IsNumber()) {
@@ -1684,7 +1391,8 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
                 }
             }
             for (auto [key, field] : {std::pair{"specular", &material.specular}, std::pair{"opacity", &material.opacity},
-                                      std::pair{"opacityMask", &material.opacityMask}}) {
+                                      std::pair{"opacityMask", &material.opacityMask},
+                                      std::pair{"emissiveLight", &material.emissiveLight}}) {
                 if (const JsonValue* value = materialObj->Find(key); value && value->IsNumber()) {
                     *field = static_cast<float>(value->AsNumber());
                 }
@@ -1739,6 +1447,27 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
                     *channel = static_cast<uint32_t>(value->AsNumber()) & 3u;
                 }
             }
+            if (const JsonValue* value = materialObj->Find("refraction"); value && value->IsNumber()) {
+                material.refraction = static_cast<float>(value->AsNumber());
+            }
+            if (const JsonValue* value = materialObj->Find("useLightmap")) {
+                material.useLightmap = ParseBoolLike(*value, material.useLightmap);
+            }
+            if (const JsonValue* value = materialObj->Find("lightmapTexturePath"); value && value->IsString()) {
+                material.lightmapTexturePath = value->AsString();
+            }
+            if (const JsonValue* value = materialObj->Find("layers")) {
+                std::string layerError;
+                if (!ParseMaterialLayers(*value, material.layers, layerError)) {
+                    material.layers.clear();
+                    std::cerr << "[SceneSerializer] Ignored a material's \"layers\": " << layerError << std::endl;
+                }
+            }
+            if (const JsonValue* value = materialObj->Find("deform")) {
+                if (!ParseMaterialDeform(*value, material.deformWave, material.deformSpread)) {
+                    std::cerr << "[SceneSerializer] Ignored a material's \"deform\"" << std::endl;
+                }
+            }
             if (const JsonValue* useWorldAlignedValue = materialObj->Find("useWorldAlignedTexture")) {
                 material.useWorldAlignedTexture = ParseBoolLike(*useWorldAlignedValue, material.useWorldAlignedTexture);
             }
@@ -1755,6 +1484,7 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
                 return false;
             }
             LightComponent light;
+            light.shadowStrength = LightComponent::kUnstoredShadowStrength;
             std::string lightError;
             if (const JsonValue* typeValue = lightObj->Find("type")) {
                 light.type = ParseLightType(*typeValue, lightError);
@@ -1781,6 +1511,10 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
                 if (rangeValue->IsNumber()) {
                     light.range = static_cast<float>(rangeValue->AsNumber());
                 }
+            }
+            if (const JsonValue* size = lightObj->Find("areaSize"); size && size->IsArray() && size->AsArray().size() == 2) {
+                light.areaWidth = std::max(0.01f, static_cast<float>(size->AsArray()[0].AsNumber()));
+                light.areaHeight = std::max(0.01f, static_cast<float>(size->AsArray()[1].AsNumber()));
             }
             if (const JsonValue* attenuation = lightObj->Find("attenuation")) {
                 if (attenuation->IsObject()) {
@@ -1871,13 +1605,15 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
                             light.rayTracedShadows = rayTracedValue->AsBool();
                         }
                     }
+                    if (const JsonValue* priorityValue = shadowObj->Find("priority")) {
+                        if (priorityValue->IsNumber()) {
+                            light.shadowPriority = static_cast<LightComponent::ShadowPriority>(
+                                std::clamp(static_cast<int>(priorityValue->AsNumber()), -1, 2));
+                        }
+                    }
                 }
             }
             entity.AddComponent<LightComponent>(light);
-            std::cout << "[SceneSerializer] Loaded Light component on entity: " 
-                << (entity.HasComponent<TagComponent>() ? entity.GetComponent<TagComponent>().tag : "Unknown")
-                << " type=" << static_cast<int>(light.type)
-                << " intensity=" << light.intensity << std::endl;
         }
 
         if (const JsonValue* cameraObj = components->Find("Camera")) {
@@ -1928,6 +1664,14 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
             }
             if (const JsonValue* showMeshValue = cameraObj->Find("showEditorMesh")) {
                 camera.showEditorMesh = ParseBoolLike(*showMeshValue, camera.showEditorMesh);
+            }
+            if (const JsonValue* v = cameraObj->Find("physical")) camera.physical = ParseBoolLike(*v, camera.physical);
+            if (const JsonValue* v = cameraObj->Find("depthOfField")) camera.depthOfField = ParseBoolLike(*v, camera.depthOfField);
+            if (const JsonValue* v = cameraObj->Find("motionBlur")) camera.motionBlur = ParseBoolLike(*v, camera.motionBlur);
+            for (auto [key, field] : {std::pair{"focalLengthMm", &CameraComponent::focalLengthMm}, std::pair{"sensorWidthMm", &CameraComponent::sensorWidthMm},
+                                      std::pair{"sensorHeightMm", &CameraComponent::sensorHeightMm}, std::pair{"aperture", &CameraComponent::aperture},
+                                      std::pair{"focusDistance", &CameraComponent::focusDistance}, std::pair{"shutterAngle", &CameraComponent::shutterAngle}}) {
+                if (const JsonValue* v = cameraObj->Find(key); v && v->IsNumber()) camera.*field = static_cast<float>(v->AsNumber());
             }
         }
 
@@ -2013,6 +1757,22 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
             }
         }
 
+        if (const JsonValue* keyValuesObj = components->Find("KeyValues")) {
+            const JsonValue* values = keyValuesObj->IsObject() ? keyValuesObj->Find("values") : nullptr;
+            if (!values || !values->IsArray()) {
+                outError = "KeyValues component has no values array.";
+                return false;
+            }
+            auto& keyValues = entity.AddComponent<KeyValuesComponent>();
+            for (const JsonValue& pair : values->AsArray()) {
+                if (!pair.IsArray() || pair.AsArray().size() != 2 || !pair.AsArray()[0].IsString() || !pair.AsArray()[1].IsString()) {
+                    outError = "KeyValues values must be [key, value] string pairs.";
+                    return false;
+                }
+                keyValues.values.emplace_back(pair.AsArray()[0].AsString(), pair.AsArray()[1].AsString());
+            }
+        }
+
         if (const JsonValue* audioObj = components->Find("AudioSource")) {
             if (!audioObj->IsObject()) {
                 outError = "AudioSource component is not an object.";
@@ -2060,6 +1820,18 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
             audio.runtimeHandle = 0;
             audio.runtimeStarted = false;
             audio.runtimeLastClip.clear();
+        }
+
+        if (const JsonValue* pathObj = components->Find("Path"); pathObj && pathObj->IsObject()) {
+            PrefabComponentIO::ApplyComponentJson(entity, "Path", *pathObj, true);
+        }
+
+        if (const JsonValue* timelineObj = components->Find("Timeline")) {
+            if (!timelineObj->IsObject()) {
+                outError = "Timeline component is not an object.";
+                return false;
+            }
+            PrefabComponentIO::ApplyComponentJson(entity, "Timeline", *timelineObj, true);
         }
 
         if (const JsonValue* particlesObj = components->Find("ParticleEmitter")) {
@@ -2309,6 +2081,12 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
         }
     }
 
+    const double entitiesMs = static_cast<double>(SceneLifecycleNowNs() - entitiesStartNs) / 1.0e6;
+    SceneLifecycleTrace::AddStage("ecsCreate", static_cast<double>(createNs) / 1.0e6);
+    SceneLifecycleTrace::AddStage("components", entitiesMs - static_cast<double>(createNs) / 1.0e6);
+    SceneLifecycleTrace::AddCount("entities", entitiesValue->AsArray().size());
+    const int64_t prefabsStartNs = SceneLifecycleNowNs();
+
     // Load prefab instances (new format: "prefabInstances", legacy: "blueprintInstances")
     const JsonValue* prefabInstancesValue = root.Find("prefabInstances");
     if (!prefabInstancesValue) {
@@ -2477,6 +2255,8 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
         }
     }
 
+    const int64_t hierarchyStartNs = SceneLifecycleNowNs();
+    SceneLifecycleTrace::AddStage("prefabs", static_cast<double>(hierarchyStartNs - prefabsStartNs) / 1.0e6);
     for (const auto& link : pendingParents) {
         entt::entity childHandle = link.first;
         uint32_t parentId = link.second;
@@ -2495,15 +2275,43 @@ bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& fil
         scene.ClearSelection();
     }
 
-    scene.SetSourceAssetPath(filepath.string());
+    SceneLifecycleTrace::AddStage("hierarchy", static_cast<double>(SceneLifecycleNowNs() - hierarchyStartNs) / 1.0e6);
+
+    if (!sourcePath.empty()) {
+        scene.SetSourceAssetPath(sourcePath.string());
+    }
     scene.MarkReconstructedFromSource();
+    {
+        SceneLifecycleStage stage("releaseDocument");
+        root = JsonValue();
+    }
     return true;
 }
 
+bool SceneSerializer::Deserialize(Scene& scene, const std::filesystem::path& filepath, std::string& outError)
+{
+    const auto start = std::chrono::steady_clock::now();
+    outError.clear();
+    std::string contents;
+    if (!ReadSceneFile(filepath, contents, outError)) return false;
+    if (!DeserializeSceneText(scene, contents, filepath.stem().string(), filepath, outError)) return false;
+    // Scene activation cost for rendering baselines.
+    std::cout << "[SceneSerializer] Deserialized " << filepath.filename().string() << " in "
+              << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
+              << " ms\n";
+    return true;
+}
+
+// One writer for files, Play snapshots, undo and recovery: the in-memory copy must hold exactly what a save holds.
 std::string SceneSerializer::SerializeToString() const
 {
+    Hephaestus::SceneLifecycleStage stage("serialize");
+    const Scene::PreviewSuspension authoredValues(m_Scene);
     std::ostringstream stream;
     stream.imbue(std::locale::classic());
+    // Component blocks reuse one stream: constructing and imbuing a stream per block dominated large snapshots.
+    std::ostringstream blockStream;
+    blockStream.imbue(std::locale::classic());
 
     const entt::registry& registry = m_Scene.GetRegistry();
     std::vector<entt::entity> entities;
@@ -2566,14 +2374,15 @@ std::string SceneSerializer::SerializeToString() const
         entt::entity handle = entities[entityIndex];
 
         const TagComponent* tag = registry.try_get<TagComponent>(handle);
-        const TransformComponent* transform = registry.try_get<TransformComponent>(handle);
-        const MeshRendererComponent* mesh = registry.try_get<MeshRendererComponent>(handle);
-        const MeshColliderComponent* collider = registry.try_get<MeshColliderComponent>(handle);
-    const PhysicsShapeComponent* physicsShape = registry.try_get<PhysicsShapeComponent>(handle);
-    const RigidBodyComponent* rigidBody = registry.try_get<RigidBodyComponent>(handle);
+    const TransformComponent* transform = registry.try_get<TransformComponent>(handle);
+    const MeshRendererComponent* mesh = registry.try_get<MeshRendererComponent>(handle);
+    const MeshColliderComponent* collider = registry.try_get<MeshColliderComponent>(handle);
+        const PhysicsShapeComponent* physicsShape = registry.try_get<PhysicsShapeComponent>(handle);
+        const RigidBodyComponent* rigidBody = registry.try_get<RigidBodyComponent>(handle);
         const MaterialComponent* material = registry.try_get<MaterialComponent>(handle);
         const LightComponent* light = registry.try_get<LightComponent>(handle);
         const CameraComponent* camera = registry.try_get<CameraComponent>(handle);
+        const ScriptComponent* scriptComponent = registry.try_get<ScriptComponent>(handle);
         const LuaScriptComponent* script = registry.try_get<LuaScriptComponent>(handle);
         const AudioSourceComponent* audio = registry.try_get<AudioSourceComponent>(handle);
         const ParticleEmitterComponent* particles = registry.try_get<ParticleEmitterComponent>(handle);
@@ -2584,10 +2393,15 @@ std::string SceneSerializer::SerializeToString() const
         const SelectionComponent* selection = registry.try_get<SelectionComponent>(handle);
         const FolderComponent* folder = registry.try_get<FolderComponent>(handle);
         const EnvironmentComponent* environment = registry.try_get<EnvironmentComponent>(handle);
+        const KeyValuesComponent* keyValues = registry.try_get<KeyValuesComponent>(handle);
+        const Hephaestus::TimelineComponent* timeline = registry.try_get<Hephaestus::TimelineComponent>(handle);
 
         stream << "    {\n";
         stream << "      \"id\": " << static_cast<uint32_t>(handle) << ",\n";
         stream << "      \"name\": \"" << EscapeString(tag ? tag->tag : std::string("Entity")) << "\",\n";
+        if (const StableIdComponent* stable = registry.try_get<StableIdComponent>(handle); stable && stable->id != 0) {
+            stream << "      \"stableId\": \"" << stable->id << "\",\n"; // text: JSON numbers lose 64-bit ids
+        }
 
         stream << "      \"parent\": ";
         if (transform && transform->parent != entt::null) {
@@ -2596,12 +2410,11 @@ std::string SceneSerializer::SerializeToString() const
             stream << "null,\n";
         }
 
-        std::vector<std::string> componentBlocks;
-        componentBlocks.reserve(8);
+    std::vector<std::string> componentBlocks;
+    componentBlocks.reserve(8);
 
         if (transform) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"Transform\": {\n";
             oss << "          \"position\": " << FormatVec3(transform->position) << ",\n";
             oss << "          \"rotation\": " << FormatVec3(transform->rotation) << ",\n";
@@ -2611,8 +2424,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (mesh && !IsRuntimeGeneratedVisual(mesh)) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"MeshRenderer\": {\n";
             oss << "          \"visible\": " << (mesh->visible ? "true" : "false") << ",\n";
             oss << "          \"hideInGame\": " << (mesh->hideInGame ? "true" : "false") << ",\n";
@@ -2663,8 +2475,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (collider) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"MeshCollider\": {\n";
             oss << "          \"enabled\": " << (collider->enabled ? "true" : "false") << ",\n";
             oss << "          \"isStatic\": " << (collider->isStatic ? "true" : "false") << ",\n";
@@ -2676,8 +2487,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (physicsShape) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"PhysicsShape\": {\n";
             oss << "          \"type\": \"" << PhysicsShapeTypeToString(physicsShape->type) << "\",\n";
             oss << "          \"extents\": " << FormatVec3(physicsShape->extents) << ",\n";
@@ -2696,8 +2506,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (rigidBody) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"RigidBody\": {\n";
             oss << "          \"mass\": " << FormatFloat(rigidBody->mass) << ",\n";
             oss << "          \"motion\": \"" << rigidBody->MotionTypeName() << "\",\n";
@@ -2718,8 +2527,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (material) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"Material\": {\n";
             oss << "          \"albedo\": " << FormatVec3(material->albedo) << ",\n";
             oss << "          \"metallic\": " << FormatFloat(material->metallic) << ",\n";
@@ -2727,6 +2535,7 @@ std::string SceneSerializer::SerializeToString() const
             oss << "          \"ao\": " << FormatFloat(material->ao) << ",\n";
             oss << "          \"emissive\": " << FormatVec3(material->emissive) << ",\n";
             oss << "          \"emissiveStrength\": " << FormatFloat(material->emissiveStrength) << ",\n";
+          oss << "          \"emissiveLight\": " << FormatFloat(material->emissiveLight) << ",\n";
             oss << "          \"reflectionStrength\": " << FormatFloat(material->reflectionStrength) << ",\n";
             oss << "          \"specular\": " << FormatFloat(material->specular) << ",\n";
             oss << "          \"opacity\": " << FormatFloat(material->opacity) << ",\n";
@@ -2749,6 +2558,25 @@ std::string SceneSerializer::SerializeToString() const
                     oss << "          \"" << key << "\": " << channel << ",\n";
                 }
             }
+            if (material->refraction != 0.0f) {
+                oss << "          \"refraction\": " << FormatFloat(material->refraction) << ",\n";
+            }
+            if (material->useLightmap || !material->lightmapTexturePath.empty()) {
+                oss << "          \"useLightmap\": " << (material->useLightmap ? "true" : "false") << ",\n";
+                oss << "          \"lightmapTexturePath\": \""
+                    << EscapeString(NormalizeAssetPathForSave(material->lightmapTexturePath)) << "\",\n";
+            }
+            if (!material->layers.empty()) {
+                std::vector<MaterialLayer> layers = material->layers;
+                for (MaterialLayer& layer : layers) {
+                    for (std::string& frame : layer.frames) frame = NormalizeAssetPathForSave(frame);
+                }
+                oss << "          \"layers\": " << MaterialLayersToJson(layers).dump() << ",\n";
+            }
+            if (material->deformWave.function != MaterialWave::Function::None) {
+                oss << "          \"deform\": "
+                    << MaterialDeformToJson(material->deformWave, material->deformSpread).dump() << ",\n";
+            }
             oss << "          \"useWorldAlignedTexture\": " << (material->useWorldAlignedTexture ? "true" : "false") << ",\n";
             oss << "          \"worldTextureScale\": " << FormatFloat(material->worldTextureScale) << "\n";
             oss << "        }";
@@ -2756,14 +2584,14 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (light) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"Light\": {\n";
             oss << "          \"type\": \"" << LightTypeToString(light->type) << "\",\n";
             oss << "          \"enabled\": " << (light->enabled ? "true" : "false") << ",\n";
             oss << "          \"color\": " << FormatVec3(light->color) << ",\n";
             oss << "          \"intensity\": " << FormatFloat(light->intensity) << ",\n";
             oss << "          \"range\": " << FormatFloat(light->range) << ",\n";
+          oss << "          \"areaSize\": [" << FormatFloat(light->areaWidth) << ", " << FormatFloat(light->areaHeight) << "],\n";
             oss << "          \"attenuation\": {\n";
             oss << "            \"constant\": " << FormatFloat(light->constant) << ",\n";
             oss << "            \"linear\": " << FormatFloat(light->linear) << ",\n";
@@ -2784,15 +2612,15 @@ std::string SceneSerializer::SerializeToString() const
             oss << "            \"extent\": " << FormatFloat(light->shadowExtent) << ",\n";
             oss << "            \"maxDistance\": " << FormatFloat(light->shadowMaxDistance) << ",\n";
             oss << "            \"sunSize\": " << FormatFloat(light->sunAngularDiameter) << ",\n";
-            oss << "            \"rayTraced\": " << (light->rayTracedShadows ? "true" : "false") << "\n";
+            oss << "            \"rayTraced\": " << (light->rayTracedShadows ? "true" : "false") << ",\n";
+            oss << "            \"priority\": " << static_cast<int>(light->shadowPriority) << "\n";
             oss << "          }\n";
             oss << "        }";
             componentBlocks.push_back(oss.str());
         }
 
         if (camera) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"Camera\": {\n";
             oss << "          \"fov\": " << FormatFloat(camera->fov) << ",\n";
             oss << "          \"near\": " << FormatFloat(camera->nearPlane) << ",\n";
@@ -2803,14 +2631,40 @@ std::string SceneSerializer::SerializeToString() const
             oss << "          \"projection\": \"" << (camera->projection == CameraProjection::Orthographic ? "Orthographic" : "Perspective") << "\",\n";
             oss << "          \"isActive\": " << (camera->isActive ? "true" : "false") << ",\n";
             oss << "          \"isPrimary\": " << (camera->isPrimary || camera->isActive ? "true" : "false") << ",\n";
-            oss << "          \"showEditorMesh\": " << (camera->showEditorMesh ? "true" : "false") << "\n";
+            oss << "          \"showEditorMesh\": " << (camera->showEditorMesh ? "true" : "false")
+                << (camera->physical ? "," : "") << "\n";
+            if (camera->physical) { // written only for physical cameras, so older scenes save unchanged
+                oss << "          \"physical\": true,\n";
+                oss << "          \"focalLengthMm\": " << FormatFloat(camera->focalLengthMm) << ",\n";
+                oss << "          \"sensorWidthMm\": " << FormatFloat(camera->sensorWidthMm) << ",\n";
+                oss << "          \"sensorHeightMm\": " << FormatFloat(camera->sensorHeightMm) << ",\n";
+                oss << "          \"aperture\": " << FormatFloat(camera->aperture) << ",\n";
+                oss << "          \"focusDistance\": " << FormatFloat(camera->focusDistance) << ",\n";
+                oss << "          \"shutterAngle\": " << FormatFloat(camera->shutterAngle) << ",\n";
+                oss << "          \"depthOfField\": " << (camera->depthOfField ? "true" : "false") << ",\n";
+                oss << "          \"motionBlur\": " << (camera->motionBlur ? "true" : "false") << "\n";
+            }
+            oss << "        }";
+            componentBlocks.push_back(oss.str());
+        }
+
+        if (scriptComponent && !scriptComponent->scriptNames.empty()) {
+            std::ostringstream& oss = ResetStream(blockStream);
+            oss << "        \"Scripts\": {\n";
+            oss << "          \"names\": [";
+            for (size_t i = 0; i < scriptComponent->scriptNames.size(); ++i) {
+                oss << "\"" << EscapeString(scriptComponent->scriptNames[i]) << "\"";
+                if (i + 1 < scriptComponent->scriptNames.size()) {
+                    oss << ", ";
+                }
+            }
+            oss << "]\n";
             oss << "        }";
             componentBlocks.push_back(oss.str());
         }
 
         if (script) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"LuaScript\": {\n";
             oss << "          \"scriptPath\": \"" << EscapeString(NormalizeAssetPathForSave(script->scriptPath)) << "\",\n";
             oss << "          \"scriptSource\": \"" << EscapeString(script->scriptSource) << "\",\n";
@@ -2836,8 +2690,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (audio) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"AudioSource\": {\n";
             oss << "          \"clipPath\": \"" << EscapeString(NormalizeAssetPathForSave(audio->clipPath)) << "\",\n";
             oss << "          \"enabled\": " << (audio->enabled ? "true" : "false") << ",\n";
@@ -2850,6 +2703,18 @@ std::string SceneSerializer::SerializeToString() const
             oss << "          \"maxDistance\": " << FormatFloat(audio->maxDistance) << "\n";
             oss << "        }";
             componentBlocks.push_back(oss.str());
+        }
+
+        if (keyValues) {
+            componentBlocks.push_back(WriteKeyValuesJson(*keyValues));
+        }
+
+        if (timeline) {
+            componentBlocks.push_back(WriteTimelineJson(*timeline));
+        }
+
+        if (const auto* path = registry.try_get<PathComponent>(handle)) {
+            componentBlocks.push_back(std::string("        \"Path\": {\"closed\": ") + (path->closed ? "true" : "false") + "}");
         }
 
         if (character) {
@@ -2873,8 +2738,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (selection) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"Selection\": {\n";
             oss << "          \"selected\": " << (selection->selected ? "true" : "false") << "\n";
             oss << "        }";
@@ -2882,8 +2746,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (folder) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"Folder\": {\n";
             oss << "          \"isFolder\": " << (folder->isFolder ? "true" : "false") << "\n";
             oss << "        }";
@@ -2891,8 +2754,7 @@ std::string SceneSerializer::SerializeToString() const
         }
 
         if (environment) {
-            std::ostringstream oss;
-            oss.imbue(std::locale::classic());
+            std::ostringstream& oss = ResetStream(blockStream);
             oss << "        \"Environment\": {\n";
             oss << "          \"type\": \"" << BackgroundTypeToString(environment->type) << "\",\n";
             oss << "          \"solidColor\": " << FormatVec3(environment->solidColor) << ",\n";
@@ -2909,21 +2771,26 @@ std::string SceneSerializer::SerializeToString() const
             componentBlocks.push_back(oss.str());
         }
 
-        stream << "      \"components\": {\n";
-        for (size_t i = 0; i < componentBlocks.size(); ++i) {
-            stream << componentBlocks[i];
-            if (i + 1 < componentBlocks.size()) {
-                stream << ",\n";
-            } else {
-                stream << "\n";
-            }
-        }
-        stream << "      }\n";
-
-        if (entityIndex + 1 < entities.size()) {
-            stream << "    },\n";
+        if (componentBlocks.empty()) {
+            stream << "      \"components\": {}\n";
         } else {
-            stream << "    }\n";
+            stream << "      \"components\": {\n";
+            for (size_t compIndex = 0; compIndex < componentBlocks.size(); ++compIndex) {
+                stream << componentBlocks[compIndex];
+                if (compIndex + 1 < componentBlocks.size()) {
+                    stream << ",\n";
+                } else {
+                    stream << "\n";
+                }
+            }
+            stream << "      }\n";
+        }
+
+        stream << "    }";
+        if (entityIndex + 1 < entities.size()) {
+            stream << ",\n";
+        } else {
+            stream << "\n";
         }
     }
 
@@ -2935,33 +2802,16 @@ std::string SceneSerializer::SerializeToString() const
 
 bool SceneSerializer::DeserializeFromString(Scene& scene, const std::string& data)
 {
-    // Unique temp path avoids races when multiple deserializations run concurrently.
-    // (Shared fixed name previously clobbered peer callers.)
-    namespace fs = std::filesystem;
-    const std::string sourceAssetPath = scene.GetSourceAssetPath();
-    const auto stamp = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-    const auto unique = std::to_string(stamp) + "_" +
-                        std::to_string(reinterpret_cast<std::uintptr_t>(&data));
-    const fs::path tempPath =
-        fs::temp_directory_path() / ("hephaestus_snapshot_" + unique + ".hpscene");
-
-    {
-        std::ofstream tempFile(tempPath, std::ios::binary | std::ios::trunc);
-        if (!tempFile.is_open()) {
-            return false;
-        }
-        tempFile.write(data.data(), static_cast<std::streamsize>(data.size()));
-        if (!tempFile.good()) {
-            tempFile.close();
-            fs::remove(tempPath);
-            return false;
-        }
+    // Parsed in memory; the scene keeps its authored source path (snapshots are not sources).
+    const auto start = std::chrono::steady_clock::now();
+    std::string error;
+    if (!DeserializeSceneText(scene, data, scene.GetName(), {}, error)) {
+        std::cerr << "[SceneSerializer] Failed to restore scene snapshot: " << error << "\n";
+        return false;
     }
-
-    const bool result = Deserialize(scene, tempPath);
-    scene.SetSourceAssetPath(sourceAssetPath);
-    std::error_code ec;
-    fs::remove(tempPath, ec);
-    return result;
+    std::cout << "[SceneSerializer] Deserialized snapshot in "
+              << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
+              << " ms\n";
+    return true;
 }
 

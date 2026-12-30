@@ -11,7 +11,7 @@
 
 namespace Hephaestus {
 
-class EngineFrameRenderer;
+class GpuMeshLibrary;
 
 enum class CharacterEditorItemKind {
     Character,
@@ -59,7 +59,7 @@ public:
     Entity FindSocketGizmo() const;
 
     void RebuildPreview();
-    bool BindPreview(EngineFrameRenderer* renderer, bool applyAssetDefaults, bool forceGpuReload,
+    bool BindPreview(GpuMeshLibrary* meshes, bool applyAssetDefaults, bool forceGpuReload,
                      std::string& outError);
     void SyncPreviewClipMetadata();
 

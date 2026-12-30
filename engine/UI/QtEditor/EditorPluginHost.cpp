@@ -4,6 +4,7 @@
 #include "EditorDockTitleBar.h"
 #include "EditorAssetServices.h"
 #include "EditorUndoCommand.h"
+#include "../../Animation/AnimatableProperties.h"
 #include "../../Analysis/LevelChecks.h"
 #include "../../Assets/AssetIntake.h"
 #include "../../Assets/AssetPathPolicy.h"
@@ -12,7 +13,7 @@
 #include "../../Core/EditorContext.h"
 #include "../../Core/EngineLog.h"
 #include "../../Core/ProjectContext.h"
-#include "../MaterialEditor/MaterialNodeDefinitions.h"
+#include "../../Material/MaterialNodeDefinitions.h"
 #include "../../Plugins/PluginSystem.h"
 #include "../../Construction/ConstructionSystem.h"
 #include "../../Navigation/NavMesh.h"
@@ -106,7 +107,7 @@ class EditorPluginHost::Context final : public Plugins::IPluginContext,
  public Plugins::ICommandService, public Plugins::IUIService, public Plugins::IAssetService,
  public Plugins::ISceneService, public Plugins::IUndoService, public Plugins::IProjectService,
  public Plugins::ISettingsService, public Plugins::IAutomationToolService, public Plugins::IMaterialNodeService,
- public Plugins::ILevelAnalysisService {
+ public Plugins::ILevelAnalysisService, public Plugins::IAnimatablePropertyService {
 public:
  Context(EditorPluginHost& h, Plugins::PluginManifest m):host(h),manifest(std::move(m)){}
  ~Context() override { host.RemoveOwner(manifest.id); }
@@ -118,6 +119,8 @@ public:
  Plugins::IAutomationToolService* AutomationTools()override{return host.toolBridge_?this:nullptr;}
  Plugins::IMaterialNodeService* MaterialNodes()override{return this;}
  Plugins::ILevelAnalysisService* LevelAnalysis()override{return this;}
+ Plugins::IAnimatablePropertyService* AnimatableProperties()override{return this;}
+ bool RegisterProperty(const Plugins::AnimatablePropertyDescriptor&d)override{return host.RegisterAnimatableProperty(manifest.id,d);}
  bool RegisterCheck(const Plugins::LevelCheckDescriptor&d)override{return host.RegisterLevelCheck(manifest.id,d);}
  bool RegisterNode(const Plugins::MaterialNodeDescriptor&d)override{return host.RegisterMaterialNode(manifest.id,d);}
  bool RegisterTool(const Plugins::AutomationToolDescriptor&d)override{std::string e;return host.toolBridge_&&host.toolBridge_->Register(manifest.id,d,e);}
@@ -294,6 +297,28 @@ bool EditorPluginHost::ImportAssetPack(const Plugins::AssetPackImportRequest& r,
 }
 void EditorPluginHost::PopulateContextMenu(const char*l,QMenu&m,const QString&){bool sep=false;for(auto&x:contextActions_)if(x->location==(l?l:""))if(auto*a=FindCommand(x->command)){if(!sep){m.addSeparator();sep=true;}m.addAction(a);}}
 void EditorPluginHost::PopulateAssetCreationMenu(QMenu&m,const QString&dir){for(auto&a:assetTypes_)if(a->create){auto*x=m.addAction(QString::fromStdString(a->name));QObject::connect(x,&QAction::triggered,&m,[p=a.get(),dir]{p->create(dir.toUtf8().constData(),p->userData);});}}
+std::vector<Hephaestus::AssetAutoImport::ExtraImporter> EditorPluginHost::AutoImporters() const
+{
+    std::vector<Hephaestus::AssetAutoImport::ExtraImporter> out;
+    for (const auto& importer : importers_) {
+        Hephaestus::AssetAutoImport::ExtraImporter extra;
+        extra.id = importer->id;
+        for (QString ext : QString::fromStdString(importer->extensions).split(QLatin1Char(';'), Qt::SkipEmptyParts)) {
+            ext = ext.trimmed().toLower();
+            if (ext.startsWith(QLatin1Char('*'))) ext.remove(0, 1);
+            if (!ext.startsWith(QLatin1Char('.'))) ext.prepend(QLatin1Char('.'));
+            extra.extensions.insert(ext.toStdString());
+        }
+        const Importer* raw = importer.get();
+        extra.import = [raw](const std::filesystem::path& source, const std::filesystem::path& folder) {
+            return raw->callback(QString::fromStdWString(source.wstring()).toUtf8().constData(),
+                                 QString::fromStdWString(folder.wstring()).toUtf8().constData(), raw->userData);
+        };
+        out.push_back(std::move(extra));
+    }
+    return out;
+}
+
 void EditorPluginHost::PopulateImporterMenu(QMenu&m,const QString&dir){for(auto&i:importers_){auto*x=m.addAction(QString::fromStdString(i->id));QObject::connect(x,&QAction::triggered,&m,[p=i.get(),dir]{QString filter=QStringLiteral("Supported files (%1)").arg(QString::fromStdString(p->extensions).replace(';',' '));QString source=QFileDialog::getOpenFileName(nullptr,QObject::tr("Import with %1").arg(QString::fromStdString(p->id)),{},filter);if(!source.isEmpty())p->callback(source.toUtf8().constData(),dir.toUtf8().constData(),p->userData);});}}
 QString EditorPluginHost::CustomAssetTypeId(const QString&p)const{auto e=QFileInfo(p).suffix().toLower();for(auto&a:assetTypes_)if(QString::fromStdString(a->extension).mid(1)==e)return QString::fromStdString(a->id);return{};}
 QString EditorPluginHost::CustomAssetDisplayName(const QString&p)const{auto id=CustomAssetTypeId(p);for(auto&a:assetTypes_)if(QString::fromStdString(a->id)==id)return QString::fromStdString(a->name);return{};}
@@ -578,7 +603,35 @@ bool EditorPluginHost::RegisterLevelCheck(const std::string& owner, const Plugin
     return true;
 }
 
-void EditorPluginHost::RemoveOwner(const std::string&o){MaterialEditor::UnregisterCustomNodes(o);Analysis::UnregisterLevelChecks(o);if(toolBridge_)toolBridge_->RemoveOwner(o);auto&docs=EditorAssetServices::Instance().Documents();for(const auto&doc:docs.ListAll())if(doc.kind==DocumentKind::Plugin)for(auto&a:assetTypes_)if(a->owner==o&&QString::fromStdString(a->extension).mid(1)==QFileInfo(QString::fromStdString(doc.portablePath)).suffix().toLower()){if(a->close)a->close(doc.portablePath.c_str(),a->userData);docs.Unregister(doc.portablePath);break;}for(auto i=headerButtons_.begin();i!=headerButtons_.end();)if((*i)->owner==o){delete (*i)->button.data();i=headerButtons_.erase(i);}else++i;for(auto i=panels_.begin();i!=panels_.end();)if(*i&&(*i)->property("hpPluginOwner").toString()==QString::fromStdString(o)){delete *i;i=panels_.erase(i);}else++i;for(auto i=commands_.begin();i!=commands_.end();)if((*i)->owner==o){delete(*i)->action;i=commands_.erase(i);}else++i;std::erase_if(assetTypes_,[&](auto&x){return x->owner==o;});std::erase_if(importers_,[&](auto&x){return x->owner==o;});std::erase_if(contextActions_,[&](auto&x){return x->owner==o;});std::erase_if(settings_,[&](auto&x){return x->owner==o;});}
+bool EditorPluginHost::RegisterAnimatableProperty(const std::string& owner, const Plugins::AnimatablePropertyDescriptor& d)
+{
+    if (d.structSize < sizeof(Plugins::AnimatablePropertyDescriptor) || !d.component || !*d.component || !d.path || !*d.path || !d.get ||
+        !d.set || static_cast<std::uint32_t>(d.kind) > static_cast<std::uint32_t>(Plugins::AnimatableValueKind::Int)) {
+        return false;
+    }
+    auto& registry = AnimatablePropertyRegistry::Instance();
+    if (registry.Find(d.component, d.path)) return false; // never replace the engine's or another plugin's
+    AnimatableProperty p;
+    p.component = d.component;
+    p.path = d.path;
+    p.displayName = d.displayName ? d.displayName : d.path;
+    p.kind = static_cast<AnimValueKind>(d.kind); // the same order as AnimValueKind up to Int
+    p.unit = d.unit ? d.unit : "";
+    p.hasRange = d.hasRange;
+    p.minimum = d.minimum;
+    p.maximum = d.maximum;
+    const auto get = d.get;
+    const auto set = d.set;
+    void* user = d.userData;
+    // ISceneService ids are the entity handle plus one.
+    p.get = [get, user](Entity& e, AnimValue& v) { return get(user, static_cast<std::uint64_t>(static_cast<entt::entity>(e)) + 1, v.data()); };
+    p.set = [set, user](Entity& e, const AnimValue& v) { return set(user, static_cast<std::uint64_t>(static_cast<entt::entity>(e)) + 1, v.data()); };
+    if (!registry.Register(std::move(p))) return false;
+    animatableProperties_.push_back({owner, std::string(d.component), std::string(d.path)});
+    return true;
+}
+
+void EditorPluginHost::RemoveOwner(const std::string&o){for(auto i=animatableProperties_.begin();i!=animatableProperties_.end();){if(i->owner==o){AnimatablePropertyRegistry::Instance().Unregister(i->component,i->path);i=animatableProperties_.erase(i);}else++i;}MaterialEditor::UnregisterCustomNodes(o);Analysis::UnregisterLevelChecks(o);if(toolBridge_)toolBridge_->RemoveOwner(o);auto&docs=EditorAssetServices::Instance().Documents();for(const auto&doc:docs.ListAll())if(doc.kind==DocumentKind::Plugin)for(auto&a:assetTypes_)if(a->owner==o&&QString::fromStdString(a->extension).mid(1)==QFileInfo(QString::fromStdString(doc.portablePath)).suffix().toLower()){if(a->close)a->close(doc.portablePath.c_str(),a->userData);docs.Unregister(doc.portablePath);break;}for(auto i=headerButtons_.begin();i!=headerButtons_.end();)if((*i)->owner==o){delete (*i)->button.data();i=headerButtons_.erase(i);}else++i;for(auto i=panels_.begin();i!=panels_.end();)if(*i&&(*i)->property("hpPluginOwner").toString()==QString::fromStdString(o)){delete *i;i=panels_.erase(i);}else++i;for(auto i=commands_.begin();i!=commands_.end();)if((*i)->owner==o){delete(*i)->action;i=commands_.erase(i);}else++i;std::erase_if(assetTypes_,[&](auto&x){return x->owner==o;});std::erase_if(importers_,[&](auto&x){return x->owner==o;});std::erase_if(contextActions_,[&](auto&x){return x->owner==o;});std::erase_if(settings_,[&](auto&x){return x->owner==o;});}
 
 } // namespace Hephaestus::QtEditor
 #endif

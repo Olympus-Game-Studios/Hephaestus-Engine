@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec3 inColor;
@@ -13,9 +14,12 @@ layout(std140, set = 0, binding = 0) uniform UBO {
     float padding1;
 } ubo;
 
+// Depth-layer transform applied after the instance's own (see triangle.vert).
 layout(push_constant) uniform PushConstants {
-    mat4 model;
+    mat4 layer;
 } pc;
+
+#include "instance_common.glsl"
 
 layout(std140, set = 0, binding = 2) uniform LightingUBO {
     mat4 dirLightViewProj;
@@ -49,6 +53,10 @@ layout(location = 2) out vec3 fragColor;
 layout(location = 3) out vec2 fragTexCoord;
 layout(location = 4) out vec4 fragLightSpacePos;
 layout(location = 5) flat out vec3 fragObjectPos;
+layout(location = 6) out vec2 fragLightmapUV;
+layout(location = 7) flat out mat3 fragNormalMatrix; // surface detail maps hold object-space normals
+
+layout(constant_id = 1) const bool EXTENDED_LIGHTING = false; // as triangle.frag has it
 
 mat4 skinMatrix() {
     return inWeights.x * bones.boneMats[inJoints.x] +
@@ -58,18 +66,21 @@ mat4 skinMatrix() {
 }
 
 void main() {
+    mat4 model = pc.layer * instanceRows.rows[currentInstanceRow()].model;
     mat4 skin = skinMatrix();
     vec4 localPos = skin * vec4(inPosition, 1.0);
-    vec4 worldPos = pc.model * localPos;
+    vec4 worldPos = model * localPos;
     gl_Position = ubo.proj * ubo.view * worldPos;
 
     fragWorldPos = worldPos.xyz;
     fragLightSpacePos = lighting.dirLightViewProj * worldPos;
-    fragObjectPos = pc.model[3].xyz;
+    fragObjectPos = model[3].xyz;
 
-    mat3 skinnedNormal = mat3(pc.model) * mat3(skin);
+    mat3 skinnedNormal = mat3(model) * mat3(skin);
     fragNormal = normalize(skinnedNormal * inNormal);
 
     fragColor = inColor;
     fragTexCoord = inTexCoord;
+    fragLightmapUV = vec2(0.0);
+    if (EXTENDED_LIGHTING) fragNormalMatrix = mat3(1.0); // skinned meshes have no surface detail maps
 }

@@ -69,10 +69,18 @@ public:
         return false;
     }
     [[nodiscard]] virtual Json GetViewportState() const { return {{"available", false}}; }
+    // The renderer's last-frame statistics (Gfx/FrameStatsJson.h); empty when the host has no renderer.
+    [[nodiscard]] virtual Json GetRenderStats() const { return Json::object(); }
     [[nodiscard]] virtual Json GetViewportCamera() const { return Json::object(); }
     virtual bool SetViewportCamera(const Json&, std::string& outError)
     {
         outError = "Viewport camera is unavailable";
+        return false;
+    }
+    /// Pilot a camera with the viewport (null stops).
+    virtual bool PilotCamera(entt::entity, std::string& outError)
+    {
+        outError = "Piloting a camera is unavailable";
         return false;
     }
     virtual bool FocusEntities(const std::vector<entt::entity>&, std::string& outError)
@@ -93,6 +101,38 @@ public:
     // True means finished (either pixels or error); false means still pending.
     virtual bool PollViewportCapture(ViewportPixels&, std::string&) { return false; }
     virtual void CancelViewportCapture() {}
+    // Renderer device capabilities, memory and frame statistics; {"available": false} without a renderer.
+    [[nodiscard]] virtual Json GetRendererDiagnostics(bool /*detailed*/) const { return {{"available", false}}; }
+    [[nodiscard]] virtual std::uint64_t RenderedFrameCount() const { return 0; }
+    // Percentiles over rendered frames [firstFrame, firstFrame + frameCount).
+    [[nodiscard]] virtual Json GetRendererProfile(std::uint64_t /*firstFrame*/, std::uint64_t /*frameCount*/) const
+    {
+        return {{"available", false}};
+    }
+    // Main-view camera culling: "off", "linear" or "spatial".
+    virtual bool SetRendererVisibilityMode(std::string_view /*mode*/, std::string& outError)
+    {
+        outError = "RendererUnavailable: no initialized renderer";
+        return false;
+    }
+    // Automatic instancing of compatible draws (off: one draw per instance, for comparisons).
+    virtual bool SetRendererInstancing(bool /*enabled*/, std::string& outError)
+    {
+        outError = "RendererUnavailable: no initialized renderer";
+        return false;
+    }
+    // Persistent resolved materials (off: every record's materials resolved and built every frame, for comparisons).
+    virtual bool SetRendererMaterialCache(bool /*enabled*/, std::string& outError)
+    {
+        outError = "RendererUnavailable: no initialized renderer";
+        return false;
+    }
+    // Per-view shadow caster culling: "off", "linear" or "spatial".
+    virtual bool SetRendererShadowCulling(std::string_view /*mode*/, std::string& outError)
+    {
+        outError = "RendererUnavailable: no initialized renderer";
+        return false;
+    }
     virtual bool PrepareEditorMutation(std::string_view, std::string& outError)
     {
         outError = "Editor mutation is unavailable for this host";

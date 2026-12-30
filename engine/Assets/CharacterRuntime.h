@@ -1,12 +1,13 @@
 /**
  * @file CharacterRuntime.h
- * @brief Shared .hpcharacter load + CharacterComponent bind (editor and game).
+ * @brief Shared .hecharacter load + CharacterComponent bind (editor and game).
  */
 
 #pragma once
 
 #include "CharacterAsset.h"
 #include "SkeletalModelImporter.h"
+#include "MeshAsset.h"
 #include "../Animation/AnimationClip.h"
 #include "../Animation/Skeleton.h"
 
@@ -22,7 +23,7 @@ class Scene;
 
 namespace Hephaestus {
 
-class EngineFrameRenderer;
+class GpuMeshLibrary;
 
 struct CharacterRuntimeData {
     CharacterAsset asset;
@@ -56,7 +57,7 @@ public:
 
     static void Invalidate(const std::string& portableCharacterPath);
     static void InvalidateAll();
-    static void InvalidateGpuMeshes(EngineFrameRenderer* renderer,
+    static void InvalidateGpuMeshes(GpuMeshLibrary* meshes,
                                     const std::string& portableCharacterPath);
 
     /// Bind CPU playback state and stamp a runtime-generated MeshRenderer.
@@ -69,7 +70,7 @@ public:
     /// Upload skinned GPU mesh for an already-bound character. No-op if renderer is null.
     static bool UploadVisual(Entity entity,
                              const std::filesystem::path& projectRoot,
-                             EngineFrameRenderer* renderer,
+                             GpuMeshLibrary* meshes,
                              std::string& outError,
                              bool forceReload = false);
 
@@ -77,12 +78,16 @@ public:
     /// Already-bound entities are not rebound so clip playback is preserved.
     static bool BindScene(Scene& scene,
                           const std::filesystem::path& projectRoot,
-                          EngineFrameRenderer* renderer);
+                          GpuMeshLibrary* meshes);
 
     static bool FindSocket(const std::string& portableCharacterPath,
                            const std::string& socketName,
                            CharacterSocket& outSocket,
                            std::string& outError);
+
+    /// What UploadVisual gives the renderer for each part (the build's cook prepares the same parts' levels).
+    static std::vector<SkinnedVertex> GpuVertices(const SkinnedMeshPart& part);
+    static std::vector<MeshData::Submesh> GpuSubmeshes(const SkinnedMeshPart& part, int slotBase);
 
     /// Calls fn with the skinned meshes of a loaded character; false when it is not loaded.
     static bool VisitSkinnedMeshes(const std::string& portableCharacterPath,

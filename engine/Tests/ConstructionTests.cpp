@@ -1282,12 +1282,12 @@ KitDefinition TestKit()
     KitDefinition kit;
     kit.name = "Test";
     kit.pieces = {
-        {"assets/kit/Wall2.hpprefab", "wall", 2.0f, 0.05f, 0.0f, 0.0f},
-        {"assets/kit/Wall1.hpprefab", "wall", 1.0f, 0.05f, 0.0f, 0.0f},
-        {"assets/kit/Filler.hpprefab", "filler", 0.5f, 0.5f, 0.0f, 0.0f},
-        {"assets/kit/Corner.hpprefab", "corner", 0.2f, 0.0f, 0.0f, 0.0f},
-        {"assets/kit/Door.hpprefab", "door", 1.6f, 0.0f, 1.0f, 1.4f},
-        {"assets/kit/Wall2Vent.hpprefab", "wall", 2.0f, 0.05f, 0.0f, 0.0f, true},
+        {"assets/kit/Wall2.heprefab", "wall", 2.0f, 0.05f, 0.0f, 0.0f},
+        {"assets/kit/Wall1.heprefab", "wall", 1.0f, 0.05f, 0.0f, 0.0f},
+        {"assets/kit/Filler.heprefab", "filler", 0.5f, 0.5f, 0.0f, 0.0f},
+        {"assets/kit/Corner.heprefab", "corner", 0.2f, 0.0f, 0.0f, 0.0f},
+        {"assets/kit/Door.heprefab", "door", 1.6f, 0.0f, 1.0f, 1.4f},
+        {"assets/kit/Wall2Vent.heprefab", "wall", 2.0f, 0.05f, 0.0f, 0.0f, true},
     };
     return kit;
 }
@@ -1345,7 +1345,7 @@ void TestKits()
           "the kit never picks a variant by itself, and every spot is named");
 
     ConstructionShapeComponent swapped = room;
-    swapped.kitSwaps = {{panelSlot, "assets/kit/Wall2Vent.hpprefab"}, {"0:c", "assets/kit/Wall1.hpprefab"}};
+    swapped.kitSwaps = {{panelSlot, "assets/kit/Wall2Vent.heprefab"}, {"0:c", "assets/kit/Wall1.heprefab"}};
     auto shownAt = [](const KitFillResult& result, const std::string& slot) -> const KitPiece* {
         for (const KitPlacement& placement : result.placements) {
             if (placement.slot == slot) return placement.piece;
@@ -1383,11 +1383,11 @@ void TestKits()
         prefab.nodes.push_back(root);
         PrefabSerializer::Serialize(prefab, project / piece.prefab, error);
     }
-    SaveKit(project / "assets/kit/Test.hpkit", kit, error);
+    SaveKit(project / "assets/kit/Test.hekit", kit, error);
     PrefabOverrideSystem::SetProjectRoot(project);
     PrefabOverrideSystem::InvalidateAssetCache();
     AABB measured;
-    Check(MeasurePiece("assets/kit/Wall2.hpprefab", measured, error) && std::fabs(measured.max.x - measured.min.x - 2.0f) < 1e-4f &&
+    Check(MeasurePiece("assets/kit/Wall2.heprefab", measured, error) && std::fabs(measured.max.x - measured.min.x - 2.0f) < 1e-4f &&
               std::fabs(measured.max.y - 3.0f) < 1e-4f,
           "a piece prefab is measured from its meshes (" + error + ")");
 
@@ -1400,7 +1400,7 @@ void TestKits()
     system.Update(scene);
     const size_t bareIndices = fake.lastIndices;
     const int bareGenerated = CountGenerated(scene);
-    dressed.GetComponent<ConstructionShapeComponent>().kit = "assets/kit/Test.hpkit";
+    dressed.GetComponent<ConstructionShapeComponent>().kit = "assets/kit/Test.hekit";
     system.Update(scene);
     const size_t dressedIndices = fake.lastIndices;
     KitSummary summary;
@@ -1423,7 +1423,7 @@ void TestKits()
           "only the floor of the blockout is still drawn, and its collision stays");
 
     const std::string saved = SceneSerializer(scene).SerializeToString();
-    Check(saved.find("\"kit\": \"assets/kit/Test.hpkit\"") != std::string::npos && saved.find("Kit wall") == std::string::npos,
+    Check(saved.find("\"kit\": \"assets/kit/Test.hekit\"") != std::string::npos && saved.find("Kit wall") == std::string::npos,
           "the scene saves the kit, not the pieces");
     Scene loaded("Loaded");
     SceneSerializer::DeserializeFromString(loaded, saved);
@@ -1444,7 +1444,7 @@ void TestKits()
     Check(left == 0 && fake.lastIndices == bareIndices, "removing the kit brings the blockout walls back");
 
     // A preview dresses the room see-through without changing it, until it is accepted or cleared.
-    system.SetKitPreview(dressed, "assets/kit/Test.hpkit");
+    system.SetKitPreview(dressed, "assets/kit/Test.hekit");
     system.Update(scene);
     int ghosts = 0;
     int previewEntities = 0;
@@ -1466,9 +1466,9 @@ void TestKits()
         ++afterCancel;
     }
     Check(afterCancel == 0 && system.KitPreview(dressed).empty(), "cancelling a preview removes its pieces");
-    system.SetKitPreview(dressed, "assets/kit/Test.hpkit");
+    system.SetKitPreview(dressed, "assets/kit/Test.hekit");
     system.Update(scene);
-    dressed.GetComponent<ConstructionShapeComponent>().kit = "assets/kit/Test.hpkit";
+    dressed.GetComponent<ConstructionShapeComponent>().kit = "assets/kit/Test.hekit";
     system.SetKitPreview(dressed, std::string());
     system.Update(scene);
     int solidPieces = 0;
@@ -1482,8 +1482,8 @@ void TestKits()
     system.Update(scene);
 
     auto& dressedShape = dressed.GetComponent<ConstructionShapeComponent>();
-    dressedShape.kit = "assets/kit/Test.hpkit";
-    dressedShape.kitSwaps = {{panelSlot, "assets/kit/Wall2Vent.hpprefab"}};
+    dressedShape.kit = "assets/kit/Test.hekit";
+    dressedShape.kitSwaps = {{panelSlot, "assets/kit/Wall2Vent.heprefab"}};
     system.Update(scene);
     KitSlotInfo slotInfo;
     int slotEntities = 0;
@@ -1491,7 +1491,7 @@ void TestKits()
         slotEntities += scene.GetRegistry().get<ConstructionGeneratedComponent>(handle).kitSlot == panelSlot ? 1 : 0;
     }
     Check(system.Kit(dressed, summary) && summary.swapped == 1 && system.KitSlot(dressed, panelSlot, slotInfo) &&
-              slotInfo.prefab == "assets/kit/Wall2Vent.hpprefab" && slotInfo.kitChoice == "assets/kit/Wall2.hpprefab" &&
+              slotInfo.prefab == "assets/kit/Wall2Vent.heprefab" && slotInfo.kitChoice == "assets/kit/Wall2.heprefab" &&
               slotInfo.choices.size() == 2 && slotEntities > 0,
           "a swap in the scene places the variant, and its entities know their spot");
     const std::string swappedScene = SceneSerializer(scene).SerializeToString();

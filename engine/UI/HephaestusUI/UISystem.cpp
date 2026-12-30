@@ -52,8 +52,8 @@ void UISystem::Update(UIContext& context) {
 void UISystem::Render(UIRenderer& renderer) const {
     renderer.SetScale(m_Scale);
     for (const std::shared_ptr<UIScreen>& screen : m_Screens) {
-        if (!screen || !screen->IsVisible()) {
-            continue;
+        if (!screen || !screen->IsVisible() || screen->IsRenderTarget()) {
+            continue; // a render target's screen is drawn off-screen by its own Update
         }
         screen->Draw(renderer);
     }

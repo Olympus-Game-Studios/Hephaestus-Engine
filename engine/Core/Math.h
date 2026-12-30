@@ -15,6 +15,7 @@ struct Vec3 {
     float x, y, z; 
     Vec3() : x(0), y(0), z(0) {}
     Vec3(float x, float y, float z) : x(x), y(y), z(z) {}
+    bool operator==(const Vec3&) const = default;
 };
 
 // Simple 4D vector
@@ -413,6 +414,29 @@ struct AABB {
     }
 };
 
+// True when the box, transformed by clip (projection * view * model), lies wholly outside one clip plane. The
+// near plane is tested as -w so the check holds for both [0, w] and [-w, w] depth conventions.
+// planes: 6 tests near and far too; 4 only the sides (shadow casters in front of a cascade still cast into it).
+inline bool AabbOutsideClip(const Mat4& clip, const AABB& box, int planes = 6)
+{
+    int outside[6] = {};
+    for (int corner = 0; corner < 8; ++corner) {
+        const Vec4 p = Mat4::TransformVec4(clip, Vec4(corner & 1 ? box.max.x : box.min.x,
+                                                       corner & 2 ? box.max.y : box.min.y,
+                                                       corner & 4 ? box.max.z : box.min.z, 1.0f));
+        outside[0] += p.x < -p.w;
+        outside[1] += p.x > p.w;
+        outside[2] += p.y < -p.w;
+        outside[3] += p.y > p.w;
+        outside[4] += p.z < -p.w;
+        outside[5] += p.z > p.w;
+    }
+    for (int plane = 0; plane < planes; ++plane) {
+        if (outside[plane] == 8) return true;
+    }
+    return false;
+}
+
 // Number of shadow cascades for CSM
 static constexpr int CSM_CASCADE_COUNT = 4;
 
@@ -502,11 +526,13 @@ inline Mat4 ComputeCascadeShadowVP(
 }
 
 // Compute cascade split distances using practical split scheme (log/linear blend)
-inline void ComputeCascadeSplits(float nearPlane, float farPlane, float splits[CSM_CASCADE_COUNT + 1], float lambda = 0.75f)
+// over `count` cascades; the splits after them repeat the last one.
+inline void ComputeCascadeSplits(float nearPlane, float farPlane, float splits[CSM_CASCADE_COUNT + 1],
+                                 int count = CSM_CASCADE_COUNT, float lambda = 0.75f)
 {
     splits[0] = nearPlane;
     for (int i = 1; i <= CSM_CASCADE_COUNT; i++) {
-        float p = static_cast<float>(i) / static_cast<float>(CSM_CASCADE_COUNT);
+        float p = static_cast<float>(i < count ? i : count) / static_cast<float>(count);
         float logSplit = nearPlane * std::pow(farPlane / nearPlane, p);
         float linSplit = nearPlane + (farPlane - nearPlane) * p;
         splits[i] = lambda * logSplit + (1.0f - lambda) * linSplit;

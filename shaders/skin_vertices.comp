@@ -1,0 +1,38 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+
+// Poses a skinned mesh's positions so the scene acceleration structure can hold it (engine/Gfx/ProbeRayTracer.cpp).
+// Same weighted bone sum as shaders/triangle_skinned.vert.
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Source { uint words[]; };  // SkinnedVertex, 17 words
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Bones { mat4 boneMats[128]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Posed { float positions[]; };
+
+layout(push_constant) uniform Push {
+    Source source;
+    Bones bones;
+    Posed posed;
+    uint vertexCount;
+} pc;
+
+mat4 bone(uint index) {
+    return pc.bones.boneMats[min(index, 127u)];
+}
+
+void main() {
+    uint v = gl_GlobalInvocationID.x;
+    if (v >= pc.vertexCount) return;
+    uint base = v * 17u;
+    vec4 position = vec4(uintBitsToFloat(pc.source.words[base]), uintBitsToFloat(pc.source.words[base + 1u]),
+                         uintBitsToFloat(pc.source.words[base + 2u]), 1.0);
+    uint joints01 = pc.source.words[base + 11u], joints23 = pc.source.words[base + 12u];
+    vec4 weights = vec4(uintBitsToFloat(pc.source.words[base + 13u]), uintBitsToFloat(pc.source.words[base + 14u]),
+                        uintBitsToFloat(pc.source.words[base + 15u]), uintBitsToFloat(pc.source.words[base + 16u]));
+    vec3 p = (weights.x * (bone(joints01 & 0xFFFFu) * position) + weights.y * (bone(joints01 >> 16u) * position) +
+              weights.z * (bone(joints23 & 0xFFFFu) * position) + weights.w * (bone(joints23 >> 16u) * position)).xyz;
+    pc.posed.positions[v * 3u] = p.x;
+    pc.posed.positions[v * 3u + 1u] = p.y;
+    pc.posed.positions[v * 3u + 2u] = p.z;
+}

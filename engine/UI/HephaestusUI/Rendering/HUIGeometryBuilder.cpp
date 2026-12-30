@@ -1,5 +1,6 @@
 #include "HUIGeometryBuilder.h"
 
+#include "../UIPath.h"
 #include "../../../Core/AppPaths.h"
 
 #include <algorithm>
@@ -75,6 +76,8 @@ UIBatchData HUIGeometryBuilder::Build(const std::vector<UIDrawCommand>& commands
                       resolveTexture);
         } else if (const auto* textCmd = std::get_if<UIDrawTextCommand>(&command)) {
             EmitText(*textCmd, fonts);
+        } else if (const auto* pathCmd = std::get_if<UIDrawPathCommand>(&command)) {
+            EmitPath(*pathCmd);
         } else if (std::get_if<UIPushClipRectCommand>(&command)) {
             const auto& push = std::get<UIPushClipRectCommand>(command);
             // Intersect with the currently active clip (Qt IntersectClip semantics).
@@ -107,12 +110,7 @@ UIBatchData HUIGeometryBuilder::Build(const std::vector<UIDrawCommand>& commands
 // Quad emission
 // ─────────────────────────────────────────────────────────────────────────────
 
-void HUIGeometryBuilder::EmitQuad(const UIRect& rect, float u0, float v0, float u1, float v1,
-                                  const UIColor& color, float opacity, float cornerRadius,
-                                  int32_t textureSlot, int zOrder) {
-    if (rect.width <= 0.0f || rect.height <= 0.0f) return;
-    if (color.a * opacity <= 0.0f) return;
-
+void HUIGeometryBuilder::UseBatch(int32_t textureSlot, int zOrder) {
     const UIRect scissor = CurrentClip();
     if (!m_HasBatch || m_CurrentBatch.textureSlot != textureSlot ||
         !SameRect(m_CurrentBatch.scissor, scissor)) {
@@ -127,6 +125,15 @@ void HUIGeometryBuilder::EmitQuad(const UIRect& rect, float u0, float v0, float 
         m_CurrentBatch.zOrder = zOrder;
         m_HasBatch = true;
     }
+}
+
+void HUIGeometryBuilder::EmitQuad(const UIRect& rect, float u0, float v0, float u1, float v1,
+                                  const UIColor& color, float opacity, float cornerRadius,
+                                  int32_t textureSlot, int zOrder) {
+    if (rect.width <= 0.0f || rect.height <= 0.0f) return;
+    if (color.a * opacity <= 0.0f) return;
+
+    UseBatch(textureSlot, zOrder);
 
     const float x0 = rect.x;
     const float y0 = rect.y;
@@ -289,7 +296,8 @@ std::vector<std::string> HUIFontSearchPaths(const std::string& projectRoot) {
     return paths;
 }
 
-UITextMeasure MeasureHUIText(const std::string& projectRoot, const std::string& text, const UIFontKey& key) {
+UITextMeasure MeasureHUIText(const std::string& projectRoot, const std::string& text, const UIFontKey& key,
+                             float letterSpacing) {
     // Layout only (no GPU); one atlas per font, kept for the life of the process.
     static std::unordered_map<UIFontKey, std::unique_ptr<UIFontAtlas>, UIFontKeyHash> atlases;
     auto& atlas = atlases[key];
@@ -304,7 +312,7 @@ UITextMeasure MeasureHUIText(const std::string& projectRoot, const std::string& 
     if (!atlas->IsLoaded()) {
         return {};
     }
-    const UITextLayoutResult layout = atlas->LayoutText(text, 0.0f, false);
+    const UITextLayoutResult layout = atlas->LayoutText(text, 0.0f, false, letterSpacing);
     UITextMeasure measure;
     bool anyInk = false;
     for (const UITextLineLayout& line : layout.lines) {
@@ -367,7 +375,6 @@ void HUIGeometryBuilder::EmitImage(const UIRect& rect, const std::string& imageI
 
 void HUIGeometryBuilder::EmitText(const UIDrawTextCommand& command, IFontAtlasProvider& fonts) {
     if (command.text.empty()) return;
-    if (command.opacity <= 0.0f) return;
     if (command.rect.width <= 0.0f || command.rect.height <= 0.0f) return;
 
     UIFontKey key;
@@ -382,10 +389,12 @@ void HUIGeometryBuilder::EmitText(const UIDrawTextCommand& command, IFontAtlasPr
     }
 
     const float maxWidth = command.wordWrap ? command.rect.width : 0.0f;
-    UITextLayoutResult layout = atlas->LayoutText(command.text, maxWidth, command.wordWrap);
+    UITextLayoutResult layout = atlas->LayoutText(command.text, maxWidth, command.wordWrap, command.letterSpacing);
     if (!layout.ok || layout.lines.empty()) {
         return;
     }
+    // Invisible text (a title before it fades in) still keeps its font and glyphs ready, so it shows without a stall.
+    if (command.opacity <= 0.0f) return;
 
     const float totalHeight = layout.lineHeight * static_cast<float>(layout.lines.size());
     float startBaselineY = command.rect.y + (command.rect.height - totalHeight) * 0.5f + layout.ascent;
@@ -433,6 +442,52 @@ void HUIGeometryBuilder::EmitText(const UIDrawTextCommand& command, IFontAtlasPr
             emitGlyph(glyph, startX, baselineY, command.textColor);
         }
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Path commands (filled outlines)
+// ─────────────────────────────────────────────────────────────────────────────
+
+void HUIGeometryBuilder::EmitPath(const UIDrawPathCommand& command) {
+    const UIPathGeometry* geometry = command.geometry.get();
+    if (!geometry || geometry->indices.empty()) return;
+    if (command.color.a * command.opacity <= 0.0f) return;
+
+    UseBatch(-1, command.zOrder);
+
+    // The fill is inset half a pixel and a one-pixel fringe fades from there to half a pixel outside: the same ramp
+    // the rounded-rect SDF gives (clamp(0.5 - distance)), so path edges match panel edges.
+    const auto base = static_cast<uint32_t>(m_Data.vertices.size());
+    const UIColor clear{command.color.r, command.color.g, command.color.b, 0.0f};
+    for (std::size_t i = 0; i < geometry->points.size(); ++i) {
+        const UIVec2& p = geometry->points[i];
+        const UIVec2& n = geometry->outward[i];
+        const float x = command.origin.x + p.x * command.scale;
+        const float y = command.origin.y + p.y * command.scale;
+        UIVertex inner;
+        inner.SetPos(x - n.x * 0.5f, y - n.y * 0.5f);
+        inner.SetColor(command.color, command.opacity);
+        UIVertex outer;
+        outer.SetPos(x + n.x * 0.5f, y + n.y * 0.5f);
+        outer.SetColor(clear);
+        m_Data.vertices.push_back(inner);
+        m_Data.vertices.push_back(outer);
+    }
+
+    const std::size_t firstIndex = m_Data.indices.size();
+    for (const uint32_t index : geometry->indices) {
+        m_Data.indices.push_back(base + index * 2);
+    }
+    for (std::size_t c = 0; c < geometry->contourStarts.size(); ++c) {
+        const uint32_t start = geometry->contourStarts[c];
+        const uint32_t count = geometry->contourSizes[c];
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t i0 = base + (start + k) * 2;
+            const uint32_t i1 = base + (start + (k + 1) % count) * 2;
+            m_Data.indices.insert(m_Data.indices.end(), {i0, i1, i1 + 1, i0, i1 + 1, i0 + 1});
+        }
+    }
+    m_CurrentBatch.indexCount += static_cast<uint32_t>(m_Data.indices.size() - firstIndex);
 }
 
 } // namespace Hephaestus::HephaestusUI

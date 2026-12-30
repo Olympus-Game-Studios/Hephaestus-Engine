@@ -6,6 +6,7 @@
 #include "EngineLog.h"
 #include "AppConfig.h"
 #include "AppPaths.h"
+#include "ApplicationIdentity.h"
 
 #include <algorithm>
 #include <chrono>
@@ -19,11 +20,13 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <streambuf>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -198,6 +201,19 @@ void NotifySubscribers(const EngineLogEntry& entry,
 }
 
 #ifdef _WIN32
+// "module.dll+0x1a2b" for a code address, so a crash line can be symbolized offline against the module's PDB.
+void AppendCodeAddress(std::ostringstream& oss, uintptr_t address)
+{
+    HMODULE module = nullptr;
+    char path[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(address), &module) && module) {
+        GetModuleFileNameA(module, path, MAX_PATH);
+    }
+    const char* name = std::strrchr(path, '\\');
+    oss << (name ? name + 1 : path) << "+0x" << std::hex << (address - reinterpret_cast<uintptr_t>(module));
+}
+
 LONG WINAPI UnhandledExceptionFilter(EXCEPTION_POINTERS* info)
 {
     DWORD code = info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionCode : 0;
@@ -207,8 +223,34 @@ LONG WINAPI UnhandledExceptionFilter(EXCEPTION_POINTERS* info)
 
     std::ostringstream oss;
     oss << "Unhandled SEH exception 0x" << std::hex << code
-        << " at 0x" << reinterpret_cast<uintptr_t>(address);
+        << " at 0x" << reinterpret_cast<uintptr_t>(address) << " (";
+    AppendCodeAddress(oss, reinterpret_cast<uintptr_t>(address));
+    oss << ")";
     EngineLog::Fatal(oss.str());
+#if defined(_M_X64)
+    // Faulting thread's stack, unwound from the exception context with the modules' unwind tables.
+    if (info && info->ContextRecord) {
+        oss.str(std::string());
+        oss << "Faulting thread stack:";
+        CONTEXT context = *info->ContextRecord;
+        for (int frame = 0; frame < 24 && context.Rip; ++frame) {
+            oss << "\n    #" << std::dec << frame << ' ';
+            AppendCodeAddress(oss, context.Rip);
+            DWORD64 imageBase = 0;
+            PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(context.Rip, &imageBase, nullptr);
+            if (!function) {
+                context.Rip = *reinterpret_cast<DWORD64*>(context.Rsp);  // leaf function: return address on top
+                context.Rsp += 8;
+                continue;
+            }
+            void* handlerData = nullptr;
+            DWORD64 establisherFrame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, context.Rip, function, &context, &handlerData,
+                             &establisherFrame, nullptr);
+        }
+        EngineLog::Fatal(oss.str());
+    }
+#endif
     EngineLog::Shutdown();
 
     if (g_PreviousExceptionFilter) {
@@ -258,12 +300,12 @@ bool EngineLog::Initialize(const char* applicationName, int argc, char** argv)
             exeDir = std::filesystem::current_path(ec);
         }
 
-        const std::filesystem::path localData = LocalAppDataFor(HEPHAESTUS_ORGANIZATION);
+        const ApplicationIdentity& identity = CurrentApplicationIdentity();
         const std::filesystem::path logRoot =
-            localData.empty() ? LogRootFor(exeDir) : localData / "Logs";
+            identity.logDirectory.empty() ? LogRootFor(exeDir) : identity.logDirectory;
         std::error_code logDirError;
         std::filesystem::create_directories(logRoot, logDirError);
-        g_LogPath = logRoot / "hephaestus.log";
+        g_LogPath = logRoot / identity.logFileName;
         g_File.open(g_LogPath, std::ios::out | std::ios::trunc);
         if (!g_File.is_open()) {
             std::cerr << "[EngineLog] Failed to open " << PathToUtf8(g_LogPath) << std::endl;
@@ -465,12 +507,9 @@ void EngineLog::LogEnvironment(int argc, char** argv)
 {
     Info("---- Startup diagnostics ----");
 
-#ifdef HEPHAESTUS_VERSION_STRING
-    Info(std::string("Version: ") + HEPHAESTUS_VERSION_STRING);
-#endif
-#ifdef HEPHAESTUS_APP_NAME
-    Info(std::string("App: ") + HEPHAESTUS_APP_NAME);
-#endif
+    const ApplicationIdentity& identity = CurrentApplicationIdentity();
+    Info("Version: " + identity.version);
+    Info("App: " + identity.name);
 
 #ifdef _WIN32
     Info(std::string("PID: ") + std::to_string(GetCurrentProcessId()));
@@ -567,22 +606,34 @@ void EngineLog::LogEnvironment(int argc, char** argv)
         }
     }
 
-    const std::filesystem::path filesToCheck[] = {
-        exeDir / "Qt6Core.dll",
-        exeDir / "Qt6Gui.dll",
-        exeDir / "Qt6Widgets.dll",
-        exeDir / "Qt6Svg.dll",
-        exeDir / "platforms" / "qwindows.dll",
-        exeDir / "vulkan-1.dll"
+    const auto modulePath = [](HMODULE module) {
+        wchar_t buffer[MAX_PATH * 4] = {};
+        const DWORD length = GetModuleFileNameW(module, buffer, static_cast<DWORD>(std::size(buffer)));
+        return std::filesystem::path(std::wstring(buffer, length));
     };
-    for (const auto& path : filesToCheck) {
-        Info(std::string(FileExists(path) ? "Found: " : "Missing: ") + PathToUtf8(path));
+    bool qtGuiDebug = false;
+    bool qtGuiLoaded = false;
+    const wchar_t* qtModules[] = {L"Qt6Core.dll", L"Qt6Cored.dll", L"Qt6Gui.dll", L"Qt6Guid.dll",
+                                  L"Qt6Widgets.dll", L"Qt6Widgetsd.dll", L"Qt6Svg.dll", L"Qt6Svgd.dll"};
+    for (const wchar_t* name : qtModules) {
+        if (HMODULE module = GetModuleHandleW(name)) {
+            Info("Loaded: " + PathToUtf8(modulePath(module)));
+            if (std::wstring_view(name).starts_with(L"Qt6Gui")) {
+                qtGuiLoaded = true;
+                qtGuiDebug = std::wstring_view(name) == L"Qt6Guid.dll";
+            }
+        }
+    }
+    if (qtGuiLoaded) {
+        const std::filesystem::path platform = exeDir / "platforms" / (qtGuiDebug ? "qwindowsd.dll" : "qwindows.dll");
+        Info(std::string(FileExists(platform) ? "Found: " : "Missing: ") + PathToUtf8(platform));
     }
 
-    HMODULE vulkan = LoadLibraryW(L"vulkan-1.dll");
-    if (vulkan) {
-        Info("vulkan-1.dll loaded from the system/DLL search path");
-        FreeLibrary(vulkan);
+    if (HMODULE vulkan = GetModuleHandleW(L"vulkan-1.dll")) {
+        Info("Loaded: " + PathToUtf8(modulePath(vulkan)));
+    } else if (HMODULE loaded = LoadLibraryW(L"vulkan-1.dll")) {
+        Info("vulkan-1.dll available: " + PathToUtf8(modulePath(loaded)));
+        FreeLibrary(loaded);
     } else {
         Warn(std::string("LoadLibrary(vulkan-1.dll) failed, GetLastError=") +
              std::to_string(GetLastError()));
@@ -590,7 +641,7 @@ void EngineLog::LogEnvironment(int argc, char** argv)
 #endif
 
     Info("---- End diagnostics ----");
-    Info("If the editor console stays open with no window, the last line above is the hang/crash point.");
+    Info("If " + identity.name + " stops before its window appears, the last line above is where it stopped.");
 }
 
 std::string EngineLog::LevelToString(EngineLogLevel level)

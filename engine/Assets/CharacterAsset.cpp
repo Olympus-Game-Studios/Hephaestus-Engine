@@ -1,4 +1,5 @@
 #include "CharacterAsset.h"
+#include "AssetTypes.h"
 
 #include "AssetPathPolicy.h"
 
@@ -152,11 +153,7 @@ bool CharacterOwnedSource::IsCharacterAssetPortableKey(const std::string& portab
     if (dot == std::string::npos) {
         return false;
     }
-    std::string ext = normalized.substr(dot);
-    for (char& c : ext) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return ext == ".hpcharacter";
+    return HasNativeExtension(normalized.substr(dot), ".hecharacter");
 }
 
 void CharacterOwnedSource::RewriteOwnedDirectoryKeys(CharacterAsset& asset,
@@ -273,12 +270,12 @@ bool CharacterSerializer::DeserializeFromString(CharacterAsset& asset,
     try {
         root = json::parse(data);
     } catch (const json::exception& ex) {
-        outError = std::string("Malformed .hpcharacter JSON: ") + ex.what();
+        outError = std::string("Malformed character JSON: ") + ex.what();
         return false;
     }
 
     if (!root.is_object()) {
-        outError = ".hpcharacter root must be a JSON object";
+        outError = "A character file's root must be a JSON object";
         return false;
     }
 
@@ -294,7 +291,7 @@ bool CharacterSerializer::DeserializeFromString(CharacterAsset& asset,
         return false;
     }
     if (version > CharacterAsset::kCurrentAssetVersion) {
-        outError = "Unsupported .hpcharacter assetVersion " + std::to_string(version);
+        outError = "Unsupported character assetVersion " + std::to_string(version);
         return false;
     }
 
@@ -413,7 +410,7 @@ bool CharacterSerializer::DeserializeFromString(CharacterAsset& asset,
 bool CharacterSerializer::Deserialize(CharacterAsset& asset,
                                       const std::filesystem::path& filepath,
                                       std::string& outError) {
-    std::ifstream in(filepath, std::ios::binary);
+    std::ifstream in(ResolveNativeAssetPath(filepath), std::ios::binary);
     if (!in) {
         outError = "Failed to open " + filepath.generic_string();
         return false;

@@ -50,18 +50,29 @@ struct BuildRequest {
     std::string company;
     std::string engineVersion = "unknown";
     std::string startupScene;
-    std::string inputProfile = "assets/input/Default.hpinput";
+    std::string inputProfile = "assets/input/Default.heinput";
     WindowSettings window;
     BuildConfiguration configuration = BuildConfiguration::Development;
     BuildAction action = BuildAction::Package;
     bool validateFirst = true;
     bool createZip = false;
+    bool prepareMeshLevels = true;  // run the staged game's --cook-mesh-lods (off only for tests with a stand-in player)
     bool reportUnusedAssets = false;
     bool incremental = true;
     bool clean = false;
     bool enableRuntimeAutomation = false;
     bool physicsEnabled = true;
     std::filesystem::path applicationIcon;
+    // Models and images that have a native asset ship only as the asset (and its cooked data) when this is on; their
+    // sources stay in the project. Off by default: game modules and plugins may open files by paths they build.
+    bool leaveOutImportedSources = false;
+    // Project-relative files or folders (a trailing "/") that always ship as they are, whatever is left out.
+    std::vector<std::string> runtimeFiles;
+    // Prepares (block-compresses) one texture for the package: the project's source file, its use (a TextureUsage
+    // name: Colour, TangentNormal, ObjectNormal, Mask; or Environment for a sky's HDRI, prepared for every quality
+    // tier), and its copy in the package, beside which the prepared one is written. The editor gives TextureBuild's (CookPackagedTexture); without one, games decode source textures.
+    std::function<bool(const std::filesystem::path& source, const std::string& usage,
+                       const std::filesystem::path& staged, std::string& error)> prepareTexture;
     LogCallback onLog;
     ProgressCallback onProgress;
     CancellationCallback isCancelled;

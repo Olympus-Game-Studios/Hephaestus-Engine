@@ -27,6 +27,10 @@ Substitute the matching platform preset. Use `ctest --test-dir <build-dir> -N` t
 
 The Windows package portability harness is `tools/test_package_portability.ps1`; inspect prerequisites/configuration and use it only after building the required package tool and runtime. Its result is not cross-platform evidence.
 
+## Keep test runs away from personal settings
+
+Set `HEPHAESTUS_USER_DATA_ROOT` to a scratch folder before starting the editor or launcher for a test. The program then moves its settings, caches, logs and registry access there, and exits with 77 instead of running when it cannot. CTest sets the variable for every test, and a test executable started by hand moves itself into the temporary folder. A Release package ignores the variable; start it with `--user-data <dir>`, which also ends with 77 when the folder cannot be used. A program built before this existed ignores the variable, so do not automate one without another form of isolation.
+
 ## Selection and lifecycle
 
 - Prefer the focused existing CTest target covering the change. Add a meaningful deterministic regression test for new behavior or a reproduced bug; exercise relevant failures and do not weaken expectations to make a regression pass.

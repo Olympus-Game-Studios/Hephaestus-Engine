@@ -73,7 +73,7 @@ bool TestSessionLifecycle(const fs::path& tempRoot) {
 bool TestSnapshotRoundtripAndNoAssetWrite(const fs::path& tempRoot) {
     bool ok = true;
     const fs::path project = MakeTempProject(tempRoot);
-    const fs::path realScene = project / "assets" / "scenes" / "Main.hpscene";
+    const fs::path realScene = project / "assets" / "scenes" / "Main.hescene";
     {
         std::ofstream out(realScene);
         out << "{\"schema\":\"HephaestusScene\",\"original\":true}\n";
@@ -86,7 +86,7 @@ bool TestSnapshotRoundtripAndNoAssetWrite(const fs::path& tempRoot) {
     const std::string content = "{\"schema\":\"HephaestusScene\",\"name\":\"Recovered\"}\n";
     const std::string id = store.WriteSceneSnapshot(
         "doc-main",
-        "assets/scenes/Main.hpscene",
+        "assets/scenes/Main.hescene",
         content,
         std::string("2026-09-01T00:00:00Z"));
     ok &= Check(!id.empty(), "WriteSceneSnapshot returns id");
@@ -99,20 +99,20 @@ bool TestSnapshotRoundtripAndNoAssetWrite(const fs::path& tempRoot) {
     bool foundSnapshotExt = false;
     for (const auto& entry : fs::directory_iterator(snapDir)) {
         const auto name = entry.path().filename().string();
-        if (name.find(".hpscene.snapshot") != std::string::npos) {
+        if (name.find(".hescene.snapshot") != std::string::npos) {
             foundSnapshotExt = true;
         }
-        ok &= Check(name.find(".hpscene.snapshot") != std::string::npos,
-                    "snapshot uses .hpscene.snapshot extension, not bare .hpscene");
+        ok &= Check(name.find(".hescene.snapshot") != std::string::npos,
+                    "snapshot uses .hescene.snapshot extension, not bare .hescene");
     }
     ok &= Check(foundSnapshotExt, "at least one snapshot file");
 
-    ok &= Check(fs::file_size(realScene) == originalSize, "real .hpscene asset untouched (size)");
+    ok &= Check(fs::file_size(realScene) == originalSize, "real .hescene asset untouched (size)");
     {
         std::ifstream in(realScene);
         std::string line;
         std::getline(in, line);
-        ok &= Check(line.find("original") != std::string::npos, "real .hpscene content untouched");
+        ok &= Check(line.find("original") != std::string::npos, "real .hescene content untouched");
     }
 
     // Clean session => no recovery candidates yet
@@ -137,7 +137,7 @@ bool TestUncleanDetectionAndCandidates(const fs::path& tempRoot) {
         RecoveryStore writer;
         ok &= Check(writer.BeginSession(project), "writer BeginSession");
         const std::string id = writer.WriteSceneSnapshot(
-            "docA", "assets/scenes/A.hpscene", "{ \"name\": \"A\" }\n");
+            "docA", "assets/scenes/A.hescene", "{ \"name\": \"A\" }\n");
         ok &= Check(!id.empty(), "snapshot written before crash");
         // Leave session unclean (no EndSessionClean). Forge dead PID + stale heartbeat.
         const fs::path sessionPath = RecoveryStore::RecoveryRoot(project) / "session.json";
@@ -181,7 +181,7 @@ bool TestPrune(const fs::path& tempRoot) {
     for (int i = 0; i < 4; ++i) {
         const std::string id = store.WriteSceneSnapshot(
             "docPrune",
-            "assets/scenes/P.hpscene",
+            "assets/scenes/P.hescene",
             std::string("{ \"i\": ") + std::to_string(i) + " }\n");
         ok &= Check(!id.empty(), "prune snapshot write " + std::to_string(i));
     }
@@ -227,8 +227,8 @@ bool HasEntityNamed(Scene& scene, const std::string& name) {
 bool TestRestoreIntoOwnScene(const fs::path& base) {
     bool ok = true;
     const fs::path project = MakeTempProject(base);
-    const fs::path a = project / "assets" / "scenes" / "A.hpscene";
-    const fs::path b = project / "assets" / "scenes" / "B.hpscene";
+    const fs::path a = project / "assets" / "scenes" / "A.hescene";
+    const fs::path b = project / "assets" / "scenes" / "B.hescene";
     {
         Scene sceneA("A");
         sceneA.CreateEntity("OnlyInA");

@@ -15,6 +15,7 @@
 #include "../UI/HephaestusUI/UIElement.h"
 #include "../UI/HephaestusUI/UIImage.h"
 #include "../UI/HephaestusUI/UIPanel.h"
+#include "../UI/HephaestusUI/UIPath.h"
 #include "../UI/HephaestusUI/UIRenderer.h"
 #include "../UI/HephaestusUI/UIScreen.h"
 #include "../UI/HephaestusUI/UISystem.h"
@@ -23,6 +24,7 @@
 #include "../UI/HephaestusUI/Rendering/HUIGeometryBuilder.h"
 #include "../UI/HephaestusUI/Rendering/UIFontAtlas.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -32,6 +34,8 @@
 #include <unordered_map>
 #include <variant>
 #include <vector>
+
+#include "../UI/HephaestusUI/UIDynamicImages.h"
 
 namespace HUI = Hephaestus::HephaestusUI;
 
@@ -684,6 +688,12 @@ bool TestFontAtlas(const std::string& repoRoot) {
     const std::string file = HUI::UIFontAtlas::ResolveFontFile(
         "Default", false, false, {repoRoot + "/assets"});
     if (!Check(!file.empty(), "ResolveFontFile finds the bundled font")) local = false;
+    const std::string byName = HUI::UIFontAtlas::ResolveFontFile("Roboto-Bold", false, false, {repoRoot + "/assets/fonts"});
+    if (!Check(std::filesystem::path(byName).filename() == "Roboto-Bold.ttf",
+               "a family names its file, punctuation and all")) local = false;
+    const std::string absolute = std::filesystem::absolute(repoRoot + "/assets/fonts/Roboto-Bold.ttf").string();
+    if (!Check(HUI::UIFontAtlas::ResolveFontFile(absolute, false, false, {}) == absolute,
+               "a family can be an absolute font file path")) local = false;
 
     HUI::UIFontAtlas atlas;
     if (!Check(atlas.LoadFromFile(file, 32.0f), "LoadFromFile succeeds at 32px")) local = false;
@@ -729,6 +739,352 @@ bool TestMeasureText(const std::string& repoRoot) {
     return local;
 }
 
+// Per-element font files and letter spacing: two text elements naming different font files in the project lay out
+// with different advances, and spacing adds a fixed step after every character but the last.
+bool TestFontFilesAndLetterSpacing(const std::string& repoRoot) {
+    bool local = true;
+    const std::vector<std::string> paths = HUI::HUIFontSearchPaths(repoRoot);
+    const std::string regularFile = HUI::UIFontAtlas::ResolveFontFile("fonts/Roboto-Regular.ttf", false, false, paths);
+    const std::string boldFile = HUI::UIFontAtlas::ResolveFontFile("fonts/Roboto-Bold.ttf", false, false, paths);
+    if (!Check(!regularFile.empty() && !boldFile.empty() && regularFile != boldFile,
+               "font files named relative to the project's assets resolve")) return false;
+
+    HUI::UIFontAtlas regular, bold;
+    if (!Check(regular.LoadFromFile(regularFile, 24.0f) && bold.LoadFromFile(boldFile, 24.0f), "both font files load"))
+        return false;
+    int differing = 0, compared = 0;
+    for (char c = 'A'; c <= 'Z'; ++c) {
+        const HUI::UIGlyphInfo* a = regular.GetGlyph(static_cast<uint32_t>(c));
+        const HUI::UIGlyphInfo* b = bold.GetGlyph(static_cast<uint32_t>(c));
+        if (!a || !b) continue;
+        ++compared;
+        if (!Near(a->advance, b->advance, 0.25f)) ++differing;
+    }
+    if (!Check(compared == 26 && differing > 0, "two fonts give letters different advances (" +
+                                                    std::to_string(differing) + " of 26 capitals)")) local = false;
+
+    // The same request through elements: each text's command names its own file, and measures differently.
+    auto screen = MakeScreen(400, 200);
+    auto first = std::make_unique<HUI::UIText>("PANEL 47");
+    first->SetFont(HUI::UIFont("fonts/Roboto-Regular.ttf", 24.0f));
+    first->SetSize({300, 40});
+    auto second = std::make_unique<HUI::UIText>("PANEL 47");
+    HUI::UIFont spaced("fonts/Roboto-Bold.ttf", 24.0f);
+    spaced.SetLetterSpacing(3.0f);
+    second->SetFont(spaced);
+    second->SetPosition({0, 50});
+    second->SetSize({300, 40});
+    screen->GetRootCanvas()->AddChild(std::move(first));
+    screen->GetRootCanvas()->AddChild(std::move(second));
+    screen->GetRootCanvas()->UpdateLayout();
+    HUI::UIRenderer renderer;
+    renderer.SetScale(2.0f);
+    screen->Draw(renderer);
+    std::vector<HUI::UIDrawTextCommand> texts;
+    for (const auto& command : renderer.GetDrawCommands()) {
+        if (const auto* text = std::get_if<HUI::UIDrawTextCommand>(&command)) texts.push_back(*text);
+    }
+    if (!Check(texts.size() == 2, "both texts draw")) return false;
+    if (!Check(texts[0].fontFamily == "fonts/Roboto-Regular.ttf" && texts[1].fontFamily == "fonts/Roboto-Bold.ttf",
+               "each text keeps its own font file")) local = false;
+    if (!Check(Near(texts[0].letterSpacing, 0.0f) && Near(texts[1].letterSpacing, 6.0f),
+               "letter spacing scales with the UI like the font size")) local = false;
+
+    HUI::UIFontKey regularKey;
+    regularKey.family = texts[0].fontFamily;
+    regularKey.size = 24.0f;
+    HUI::UIFontKey boldKey = regularKey;
+    boldKey.family = texts[1].fontFamily;
+    const float regularWidth = HUI::MeasureHUIText(repoRoot, "PANEL 47", regularKey).width;
+    const float boldWidth = HUI::MeasureHUIText(repoRoot, "PANEL 47", boldKey).width;
+    if (!Check(regularWidth > 0.0f && boldWidth > 0.0f && !Near(regularWidth, boldWidth, 0.5f),
+               "the two files measure the same text differently")) local = false;
+
+    // Spacing: +s after each of the n - 1 first characters (the space too), glyphs moved along by it.
+    const HUI::UITextLayoutResult plain = regular.LayoutText("AB CD", 0.0f, false);
+    const HUI::UITextLayoutResult wide = regular.LayoutText("AB CD", 0.0f, false, 3.0f);
+    const bool laidOut = !plain.lines.empty() && !wide.lines.empty() && plain.lines[0].glyphs.size() == 5 &&
+                         wide.lines[0].glyphs.size() == 5;
+    if (!Check(laidOut, "spaced text lays out every character")) return false;
+    if (!Check(Near(wide.lines[0].width, plain.lines[0].width + 12.0f, 0.01f), "spacing widens a line by (n - 1) x s"))
+        local = false;
+    bool shifted = true;
+    for (size_t i = 0; i < 5; ++i) {
+        shifted = shifted && Near(wide.lines[0].glyphs[i].x, plain.lines[0].glyphs[i].x + 3.0f * static_cast<float>(i), 0.01f);
+    }
+    if (!Check(shifted, "each character moves along by the spacing before it")) local = false;
+    const HUI::UITextLayoutResult tight = regular.LayoutText("AB CD", 0.0f, false, -1.0f);
+    if (!Check(!tight.lines.empty() && Near(tight.lines[0].width, plain.lines[0].width - 4.0f, 0.01f),
+               "negative spacing tightens")) local = false;
+    if (!Check(Near(HUI::MeasureHUIText(repoRoot, "PANEL 47", regularKey, 2.0f).width, regularWidth + 14.0f, 0.01f),
+               "MeasureHUIText takes the spacing too")) local = false;
+    // Wrapping counts the spacing: a width that fits the plain words no longer fits the spaced ones.
+    const float twoWords = plain.lines[0].width + 0.5f;
+    if (!Check(regular.LayoutText("AB CD", twoWords, true).lines.size() == 1 &&
+                   regular.LayoutText("AB CD", twoWords, true, 3.0f).lines.size() == 2,
+               "word wrap counts letter spacing")) local = false;
+    return local;
+}
+
+// Runtime-supplied images: published pixels are copied out once per version, then not again until they change.
+bool TestDynamicImages() {
+    bool local = true;
+    auto& store = HUI::UIDynamicImages::Instance();
+    const uint8_t red[4] = {255, 0, 0, 255}, blue[4] = {0, 0, 255, 255};
+    if (!Check(store.Version("test:frame") == 0, "an unknown dynamic image has no version")) local = false;
+    store.Set("test:frame", red, 1, 1);
+    HUI::UIDynamicImages::Image image;
+    const bool first = store.CopyIfNewer("test:frame", 0, image);
+    if (!Check(first && image.width == 1 && image.rgba[0] == 255, "a published image copies out")) local = false;
+    if (!Check(!store.CopyIfNewer("test:frame", image.version, image), "an unchanged image does not copy again")) local = false;
+    store.Set("test:frame", blue, 1, 1);
+    if (!Check(store.CopyIfNewer("test:frame", 1, image) && image.rgba[2] == 255 && image.rgba[0] == 0,
+               "a new frame copies out with its pixels")) local = false;
+    store.Remove("test:frame");
+    if (!Check(store.Version("test:frame") == 0, "a removed image is gone")) local = false;
+    return local;
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Test: filled paths (UIPath) - triangulation and antialiased geometry
+// ─────────────────────────────────────────────────────────────────────────────
+
+float TrianglesArea(const std::vector<HUI::UIVec2>& points, const std::vector<uint32_t>& indices) {
+    float sum = 0.0f;
+    for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+        sum += std::abs(HUI::PolygonSignedArea({points[indices[i]], points[indices[i + 1]], points[indices[i + 2]]}));
+    }
+    return sum;
+}
+
+// Every triangle has the polygon's winding, so none is flipped or flat.
+bool SameWinding(const std::vector<HUI::UIVec2>& points, const std::vector<uint32_t>& indices, float polygonArea) {
+    for (std::size_t i = 0; i + 2 < indices.size(); i += 3) {
+        const float area = HUI::PolygonSignedArea({points[indices[i]], points[indices[i + 1]], points[indices[i + 2]]});
+        if (area * polygonArea <= 0.0f) return false;
+    }
+    return true;
+}
+
+bool CheckTriangulation(const std::vector<HUI::UIVec2>& contour, const std::string& name, std::size_t expectedPoints) {
+    std::vector<HUI::UIVec2> cleaned;
+    const std::vector<uint32_t> indices = HUI::TriangulatePolygon(contour, cleaned);
+    const float area = HUI::PolygonSignedArea(cleaned);
+    bool ok = Check(cleaned.size() == expectedPoints, name + ": " + std::to_string(expectedPoints) + " points kept");
+    ok &= Check(indices.size() == (cleaned.size() - 2) * 3, name + ": n - 2 triangles");
+    ok &= Check(Near(TrianglesArea(cleaned, indices), std::abs(area), std::abs(area) * 1e-4f),
+                name + ": triangles cover the polygon's area exactly");
+    ok &= Check(SameWinding(cleaned, indices, area), name + ": no flipped or flat triangles");
+    return ok;
+}
+
+std::vector<HUI::UIVec2> Reversed(std::vector<HUI::UIVec2> points) {
+    std::reverse(points.begin(), points.end());
+    return points;
+}
+
+bool TestPathTriangulation() {
+    bool local = true;
+
+    // Concave L, clockwise on screen, then the same outline counter-clockwise.
+    const std::vector<HUI::UIVec2> l = {{0, 0}, {100, 0}, {100, 30}, {30, 30}, {30, 100}, {0, 100}};
+    if (!Check(Near(HUI::PolygonSignedArea(l), 100 * 30 + 30 * 70), "L area is 5100")) local = false;
+    if (!CheckTriangulation(l, "L clockwise", 6)) local = false;
+    if (!CheckTriangulation(Reversed(l), "L counter-clockwise", 6)) local = false;
+
+    // A bar with a quarter-circle elbow and a concave inner arc, flattened to 16 segments each.
+    std::vector<HUI::UIVec2> elbow = {{0, 200}, {0, 60}};
+    const float pi = 3.14159265f;
+    for (int i = 1; i < 16; ++i) { // outer arc, centre (60, 60), radius 60, from left to top
+        const float a = pi + (pi * 0.5f) * static_cast<float>(i) / 16.0f;
+        elbow.push_back({60.0f + 60.0f * std::cos(a), 60.0f + 60.0f * std::sin(a)});
+    }
+    elbow.push_back({60, 0});
+    elbow.push_back({300, 0});
+    elbow.push_back({300, 40});
+    elbow.push_back({70, 40});
+    for (int i = 1; i < 16; ++i) { // inner arc, centre (70, 70), radius 30: the concave corner
+        const float a = pi * 1.5f - (pi * 0.5f) * static_cast<float>(i) / 16.0f;
+        elbow.push_back({70.0f + 30.0f * std::cos(a), 70.0f + 30.0f * std::sin(a)});
+    }
+    elbow.push_back({40, 70});
+    elbow.push_back({40, 200});
+    if (!CheckTriangulation(elbow, "arc elbow", elbow.size())) local = false;
+    if (!CheckTriangulation(Reversed(elbow), "arc elbow reversed", elbow.size())) local = false;
+
+    // Repeated, closing and collinear points are dropped; what is left is the square.
+    const std::vector<HUI::UIVec2> messy = {{0, 0}, {0, 0}, {50, 0}, {100, 0}, {100, 50}, {100, 100},
+                                            {100, 100}, {0, 100}, {0, 50}, {0, 0}};
+    if (!CheckTriangulation(messy, "square with repeated and collinear points", 4)) local = false;
+
+    // Nothing to fill: all on one line, too few points, or not finite.
+    std::vector<HUI::UIVec2> cleaned;
+    if (!Check(HUI::TriangulatePolygon({{0, 0}, {10, 10}, {20, 20}, {30, 30}}, cleaned).empty(),
+               "collinear points make no triangles")) local = false;
+    if (!Check(HUI::TriangulatePolygon({{0, 0}, {10, 0}}, cleaned).empty(), "two points make no triangles")) local = false;
+    if (!Check(HUI::TriangulatePolygon({{0, 0}, {10, 0}, {10, NAN}, {0, 10}}, cleaned).size() == 3,
+               "a NaN point is dropped")) local = false;
+
+    // A self-crossing bow tie still terminates with some fill rather than hanging.
+    const std::vector<uint32_t> bowTie = HUI::TriangulatePolygon({{0, 0}, {100, 100}, {100, 0}, {0, 100}}, cleaned);
+    if (!Check(bowTie.size() % 3 == 0, "a self-crossing outline terminates")) local = false;
+    return local;
+}
+
+std::vector<HUI::UIVec2> Circle(float cx, float cy, float r, int segments) {
+    std::vector<HUI::UIVec2> points;
+    for (int i = 0; i < segments; ++i) {
+        const float a = 6.28318531f * static_cast<float>(i) / static_cast<float>(segments);
+        points.push_back({cx + r * std::cos(a), cy + r * std::sin(a)});
+    }
+    return points;
+}
+
+// The fill's triangles cover `area`, none flipped, and every kept contour's outward miters point away from the fill.
+bool CheckFilled(const HUI::UIPathGeometry& g, float area, std::size_t contours, const std::string& name) {
+    bool ok = Check(g.contourSizes.size() == contours, name + ": " + std::to_string(contours) + " edge contours");
+    ok &= Check(Near(TrianglesArea(g.points, g.indices), area, area * 1e-3f),
+                name + ": triangles cover " + std::to_string(area) + " (got " + std::to_string(TrianglesArea(g.points, g.indices)) + ")");
+    ok &= Check(SameWinding(g.points, g.indices, 1.0f), name + ": no flipped or flat triangles");
+    // A point a little outward of each edge point is not inside any triangle; a little inward is.
+    const auto inFill = [&](const HUI::UIVec2& p) {
+        for (std::size_t i = 0; i + 2 < g.indices.size(); i += 3) {
+            const HUI::UIVec2 &a = g.points[g.indices[i]], &b = g.points[g.indices[i + 1]], &c = g.points[g.indices[i + 2]];
+            const auto cross = [](const HUI::UIVec2& o, const HUI::UIVec2& u, const HUI::UIVec2& v) {
+                return (u.x - o.x) * (v.y - o.y) - (u.y - o.y) * (v.x - o.x);
+            };
+            if (cross(a, b, p) >= 0 && cross(b, c, p) >= 0 && cross(c, a, p) >= 0) return true;
+        }
+        return false;
+    };
+    bool outward = true;
+    for (std::size_t i = 0; i < g.points.size(); ++i) {
+        const HUI::UIVec2& p = g.points[i];
+        const HUI::UIVec2& n = g.outward[i];
+        outward &= !inFill({p.x + n.x * 0.5f, p.y + n.y * 0.5f}) && inFill({p.x - n.x * 0.5f, p.y - n.y * 0.5f});
+    }
+    ok &= Check(outward, name + ": every edge's fringe points away from the fill");
+    return ok;
+}
+
+bool TestPathHoles() {
+    bool local = true;
+    const std::vector<HUI::UIVec2> outer = {{0, 0}, {100, 0}, {100, 100}, {0, 100}};
+    const std::vector<HUI::UIVec2> inner = {{30, 30}, {70, 30}, {70, 70}, {30, 70}};
+    const std::vector<HUI::UIVec2> island = {{45, 45}, {55, 45}, {55, 55}, {45, 55}};
+
+    // Even-odd: a square hole whatever the windings, and a square island inside the hole fills again.
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, inner}, HUI::UIFillRule::EvenOdd), 10000 - 1600, 2, "even-odd hole");
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, Reversed(inner)}, HUI::UIFillRule::EvenOdd), 10000 - 1600, 2,
+                         "even-odd hole, other winding");
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, inner, island}, HUI::UIFillRule::EvenOdd), 10000 - 1600 + 100, 3,
+                         "even-odd island in a hole");
+    // Non-zero: the opposite winding cuts a hole; the same winding fills, and the inner square is no edge.
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, Reversed(inner)}, HUI::UIFillRule::NonZero), 10000 - 1600, 2,
+                         "non-zero opposite winding");
+    local &= CheckFilled(HUI::BuildPathGeometry({outer, inner}, HUI::UIFillRule::NonZero), 10000, 1, "non-zero same winding");
+    // Union, the default, keeps the old behaviour: both squares fill.
+    const HUI::UIPathGeometry both = HUI::BuildPathGeometry({outer, inner});
+    local &= Check(Near(TrianglesArea(both.points, both.indices), 10000 + 1600), "union fills both squares");
+
+    // A dial: a ring of two circles with four round holes in the band, and two separate rings side by side.
+    const float pi = 3.14159265f;
+    std::vector<std::vector<HUI::UIVec2>> dial = {Circle(200, 200, 100, 96), Circle(200, 200, 60, 96)};
+    float area = std::abs(HUI::PolygonSignedArea(dial[0])) - std::abs(HUI::PolygonSignedArea(dial[1]));
+    for (int k = 0; k < 4; ++k) {
+        dial.push_back(Circle(200 + 80 * std::cos(pi * 0.5f * k + 0.3f), 200 + 80 * std::sin(pi * 0.5f * k + 0.3f), 8, 24));
+        area -= std::abs(HUI::PolygonSignedArea(dial.back()));
+    }
+    local &= CheckFilled(HUI::BuildPathGeometry(dial, HUI::UIFillRule::EvenOdd), area, 6, "dial with holes in its band");
+    std::vector<std::vector<HUI::UIVec2>> rings = {Circle(100, 100, 50, 48), Circle(100, 100, 30, 48), Circle(300, 100, 50, 48),
+                                                   Circle(300, 100, 30, 48)};
+    const float ring = std::abs(HUI::PolygonSignedArea(rings[0])) - std::abs(HUI::PolygonSignedArea(rings[1]));
+    local &= CheckFilled(HUI::BuildPathGeometry(rings, HUI::UIFillRule::EvenOdd), 2 * ring, 4, "two rings, each its own hole");
+
+    // SetFillRule re-triangulates the contours already set.
+    HUI::UIPath path;
+    path.SetContours({outer, inner});
+    path.SetFillRule(HUI::UIFillRule::EvenOdd);
+    local &= Check(path.GetGeometry() && path.GetGeometry()->fillRule == HUI::UIFillRule::EvenOdd &&
+                       Near(TrianglesArea(path.GetGeometry()->points, path.GetGeometry()->indices), 8400),
+                   "SetFillRule re-triangulates with holes");
+    return local;
+}
+
+bool TestPathGeometry() {
+    bool local = true;
+    auto screen = MakeScreen(400, 300);
+    auto path = std::make_unique<HUI::UIPath>();
+    path->SetPosition({50, 40});
+    path->SetSize({100, 100});
+    path->SetFillColor({1.0f, 0.6f, 0.2f, 1.0f});
+    path->SetOpacity(0.5f);
+    path->SetContours({{{0, 0}, {100, 0}, {100, 30}, {30, 30}, {30, 100}, {0, 100}}, {{200, 0}, {210, 0}, {210, 10}}});
+    HUI::UIPath* pathPtr = static_cast<HUI::UIPath*>(screen->GetRootCanvas()->AddChild(std::move(path)));
+    if (!Check(pathPtr->GetGeometry() && pathPtr->GetGeometry()->contourSizes.size() == 2,
+               "both contours are triangulated when set")) local = false;
+
+    screen->GetRootCanvas()->UpdateLayout();
+    HUI::UIRenderer renderer;
+    renderer.SetScale(2.0f);
+    screen->Draw(renderer);
+    const HUI::UIDrawPathCommand* command = nullptr;
+    for (const auto& c : renderer.GetDrawCommands()) {
+        if (const auto* p = std::get_if<HUI::UIDrawPathCommand>(&c)) command = p;
+    }
+    if (!Check(command && Near(command->origin.x, 100) && Near(command->origin.y, 80) && Near(command->scale, 2.0f) &&
+                   Near(command->opacity, 0.5f),
+               "path command sits at the layout origin, scaled to pixels")) {
+        return false;
+    }
+    // The same geometry object is drawn every frame: no re-triangulation.
+    if (!Check(command->geometry == pathPtr->GetGeometry(), "draw command shares the cached triangulation")) local = false;
+
+    struct NoFonts : HUI::IFontAtlasProvider {
+        HUI::UIFontAtlas* GetOrCreateAtlas(const HUI::UIFontKey&) override { return nullptr; }
+    } fonts;
+    HUI::HUIGeometryBuilder builder;
+    const HUI::UIBatchData data = builder.Build(renderer.GetDrawCommands(), {800, 600},
+                                                [](const std::string&) { return HUI::UITextureInfo{}; }, fonts);
+    // L: 6 points, 4 fill triangles, 6 fringe quads; triangle: 3 points, 1 triangle, 3 quads.
+    if (!Check(data.vertices.size() == (6 + 3) * 2, "an inner and outer vertex per point")) local = false;
+    if (!Check(data.indices.size() == (4 + 1) * 3 + (6 + 3) * 6, "fill triangles plus a fringe quad per edge")) local = false;
+    if (!Check(data.batches.size() == 1 && data.batches[0].textureSlot == -1 &&
+                   data.batches[0].indexCount == data.indices.size(),
+               "a path is one untextured batch")) local = false;
+
+    // Corner (0, 0) of the L at 2x: inner vertex half a pixel inside, outer half a pixel outside (diagonal miter).
+    const HUI::UIVertex& inner = data.vertices[0];
+    const HUI::UIVertex& outer = data.vertices[1];
+    if (!Check(Near(inner.posX, 100.5f) && Near(inner.posY, 80.5f) && Near(inner.a, 0.5f),
+               "fill edge inset half a pixel at full opacity")) local = false;
+    if (!Check(Near(outer.posX, 99.5f) && Near(outer.posY, 79.5f) && Near(outer.a, 0.0f),
+               "fringe fades to clear half a pixel outside")) local = false;
+    if (!Check(Near(inner.r, 1.0f) && Near(inner.g, 0.6f) && inner.cornerRadius == 0.0f, "path colour, no SDF corner")) local = false;
+
+    // Fill area at 2x (inner outline) plus half the fringe ~= the exact shape area, as for the rounded rects.
+    float fillArea = 0.0f;
+    for (std::size_t i = 0; i < 15; i += 3) {
+        const auto& a = data.vertices[data.indices[i]];
+        const auto& b = data.vertices[data.indices[i + 1]];
+        const auto& c = data.vertices[data.indices[i + 2]];
+        fillArea += std::abs(HUI::PolygonSignedArea({{a.posX, a.posY}, {b.posX, b.posY}, {c.posX, c.posY}}));
+    }
+    const float exact = (5100.0f + 50.0f) * 4.0f;
+    if (!Check(fillArea < exact && fillArea > exact - 0.5f * (400.0f + 40.0f) * 2.0f - 4.0f,
+               "inset fill is the shape less half a pixel along its perimeter")) local = false;
+
+    // Hidden or clear paths draw nothing.
+    HUI::UIRenderer hidden;
+    pathPtr->SetFillColor(HUI::UIColor::Transparent());
+    screen->Draw(hidden);
+    bool anyPath = false;
+    for (const auto& c : hidden.GetDrawCommands()) anyPath |= std::holds_alternative<HUI::UIDrawPathCommand>(c);
+    if (!Check(!anyPath, "a transparent path emits no command")) local = false;
+    return local;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -746,6 +1102,11 @@ int main(int argc, char* argv[]) {
     TestGeometryConversion(repoRoot);
     TestFontAtlas(repoRoot);
     TestMeasureText(repoRoot);
+    TestFontFilesAndLetterSpacing(repoRoot);
+    TestDynamicImages();
+    TestPathTriangulation();
+    TestPathGeometry();
+    TestPathHoles();
 
     if (g_Ok) {
         std::printf("HUIRendererTests: ALL PASSED\n");

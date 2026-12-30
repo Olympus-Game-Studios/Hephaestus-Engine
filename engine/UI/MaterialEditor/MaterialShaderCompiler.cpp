@@ -1,12 +1,16 @@
 #include "MaterialShaderCompiler.h"
 
 #include "MaterialShaderGenerator.h"
-#include "../../Core/AppPaths.h"
 
+#include <algorithm>
+#include <chrono>
+#include <deque>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
+#include <glslang/build_info.h>
 #include <glslang/Public/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 #include <glslang/SPIRV/GlslangToSpv.h>
@@ -26,6 +30,39 @@ bool ReadText(const std::filesystem::path& path, std::string& out) {
     out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     return true;
 }
+
+/// Hash of triangle.frag and every .glsl beside it (its includes), in name order, and of the compiler that builds them
+/// (StandardMaterialCompilerIdentity): what a program is compiled against and with.
+std::uint64_t SurfaceSourceHash(const std::filesystem::path& directory, const std::string& surfaceSource) {
+    std::vector<std::filesystem::path> includes;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(directory, ec)) {
+        if (entry.path().extension() == ".glsl") includes.push_back(entry.path());
+    }
+    std::sort(includes.begin(), includes.end());
+    std::string all = StandardMaterialCompilerIdentity() + '\0' + surfaceSource;
+    std::string text;
+    for (const std::filesystem::path& include : includes) {
+        if (include.filename() == kGraphInclude) continue;
+        all += '\0' + include.filename().string() + '\0';
+        if (ReadText(include, text)) all += text;
+    }
+    return Hephaestus::HashMaterialShaderSource(all);
+}
+
+struct CachedProgram {
+    std::uint64_t sourceHash = 0;
+    std::uint64_t surfaceHash = 0;
+    std::vector<std::uint32_t> spirv;
+    std::vector<std::uint32_t> spirvRayTraced;
+};
+
+/// Programs compiled in this process, most recent last. shortcut: a fixed count (each holds two SPIR-V builds, about
+/// 0.3 MB); an editing session revisits a handful of programs, so 32 is enough until a measured session needs more.
+constexpr size_t kProgramCacheSize = 32;
+std::mutex g_compileMutex;
+std::deque<CachedProgram> g_programs;
+MaterialShaderCompileStats g_stats;
 
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
 
@@ -101,6 +138,27 @@ bool CompileVariant(const std::string& surfaceSource, const std::filesystem::pat
 
 } // namespace
 
+std::string StandardMaterialCompilerIdentity() {
+#if HEPHAESTUS_MATERIAL_SHADER_COMPILER
+    return "standard-material-compiler " + std::to_string(kStandardMaterialCompilerVersion) + "; glslang " +
+           std::to_string(GLSLANG_VERSION_MAJOR) + "." + std::to_string(GLSLANG_VERSION_MINOR) + "." +
+           std::to_string(GLSLANG_VERSION_PATCH) + GLSLANG_VERSION_FLAVOR;
+#else
+    return "standard-material-compiler " + std::to_string(kStandardMaterialCompilerVersion) + "; no compiler";
+#endif
+}
+
+std::uint64_t StandardMaterialSurfaceHash(const std::filesystem::path& shaderSourceDirectory) {
+#if HEPHAESTUS_MATERIAL_SHADER_COMPILER
+    std::string surfaceSource;
+    if (shaderSourceDirectory.empty() || !ReadText(shaderSourceDirectory / kSurfaceShader, surfaceSource)) return 0;
+    return SurfaceSourceHash(shaderSourceDirectory, surfaceSource);
+#else
+    (void)shaderSourceDirectory;
+    return 0;
+#endif
+}
+
 bool MaterialShaderCompilerAvailable() {
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
     return true;
@@ -109,28 +167,20 @@ bool MaterialShaderCompilerAvailable() {
 #endif
 }
 
-std::filesystem::path FindMaterialShaderSourceDirectory() {
-    const std::filesystem::path executable = Hephaestus::ExecutableDirectory();
-    std::vector<std::filesystem::path> candidates;
-    if (!executable.empty()) {
-        candidates.push_back(executable / "shaders/source");
-        candidates.push_back(executable.parent_path() / "shaders/source");
-    }
-    for (const char* relative : {"shaders/source", "build/Release/shaders/source"}) {
-        candidates.emplace_back(relative);
-    }
-    for (const std::filesystem::path& candidate : candidates) {
-        std::error_code ec;
-        if (std::filesystem::exists(candidate / kSurfaceShader, ec)) {
-            return std::filesystem::absolute(candidate, ec);
-        }
-    }
-    return {};
+MaterialShaderCompileStats GetMaterialShaderCompileStats() {
+    std::lock_guard lock(g_compileMutex);
+    return g_stats;
 }
 
-MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::filesystem::path& shaderSourceDirectory) {
+MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::filesystem::path& shaderSourceDirectory,
+                                                 const Hephaestus::CompiledMaterialShader* reusable) {
+    return CompileMaterialShader(GenerateMaterialShader(graph), shaderSourceDirectory, reusable);
+}
+
+MaterialShaderCompileResult CompileMaterialShader(const MaterialShaderGenerationResult& generated,
+                                                  const std::filesystem::path& shaderSourceDirectory,
+                                                  const Hephaestus::CompiledMaterialShader* reusable, bool rayTraced) {
     MaterialShaderCompileResult result;
-    const MaterialShaderGenerationResult generated = GenerateMaterialShader(graph);
     if (!generated.ok) {
         result.diagnostics = generated.diagnostics;
         return result;
@@ -140,6 +190,7 @@ MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::
     for (const GeneratedSamplerBinding& sampler : generated.samplers) {
         result.shader.textures.push_back({sampler.resourcePath, sampler.linear});
     }
+    result.shader.parameters = generated.parameters;
 
 #if HEPHAESTUS_MATERIAL_SHADER_COMPILER
     std::string surfaceSource;
@@ -148,12 +199,43 @@ MaterialShaderCompileResult CompileMaterialGraph(const Graph& graph, const std::
                                      "so the material cannot be compiled.");
         return result;
     }
-    result.ok = CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, false, result.shader.spirv,
+    Hephaestus::CompiledMaterialShader& shader = result.shader;
+    shader.surfaceHash = SurfaceSourceHash(shaderSourceDirectory, surfaceSource);
+    std::lock_guard lock(g_compileMutex);
+    if (reusable && reusable->interfaceVersion == shader.interfaceVersion && reusable->sourceHash == shader.sourceHash &&
+        reusable->surfaceHash == shader.surfaceHash && !reusable->spirv.empty() &&
+        (!rayTraced || !reusable->spirvRayTraced.empty())) {
+        shader.spirv = reusable->spirv;
+        shader.spirvRayTraced = reusable->spirvRayTraced;
+        ++g_stats.reused;
+        result.ok = true;
+        return result;
+    }
+    const auto cached = std::find_if(g_programs.begin(), g_programs.end(), [&](const CachedProgram& program) {
+        return program.sourceHash == shader.sourceHash && program.surfaceHash == shader.surfaceHash &&
+               (!rayTraced || !program.spirvRayTraced.empty());
+    });
+    if (cached != g_programs.end()) {
+        shader.spirv = cached->spirv;
+        shader.spirvRayTraced = cached->spirvRayTraced;
+        ++g_stats.reused;
+        result.ok = true;
+        return result;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    result.ok = CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, false, shader.spirv,
                                result.diagnostics) &&
-                CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, true, result.shader.spirvRayTraced,
-                               result.diagnostics);
+                (!rayTraced || CompileVariant(surfaceSource, shaderSourceDirectory, graphSource, true,
+                                              shader.spirvRayTraced, result.diagnostics));
+    ++g_stats.compiled;
+    g_stats.compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    if (result.ok) {
+        if (g_programs.size() >= kProgramCacheSize) g_programs.pop_front();
+        g_programs.push_back({shader.sourceHash, shader.surfaceHash, shader.spirv, shader.spirvRayTraced});
+    }
 #else
     (void)shaderSourceDirectory;
+    (void)reusable;
     result.diagnostics.push_back("This editor was built without a shader compiler, so per-pixel material graphs "
                                  "cannot be compiled.");
 #endif

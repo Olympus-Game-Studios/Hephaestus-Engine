@@ -1,0 +1,383 @@
+diff --git a/src/app/MainWindow.cpp b/src/app/MainWindow.cpp
+index df488d2..2019e17 100644
+--- a/src/app/MainWindow.cpp
++++ b/src/app/MainWindow.cpp
+@@ -207,6 +207,11 @@ void MainWindow::BuildMenus()
+     localSpace->setToolTip("Orient the gizmo to the active object (world when off)");
+     connect(localSpace, &QAction::toggled, m_viewport, &ViewportWidget::SetLocalSpace);
+     m_viewMenu->addAction(localSpace);
++    QAction* rayTraced = MakeAction("&Ray-Traced Lighting", {}, [] {});
++    rayTraced->setCheckable(true);
++    connect(rayTraced, &QAction::toggled, m_viewport, &ViewportWidget::SetRayTracedLighting);
++    connect(m_viewMenu, &QMenu::aboutToShow, this, [this, rayTraced] { rayTraced->setEnabled(m_viewport->RayTracedLightingAvailable()); });
++    m_viewMenu->addAction(rayTraced);
+     m_viewMenu->addSeparator();
+     m_viewMenu->addAction(MakeViewportAction("&Frame Selection", "F", [this] { m_viewport->FrameSelection(); }));
+     m_viewMenu->addAction(MakeViewportAction("Frame &All", "Home", [this] { m_viewport->FrameAll(); }));
+diff --git a/src/app/ViewportWidget.cpp b/src/app/ViewportWidget.cpp
+index 98392de..ce61518 100644
+--- a/src/app/ViewportWidget.cpp
++++ b/src/app/ViewportWidget.cpp
+@@ -4,10 +4,12 @@
+ 
+ #include "Core/ApplicationIdentity.h"
+ #include "Core/EngineLog.h"
+-#include "Gfx/EngineFrameRenderer.h"
++#include "Gfx/GpuMeshLibrary.h"
+ #include "Gfx/VulkanDevice.h"
+ #include "Gfx/VulkanGizmo.h"
+ #include "Gfx/VulkanSwapchain.h"
++#include "Render/FrameSync.h"
++#include "Render/Renderer.h"
+ #include "UI/QtEditor/QtViewportWindow.h"
+ 
+ #include <QVBoxLayout>
+@@ -106,10 +108,11 @@ void ViewportWidget::Shutdown()
+     m_timer.stop();
+     if (m_window) m_window->SetInputEventCallback({});
+     if (m_renderer) {
+-        m_renderer->WaitGpuIdle();
+-        m_scene.Release(*m_renderer);
++        m_renderer->Meshes().WaitGpuIdle();
++        m_scene.Release(m_renderer->Meshes());
+         m_renderer->Shutdown();
+         m_renderer.reset();
++        m_editor = nullptr;
+     }
+     if (m_swapchain) {
+         m_swapchain->Cleanup();
+@@ -176,8 +179,6 @@ bool ViewportWidget::InitializeRenderer()
+     }
+     try {
+         m_device = std::make_unique<VulkanDevice>();
+-        const auto& cache = Hephaestus::CurrentApplicationIdentity().cacheDirectory;
+-        if (!cache.empty()) m_device->pipelineCacheFile = cache / "PipelineCache.bin";
+         m_device->InitWithoutSurface(m_instance);
+         const Hephaestus::NativeSurface surface = m_window->GetNativeSurface();
+         if (!m_device->AttachToSurface(surface)) {
+@@ -185,10 +186,15 @@ bool ViewportWidget::InitializeRenderer()
+             return false;
+         }
+         m_swapchain = std::make_unique<VulkanSwapchain>();
++        Hephaestus::PrepareRendererTarget({}, *m_device, *m_swapchain);
+         m_swapchain->InitFromNativeSurface(m_device->physicalDevice, m_device->device, m_device->surface, surface.width,
+                                            surface.height, m_device->allocator);
+-        m_renderer = std::make_unique<Hephaestus::EngineFrameRenderer>();
+-        if (!m_renderer->Init(m_device.get(), m_swapchain.get(), true)) {
++        m_renderer = Hephaestus::CreateRenderer();
++        if (m_renderer->Init({m_device.get(), m_swapchain.get(), true, false,
++                              Hephaestus::BuiltInQuality(m_renderer->Profile(), "high")})) {
++            m_editor = m_renderer->EditorFeatures();
++        }
++        if (!m_editor) {
+             EngineLog::Error("Viewport: the frame renderer failed to initialise");
+             return false;
+         }
+@@ -196,6 +202,7 @@ bool ViewportWidget::InitializeRenderer()
+         EngineLog::Error(std::string("Viewport: ") + e.what());
+         return false;
+     }
++    SetRayTracedLighting(m_rayTracedLighting);
+     EngineLog::Info("Viewport: renderer ready");
+     return true;
+ }
+@@ -268,8 +275,9 @@ void ViewportWidget::RenderFrame()
+ 
+     Document& document = m_session.document;
+     const Selection& selection = m_session.selection;
+-    m_scene.Sync(document, selection, *m_renderer);
++    m_scene.Sync(document, selection, m_renderer->Meshes());
+     m_scene.Build(document, m_camera, selection, m_frame);
++    Hephaestus::SyncFrameScene(m_frame, m_records, m_renderer->SceneSyncOptions(true));
+ 
+     Hephaestus::FrameRenderConfig config;
+     config.isEditorMode = true;
+@@ -314,14 +322,14 @@ void ViewportWidget::RenderFrame()
+     DMat4 gizmo;
+     const bool showGizmo = GizmoTarget(gizmo) || m_drag == Drag::Gizmo;
+     if (m_drag == Drag::Gizmo) gizmo = m_gizmo.startGizmo;
+-    config.renderGizmo = showGizmo && m_renderer->IsGizmoAvailable();
++    config.renderGizmo = showGizmo && m_editor->IsGizmoAvailable();
+     config.gizmoMode = GizmoMode(m_tool);
+-    if (m_renderer->IsGizmoAvailable()) {
++    if (m_editor->IsGizmoAvailable()) {
+         if (showGizmo && m_drag != Drag::Gizmo) {
+-            m_renderer->UpdateGizmoState(0, ToRenderMatrix(gizmo, m_camera.RenderOrigin()), matrices.view,
+-                                         matrices.projection, matrices.cameraPosition, config.gizmoMode, config.gizmoSpace);
++            m_editor->UpdateGizmoState(0, ToRenderMatrix(gizmo, m_camera.RenderOrigin()), matrices.view,
++                                       matrices.projection, matrices.cameraPosition, config.gizmoMode, config.gizmoSpace);
+         } else if (!showGizmo) {
+-            m_renderer->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), Mat4::Identity(), Mat4::Identity(), Vec3(0, 0, 0),
++            m_editor->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), Mat4::Identity(), Mat4::Identity(), Vec3(0, 0, 0),
+                                          0, 0);
+         }
+     }
+@@ -329,7 +337,7 @@ void ViewportWidget::RenderFrame()
+     const qint64 now = m_clock.nsecsElapsed();
+     const float dt = m_lastFrameNs ? static_cast<float>((now - m_lastFrameNs) / 1.0e9) : 0.016f;
+     m_lastFrameNs = now;
+-    if (!m_renderer->RenderFrame(&m_frame, m_camera.ToRenderCamera(), config, dt)) {
++    if (!m_renderer->RenderFrame(&m_records, m_camera.ToRenderCamera(), config, dt)) {
+         if (m_renderer->HasDeviceLost()) {
+             m_ready = false;
+             m_timer.stop();
+@@ -407,9 +415,9 @@ void ViewportWidget::HandleInput(const InputEvent& event)
+         case Drag::None: {
+             DMat4 target;
+             int axis = -1;
+-            if (m_renderer->IsGizmoAvailable() && GizmoTarget(target)) {
++            if (m_editor->IsGizmoAvailable() && GizmoTarget(target)) {
+                 const ViewMatrices m = m_camera.Matrices(size.width / size.height);
+-                m_renderer->CheckGizmoHover(static_cast<float>(px), static_cast<float>(py), m.view, m.projection, axis);
++                m_editor->CheckGizmoHover(static_cast<float>(px), static_cast<float>(py), m.view, m.projection, axis);
+             }
+             if (axis == m_hoverAxis) return;
+             m_hoverAxis = axis;
+@@ -613,6 +621,22 @@ void ViewportWidget::ToggleOrthographic()
+     RequestRedraw();
+ }
+ 
++void ViewportWidget::SetRayTracedLighting(bool on)
++{
++    m_rayTracedLighting = on;
++    if (!m_renderer) return; // InitializeRenderer applies it
++    Hephaestus::RendererQualitySettings quality = m_renderer->GetQuality();
++    quality.temporal = on;
++    quality.dynamicGi = quality.rayTracedReflections = on ? 1 : 0;
++    m_renderer->SetQuality(quality);
++    RequestRedraw();
++}
++
++bool ViewportWidget::RayTracedLightingAvailable() const
++{
++    return m_device && m_device->SupportsRayQuery();
++}
++
+ void ViewportWidget::SetLocalSpace(bool local)
+ {
+     m_localSpace = local;
+@@ -631,8 +655,8 @@ void ViewportWidget::OnDocumentReplaced()
+     m_modal = {};
+     m_gizmo = {};
+     if (m_renderer) {
+-        m_renderer->WaitGpuIdle();
+-        m_scene.Release(*m_renderer);
++        m_renderer->Meshes().WaitGpuIdle();
++        m_scene.Release(m_renderer->Meshes());
+     }
+     m_scene.ResetForNewDocument();
+     emit editModeChanged(EditMode::Object);
+@@ -769,13 +793,13 @@ void ViewportWidget::BoxSelect(int modifiers)
+ bool ViewportWidget::BeginGizmoDrag(double px, double py)
+ {
+     DMat4 target;
+-    if (!m_renderer->IsGizmoAvailable() || !GizmoTarget(target)) return false;
++    if (!m_editor->IsGizmoAvailable() || !GizmoTarget(target)) return false;
+     const ViewportSize size = Size();
+     const ViewMatrices m = m_camera.Matrices(size.width / size.height);
+     const DVec3 origin = m_camera.RenderOrigin();
+-    m_renderer->UpdateGizmoState(0, ToRenderMatrix(target, origin), m.view, m.projection, m.cameraPosition, GizmoMode(m_tool), m_localSpace ? 1 : 0);
++    m_editor->UpdateGizmoState(0, ToRenderMatrix(target, origin), m.view, m.projection, m.cameraPosition, GizmoMode(m_tool), m_localSpace ? 1 : 0);
+     int axis = -1;
+-    if (!m_renderer->CheckGizmoHover(static_cast<float>(px), static_cast<float>(py), m.view, m.projection, axis) || axis < 0)
++    if (!m_editor->CheckGizmoHover(static_cast<float>(px), static_cast<float>(py), m.view, m.projection, axis) || axis < 0)
+         return false;
+ 
+     Document& document = m_session.document;
+@@ -807,7 +831,7 @@ bool ViewportWidget::BeginGizmoDrag(double px, double py)
+         m_session.commands.BeginTransaction(names[GizmoMode(m_tool)]);
+     }
+     const DRay ray = m_camera.RayThroughPixel(px, py, size.width, size.height);
+-    m_renderer->GetGizmo()->BeginDrag(Ray(ToRender(ray.origin, origin), ToVec3(ray.direction)), axis);
++    m_editor->GetGizmo()->BeginDrag(Ray(ToRender(ray.origin, origin), ToVec3(ray.direction)), axis);
+     m_drag = Drag::Gizmo;
+     return true;
+ }
+@@ -817,9 +841,9 @@ void ViewportWidget::UpdateGizmoDrag(double px, double py)
+     const ViewportSize size = Size();
+     const DVec3 origin = m_camera.RenderOrigin();
+     const DRay ray = m_camera.RayThroughPixel(px, py, size.width, size.height);
+-    const Mat4 result = m_renderer->GetGizmo()->HandleDrag(Ray(ToRender(ray.origin, origin), ToVec3(ray.direction)));
++    const Mat4 result = m_editor->GetGizmo()->HandleDrag(Ray(ToRender(ray.origin, origin), ToVec3(ray.direction)));
+     const ViewMatrices m = m_camera.Matrices(size.width / size.height);
+-    m_renderer->UpdateGizmoState(0, result, m.view, m.projection, m.cameraPosition, GizmoMode(m_tool), m_localSpace ? 1 : 0);
++    m_editor->UpdateGizmoState(0, result, m.view, m.projection, m.cameraPosition, GizmoMode(m_tool), m_localSpace ? 1 : 0);
+     const DMat4 delta = FromRenderMatrix(result, origin) * m_gizmo.startGizmo.Inverse();
+     Document& document = m_session.document;
+     if (m_gizmo.component) {
+@@ -853,8 +877,8 @@ void ViewportWidget::UpdateGizmoDrag(double px, double py)
+ void ViewportWidget::EndGizmoDrag(bool commit)
+ {
+     m_drag = Drag::None;
+-    if (commit) m_renderer->GetGizmo()->EndDrag();
+-    else m_renderer->GetGizmo()->CancelDrag();
++    if (commit) m_editor->GetGizmo()->EndDrag();
++    else m_editor->GetGizmo()->CancelDrag();
+     if (m_gizmo.component) {
+         if (commit && m_gizmo.hasPreview) {
+             m_session.commands.Push(std::make_unique<MeshEditCommand>("Move components", m_gizmo.object, m_gizmo.preview, true));
+diff --git a/src/app/ViewportWidget.h b/src/app/ViewportWidget.h
+index 737d578..1536a9e 100644
+--- a/src/app/ViewportWidget.h
++++ b/src/app/ViewportWidget.h
+@@ -7,6 +7,7 @@
+ #include "viewport/ViewportScene.h"
+ 
+ #include "Gfx/FrameScene.h"
++#include "Render/Renderer.h"
+ 
+ #include <QElapsedTimer>
+ #include <QTimer>
+@@ -21,7 +22,6 @@ class VulkanDevice;
+ struct VulkanSwapchain;
+ 
+ namespace Hephaestus {
+-class EngineFrameRenderer;
+ namespace QtEditor {
+ class QtViewportWindow;
+ struct InputEvent;
+@@ -54,6 +54,10 @@ public slots:
+     void SetViewPreset(Modeler::ViewPreset preset);
+     void ToggleOrthographic();
+     void SetLocalSpace(bool local);
++    /// Ray-traced global illumination and reflections, accumulated over frames. Off while modelling: surfaces look even
++    /// and the viewport stays light.
++    void SetRayTracedLighting(bool on);
++    bool RayTracedLightingAvailable() const;
+     void BeginOperation(Modeler::Operation operation);
+     void SelectAll();
+     void DeleteSelection();
+@@ -135,7 +139,8 @@ private:
+     VkInstance m_instance = VK_NULL_HANDLE;
+     std::unique_ptr<VulkanDevice> m_device;
+     std::unique_ptr<VulkanSwapchain> m_swapchain;
+-    std::unique_ptr<Hephaestus::EngineFrameRenderer> m_renderer;
++    std::unique_ptr<Hephaestus::Renderer> m_renderer;
++    Hephaestus::RendererEditorFeatures* m_editor = nullptr; // owned by m_renderer
+     bool m_ready = false;
+     bool m_failed = false;
+     bool m_resizePending = false;
+@@ -149,9 +154,11 @@ private:
+ 
+     ViewportScene m_scene;
+     Hephaestus::FrameScene m_frame;
++    Hephaestus::RenderScene m_records;
+     OrbitCamera m_camera;
+     Tool m_tool = Tool::Move;
+     bool m_localSpace = false;
++    bool m_rayTracedLighting = false;
+     EditMode m_lastComponentMode = EditMode::Vertex;
+ 
+     Drag m_drag = Drag::None;
+diff --git a/src/viewport/Camera.h b/src/viewport/Camera.h
+index 8b45d3e..317655b 100644
+--- a/src/viewport/Camera.h
++++ b/src/viewport/Camera.h
+@@ -3,7 +3,7 @@
+ #include "core/Math.h"
+ 
+ #include "Core/Math.h"
+-#include "Gfx/EngineFrameRenderer.h"
++#include "Render/Renderer.h"
+ 
+ namespace Modeler {
+ 
+diff --git a/src/viewport/ViewportScene.cpp b/src/viewport/ViewportScene.cpp
+index 1ae8b25..6e5c16c 100644
+--- a/src/viewport/ViewportScene.cpp
++++ b/src/viewport/ViewportScene.cpp
+@@ -2,7 +2,7 @@
+ 
+ #include "MeshConversion.h"
+ 
+-#include "Gfx/EngineFrameRenderer.h"
++#include "Gfx/GpuMeshLibrary.h"
+ 
+ namespace Modeler {
+ 
+@@ -26,7 +26,7 @@ ViewportScene::ViewportScene() : m_material(Vec3(0.72f, 0.72f, 0.74f))
+     m_highlight.castShadows = false;
+ }
+ 
+-void ViewportScene::Sync(Document& document, const Selection& selection, Hephaestus::EngineFrameRenderer& renderer)
++void ViewportScene::Sync(Document& document, const Selection& selection, Hephaestus::GpuMeshLibrary& meshes)
+ {
+     std::map<ObjectId, bool> alive;
+     for (const ObjectId& id : document.AllObjects()) {
+@@ -45,7 +45,7 @@ void ViewportScene::Sync(Document& document, const Selection& selection, Hephaes
+             entry.mesh->HasValidMesh())
+             continue;
+         const MeshData data = ConvertForRendering(*output);
+-        const size_t handle = renderer.UploadDynamicMesh(entry.mesh->meshHandle, object->name, data);
++        const size_t handle = meshes.UploadDynamicMesh(entry.mesh->meshHandle, object->name, data);
+         entry.mesh->SetMesh(handle, data.bounds, {}, false, 1);
+         entry.nodeId = object->geometry->id;
+         entry.revision = object->geometry->revision;
+@@ -56,7 +56,7 @@ void ViewportScene::Sync(Document& document, const Selection& selection, Hephaes
+             ++it;
+             continue;
+         }
+-        renderer.ReleaseDynamicMesh(it->second.mesh->meshHandle);
++        meshes.ReleaseDynamicMesh(it->second.mesh->meshHandle);
+         m_byRenderId.erase(it->second.renderId);
+         it = m_entries.erase(it);
+     }
+@@ -66,7 +66,7 @@ void ViewportScene::Sync(Document& document, const Selection& selection, Hephaes
+     const uint64_t revision = wantHighlight ? document.GeometryRevision(selection.editObject) : 0;
+     if (!wantHighlight) {
+         if (m_highlight.HasValidMesh()) {
+-            renderer.ReleaseDynamicMesh(m_highlight.meshHandle);
++            meshes.ReleaseDynamicMesh(m_highlight.meshHandle);
+             m_highlight.meshHandle = RenderMesh::InvalidMesh;
+         }
+         m_highlightFaces.clear();
+@@ -80,7 +80,7 @@ void ViewportScene::Sync(Document& document, const Selection& selection, Hephaes
+     if (!output) return;
+     const double offset = std::max(Length(output->Bounds().Size()) * 0.0005, 0.01);
+     const MeshData data = ConvertFacesForHighlight(*output, selection.faces, offset);
+-    const size_t handle = renderer.UploadDynamicMesh(m_highlight.meshHandle, "Face selection", data);
++    const size_t handle = meshes.UploadDynamicMesh(m_highlight.meshHandle, "Face selection", data);
+     m_highlight.SetMesh(handle, data.bounds, {}, false, 1);
+     m_highlightObject = selection.editObject;
+     m_highlightRevision = revision;
+@@ -125,12 +125,12 @@ void ViewportScene::Build(Document& document, const OrbitCamera& camera, const S
+     out.lightingEnvironment = &m_lighting;
+ }
+ 
+-void ViewportScene::Release(Hephaestus::EngineFrameRenderer& renderer)
++void ViewportScene::Release(Hephaestus::GpuMeshLibrary& meshes)
+ {
+-    for (auto& [id, entry] : m_entries) renderer.ReleaseDynamicMesh(entry.mesh->meshHandle);
++    for (auto& [id, entry] : m_entries) meshes.ReleaseDynamicMesh(entry.mesh->meshHandle);
+     m_entries.clear();
+     m_byRenderId.clear();
+-    if (m_highlight.HasValidMesh()) renderer.ReleaseDynamicMesh(m_highlight.meshHandle);
++    if (m_highlight.HasValidMesh()) meshes.ReleaseDynamicMesh(m_highlight.meshHandle);
+     m_highlight.meshHandle = RenderMesh::InvalidMesh;
+ }
+ 
+diff --git a/src/viewport/ViewportScene.h b/src/viewport/ViewportScene.h
+index be7b3fd..fe52539 100644
+--- a/src/viewport/ViewportScene.h
++++ b/src/viewport/ViewportScene.h
+@@ -12,7 +12,7 @@
+ #include <vector>
+ 
+ namespace Hephaestus {
+-class EngineFrameRenderer;
++class GpuMeshLibrary;
+ }
+ 
+ namespace Modeler {
+@@ -23,9 +23,9 @@ class ViewportScene {
+ public:
+     ViewportScene();
+ 
+-    void Sync(Document& document, const Selection& selection, Hephaestus::EngineFrameRenderer& renderer);
++    void Sync(Document& document, const Selection& selection, Hephaestus::GpuMeshLibrary& meshes);
+     void Build(Document& document, const OrbitCamera& camera, const Selection& selection, Hephaestus::FrameScene& out);
+-    void Release(Hephaestus::EngineFrameRenderer& renderer);
++    void Release(Hephaestus::GpuMeshLibrary& meshes);
+     void ResetForNewDocument() { ++m_documentGeneration; }
+ 
+     std::optional<ObjectId> ObjectFor(Hephaestus::RenderId id) const;

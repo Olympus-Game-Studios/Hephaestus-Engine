@@ -21,7 +21,8 @@
 #include <QColor>
 
 // Forward declarations
-struct EnvironmentComponent;
+struct RenderEnvironment;
+using EnvironmentComponent = RenderEnvironment;
 
 namespace Hephaestus {
 

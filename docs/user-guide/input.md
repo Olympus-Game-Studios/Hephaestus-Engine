@@ -12,7 +12,7 @@ The upside is huge. Want to support a gamepad, or let players rebind keys later?
 
 ## The input map
 
-Your project's input lives in `assets/input/Default.hpinput`. Edit it in **Edit > Settings > Project Settings > Input**, where you can **Add Action**, **Add Axis** and **Add Binding** for each one. Axes also have a **Deadzone** (to ignore a slightly drifting thumbstick) and **Clamp**, and each binding has a **Scale** (use -1 for the "backwards" key on an axis).
+Your project's input lives in `assets/input/Default.heinput`. Edit it in **Edit > Settings > Project Settings > Input**, where you can **Add Action**, **Add Axis** and **Add Binding** for each one. Axes also have a **Deadzone** (to ignore a slightly drifting thumbstick) and **Clamp**, and each binding has a **Scale** (use -1 for the "backwards" key on an axis).
 
 New projects start with a sensible set:
 

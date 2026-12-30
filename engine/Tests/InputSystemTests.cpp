@@ -88,14 +88,14 @@ bool TestMapRoundTrip()
     std::filesystem::remove_all(root, errorCode);
 
     Hephaestus::InputMap source = Hephaestus::InputMap::CreateDefault();
-    const std::filesystem::path path = root / "Default.hpinput";
+    const std::filesystem::path path = root / "Default.heinput";
     std::string error;
     ok &= Check(source.Save(path, error), "Save default input map: " + error);
 
     std::ifstream file(path, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     ok &= Check(text.find("\"context\"") == std::string::npos,
-                ".hpinput v1 contains no unused context field");
+                ".heinput v1 contains no unused context field");
 
     Hephaestus::InputMap loaded;
     error.clear();
@@ -170,6 +170,45 @@ bool TestRuntimeRebinding()
     return ok;
 }
 
+bool TestMouseWheelActions()
+{
+    using Hephaestus::InputBinding;
+    using Hephaestus::InputBindingType;
+    bool ok = true;
+    Hephaestus::InputSystem input;
+    std::string error;
+    InputBinding down;
+    down.type = InputBindingType::MouseWheel;
+    down.control = "Y";
+    down.scale = -1.0f;
+    ok &= Check(input.SetBindings("Jump", {down}, error), "Jump binds to the wheel turned down: " + error);
+    input.BeginFrame();
+    input.AddScrollDelta(0.0, -1.0);
+    ok &= Check(input.IsActionDown("Jump") && input.IsActionPressed("Jump"), "a notch of the wheel presses its action");
+    input.BeginFrame();
+    ok &= Check(!input.IsActionDown("Jump") && input.IsActionReleased("Jump"), "the press lasts the frame of the notch");
+    input.AddScrollDelta(0.0, 1.0);
+    ok &= Check(!input.IsActionDown("Jump"), "the wheel turned the other way does not");
+    return ok;
+}
+
+bool TestTypedText()
+{
+    bool ok = true;
+    Hephaestus::InputSystem input;
+    input.BeginFrame();
+    input.AddTypedCodepoint('g');
+    input.AddTypedCodepoint(0xe9);    // e acute, two bytes
+    input.AddTypedCodepoint(0x1f600); // four bytes
+    input.AddTypedCodepoint('\b');
+    input.AddTypedText("od\r\x7f");
+    ok &= Check(input.GetTypedText() == "g\xc3\xa9\xf0\x9f\x98\x80od",
+                "typed characters arrive as UTF-8 without control characters");
+    input.BeginFrame();
+    ok &= Check(input.GetTypedText().empty(), "typed text lasts one frame");
+    return ok;
+}
+
 } // namespace
 
 int main()
@@ -179,6 +218,8 @@ int main()
     ok &= TestAxesAndMultipleBindings();
     ok &= TestMapRoundTrip();
     ok &= TestRuntimeRebinding();
+    ok &= TestMouseWheelActions();
+    ok &= TestTypedText();
     if (ok) {
         std::cout << "InputSystemTests passed\n";
         return 0;

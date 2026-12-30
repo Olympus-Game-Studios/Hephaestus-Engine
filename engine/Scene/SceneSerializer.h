@@ -6,7 +6,7 @@
 class Scene;
 
 /**
- * SceneSerializer converts an in-memory Scene into a .hpscene document.
+ * SceneSerializer converts an in-memory Scene into a .hescene document.
  * The current implementation writes a JSON-like ASCII document designed
  * for round-tripping editor data and keeping diffs human-readable.
  */

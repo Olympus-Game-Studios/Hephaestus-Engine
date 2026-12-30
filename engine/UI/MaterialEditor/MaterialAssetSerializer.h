@@ -1,6 +1,6 @@
 #pragma once
 
-#include "MaterialGraph.h"
+#include "../../Material/MaterialGraph.h"
 #include "../../Scene/Components.h"
 
 #include <filesystem>

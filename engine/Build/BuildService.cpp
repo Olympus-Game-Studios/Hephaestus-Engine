@@ -162,6 +162,9 @@ BuildResult BuildService::execute(const BuildRequest& originalRequest) const {
     progress(0.55F, "Staging package");
     PackageStager stager;
     auto staged = stager.stage(request, located.artifacts);
+    if (!staged.materialCookSummary.empty()) {
+        log(staged.materialCookSummary);
+    }
     result.cancelled = staged.cancelled;
     result.outputPath = staged.outputPath;
     result.executablePath = staged.executablePath;

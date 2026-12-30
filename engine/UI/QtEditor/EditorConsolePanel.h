@@ -40,7 +40,7 @@ protected:
 
 private:
     void poll();
-    void append(const EngineLogEntry& entry);
+    QTreeWidgetItem* makeItem(const EngineLogEntry& entry);
     void applyFilter(QTreeWidgetItem* item) const;
     void applyFilters();
     void updateCounts();

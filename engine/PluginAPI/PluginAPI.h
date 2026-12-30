@@ -345,6 +345,36 @@ public:
     virtual bool RegisterCheck(const LevelCheckDescriptor& descriptor) = 0;
 };
 
+/// What an animatable property holds: numbers animate with one curve per channel; Bool and Int change at keys.
+enum class AnimatableValueKind : std::uint32_t { Float, Vec2, Vec3, Vec4, Colour3, Colour4, Bool, Int };
+
+/// A property the Sequencer, the Inspector's key diamonds and automation can animate, on entities that have it.
+/// Ids are ISceneService entity ids. get fills values[0..channels-1] and returns false when the entity does not
+/// have the property; set applies them. Strings are copied.
+struct AnimatablePropertyDescriptor {
+    std::uint32_t structSize = sizeof(AnimatablePropertyDescriptor);
+    const char* component = nullptr;   // the group it is listed under, e.g. "Warp"
+    const char* path = nullptr;        // e.g. "factor": tracks key "Warp.factor"
+    const char* displayName = nullptr; // null uses path
+    AnimatableValueKind kind = AnimatableValueKind::Float;
+    const char* unit = nullptr;
+    bool hasRange = false;
+    float minimum = 0.0f;
+    float maximum = 0.0f;
+    bool (*get)(void* userData, std::uint64_t entityId, float values[4]) = nullptr;
+    bool (*set)(void* userData, std::uint64_t entityId, const float values[4]) = nullptr;
+    void* userData = nullptr;
+};
+
+/// Properties a plugin adds to animation in the editor. Removed when the plugin unloads. (Game modules register
+/// theirs for play with animationRegisterProperty on HPScriptHostAPI.)
+class IAnimatablePropertyService {
+public:
+    virtual ~IAnimatablePropertyService() = default;
+    /// False when the descriptor is malformed or the component and path are already defined.
+    virtual bool RegisterProperty(const AnimatablePropertyDescriptor& descriptor) = 0;
+};
+
 class IPluginContext {
 public:
     virtual ~IPluginContext() = default;
@@ -363,6 +393,8 @@ public:
     virtual IMaterialNodeService* MaterialNodes() { return nullptr; }
     /// Appended to API 1 after MaterialNodes; null where the host has no level checks.
     virtual ILevelAnalysisService* LevelAnalysis() { return nullptr; }
+    /// Appended to API 1 after LevelAnalysis; null where the host has no animation.
+    virtual IAnimatablePropertyService* AnimatableProperties() { return nullptr; }
 };
 
 class IHephaestusPlugin {

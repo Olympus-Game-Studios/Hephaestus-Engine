@@ -4,6 +4,7 @@
 #include "HUIRenderBackend.h"
 #include "UIFontAtlas.h"
 
+#include "../../../Gfx/OverlayRenderer.h"
 #include "../../../Gfx/VulkanBuffer.h"
 #include "../../../Gfx/VulkanTexture.h"
 
@@ -38,7 +39,7 @@ namespace Hephaestus::HephaestusUI {
  *
  * No Qt dependency. Renderer-agnostic layout/behaviour stays in the HUI core.
  */
-class VulkanHUIRenderer final : public IHUIRenderBackend, public IFontAtlasProvider {
+class VulkanHUIRenderer final : public IHUIRenderBackend, public IFontAtlasProvider, public IOverlayRenderer {
 public:
     VulkanHUIRenderer() = default;
     ~VulkanHUIRenderer() override;
@@ -48,17 +49,17 @@ public:
 
     /** Create Vulkan resources. The device must outlive this renderer. */
     bool Init(VulkanDevice* device, VkRenderPass renderPass, uint32_t subpass, VkFormat swapchainFormat,
-              const VkExtent2D& extent, uint32_t swapchainImageCount);
+              const VkExtent2D& extent, uint32_t swapchainImageCount) override;
 
     /** Recreate swapchain-dependent resources (pipeline + per-image buffers). */
     void OnSwapchainRecreated(VkRenderPass renderPass, uint32_t subpass, VkFormat swapchainFormat,
-                              const VkExtent2D& extent, uint32_t swapchainImageCount);
+                              const VkExtent2D& extent, uint32_t swapchainImageCount) override;
 
     /** Destroy swapchain-dependent resources (kept alive: textures/atlases). */
-    void OnSwapchainDestroyed();
+    void OnSwapchainDestroyed() override;
 
     /** Destroy all owned resources. */
-    void Shutdown();
+    void Shutdown() override;
 
     // ── IHUIRenderBackend ────────────────────────────────────────────────────
     void SetViewportSize(const UIVec2& viewportSize) override;
@@ -66,6 +67,8 @@ public:
     void SetDrawCommands(const std::vector<UIDrawCommand>& commands) override;
     void ClearDrawCommands() override;
     void PrepareFrame() override;
+    /** True while there is a command list to draw or a UI render target (UICanvasTargets) to keep up to date. */
+    bool HasDrawCommands() const override;
 
     // ── IFontAtlasProvider ───────────────────────────────────────────────────
     UIFontAtlas* GetOrCreateAtlas(const UIFontKey& key) override;
@@ -76,7 +79,23 @@ public:
      * vertex/index buffers (safe to write: their previous command buffer has
      * completed).
      */
-    void RecordDraw(VkCommandBuffer cmd, uint32_t imageIndex);
+    void RecordDraw(VkCommandBuffer cmd, uint32_t imageIndex) override;
+
+    /** Copy dynamic images (video frames) changed by PrepareFrame into their textures. Call outside any render
+     *  pass, before RecordDraw, in the same frame's command buffer. */
+    void RecordUploads(VkCommandBuffer cmd) override;
+
+    /**
+     * Show a GPU image the caller owns, such as a render target, wherever the UI asks for `imageId`. It must be in
+     * SHADER_READ_ONLY_OPTIMAL layout whenever the UI draws, and outlive its use here (RemoveExternalImage first).
+     * Setting it again replaces the image.
+     */
+    void SetExternalImage(const std::string& imageId, VkImage image, VkImageView view, VkSampler sampler,
+                          uint32_t width, uint32_t height) override;
+    void RemoveExternalImage(const std::string& imageId) override;
+
+    bool RecordTarget(VkCommandBuffer cmd, uint32_t imageIndex, const std::string& imageId, VkRenderPass renderPass,
+                      VkFramebuffer framebuffer, uint32_t width, uint32_t height, bool redraw) override;
 
 private:
     struct UITextureEntry {
@@ -85,11 +104,13 @@ private:
         uint32_t width = 1;
         uint32_t height = 1;
         bool valid = false;
+        bool external = false; // the image belongs to the caller (SetExternalImage): never destroyed here
     };
 
     struct AtlasEntry {
         std::unique_ptr<UIFontAtlas> atlas;
         uint32_t slot = 0;
+        uint32_t lastUsedFrame = 0;
     };
 
     /** A GPU texture (and its descriptor set) that was replaced and must be
@@ -101,6 +122,11 @@ private:
     };
 
     static constexpr uint32_t kMaxFramesInFlight = 2;
+    /// Frames a font atlas may go unused before it is freed (text resized to a new size leaves the old one behind).
+    static constexpr uint32_t kAtlasIdleFrames = 600;
+    void RetireSlotTexture(uint32_t slot);
+    void EvictIdleAtlases();
+    void EvictFileImages();
 
     struct FrameBuffers {
         VulkanBuffer vertex;
@@ -116,8 +142,18 @@ private:
         float pad = 0.0f;
     };
 
+    /** An off-screen UI render target's newest content, built into geometry by PrepareFrame and drawn by
+     *  RecordTarget; `buffers` are per swapchain image, as m_FrameBuffers. */
+    struct TargetState {
+        uint64_t version = 0;
+        bool pending = false;
+        UIVec2 size{};
+        UIBatchData data;
+        std::vector<FrameBuffers> buffers;
+    };
+
     // Resource creation
-    bool createPipeline(VkRenderPass renderPass);
+    bool createPipeline(VkRenderPass renderPass, uint32_t subpass, VkPipeline& pipeline);
     bool createFrameBuffers();
     bool createDescriptorResources();
     void destroyFrameBuffers();
@@ -137,10 +173,16 @@ private:
     void ReapRetiredTextures();
     bool UploadPixelsToTexture(VulkanTexture& texture, const uint8_t* pixels,
                                uint32_t width, uint32_t height);
+    /** Overwrites an existing texture's pixels (same size) with a staged copy. */
+    bool CopyPixelsToTexture(VulkanTexture& texture, const uint8_t* pixels, uint32_t width, uint32_t height);
+    /** A UIDynamicImages image: its slot, re-uploaded when the store's version moves on. */
+    UITextureInfo ResolveDynamicTexture(const std::string& imageId);
 
     // Recording helpers
-    static VkShaderModule LoadShaderModule(VkDevice device, const std::string& name);
-    bool EnsureFrameBuffers(uint32_t imageIndex, uint32_t vertexCount, uint32_t indexCount);
+    bool EnsureFrameBuffers(FrameBuffers& fb, uint32_t vertexCount, uint32_t indexCount);
+    void RecordBatches(VkCommandBuffer cmd, VkPipeline pipeline, const UIBatchData& data, FrameBuffers& fb,
+                       const UIVec2& viewport);
+    void PrepareTargets(const UITextureResolver& resolver);
 
     VulkanDevice* m_Device = nullptr;
     VmaAllocator m_Allocator = VK_NULL_HANDLE;
@@ -163,6 +205,9 @@ private:
     VkDescriptorPool m_DescriptorPool = VK_NULL_HANDLE;
     VkPipelineLayout m_PipelineLayout = VK_NULL_HANDLE;
     VkPipeline m_Pipeline = VK_NULL_HANDLE;
+    VkPipeline m_TargetPipeline = VK_NULL_HANDLE; // for the frame renderer's render target pass
+    VkRenderPass m_TargetPass = VK_NULL_HANDLE;
+    std::unordered_map<std::string, TargetState> m_Targets;
     VkRenderPass m_RenderPass = VK_NULL_HANDLE;
     uint32_t m_Subpass = 0;
     bool m_SrgbOutput = false;
@@ -172,7 +217,20 @@ private:
 
     // Texture cache (slot 0 = solid white)
     std::vector<UITextureEntry> m_Textures;
-    std::unordered_map<std::string, uint32_t> m_TextureLookup;
+    struct DynamicTextureEntry {
+        uint32_t slot = 0;
+        uint64_t version = 0;
+        // New frames of a same-size image are staged here and copied by RecordUploads; one buffer more than there
+        // are swapchain images, so a buffer is never refilled while a frame in flight still copies from it.
+        std::vector<VulkanBuffer> staging;
+        uint32_t nextStaging = 0;
+        int pendingStaging = -1;
+    };
+    void DestroyDynamicStaging(DynamicTextureEntry& entry);
+    std::unordered_map<std::string, DynamicTextureEntry> m_DynamicTextures;
+    std::unordered_map<std::string, uint32_t> m_TextureLookup;   // image file -> slot
+    std::unordered_map<std::string, uint32_t> m_TextureLastUsed; // image file -> frame it was last drawn
+    std::unordered_map<std::string, uint32_t> m_ExternalImages; // imageId -> slot
     std::unordered_map<std::string, bool> m_MissingAssetsLogged;
 
     // Font atlas cache
@@ -182,6 +240,14 @@ private:
     uint32_t m_FrameCounter = 0;
 
     bool m_Initialized = false;
+
+public:
+    /// Image files kept loaded at once. Past this the least recently drawn ones not drawn this frame are freed and
+    /// loaded again when next drawn, so a UI that pages through more images than the descriptor pool holds (a library
+    /// of thumbnails) keeps working.
+    static constexpr std::size_t kMaxFileImages = 256;
+    /// Image files loaded now (for tests).
+    std::size_t GetLoadedFileImageCount() const { return m_TextureLookup.size(); }
 };
 
 } // namespace Hephaestus::HephaestusUI

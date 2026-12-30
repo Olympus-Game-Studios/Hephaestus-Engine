@@ -1,6 +1,6 @@
 /**
  * @file CharacterAssetTests.cpp
- * @brief Headless .hpcharacter schema, owned-source, and reference-rewrite tests.
+ * @brief Headless .hecharacter schema, owned-source, and reference-rewrite tests.
  */
 
 #include "Assets/CharacterAsset.h"
@@ -38,7 +38,7 @@ void WriteText(const fs::path& path, const std::string& text) {
 
 bool TestOwnedSourcePaths() {
     bool ok = true;
-    const std::string character = "assets/characters/Cultist.hpcharacter";
+    const std::string character = "assets/characters/Cultist.hecharacter";
     const std::string owned = CharacterOwnedSource::OwnedDirectoryPortableKey(character);
     ok &= Check(owned == "assets/characters/.source/Cultist",
                 "owned directory portable key: got " + owned);
@@ -150,7 +150,7 @@ bool TestSchemaAndVersionReject() {
 bool TestCreateNew(const fs::path& project) {
     bool ok = true;
     fs::create_directories(project / "assets" / "characters");
-    const fs::path character = project / "assets" / "characters" / "Cultist.hpcharacter";
+    const fs::path character = project / "assets" / "characters" / "Cultist.hecharacter";
     std::string error;
     ok &= Check(CharacterSerializer::CreateNew(character, project, error),
                 "CreateNew: " + error);
@@ -187,7 +187,7 @@ bool ContainsRef(const std::vector<Hephaestus::AssetReference>& refs,
 
 bool TestIndexAndRewrite(const fs::path& project) {
     bool ok = true;
-    const fs::path character = project / "assets" / "characters" / "Soldier.hpcharacter";
+    const fs::path character = project / "assets" / "characters" / "Soldier.hecharacter";
     CharacterAsset asset = CharacterSerializer::MakeEmpty("Soldier");
     asset.skeleton.source = "assets/characters/.source/Soldier/mesh.glb";
     asset.mesh.source = "assets/characters/.source/Soldier/mesh.glb";
@@ -202,7 +202,7 @@ bool TestIndexAndRewrite(const fs::path& project) {
 
     AssetReferenceIndex index;
     index.ScanProject(project);
-    const auto deps = index.GetDependencies("assets/characters/Soldier.hpcharacter");
+    const auto deps = index.GetDependencies("assets/characters/Soldier.hecharacter");
     ok &= Check(ContainsRef(deps, AssetReferenceFieldKind::MeshSource,
                             "assets/characters/.source/Soldier/mesh.glb"),
                 "indexes skeleton/mesh source");
@@ -223,7 +223,7 @@ bool TestIndexAndRewrite(const fs::path& project) {
     ok &= Check(rewritten.mesh.submeshes.size() == 1 &&
                     rewritten.mesh.submeshes[0].material ==
                         "assets/materials/New.hematerial",
-                "material path rewritten in .hpcharacter");
+                "material path rewritten in .hecharacter");
     return ok;
 }
 

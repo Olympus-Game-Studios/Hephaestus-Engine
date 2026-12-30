@@ -1,10 +1,9 @@
 #include "Json.h"
 
-#include <cctype>
+#include <charconv>
 #include <cstdlib>
-#include <iomanip>
-#include <locale>
-#include <sstream>
+#include <cstring>
+#include <string>
 
 namespace {
 void AppendUtf8(std::string& out, unsigned int codepoint) {
@@ -26,7 +25,7 @@ void AppendUtf8(std::string& out, unsigned int codepoint) {
 }
 }
 
-JsonParser::JsonParser(const std::string& source)
+JsonParser::JsonParser(std::string_view source)
     : m_Begin(source.data()), m_Cursor(source.data()), m_End(source.data() + source.size()) {
 }
 
@@ -46,7 +45,8 @@ bool JsonParser::Parse(JsonValue& outValue, std::string& outError) {
 }
 
 void JsonParser::SkipWhitespace() {
-    while (m_Cursor < m_End && std::isspace(static_cast<unsigned char>(*m_Cursor))) {
+    // The C-locale isspace set, without a locale-dependent call per character.
+    while (m_Cursor < m_End && (*m_Cursor == ' ' || (*m_Cursor >= '\t' && *m_Cursor <= '\r'))) {
         ++m_Cursor;
     }
 }
@@ -73,7 +73,7 @@ bool JsonParser::ParseValue(JsonValue& value) {
         case 'f': return ParseLiteral("false", JsonValue::Type::Bool, value, false);
         case 'n': return ParseLiteral("null", JsonValue::Type::Null, value, false);
         default:
-            if (ch == '-' || std::isdigit(static_cast<unsigned char>(ch))) {
+            if (ch == '-' || (ch >= '0' && ch <= '9')) {
                 return ParseNumber(value);
             }
             break;
@@ -108,13 +108,22 @@ bool JsonParser::ParseString(JsonValue& value) {
 }
 
 bool JsonParser::ParseStringInternal(std::string& out) {
-    if (*m_Cursor != '"') {
+    if (m_Cursor == m_End || *m_Cursor != '"') {
         return SetError("Expected '""' at beginning of string.");
     }
     ++m_Cursor;
     out.clear();
 
     while (m_Cursor != m_End) {
+        // Append unescaped runs in one call instead of character by character.
+        const char* run = m_Cursor;
+        while (m_Cursor != m_End && *m_Cursor != '"' && *m_Cursor != '\\') {
+            ++m_Cursor;
+        }
+        out.append(run, m_Cursor);
+        if (m_Cursor == m_End) {
+            break;
+        }
         char ch = *m_Cursor++;
         if (ch == '"') {
             return true;
@@ -160,15 +169,17 @@ bool JsonParser::ParseStringInternal(std::string& out) {
 }
 
 bool JsonParser::ParseNumber(JsonValue& value) {
-    char* end = nullptr;
-    std::string temp(m_Cursor, m_End);
-    const char* start = temp.c_str();
-    double number = std::strtod(start, &end);
-    if (end == start) {
+    // from_chars parses in place, is locale-independent and rounds like strtod in the C locale.
+    double number = 0.0;
+    auto [end, error] = std::from_chars(m_Cursor, m_End, number, std::chars_format::general);
+    if (error == std::errc::result_out_of_range) {
+        // Keep strtod's result for out-of-range literals (inf or 0) rather than rejecting the document.
+        const std::string token(m_Cursor, end);
+        number = std::strtod(token.c_str(), nullptr);
+    } else if (error != std::errc() || end == m_Cursor) {
         return SetError("Invalid number format.");
     }
-    size_t advance = static_cast<size_t>(end - start);
-    m_Cursor += advance;
+    m_Cursor = end;
     value.type = JsonValue::Type::Number;
     value.numberValue = number;
     return true;
@@ -189,11 +200,10 @@ bool JsonParser::ParseArray(JsonValue& value) {
     }
 
     while (m_Cursor < m_End) {
-        JsonValue element;
-        if (!ParseValue(element)) {
+        // Parse in place: the element's subtree is never moved.
+        if (!ParseValue(value.arrayValue.emplace_back())) {
             return false;
         }
-        value.arrayValue.push_back(std::move(element));
         SkipWhitespace();
         if (m_Cursor < m_End && *m_Cursor == ',') {
             ++m_Cursor;
@@ -235,11 +245,12 @@ bool JsonParser::ParseObject(JsonValue& value) {
         }
         ++m_Cursor;
         SkipWhitespace();
-        JsonValue member;
-        if (!ParseValue(member)) {
+        // A repeated key keeps its first value, as unordered_map::emplace did.
+        auto [slot, inserted] = value.objectValue.emplace(std::move(key));
+        JsonValue duplicate;
+        if (!ParseValue(inserted ? slot->second : duplicate)) {
             return false;
         }
-        value.objectValue.emplace(std::move(key), std::move(member));
         SkipWhitespace();
         if (m_Cursor < m_End && *m_Cursor == ',') {
             ++m_Cursor;

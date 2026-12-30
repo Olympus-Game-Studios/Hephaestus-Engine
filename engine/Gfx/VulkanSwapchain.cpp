@@ -2,6 +2,8 @@
 #include <stdexcept>
 #include <iostream>
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
 
 VkSurfaceFormatKHR ChooseSurfaceFormat(const std::vector<VkSurfaceFormatKHR>& available)
 {
@@ -126,7 +128,8 @@ void VulkanSwapchain::InitFromNativeSurface(VkPhysicalDevice phys, VkDevice dev,
     device = dev;
     surface = surf;
     allocator = alloc;
-    
+    m_nativeSurface = true;
+
     initInternal(width, height);
 }
 
@@ -173,6 +176,18 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
             presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
     }
+    // Benchmark override so frame timing can be measured without display pacing.
+    if (const char* forced = std::getenv("HEPHAESTUS_PRESENT_MODE")) {
+        const std::string_view name(forced);
+        const VkPresentModeKHR wanted = name == "immediate" ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                        : name == "mailbox" ? VK_PRESENT_MODE_MAILBOX_KHR
+                                                            : VK_PRESENT_MODE_FIFO_KHR;
+        if (std::find(presentModes.begin(), presentModes.end(), wanted) != presentModes.end()) {
+            presentMode = wanted;
+        } else {
+            std::cerr << "[VulkanSwapchain] HEPHAESTUS_PRESENT_MODE=" << name << " is not supported; using default\n";
+        }
+    }
 
     // ── Create swapchain ───────────────────────────────────────────────
     VkSwapchainCreateInfoKHR swapInfo{};
@@ -184,8 +199,11 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     swapInfo.imageExtent = extent;
     swapInfo.imageArrayLayers = 1;
     supportsCapture = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
+    // Only the editor copies into its swapchain; a game's keeps the usage (and compression) it had.
+    supportsCopyInto = m_nativeSurface && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
     swapInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                          (supportsCapture ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
+                          (supportsCapture ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0) |
+                          (supportsCopyInto ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0);
     swapInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     swapInfo.preTransform = caps.currentTransform;
     VkCompositeAlphaFlagBitsKHR compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -198,6 +216,7 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     }
     swapInfo.compositeAlpha = compositeAlpha;
     swapInfo.presentMode = presentMode;
+    this->presentMode = presentMode;
     swapInfo.clipped = VK_TRUE;
     swapInfo.oldSwapchain = VK_NULL_HANDLE;
 
@@ -210,6 +229,32 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     images.resize(actualImageCount);
     vkGetSwapchainImagesKHR(device, swapchain, &actualImageCount, images.data());
 
+    createFrameResources(VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    std::cout << "Swapchain created with " << framebuffers.size() << " framebuffers.\n";
+}
+
+void VulkanSwapchain::InitOffscreen(VkPhysicalDevice phys, VkDevice dev, VmaAllocator alloc, VkFormat colorFormat,
+                                    uint32_t width, uint32_t height, uint32_t imageCount)
+{
+    physicalDevice = phys;
+    device = dev;
+    allocator = alloc;
+    format = colorFormat;
+    extent = {width, height};
+    supportsCapture = true;
+    images.resize(imageCount);
+    imageAllocations.resize(imageCount);
+    for (uint32_t i = 0; i < imageCount; ++i) {
+        createImage2D(device, allocator, width, height, format,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                      images[i], imageAllocations[i]);
+    }
+    // Left as a colour attachment: the caller moves it to TRANSFER_SRC with its own barrier before copying it.
+    createFrameResources(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+}
+
+void VulkanSwapchain::createFrameResources(VkImageLayout colorFinalLayout)
+{
     // ── Create image views ─────────────────────────────────────────────
     imageViews.resize(images.size());
     for (size_t i = 0; i < images.size(); ++i) {
@@ -231,15 +276,15 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     // ── Depth format and image ─────────────────────────────────────────
     depthFormat = findDepthFormat(physicalDevice);
     createImage2D(device, allocator, extent.width, extent.height, depthFormat,
-                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, // the temporal resolve
                   depthImage, depthAllocation);
     depthImageView = createImageView(device, depthImage, depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT);
 
-    createImage2D(device, allocator, extent.width, extent.height, kHdrFormat,
+    createImage2D(device, allocator, extent.width, extent.height, hdrFormat,
                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
                       VK_IMAGE_USAGE_SAMPLED_BIT,
                   hdrImage, hdrAllocation);
-    hdrImageView = createImageView(device, hdrImage, kHdrFormat, VK_IMAGE_ASPECT_COLOR_BIT);
+    hdrImageView = createImageView(device, hdrImage, hdrFormat, VK_IMAGE_ASPECT_COLOR_BIT);
 
     // ── Create render pass: scene → HDR, then tone map + overlays → swapchain ──
     VkAttachmentDescription colorAttachment{};
@@ -250,7 +295,7 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    colorAttachment.finalLayout = colorFinalLayout;
 
     VkAttachmentDescription depthAttachment{};
     depthAttachment.format = depthFormat;
@@ -263,7 +308,7 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
     depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     VkAttachmentDescription hdrAttachment{};
-    hdrAttachment.format = kHdrFormat;
+    hdrAttachment.format = hdrFormat;
     hdrAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
     hdrAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     hdrAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -325,11 +370,13 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+    // Colour output: the HDR image is not stored, which counts as a write at the end of the pass.
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
                            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
     // Not by region: the tone map's scope lens samples the HDR image away from the pixel it writes.
     deps[1].dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
@@ -389,8 +436,6 @@ void VulkanSwapchain::initInternal(uint32_t width, uint32_t height)
         if (vkCreateFramebuffer(device, &fbInfo, nullptr, &framebuffers[i]) != VK_SUCCESS)
             throw std::runtime_error("Failed to create framebuffer");
     }
-
-    std::cout << "Swapchain created with " << framebuffers.size() << " framebuffers.\n";
 }
 
 void VulkanSwapchain::Cleanup()
@@ -403,6 +448,9 @@ void VulkanSwapchain::Cleanup()
     for (auto view : imageViews) vkDestroyImageView(device, view, nullptr);
     imageViews.clear();
     if (swapchain) { vkDestroySwapchainKHR(device, swapchain, nullptr); swapchain = VK_NULL_HANDLE; }
+    for (size_t i = 0; i < imageAllocations.size(); ++i) vmaDestroyImage(allocator, images[i], imageAllocations[i]);
+    if (!imageAllocations.empty()) images.clear();
+    imageAllocations.clear();
     if (depthImageView) { vkDestroyImageView(device, depthImageView, nullptr); depthImageView = VK_NULL_HANDLE; }
     if (depthImage) {
         vmaDestroyImage(allocator, depthImage, depthAllocation);
@@ -431,15 +479,25 @@ void VulkanSwapchain::Recreate(GLFWwindow* window)
     Init(physicalDevice, device, surface, window, allocator, m_vsync);
 }
 
-void VulkanSwapchain::RecreateFromNativeSurface(uint32_t width, uint32_t height)
+bool VulkanSwapchain::RecreateFromNativeSurface(uint32_t width, uint32_t height)
 {
     // Skip recreation if zero size (minimized window)
     if (width == 0 || height == 0) {
         std::cout << "[Swapchain] Skipping recreation for zero-size surface\n";
-        return;
+        return false;
+    }
+    // A window being hidden or destroyed (a dialog's viewport while the editor closes) can still report a size
+    // while its surface reports 0x0; a swapchain cannot be created then, so keep the old one until a real resize.
+    VkSurfaceCapabilitiesKHR caps{};
+    if (swapchain != VK_NULL_HANDLE &&
+        (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &caps) != VK_SUCCESS ||
+         caps.currentExtent.width == 0 || caps.currentExtent.height == 0)) {
+        std::cout << "[Swapchain] Skipping recreation: the surface has no extent\n";
+        return false;
     }
 
     Cleanup();
     // Re-init with same device/surface/allocator but new dimensions
     initInternal(width, height);
+    return true;
 }

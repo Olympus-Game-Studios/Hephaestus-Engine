@@ -1,3 +1,5 @@
+#include <mutex>
+#include <random>
 #include "Scene.h"
 #include "../Construction/ConstructionShape.h"
 #include "PrefabComponentIO.h"
@@ -212,6 +214,28 @@ Mat4 Scene::GetWorldTransform(Entity entity)
     return localTransform;
 }
 
+std::uint64_t Scene::NewStableId()
+{
+    static std::mt19937_64 generator{std::random_device{}() ^ (static_cast<std::uint64_t>(std::random_device{}()) << 32)};
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    std::uint64_t id = 0;
+    while (id == 0) id = generator(); // 0 means "no id"
+    return id;
+}
+
+std::uint64_t Scene::EnsureStableId(Entity entity)
+{
+    if (!entity) return 0;
+    if (entity.HasComponent<StableIdComponent>() && entity.GetComponent<StableIdComponent>().id != 0) {
+        return entity.GetComponent<StableIdComponent>().id;
+    }
+    auto& stable = entity.HasComponent<StableIdComponent>() ? entity.GetComponent<StableIdComponent>()
+                                                             : entity.AddComponent<StableIdComponent>();
+    stable.id = NewStableId();
+    return stable.id;
+}
+
 Entity Scene::FindEntityByName(const std::string& name)
 {
     auto view = m_Registry.view<TagComponent>();
@@ -381,8 +405,23 @@ void Scene::ClearSelection()
 
 void Scene::Clear()
 {
+    ++m_ContentGeneration;
     m_Registry.clear();
     m_PrimarySelected = entt::null;
+}
+
+void Scene::TakeContents(Scene& source)
+{
+    if (&source == this) return;
+    Clear();
+    m_Registry = std::move(source.m_Registry); // its context too (cinematic state and the like start empty)
+    source.m_Registry = entt::registry{};
+    m_Name = std::move(source.m_Name);
+    m_SourceAssetPath = std::move(source.m_SourceAssetPath);
+    m_PrimarySelected = source.m_PrimarySelected;
+    source.m_PrimarySelected = entt::null;
+    ++source.m_ContentGeneration;
+    MarkReconstructedFromSource();
 }
 
 namespace {
@@ -392,6 +431,7 @@ struct EntitySnapshot {
     std::optional<TransformComponent> transform;
     std::vector<PrefabComponentEntry> components;
     std::optional<AudioSourceComponent> audio;
+    std::optional<KeyValuesComponent> keyValues;
     std::optional<FolderComponent> folder;
     std::optional<PrefabInstanceComponent> prefabInstance;
     std::vector<EntitySnapshot> children;
@@ -429,6 +469,7 @@ std::string UniqueEntityName(Scene& scene, const std::string& original)
 
 EntitySnapshot CaptureSnapshot(Scene& scene, Entity source)
 {
+    const Scene::PreviewSuspension authoredValues(scene);
     EntitySnapshot snapshot;
     snapshot.name = source.HasComponent<TagComponent>() ? source.GetComponent<TagComponent>().tag : "Entity";
     if (source.HasComponent<PrefabInstanceComponent>()) {
@@ -439,6 +480,9 @@ EntitySnapshot CaptureSnapshot(Scene& scene, Entity source)
         snapshot.transform = source.GetComponent<TransformComponent>();
     }
     PrefabComponentIO::CaptureFromEntity(source, snapshot.components);
+    if (source.HasComponent<KeyValuesComponent>()) {
+        snapshot.keyValues = source.GetComponent<KeyValuesComponent>();
+    }
     if (source.HasComponent<AudioSourceComponent>()) {
         AudioSourceComponent audio = source.GetComponent<AudioSourceComponent>();
         audio.runtimeHandle = 0;
@@ -489,6 +533,9 @@ Entity InstantiateSnapshot(Scene& scene, const EntitySnapshot& snapshot, Entity 
     }
     if (snapshot.audio) {
         duplicate.AddComponent<AudioSourceComponent>(*snapshot.audio);
+    }
+    if (snapshot.keyValues) {
+        duplicate.AddComponent<KeyValuesComponent>(*snapshot.keyValues);
     }
     if (snapshot.folder) {
         duplicate.AddComponent<FolderComponent>(*snapshot.folder);

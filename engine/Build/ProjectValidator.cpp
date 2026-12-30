@@ -1,7 +1,13 @@
 #include "Build/ProjectValidator.h"
+#include "../Assets/AssetTypes.h"
 
 #include "Assets/AssetPathPolicy.h"
 #include "Assets/AssetReferenceIndex.h"
+#include "Assets/CompiledMaterialShader.h"
+#include "Material/MaterialAsset.h"
+#include "Material/MaterialCompatibility.h"
+#include "Render/GraphicsSettings.h"
+#include "UI/MaterialEditor/MaterialShaderCompiler.h"
 
 #include <algorithm>
 #include <cctype>
@@ -23,9 +29,10 @@ std::string Lower(std::string value) {
 }
 
 bool IsDocument(const std::filesystem::path& path) {
-    const std::string ext = Lower(path.extension().string());
-    return ext == ".hpscene" || ext == ".hpprefab" || ext == ".hematerial" ||
-           ext == ".hui" || ext == ".hpcharacter" || ext == ".hpinput" || ext == ".hpkit";
+    const std::string ext = CanonicalNativeExtension(path);
+    return ext == ".hescene" || ext == ".heprefab" || ext == ".hematerial" ||
+           ext == ".hui" || ext == ".hecharacter" || ext == ".heinput" || ext == ".hekit" || ext == ".heanim" ||
+           ext == ".hesequence";
 }
 
 std::vector<std::filesystem::path> Documents(const std::filesystem::path& projectRoot) {
@@ -85,7 +92,7 @@ bool ReadJson(const std::filesystem::path& path, json& out, std::string& error) 
 bool IsKnownReferenceKey(const std::string& key) {
     static const std::set<std::string> keys = {
         "meshSource", "appliedMaterialPaths", "albedoTexturePath", "normalTexturePath",
-        "roughnessTexturePath", "metallicTexturePath", "aoTexturePath", "scriptPath",
+        "roughnessTexturePath", "metallicTexturePath", "aoTexturePath", "lightmapTexturePath", "emissiveTexturePath", "scriptPath",
         "clipPath", "hdriPath", "hdrPath", "environmentPath", "skyboxPath", "skybox",
         "prefabPath", "blueprintPath", "resourcePath", "imageId", "backgroundImageId",
         "controller", "defaultScene", "lastScene", "defaultInputProfile",
@@ -101,12 +108,12 @@ void CollectRawPaths(const json& node, const std::string& parentKey,
             if (it.value().is_string() && IsKnownReferenceKey(it.key())) {
                 paths.push_back(it.value().get<std::string>());
             } else {
-                CollectRawPaths(it.value(), it.key(), paths);
+                CollectRawPaths(it.value(), parentKey == "layers" && it.key() == "frames" ? "layers/frames" : it.key(), paths);
             }
         }
     } else if (node.is_array()) {
         for (const auto& value : node) {
-            if (value.is_string() && parentKey == "appliedMaterialPaths") {
+            if (value.is_string() && (parentKey == "appliedMaterialPaths" || parentKey == "layers/frames")) {
                 paths.push_back(value.get<std::string>());
             } else {
                 CollectRawPaths(value, parentKey, paths);
@@ -133,6 +140,103 @@ std::string JsonStartup(const json& root) {
         return root["projectInfo"]["defaultScene"].get<std::string>();
     }
     return {};
+}
+
+/// The project's material compatibility policy: .heproject {"materialCompatibility": {"strict": true}}.
+Hephaestus::MaterialCompatibilityPolicy MaterialPolicy(const std::vector<std::filesystem::path>& documents) {
+    Hephaestus::MaterialCompatibilityPolicy policy;
+    for (const auto& document : documents) {
+        if (Lower(document.extension().string()) != ".heproject") continue;
+        json root;
+        std::string error;
+        if (!ReadJson(document, root, error) || !root.is_object()) continue;
+        const auto found = root.find("materialCompatibility");
+        if (found != root.end() && found->is_object()) policy.strict = found->value("strict", false);
+    }
+    return policy;
+}
+
+/// Every material against each renderer the project's packages support: one problem per material and way it is not
+/// drawn as authored, naming the renderers, with each responsible property, node, extension or shader in the detail
+/// and its suggestion as an action.
+void ValidateMaterials(const std::filesystem::path& projectRoot, const std::vector<std::filesystem::path>& documents,
+                       const std::vector<const Hephaestus::RendererProfile*>& renderers,
+                       const Hephaestus::MaterialCompatibilityPolicy& policy, std::vector<EditorProblem>& problems) {
+    using namespace Hephaestus;
+    for (const auto& document : documents) {
+        if (Lower(document.extension().string()) != ".hematerial") continue;
+        MaterialAssetDocument material;
+        std::string error;
+        if (!ReadMaterialAsset(document, material, error)) continue; // malformed JSON is reported by the index scan
+        LoweredMaterialGraph graph;
+        const UniversalMaterial universal = LowerMaterialAsset(material, nullptr, &graph);
+        MaterialCompatibilityRequest request;
+        request.material = &universal;
+        request.graph = graph.ir.get();
+        request.policy = policy;
+        request.graphNeedsProgram = graph.needsProgram;
+        std::error_code ec;
+        // Packaging cooks the program (MaterialCooker) when this tool can compile; a cook failure is reported then.
+        request.programAvailable = std::filesystem::exists(CompiledMaterialShaderPath(document), ec) ||
+                                   MaterialEditor::MaterialShaderCompilerAvailable();
+        // Renderers limited in the same way share one problem.
+        struct Limitation {
+            MaterialCompatibility result;
+            std::string renderers;
+        };
+        std::vector<Limitation> limitations;
+        const auto same = [](const MaterialCompatibility& a, const MaterialCompatibility& b) {
+            return a.level == b.level &&
+                   std::equal(a.issues.begin(), a.issues.end(), b.issues.begin(), b.issues.end(),
+                              [](const CompatibilityIssue& x, const CompatibilityIssue& y) {
+                                  return x.level == y.level && x.subject == y.subject && x.name == y.name && x.node == y.node;
+                              });
+        };
+        for (const RendererProfile* renderer : renderers) {
+            request.renderer = renderer;
+            MaterialCompatibility result = EvaluateMaterialCompatibility(request);
+            if (result.level == CompatibilityLevel::Compatible || result.level == CompatibilityLevel::RendererSpecific) {
+                continue;
+            }
+            const auto known = std::find_if(limitations.begin(), limitations.end(),
+                                            [&](const Limitation& l) { return same(l.result, result); });
+            if (known != limitations.end()) known->renderers += ", " + renderer->name;
+            else limitations.push_back({std::move(result), renderer->name});
+        }
+        for (const auto& [result, names] : limitations) {
+            EditorProblem problem;
+            problem.severity = result.Blocking(policy) ? ProblemSeverity::Error : ProblemSeverity::Warning;
+            switch (result.level) {
+            case CompatibilityLevel::OptionalDisabled:
+                problem.code = "MATERIAL_FEATURE_DISABLED";
+                problem.message = "Material is drawn without an optional feature";
+                break;
+            case CompatibilityLevel::Fallback:
+                problem.code = "MATERIAL_FALLBACK";
+                problem.message = "Material is drawn with a fallback, not as authored";
+                break;
+            case CompatibilityLevel::Invalid:
+                problem.code = "MATERIAL_INVALID";
+                problem.message = "Material graph is invalid";
+                break;
+            default:
+                problem.code = "MATERIAL_UNSUPPORTED";
+                problem.message = "Material uses a feature the project's renderer cannot draw";
+                break;
+            }
+            problem.message += " (" + names + ")";
+            problem.detail = DescribeCompatibility(result);
+            if (!problem.detail.empty() && problem.detail.back() == '\n') problem.detail.pop_back();
+            problem.assetPath = KeyFor(projectRoot, document);
+            for (const CompatibilityIssue& issue : result.issues) {
+                if (!issue.suggestion.empty() &&
+                    std::find(problem.actions.begin(), problem.actions.end(), issue.suggestion) == problem.actions.end()) {
+                    problem.actions.push_back(issue.suggestion);
+                }
+            }
+            problems.push_back(std::move(problem));
+        }
+    }
 }
 
 } // namespace
@@ -257,6 +361,25 @@ std::vector<EditorProblem> ProjectValidator::validate(
             }
         }
     }
+
+    Hephaestus::MaterialCompatibilityPolicy materialPolicy = MaterialPolicy(documents);
+    if (options.strictMaterialCompatibility) materialPolicy.strict = *options.strictMaterialCompatibility;
+    Hephaestus::GraphicsConfig graphics;
+    std::string graphicsError;
+    if (!Hephaestus::LoadGraphicsConfig(projectRoot.string(), graphics, graphicsError)) {
+        Add(problems, ProblemSeverity::Error, "GRAPHICS_SETTINGS_INVALID", "The project's graphics settings cannot be read",
+            graphicsError, Hephaestus::kGraphicsConfigFile);
+    }
+    for (const std::string& detail : Hephaestus::ValidateGraphicsConfig(graphics)) {
+        Add(problems, ProblemSeverity::Error, "GRAPHICS_SETTINGS_INVALID", "The project's graphics settings are not valid",
+            detail, Hephaestus::kGraphicsConfigFile);
+    }
+    std::vector<const Hephaestus::RendererProfile*> renderers;
+    for (const std::string& id : graphics.allowedRenderers) {
+        const Hephaestus::RendererProfile* profile = Hephaestus::FindRendererProfile(id);
+        if (profile && profile->implemented) renderers.push_back(profile);
+    }
+    ValidateMaterials(projectRoot, documents, renderers, materialPolicy, problems);
 
     const std::string startup = options.startupScene.empty()
         ? determineStartupScene(projectRoot, &problems) : options.startupScene;

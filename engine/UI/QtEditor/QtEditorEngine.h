@@ -32,11 +32,12 @@
 
 #include "QtViewportWindow.h"
 #include "../../Gfx/NativeSurface.h"
-#include "../../Gfx/EngineFrameRenderer.h"
+#include "../../Render/Renderer.h"
 #include "../HephaestusUI/UIRenderer.h"
 #include "../../Core/EditorContext.h"
 #include "../../Core/EditorCameraController.h"
 #include "../../Scene/SceneAuthoring.h"
+#include "../../Scene/SceneSync.h"
 #include "../../Automation/AutomationBackend.h"
 #include "../../Core/PlayModeManager.h"
 #include "../../Construction/ConstructionSystem.h"
@@ -53,7 +54,8 @@ class PluginScriptHost;
 class ScriptEngine;
 class AudioEngine;
 struct GLFWwindow;
-struct MeshRendererComponent;
+struct RenderMesh;
+using MeshRendererComponent = RenderMesh;
 
 namespace Physics {
 class JoltPhysicsEngine;
@@ -204,13 +206,57 @@ public:
     void SetGizmoSize(float size);
     void SetPlayPhysicsEnabled(bool enabled) { m_playPhysicsEnabled = enabled; }
 
+    /// The view a camera entity shows in Play (position, angles, FOV and clip planes); false if it has no camera.
+    bool MakeCameraEntityView(entt::entity camera, Hephaestus::RenderCamera& out);
+    /// Show the selected camera's view in the viewport's lower right while editing.
+    void SetSelectedCameraPreviewEnabled(bool enabled) { m_selectedCameraPreview = enabled; }
+    /// Pilot: the viewport looks through `camera` (its lens and roll) and flying the view moves the camera, as an
+    /// undoable edit that Auto Key keys; when something else moves the camera (scrubbing a sequence) the view
+    /// follows it. Null stops and gives the viewport its own lens back. Editing only.
+    void SetPilotCamera(entt::entity camera);
+    entt::entity PilotCamera() const { return m_pilotCamera; }
+    /// Lines over the piloted view: the frame at `aspect` (a sequence's letterbox; 0 is the whole view), its thirds
+    /// and the 90% title-safe area.
+    void SetFramingGuides(bool on, float aspect)
+    {
+        m_framingGuides = on;
+        m_framingAspect = aspect;
+    }
+    /// The Camera window's views, drawn each frame after the selected camera's preview until changed.
+    void SetCameraPanelViews(std::vector<Hephaestus::RendererEditorFeatures::CameraViewRequest> views) {
+        m_cameraPanelViews = std::move(views);
+    }
+
     /**
      * @brief Get the frame renderer (for direct mesh library access if needed).
      */
-    Hephaestus::EngineFrameRenderer* GetFrameRenderer() { return m_frameRenderer.get(); }
+    Hephaestus::Renderer* GetFrameRenderer() { return m_frameRenderer.get(); }
+    /// Rereads the project's graphics settings and applies what can change while running. Returns what the user should
+    /// know: a fallback, a damaged file, or what waits for an editor restart (the renderer itself). Empty: all is applied.
+    std::vector<std::string> ReloadGraphicsSettings();
+    /// Draws with another quality profile until the editor closes ("" returns to the project's default). Nothing is saved.
+    std::vector<std::string> PreviewQualityProfile(const std::string& profile);
+    /// Draws with these settings (GraphicsSettings.h keys) over every profile until the editor closes, in Play too.
+    /// Nothing is saved.
+    void PreviewGraphicsOverrides(const nlohmann::json& settings);
+    /// The quality profile in effect.
+    const std::string& QualityProfile() const { return m_graphics.profile; }
+    /// The device as renderer selection sees it; no name before the viewport exists.
+    const Hephaestus::DeviceProfile& GetGraphicsDevice() const { return m_graphics.device; }
+    /// Editor composition of the renderer (picking, gizmo, wireframe, material preview), or null.
+    Hephaestus::RendererEditorFeatures* GetRendererEditorFeatures()
+    {
+        return m_frameRenderer ? m_frameRenderer->EditorFeatures() : nullptr;
+    }
+    /// The viewport's presentation target, or null before the renderer starts.
+    const VulkanSwapchain* GetSwapchain() const { return m_swapchain.get(); }
 
     void SetPreRenderCallback(std::function<void(float dt)> callback) {
         m_preRenderCallback = std::move(callback);
+    }
+    /// Runs as Play starts, before the scene is snapshotted, such as to undo an editor preview.
+    void SetBeforePlayCallback(std::function<void()> callback) {
+        m_beforePlayCallback = std::move(callback);
     }
 
     void SetDebugOverlay(std::vector<EditorDebugLine> lines, std::vector<EditorDebugPoint> points) {
@@ -226,6 +272,17 @@ public:
     std::string MeasureSummary() const { return m_constructionTool.MeasureSummary(); }
     // Lines drawn over the level in the editor (not in Play), such as a playtest heatmap; empty clears them.
     void SetHeatmapLines(std::vector<EditorDebugLine> lines) { m_heatmapLines = std::move(lines); }
+    /// The Sequencer's motion trail of the selected object: its path over the sequence, with a tick per frame.
+    void SetMotionTrail(std::vector<EditorDebugLine> lines, std::vector<EditorDebugPoint> points)
+    {
+        m_motionTrailLines = std::move(lines);
+        m_motionTrailPoints = std::move(points);
+    }
+    /// Lets the editor take a left-button drag in the viewport when the gizmo does not (the motion trail's key dots):
+    /// phase 0 press (true takes the drag), 1 move, 2 release; swapchain pixels, the view-projection and the pointer ray.
+    std::function<bool(int phase, float x, float y, float width, float height, const Mat4& viewProj, const Vec3& rayOrigin,
+                       const Vec3& rayDirection)>
+        viewportDrag;
     /// Evaluate construction shapes now, so automation sees up-to-date geometry and collision.
     void UpdateConstruction();
 
@@ -362,6 +419,7 @@ signals:
     void kitPiecePicked();
     void viewportContextMenuRequested(float x, float y);
     void cameraSpeedChanged(float speed);
+    void pilotCameraChanged(); ///< piloting started or stopped (also when the piloted camera goes away)
 
     /**
      * @brief Emitted when engine initialization completes.
@@ -406,8 +464,11 @@ private:
     void applyPresentationTarget();
     void connectViewport(QtViewportWindow* window);
     bool createSwapchain();
+    /// The open project's configuration resolved for this device and the editor, which starts even when the project's
+    /// own choice cannot run, so that it can be corrected.
+    Hephaestus::GraphicsSelection resolveProjectGraphics();
     void renderFrame();
-    /** Applies GPU viewport pick once readback completes (see EngineFrameRenderer::TakeViewportPickResult). */
+    /** Applies GPU viewport pick once readback completes (see RendererEditorFeatures::TakeViewportPickResult). */
     void tryApplyCompletedViewportPick();
     void createTestMesh();
     void cleanupVulkanResources();
@@ -436,6 +497,10 @@ private:
 
     // Project root directory for mesh path resolution (set by EditorMainWindow)
     std::string m_projectRoot;
+    Hephaestus::GraphicsSession m_graphics;              // the open project's
+    nlohmann::json m_previewOverrides = nlohmann::json::object();
+    Hephaestus::GraphicsSession m_playGraphics;          // the same for the game running in Play
+    Hephaestus::RendererQualitySettings m_editorQuality; // restored when Play stops
     std::string m_assetRoot;
     // Resolves mesh asset keys to files; set by RebuildSceneMeshes for the loaded scene's project.
     std::function<std::filesystem::path(const std::string&)> m_meshFileResolver;
@@ -452,6 +517,7 @@ private:
     double m_runtimeMouseDeltaX = 0.0;
     double m_runtimeMouseDeltaY = 0.0;
     double m_runtimeScrollDeltaY = 0.0;
+    std::string m_runtimeTypedText;
     Hephaestus::InputSystem m_gameplayInput;
 
     // Vulkan resources (owned by main.cpp in legacy mode, but we need our own here)
@@ -461,8 +527,11 @@ private:
     std::unique_ptr<VulkanSwapchain> m_swapchain;
     
     // Shared frame renderer
-    std::unique_ptr<Hephaestus::EngineFrameRenderer> m_frameRenderer;
+    std::unique_ptr<Hephaestus::Renderer> m_frameRenderer;
+    // Render-relevant state extracted from the active scene once per frame, just before RenderFrame.
+    Hephaestus::SceneSync m_renderScene;
     std::function<void(float dt)> m_preRenderCallback;
+    std::function<void()> m_beforePlayCallback;
     std::vector<EditorDebugLine> m_debugLines;
     std::vector<EditorDebugPoint> m_debugPoints;
     
@@ -484,6 +553,7 @@ private:
 
     // Gizmo interaction state
     bool m_gizmoDragging = false;
+    bool m_viewportDragOwned = false; // viewportDrag took the left-button drag
     int m_gizmoActiveAxis = -1;
     /** Per-entity world matrices at gizmo drag start (multi-select). */
     std::vector<std::pair<entt::entity, Mat4>> m_gizmoDragEntityWorldStart;
@@ -505,6 +575,8 @@ private:
     bool m_physicsFailedThisSession = false;
     float m_gizmoSize = 1.0f;
     bool m_playPhysicsEnabled = true;
+    bool m_selectedCameraPreview = true;
+    std::vector<Hephaestus::RendererEditorFeatures::CameraViewRequest> m_cameraPanelViews;
     bool m_gamepadBackendTried = false;
     bool m_gamepadBackendReady = false;
     std::uint64_t m_runtimeUIUpdateSerial = 0;
@@ -522,6 +594,7 @@ private:
     QTimer m_renderTimer;
     QElapsedTimer m_frameTimer;
     float m_lastFrameTime = 0.0f;
+    std::string m_previewProfile; // the quality profile previewed for this session; empty: the project's default
     bool m_renderInProgress = false;
     bool m_reportedFatalRenderError = false;
     bool m_stepping = false;
@@ -551,6 +624,17 @@ private:
     bool viewportRay(float x, float y, Ray& outRay) const;
     Hephaestus::Construction::ConstructionSystem m_construction;
     std::vector<EditorDebugLine> m_heatmapLines;
+    std::vector<EditorDebugLine> m_motionTrailLines;
+    std::vector<EditorDebugPoint> m_motionTrailPoints;
+    void UpdatePilot();
+    void AppendFramingGuides(std::vector<EditorDebugLine>& lines) const;
+    entt::entity m_pilotCamera = entt::null;
+    Hephaestus::RenderCamera m_pilotWritten; ///< the view pose last given to the camera or taken from it
+    float m_pilotSavedFov = 60.0f;
+    bool m_pilotFlying = false;              ///< the view is moving the camera (one undo step per flight)
+    float m_pilotStill = 0.0f;               ///< seconds since the view last moved the camera
+    bool m_framingGuides = true;
+    float m_framingAspect = 0.0f;
     entt::entity m_viewportPickOpening = entt::null;  // the opening the last pick click passed through
     Hephaestus::Construction::ConstructionTool m_constructionTool;
     std::uint64_t m_constructionSceneIdentity = 0;

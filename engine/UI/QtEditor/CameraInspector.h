@@ -11,6 +11,9 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "ComponentInspector.h"
+#include "PropertyEditors.h"
+
+#include <QVBoxLayout>
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -45,6 +48,19 @@ private:
     QCheckBox*      m_activeCheck    = nullptr;
     QCheckBox*      m_showMeshCheck  = nullptr;
     QPushButton*    m_removeBtn      = nullptr;
+    // Physical lens: focal length and sensor set the field of view; aperture, focus and shutter for depth of
+    // field and motion blur.
+    void buildLens(QVBoxLayout* layout);
+    BoolPropertyEditor*    m_physical = nullptr;
+    BoolPropertyEditor*    m_dof = nullptr;
+    BoolPropertyEditor*    m_motionBlur = nullptr;
+    QWidget*               m_lens = nullptr;
+    NumericPropertyEditor* m_focal = nullptr;
+    QComboBox*             m_focalPreset = nullptr;
+    QComboBox*             m_sensor = nullptr;
+    NumericPropertyEditor* m_aperture = nullptr;
+    NumericPropertyEditor* m_focus = nullptr;
+    NumericPropertyEditor* m_shutter = nullptr;
 };
 
 } // namespace QtEditor

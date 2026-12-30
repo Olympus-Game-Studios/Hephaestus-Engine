@@ -105,7 +105,7 @@ void RegisterCharacterAutomation(AutomationService& service)
 {
     RegisterOrThrow(service, Definition(
         "character.get_info",
-        "Inspect a .hpcharacter asset: mesh parts, skeleton, clips, sockets, and import settings.",
+        "Inspect a .hecharacter asset: mesh parts, skeleton, clips, sockets, and import settings.",
         ObjectSchema({{"path", {{"type", "string"}}}}, Json::array({"path"})),
         [](ToolContext& context, const Json& arguments) -> ToolOutcome {
             ToolResult failure;
@@ -172,7 +172,7 @@ void RegisterCharacterAutomation(AutomationService& service)
 
     RegisterOrThrow(service, Definition(
         "character.import",
-        "Import a GLB/FBX source as a .hpcharacter through CharacterImporter.",
+        "Import a GLB/FBX source as a .hecharacter through CharacterImporter.",
         ObjectSchema({{"source", {{"type", "string"}}},
                       {"name", {{"type", "string"}}},
                       {"destination", {{"type", "string"}}},
@@ -298,7 +298,7 @@ void RegisterCharacterAutomation(AutomationService& service)
 
     RegisterOrThrow(service, Definition(
         "character.import_clips",
-        "Import animation clips from a GLB/FBX into an existing .hpcharacter, as Import Animation does.",
+        "Import animation clips from a GLB/FBX into an existing .hecharacter, as Import Animation does.",
         ObjectSchema({{"path", {{"type", "string"}}},
                       {"source", {{"type", "string"}}},
                       {"folder", {{"type", "string"}}},

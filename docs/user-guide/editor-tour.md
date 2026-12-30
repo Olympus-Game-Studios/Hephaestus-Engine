@@ -98,5 +98,6 @@ In the Inspector, `Ctrl+Shift+C` and `Ctrl+Shift+V` copy and paste a whole compo
 Every setting in that window does something. A few worth knowing about:
 
 - **Gizmo Size** (Engine Settings > Editor) scales the move, rotate and scale handles in the viewport.
+- **Graphics** (Project Settings) picks the project's renderer and what each quality profile means. [Details](graphics-settings.md).
 - **Default Skybox** (Project Settings > Rendering) is the HDRI that **File > New Level** starts with. New projects point it at the starter sky.
 - **Physics Enabled** (Project Settings > Rendering) switches physics off for the whole project, both when you press Play and in packaged games. Handy for a menu only project or a puzzle game that doesn't need it.

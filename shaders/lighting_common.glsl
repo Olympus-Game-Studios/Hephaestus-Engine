@@ -18,7 +18,7 @@ layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingU
     int pointLightCount;
     int spotLightCount;
     int cascadeCount;
-    float csmPadding1;
+    float secondaryView;           // 1: a camera view; the cascades follow the main camera, not it
     mat4 cascadeViewProj[4];
     vec4 cascadeSplits;
     vec4 skyIrradianceSH[9]; // see engine/Gfx/SkyIrradiance.cpp
@@ -28,6 +28,16 @@ layout(std140, set = LIGHTING_SET, binding = LIGHTING_BINDING) uniform LightingU
     mat4 localShadowViewProj[32];  // point/spot shadow atlas tiles
     vec4 pointShadowParams[16];    // x = first of six tiles (+X,-X,+Y,-Y,+Z,-Z), -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
     vec4 spotShadowParams[16];     // x = tile, -1 unshadowed or -2 ray traced, y = shadow strength, z = far, w = tan(half fov)
+    // Read only by Material Graph programs compiled before the light grid: which of the lights above reach each tile of
+    // the view (now simply all of them). Keeps those programs, and the fields after it, where they were.
+    vec4 oldLightTileScale;
+    uvec4 oldLightTiles[144];
+    vec4 rayReflectionParams;      // x = 0 off, 1 mirror, 2 glossy; y = mirror roughness cutoff; z = glossy cutoff; w = frame number
+    mat4 previousViewProj;         // camera of the previous temporal result (screen-space reflections)
+    vec4 ssrParams;                // x = 1 when screen-space reflections run, y = near plane, z = far plane
+    vec4 ssrHistoryScale;          // xy = the part of the previous temporal result that was drawn
+    vec4 lightGridMin;             // xyz = world corner of the light grid, w = 1 when the grid holds the frame's lights
+    vec4 lightGridCells;           // xyz = cells along each axis, w = cell size (metres)
 } lighting;
 
 // Calculate light attenuation for point lights
@@ -35,10 +45,10 @@ float calculateAttenuation(float distance, vec3 attenuation) {
     return 1.0 / (attenuation.x + attenuation.y * distance + attenuation.z * distance * distance);
 }
 
-// Calculate spotlight cone falloff (smooth transition between inner and outer cone)
+// Calculate spotlight cone falloff (smooth transition between inner and outer cone). Both directions have length 1.
 float calculateSpotlightFalloff(vec3 lightDir, vec3 lightToFrag, float innerAngle, float outerAngle) {
     // Calculate cosine of angle between light direction and direction to fragment
-    float cosTheta = dot(normalize(lightDir), normalize(lightToFrag));
+    float cosTheta = dot(lightDir, lightToFrag);
     
     // Cone angles are stored as full cone aperture, so we need half-angles for comparison
     float halfInner = innerAngle * 0.5;

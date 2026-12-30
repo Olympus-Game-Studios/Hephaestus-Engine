@@ -142,6 +142,7 @@ private:
     void updateEmptyState();
     void rebuildFolderTree();
     void rebuildContentsView();
+    bool m_showSources = false; // list sources that have a native asset (Show Sources)
     void updateBreadcrumb();
     void updateStatusBar();
     void applyViewAndFilter();

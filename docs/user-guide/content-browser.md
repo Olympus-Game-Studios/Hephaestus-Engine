@@ -17,6 +17,21 @@ The Content Browser is a window onto your project's `assets` folder. Anything yo
 
 Cards show a preview of the asset. Textures show the image, materials are rendered on a sphere and meshes and prefabs are rendered from a three quarter view with their materials on. Previews are made in the background so the browser never stalls, and they refresh when the asset (or anything it uses) changes. Animated characters, DDS and EXR files keep a plain type icon for now.
 
+## Models and textures
+
+A model or image in your project becomes a Hephaestus asset: `Crate.hemesh` beside `Crate.fbx`, or `Hull.hetexture` beside `Hull.png`. The asset keeps its own copy of the imported geometry or pixels, in a `.hedata` file beside it, along with its settings (default materials, Optimise, texture use and size). So it keeps working even if the original file is moved away or deleted. Keep the original if you might change it: reimporting it updates the asset and keeps its settings, and everything that uses the asset still points at it.
+
+Move or rename assets in the Content Browser, so the `.hedata` file and the original travel with them.
+
+You don't have to import anything by hand. Put a model or image anywhere in your project's `assets` folder, whether you drag it in, use **Import**, or save it there from another program, and it becomes an asset by itself within a second or two. A model also gets a material for each of its materials, in a `Materials` folder beside it, using its textures. If you change the original later, the asset updates and keeps its settings, and so does everything that uses it. A file that can't be imported shows a message in the status bar and isn't tried again until it changes. Plugins that add file formats work the same way.
+
+Click a mesh or texture asset to see its card in the Inspector. Its settings belong to the asset, so they apply everywhere it's used:
+
+- **Meshes** show their size and materials, plus whether to make simpler versions for distance and keep surface detail.
+- **Textures** show what they're used for, their largest size and what they'll cost in the game.
+
+Automatic is right almost every time. **Advanced** has the finer controls. The browser shows the asset rather than the file it came from; turn on **Show Sources** to see the originals too.
+
 ## Bringing files in
 
 Click **Import Assets...** (or right click a folder and pick **Import**). The files are copied into the folder you're looking at, so the originals stay where they were.
@@ -58,7 +73,7 @@ This is the bit that saves you real headaches. When you **Rename** or move an as
 
 - **Find References...** shows what an asset depends on and everything that uses it. Check it before deleting anything you're unsure about.
 - **Delete** moves the asset into the project's `.hephaestus/trash` folder rather than wiping it. Changed your mind? Right click empty space in the Content Browser, choose **Restore Deleted Asset...** and pick it from the list. It goes back where it was, as long as nothing new has taken its place.
-- **Copy Asset Path** gives you the path to paste into a script, like `assets/prefabs/Enemy.hpprefab`.
+- **Copy Asset Path** gives you the path to paste into a script, like `assets/prefabs/Enemy.heprefab`.
 - **Show in Explorer** opens the folder on disk.
 
 If you rename or move files in Explorer instead, Hephaestus can't follow along, so anything that referenced them will show up as missing. Do your reorganising in the Content Browser.
@@ -72,3 +87,23 @@ Drag a mesh, prefab or sound from the Content Browser into the viewport. You'll 
 - **Esc** to cancel.
 
 To give an object a material, select it and drag the material onto one of the material slots in its Mesh Renderer card in the Inspector. With something selected you can also right click an asset and use **Replace Selected Mesh** or **Replace Selected With Prefab**.
+
+## Simpler versions of big models
+
+Detailed models can get simpler versions with fewer triangles, which the engine draws where the difference is too small to see. Set **Project Settings > Graphics > Mesh detail error** above 0 (0.5 is a good start: nothing moves by more than half a pixel) and the rest is automatic: they are made the first time the editor loads a model and kept in the project (in `.hephaestus/ddc`, which you don't commit), and **Build** makes any that are missing and puts them in the package, so players never wait for them.
+
+To change them for one model, select something that uses it and open the **Optimise** section of its Mesh Renderer card. The settings belong to the model file, so they apply everywhere it is used, and are saved beside it in its `.hpmesh`:
+
+- **Simpler versions far away** turns them off for a model that must always look exactly as made.
+- **Each version keeps** is how much of the one before each version keeps, and **Versions** how many there may be.
+- **Shape** is how far a version may move from the original surface. Strict keeps silhouettes and thin parts; Loose saves the most triangles.
+- **Surface detail** bakes the original's shading (its normals) into a map that the simpler versions draw with, so they keep its look with fewer triangles. **Automatic** (the default) measures each model and bakes only where shading is what holds its simpler versions back and the map adds less than half the model's memory; the card says what it decided and why. **Always** and **Never** override it, and **Detail maps** sets the size (Automatic picks 512 to 2048 from the model's density). Your materials are not changed.
+- **Show** draws one version everywhere in the viewport so you can compare it with the original (Wireframe shading shows the triangles). It isn't saved.
+
+**Keep full detail** lists the model's material slots: a ticked slot keeps every triangle in every version (a face, a logo, a cockpit) and the rest simplifies around it.
+
+While versions or surface detail are being prepared the editor keeps working; the viewport shows the original until they are ready and the status bar counts the models still in progress. To see which version each model draws, pick **Simpler Versions** in the viewport's shading menu (grey is the original, green to red the simpler ones, a blue tint means surface detail). To compare, turn on **Compare With Original** in the quality menu, or press **\\**: every model shows its original geometry and Play shows native resolution until you press it again.
+
+Under them the card lists each version's triangles and how far it moves, the memory the model and its versions use, and what surface detail decided and why. Small models (under 512 triangles) keep their full geometry.
+
+**Mesh detail error** is a setting of each quality profile, in pixels: 0 (the default) always draws the original, 0.5 is hard to see, 1 and 2 save more. The editor's viewport and Play use the same setting.

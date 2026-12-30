@@ -1,7 +1,11 @@
 #include "SimulationStep.h"
 
+#include <algorithm>
+
 #include "../Animation/CharacterPlayback.h"
+#include "../Animation/Timeline.h"
 #include "../Audio/AudioEngine.h"
+#include "../Input/InputSystem.h"
 #include "../Scene/ActiveCameraSync.h"
 #include "../Physics/JoltPhysicsSystem.h"
 #include "../Scene/Components.h"
@@ -38,6 +42,27 @@ bool ReloadAtSafePoint(const SimulationStepContext& context)
     return context.reloadAtSafePoint && context.reloadAtSafePoint();
 }
 
+// Escape, Enter or Space, a gamepad's Start or A (GLFW codes), or a mapped SkipCinematic action.
+bool SkipControlDown(const InputSystem& input)
+{
+    constexpr int kSpace = 32, kEscape = 256, kEnter = 257, kPadA = 0, kPadStart = 7;
+    return input.IsKeyDownRaw(kEscape) || input.IsKeyDownRaw(kEnter) || input.IsKeyDownRaw(kSpace) ||
+           input.IsGamepadButtonDownRaw(kPadA) || input.IsGamepadButtonDownRaw(kPadStart) || input.IsActionDown("SkipCinematic");
+}
+
+// Input follows the cinematic from the last frame: held while one blocks it; a skip control pressed skips it.
+void HandleCinematicInput(Scene& scene, InputSystem& input, bool menuOpen)
+{
+    CinematicState* state = GetCinematicState(scene);
+    input.SetGameplaySuppressed((state && state->blockInput) || menuOpen);
+    if (!state || menuOpen) return;
+    const bool down = SkipControlDown(input);
+    if (down && !state->skipHeld && state->skippable && scene.GetRegistry().valid(state->owner)) {
+        if (auto* timeline = scene.GetRegistry().try_get<TimelineComponent>(state->owner)) Timeline::Skip(*timeline);
+    }
+    state->skipHeld = down;
+}
+
 } // namespace
 
 bool RunSimulationStep(const SimulationStepContext& context, float realDt)
@@ -52,6 +77,7 @@ bool RunSimulationStep(const SimulationStepContext& context, float realDt)
     }
     float dt = scaled();
 
+    if (context.input) HandleCinematicInput(scene, *context.input, context.menuOpen);
     if (context.audio) {
         UpdateSceneAudioSources(scene, *context.audio);
     }
@@ -73,6 +99,11 @@ bool RunSimulationStep(const SimulationStepContext& context, float realDt)
     // Fixed-step physics follows scripts so onUpdate can write this frame's motion.
     RunPhysics(context, physics, [&](Physics::JoltPhysicsSystem& p) {
         p.Update(scene, dt);
+        for (const Physics::PhysicsContactEvent& event : p.FrameContactEvents()) {
+            if (event.kind == Physics::PhysicsEventKind::TriggerEnter && scene.GetRegistry().valid(static_cast<entt::entity>(event.receiver))) {
+                Timeline::NotifyTriggerEntered(scene, Entity(static_cast<entt::entity>(event.receiver), &scene));
+            }
+        }
         if (context.lua) {
             context.lua->DispatchContactEvents(scene, p.FrameContactEvents());
         }
@@ -82,6 +113,26 @@ bool RunSimulationStep(const SimulationStepContext& context, float realDt)
     });
     if (ReloadAtSafePoint(context)) return false;
 
+    // Timelines after physics so their keyed transforms win this frame, and before animation so a clip key
+    // starts its clip this frame.
+    // A hitch (a long load on one frame) holds timelines rather than jumping over what they would have shown; a
+    // cinematic whose music leads follows the music instead, except in a fixed-step run, where only game time counts
+    // (so a capture or export shows the same frame every run).
+    constexpr float kMaxTimelineStep = 0.1f;
+    if (!context.holdTimelines) Timeline::Tick(scene, std::min(dt, kMaxTimelineStep), [&](Entity target, const std::string& function) {
+        if (context.lua && context.lua->CallEntityFunction(function, target, {})) return;
+        if (context.pluginScripts) {
+            context.pluginScripts->CallEntityFunction(static_cast<uint32_t>(target), function, {},
+                                                      LuaScriptSlot::Gameplay);
+        }
+    }, context.audio, !context.fixedStep);
+    // A cinematic that ended or was skipped may continue in, or hand over to, another scene.
+    if (CinematicState* state = GetCinematicState(scene); state && !state->requestScene.empty()) {
+        const std::string path = std::move(state->requestScene);
+        state->requestScene.clear();
+        if (context.lua) context.lua->RequestSceneLoad(path);
+        if (ReloadAtSafePoint(context)) return false;
+    }
     CharacterAnimationSystem::Tick(scene, dt);
     if (context.pluginScripts) {
         context.pluginScripts->DispatchAnimationFinished(scene);

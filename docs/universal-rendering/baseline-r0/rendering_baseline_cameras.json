@@ -1,0 +1,116 @@
+{
+  "Bench_Empty": [
+    {
+      "position": [
+        0,
+        3,
+        8.5
+      ],
+      "yawDeg": -90,
+      "pitchDeg": -10,
+      "fovDeg": 60
+    }
+  ],
+  "Bench_Static": [
+    {
+      "position": [
+        0,
+        12,
+        28.5
+      ],
+      "yawDeg": -90,
+      "pitchDeg": -20,
+      "fovDeg": 60
+    },
+    {
+      "position": [
+        25,
+        6,
+        0
+      ],
+      "yawDeg": 180,
+      "pitchDeg": -10,
+      "fovDeg": 60
+    }
+  ],
+  "Bench_Geometry": [
+    {
+      "position": [
+        0,
+        40,
+        108.5
+      ],
+      "yawDeg": -90,
+      "pitchDeg": -20,
+      "fovDeg": 60
+    },
+    {
+      "position": [
+        0,
+        3,
+        0
+      ],
+      "yawDeg": -135,
+      "pitchDeg": 0,
+      "fovDeg": 60
+    }
+  ],
+  "Bench_Lighting": [
+    {
+      "position": [
+        0,
+        10,
+        24.5
+      ],
+      "yawDeg": -90,
+      "pitchDeg": -20,
+      "fovDeg": 60
+    },
+    {
+      "position": [
+        -20,
+        4,
+        -20
+      ],
+      "yawDeg": 45,
+      "pitchDeg": -5,
+      "fovDeg": 60
+    }
+  ],
+  "Bench_Animated": [
+    {
+      "position": [
+        0,
+        6,
+        20.5
+      ],
+      "yawDeg": -90,
+      "pitchDeg": -12,
+      "fovDeg": 60
+    }
+  ],
+  "MultiMaterialRuntimeTest": [
+    {
+      "position": [
+        0,
+        3,
+        8
+      ],
+      "yawDeg": -90,
+      "pitchDeg": -11,
+      "fovDeg": 60
+    }
+  ],
+  "EnvironmentReflectionTest": [
+    {
+      "position": [
+        0,
+        2,
+        6
+      ],
+      "yawDeg": -90,
+      "pitchDeg": -8,
+      "fovDeg": 60
+    }
+  ]
+}

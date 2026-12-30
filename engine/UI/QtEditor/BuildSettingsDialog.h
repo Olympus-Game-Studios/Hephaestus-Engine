@@ -16,7 +16,7 @@ struct BuildSettings {
     Hephaestus::Build::BuildConfiguration configuration =
         Hephaestus::Build::BuildConfiguration::Development;
     Hephaestus::Build::BuildAction action = Hephaestus::Build::BuildAction::Package;
-    QString startScene;     // Relative path like "assets/scenes/MyScene.hpscene"
+    QString startScene;     // Relative path like "assets/scenes/MyScene.hescene"
     QString outputDirectory;
     QString windowTitle;
     int windowWidth = 1280;

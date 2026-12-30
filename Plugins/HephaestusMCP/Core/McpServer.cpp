@@ -1,4 +1,5 @@
 #include "McpServer.h"
+#include "McpJsonRpc.h"
 
 namespace Hephaestus::Automation::Mcp {
 namespace {
@@ -50,8 +51,14 @@ HttpResponse McpServer::Handle(const HttpRequest& request)
         return m_Legacy.Initialize(request, *parsed.message);
     }
     const std::string sessionId = request.Header("Mcp-Session-Id");
-    if (parsed.message && m_Legacy.IsValid(sessionId) && !HasModernMetadata(*parsed.message)) {
-        return m_Legacy.HandlePost(request, *parsed.message);
+    if (parsed.message && !sessionId.empty() && !HasModernMetadata(*parsed.message)) {
+        if (m_Legacy.IsValid(sessionId)) return m_Legacy.HandlePost(request, *parsed.message);
+        HttpResponse response;
+        response.status = 404;
+        response.SetHeader("Content-Type", "application/json");
+        response.body = MakeError(parsed.message->id, InvalidRequest,
+                                  "Unknown or expired Mcp-Session-Id; send initialize to start a new session").dump();
+        return response;
     }
 #endif
     // Missing modern metadata is never evidence of a legacy client.

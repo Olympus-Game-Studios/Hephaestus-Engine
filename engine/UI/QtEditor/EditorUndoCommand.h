@@ -12,6 +12,7 @@
 
 #include <QString>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -23,9 +24,30 @@ class EditorContext;
 
 namespace QtEditor {
 
+/**
+ * A change that undoes and redoes itself without a scene snapshot: for edits too frequent or too large to
+ * snapshot the whole scene for (animation keys in a big sequence). It sits on the same undo and redo stacks as
+ * scene snapshots, in order, so the two kinds undo correctly around each other.
+ */
+class EditorUndoAction
+{
+public:
+    virtual ~EditorUndoAction() = default;
+    virtual bool Undo(EditorContext* ctx, std::string& outError) = 0;
+    virtual bool Redo(EditorContext* ctx, std::string& outError) = 0;
+};
+
 class EditorUndoManager
 {
 public:
+    /**
+     * Records a change already made, as an action that knows how to reverse and repeat itself.
+     * Clears the redo stack. Scenes with a custom push handler (the Prefab Editor) do not take actions:
+     * check UsesCustomHandler first and snapshot instead.
+     */
+    static void PushAction(EditorContext* ctx, const std::string& label, std::shared_ptr<EditorUndoAction> action);
+    static bool UsesCustomHandler(EditorContext* ctx);
+
     /**
      * Push a full-scene undo snapshot before an edit.
      * Clears the redo stack for the active scene.
@@ -39,6 +61,9 @@ public:
     static void PushSnapshotWithPrefabBackup(EditorContext* ctx, const std::string& label,
                                              const std::string& prefabPath,
                                              const std::string& prefabBackup);
+
+    /** Push a scene snapshot that also backs up a file the edit changes (an animation asset), restored by undo and redo. */
+    static void PushSnapshotWithFileBackup(EditorContext* ctx, const std::string& label, const std::string& filePath);
 
     /**
      * Undo — restores the last snapshot and pushes the current state onto redo.

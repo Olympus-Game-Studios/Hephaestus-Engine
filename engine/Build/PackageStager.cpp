@@ -1,4 +1,8 @@
 #include "Build/PackageStager.h"
+#include "Build/MaterialCooker.h"
+#include "Render/GraphicsSettings.h"
+#include "../Assets/AssetTypes.h"
+#include "../Assets/CompiledMaterialShader.h"
 #include "../PluginAPI/ScriptLanguageAPI.h"
 #include "../Plugins/PluginContent.h"
 
@@ -9,9 +13,13 @@
 #include <ctime>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iomanip>
+#include <map>
 #include <set>
 #include <sstream>
+
+#include <nlohmann/json.hpp>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -20,10 +28,59 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/wait.h>
 #endif
 
 namespace Hephaestus::Build {
 namespace {
+
+// Runs the staged game with `arguments`, its output going to `log`, and waits. Returns its exit status, or -1 when it
+// could not start.
+int RunStagedGame(const std::filesystem::path& executable, const std::vector<std::string>& arguments,
+                  const std::filesystem::path& log) {
+#ifdef _WIN32
+    std::wstring command = L"\"" + executable.wstring() + L"\"";
+    for (const std::string& argument : arguments) {
+        command += L" \"" + std::filesystem::path(argument).wstring() + L"\"";
+    }
+    SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE output = CreateFileW(log.wstring().c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdOutput = output;
+    startup.hStdError = output;
+    PROCESS_INFORMATION process{};
+    const BOOL started = CreateProcessW(executable.wstring().c_str(), command.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW, nullptr, executable.parent_path().wstring().c_str(), &startup,
+                                        &process);
+    if (output != INVALID_HANDLE_VALUE) CloseHandle(output);
+    if (!started) return -1;
+    DWORD status = 0;
+    if (WaitForSingleObject(process.hProcess, 30 * 60 * 1000) == WAIT_TIMEOUT) { // a stuck game must not hold the build
+        TerminateProcess(process.hProcess, 1);
+        WaitForSingleObject(process.hProcess, INFINITE);
+        status = static_cast<DWORD>(-1);
+    } else {
+        GetExitCodeProcess(process.hProcess, &status);
+    }
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return static_cast<int>(status);
+#else
+    const auto quote = [](const std::string& text) {
+        std::string quoted = "'";
+        for (const char c : text) quoted += c == '\'' ? std::string("'\\''") : std::string(1, c);
+        return quoted + "'";
+    };
+    std::string command = quote(executable.string());
+    for (const std::string& argument : arguments) command += " " + quote(argument);
+    command += " > " + quote(log.string()) + " 2>&1";
+    const int status = std::system(command.c_str());
+    return status == -1 ? -1 : WEXITSTATUS(status);
+#endif
+}
 
 bool Cancelled(const BuildRequest& request) {
     return request.isCancelled && request.isCancelled();
@@ -40,7 +97,19 @@ bool IsAuthoringOnlyFile(const std::filesystem::path& file) {
     std::string extension = file.extension().string();
     std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return extension == ".blend" || extension == ".blend1" || extension == ".ma" || extension == ".mb";
+    if (extension == ".blend" || extension == ".blend1" || extension == ".ma" || extension == ".mb" ||
+        extension == ".hptex") { // texture settings: applied when the package's textures are prepared
+        return true;
+    }
+    // Anything under a folder named EditorOnly is for the editor alone, such as generated previews.
+    for (const auto& part : file.parent_path()) {
+        std::string name = part.string();
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (name == "editoronly") {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool SameFile(const std::filesystem::path& left, const std::filesystem::path& right) {
@@ -87,12 +156,75 @@ bool CopyOne(const std::filesystem::path& source,
     return true;
 }
 
+// The material shader sources (shaders/source) are the editor's and the packaging tools' compiler input; the game
+// loads compiled SPIR-V and cooked material programs only.
+bool IsShaderCompilerSource(const std::filesystem::path& relative) {
+    return !relative.empty() && *relative.begin() == "source";
+}
+
+// Shaders only a renderer with hardware ray tracing loads.
+bool IsRayTracedShader(const std::filesystem::path& relative) {
+    return relative == "triangle_rt.frag.spv" || relative == "probe_trace.comp.spv" || relative == "cascade_trace.comp.spv" ||
+           relative == "cascade_update.comp.spv" || relative == "skin_vertices.comp.spv";
+}
+
+// Whether `relative` (project-relative) is one of the project's Runtime files, or inside one of its folders.
+bool IsRuntimeFile(const BuildRequest& request, const std::string& relative) {
+    const auto normal = [](std::string text) {
+        std::replace(text.begin(), text.end(), '\\', '/');
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    const std::string file = normal(relative);
+    for (const std::string& entry : request.runtimeFiles) {
+        const std::string pattern = normal(entry);
+        if (pattern.empty()) continue;
+        if (pattern.back() == '/' ? file.rfind(pattern, 0) == 0 : file == pattern) return true;
+    }
+    return false;
+}
+
+// Whether a native asset beside `source` (`Crate.fbx` -> `Crate.hemesh` or `Crate_fbx.hemesh`, `.hetexture` for images)
+// was imported from it. BuildCore reads the asset's JSON itself (NativeAssets is in the runtime library).
+bool HasNativeAsset(const std::filesystem::path& source) {
+    const bool texture = AssetTypeFromExtension(source.extension().string()) == AssetType::Texture;
+    const char* ext = texture ? ".hetexture" : ".hemesh";
+    std::string suffix = LowerExtension(source);
+    if (!suffix.empty()) suffix.erase(0, 1);
+    std::error_code ec;
+    const std::filesystem::path wanted = std::filesystem::absolute(source, ec).lexically_normal();
+    for (std::filesystem::path asset : {std::filesystem::path(source).replace_extension(ext),
+                                        source.parent_path() / (source.stem().string() + "_" + suffix + ext)}) {
+        std::ifstream in(asset);
+        if (!in) continue;
+        const nlohmann::json json = nlohmann::json::parse(in, nullptr, false);
+        if (!json.is_object() || !json.contains("source") || !json["source"].is_object()) continue;
+        const std::filesystem::path recorded(json["source"].value("path", std::string()));
+        if (!recorded.empty() && std::filesystem::absolute(asset.parent_path() / recorded, ec).lexically_normal() == wanted) return true;
+    }
+    return false;
+}
+
+// A model or image source that a native asset was imported from, left out of the package when the project asks
+// (BuildRequest::leaveOutImportedSources) and it is not one of the Runtime files.
+bool LeftOutSource(const BuildRequest& request, const std::filesystem::path& projectFile) {
+    if (!request.leaveOutImportedSources) return false;
+    const AssetType type = AssetTypeFromExtension(projectFile.extension().string());
+    if ((type != AssetType::StaticMesh && type != AssetType::Texture) || HasNativeExtension(projectFile, ".hemesh") ||
+        HasNativeExtension(projectFile, ".hetexture")) {
+        return false;
+    }
+    const std::string relative = projectFile.lexically_relative(request.projectRoot).generic_string();
+    return !IsRuntimeFile(request, relative) && HasNativeAsset(projectFile);
+}
+
 bool CopyTree(const std::filesystem::path& source,
               const std::filesystem::path& destination,
               const std::filesystem::path& previous,
               const std::string& stageName,
               const BuildRequest& request,
-              PackageStageResult& result) {
+              PackageStageResult& result,
+              const std::function<bool(const std::filesystem::path& relative)>& skip = {}) {
     std::error_code ec;
     if (!std::filesystem::exists(source, ec)) {
         return true;
@@ -101,7 +233,8 @@ bool CopyTree(const std::filesystem::path& source,
     for (std::filesystem::recursive_directory_iterator it(
              source, std::filesystem::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
-        if (it->is_regular_file(ec) && !it->is_symlink(ec) && !IsAuthoringOnlyFile(it->path())) {
+        if (it->is_regular_file(ec) && !it->is_symlink(ec) && !IsAuthoringOnlyFile(it->path().lexically_relative(source)) &&
+            !(skip && skip(it->path().lexically_relative(source))) && !LeftOutSource(request, it->path())) {
             files.push_back(it->path());
         }
     }
@@ -262,6 +395,127 @@ std::vector<FileSizeEntry> Inventory(const std::filesystem::path& root) {
     std::sort(files.begin(), files.end(),
               [](const auto& a, const auto& b) { return a.path < b.path; });
     return files;
+}
+
+// Every texture the package's materials and scenes use, with what for (the names TextureUsage parses, and
+// "Environment" for a sky's HDRI): the keys a material or environment is saved with, wherever they appear (material
+// files, scenes).
+void CollectMaterialTextures(const nlohmann::json& json, std::map<std::string, std::set<std::string>>& out) {
+    static const std::pair<const char*, const char*> kKeys[] = {
+        {"albedoTexturePath", "Colour"}, {"normalTexturePath", "TangentNormal"}, {"roughnessTexturePath", "Mask"},
+        {"metallicTexturePath", "Mask"}, {"aoTexturePath", "Mask"},          {"lightmapTexturePath", "Colour"},
+        {"emissiveTexturePath", "Colour"},
+        {"hdriPath", "Environment"}};
+    if (json.is_object()) {
+        for (const auto& [key, usage] : kKeys) {
+            const auto it = json.find(key);
+            if (it != json.end() && it->is_string() && !it->get<std::string>().empty()) out[it->get<std::string>()].insert(usage);
+        }
+        const auto layers = json.find("layers");
+        if (layers != json.end() && layers->is_array()) {
+            for (const auto& layer : *layers) {
+                const auto frames = layer.is_object() ? layer.find("frames") : layer.end();
+                if (frames == layer.end() || !frames->is_array()) continue;
+                for (const auto& frame : *frames) {
+                    if (frame.is_string()) out[frame.get<std::string>()].insert("Colour");
+                }
+            }
+        }
+    }
+    if (json.is_object() || json.is_array()) {
+        for (const auto& child : json) CollectMaterialTextures(child, out);
+    }
+}
+
+// Prepared (block-compressed) copies of the package's textures, written beside them; see BuildRequest::prepareTexture.
+// Read from the project's own files, so the project's derived data is reused from one build to the next.
+void PrepareTextures(const BuildRequest& request, const std::filesystem::path& staging, PackageStageResult& result) {
+    namespace fs = std::filesystem;
+    std::map<std::string, std::set<std::string>> references;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(staging, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string extension = it->path().extension().string();
+        if (extension == ".hemshader") { // a material graph's own textures
+            CompiledMaterialShader shader;
+            std::string error;
+            if (!ReadCompiledMaterialShader(it->path(), shader, error, staging / kCookedMaterialProgramDirectory)) continue; // the material cook reported it
+            for (const auto& texture : shader.textures) {
+                if (!texture.path.empty()) references[texture.path].insert(texture.linear ? "Mask" : "Colour");
+            }
+            continue;
+        }
+        if (!it->is_regular_file(ec) || (extension != ".hematerial" && !HasNativeExtension(it->path(), ".hescene"))) continue;
+        std::ifstream in(it->path(), std::ios::binary);
+        const nlohmann::json json = nlohmann::json::parse(in, nullptr, false);
+        if (!json.is_discarded()) CollectMaterialTextures(json, references);
+    }
+    // A texture path is relative to the project, or to its assets folder (as the renderer resolves it).
+    // Its copy in the package -> the project's file and its uses.
+    std::map<fs::path, std::pair<fs::path, std::set<std::string>>> textures;
+    for (const auto& [path, usages] : references) {
+        for (const fs::path& candidate : {request.projectRoot / path, request.projectRoot / "assets" / path}) {
+            if (fs::is_regular_file(candidate, ec)) {
+                const fs::path source = candidate.lexically_normal();
+                auto& entry = textures[staging / source.lexically_relative(request.projectRoot)];
+                entry.first = source;
+                entry.second.insert(usages.begin(), usages.end());
+                break;
+            }
+        }
+    }
+    // Surface-detail normal maps the mesh levels step put in the package's derived data (object space).
+    const fs::path detail = staging / ".hephaestus" / "ddc" / "detail";
+    for (fs::directory_iterator it(detail, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string name = it->path().filename().string();
+        if (name.size() > 6 && name.compare(name.size() - 6, 6, "_n.png") == 0) {
+            // From the project's derived data when it has the same map (it keys that cache), else the package's.
+            const fs::path project = request.projectRoot / ".hephaestus" / "ddc" / "detail" / name;
+            auto& entry = textures[it->path()];
+            entry.first = fs::is_regular_file(project, ec) ? project : it->path();
+            entry.second.insert("ObjectNormal");
+        }
+    }
+    size_t done = 0, prepared = 0, failed = 0;
+    const auto start = std::chrono::steady_clock::now();
+    for (const auto& [staged, use] : textures) {
+        const auto& [source, usages] = use;
+        if (Cancelled(request)) return;
+        if (request.onProgress) {
+            request.onProgress(static_cast<float>(done) / static_cast<float>(textures.size()), "Preparing textures");
+        }
+        ++done;
+        if (!fs::is_regular_file(staged, ec)) continue; // left out of the package
+        for (const std::string& usage : usages) {
+            std::string error;
+            if (request.prepareTexture(source, usage, staged, error)) {
+                ++prepared;
+            } else {
+                ++failed;
+                Problem(result, ProblemSeverity::Warning, "PACKAGE_TEXTURE_NOT_PREPARED",
+                        "A texture could not be prepared; it will be decoded when loaded",
+                        source.generic_string() + " (" + usage + "): " + error);
+            }
+        }
+    }
+    // With sources left out, a texture asset's own image is not shipped either once it has cooked data: the game reads
+    // the cooked copy (and decompresses it on a GPU without block compression).
+    if (request.leaveOutImportedSources) {
+        for (fs::recursive_directory_iterator it(staging / "assets", ec), end; !ec && it != end; it.increment(ec)) {
+            if (!HasNativeExtension(it->path(), ".hetexture")) continue;
+            const std::string relative = it->path().lexically_relative(staging).generic_string();
+            if (IsRuntimeFile(request, relative)) continue;
+            bool cooked = false;
+            for (const char* use : {"Colour", "Normal", "ObjectNormal", "Mask", "Hdr"}) {
+                cooked |= fs::exists(it->path().string() + "." + use + ".hctex", ec);
+            }
+            if (cooked) fs::remove(it->path().string() + ".hedata", ec);
+        }
+    }
+    if (request.onLog) {
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        request.onLog("Prepared " + std::to_string(prepared) + " texture(s) for the GPU in " + std::to_string(seconds) +
+                      " s" + (failed ? ", " + std::to_string(failed) + " failed" : std::string()));
+    }
 }
 
 std::string LicenseNotices(const std::filesystem::path& engineRoot) {
@@ -498,6 +752,24 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         result.cancelled = true;
         return fail();
     }
+    // The project's renderers decide which shaders and material programs ship.
+    Hephaestus::GraphicsConfig graphics;
+    std::string graphicsError;
+    std::vector<std::string> graphicsProblems;
+    if (!Hephaestus::LoadGraphicsConfig(request.projectRoot.string(), graphics, graphicsError)) {
+        graphicsProblems.push_back(graphicsError);
+    } else {
+        graphicsProblems = Hephaestus::ValidateGraphicsConfig(graphics);
+    }
+    for (const std::string& detail : graphicsProblems) {
+        Problem(result, ProblemSeverity::Error, "PACKAGE_GRAPHICS_INVALID",
+                "The project's graphics settings cannot be packaged", detail);
+    }
+    if (!graphicsProblems.empty()) {
+        return fail();
+    }
+    const std::uint32_t materialPrograms = Hephaestus::MaterialProgramsFor(graphics);
+    const bool rayTraced = (materialPrograms & std::uint32_t(Hephaestus::MaterialProgramKind::RayTraced)) != 0;
     if (!CopyTree(request.projectRoot / "assets", content / "assets", previousContent / "assets",
                   "Copying assets", request, result) ||
         !CopyTree(request.projectRoot / "scripts", content / "scripts", previousContent / "scripts",
@@ -511,7 +783,9 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         !CopyTree(request.projectRoot / ".engine", content / ".engine",
                   previousContent / ".engine", "Copying project runtime content", request, result) ||
         !CopyTree(runtime.shadersDirectory, content / "shaders", previousContent / "shaders",
-                  "Copying shaders", request, result)) {
+                  "Copying shaders", request, result, [&](const std::filesystem::path& relative) {
+                      return IsShaderCompilerSource(relative) || (!rayTraced && IsRayTracedShader(relative));
+                  })) {
         return fail();
     }
 
@@ -551,15 +825,31 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
                 "Could not copy runtime prerequisite", copyError);
         return fail();
     }
+    // AMD's FidelityFX runtime for FSR 3.1 is optional: without it the game uses its own upscaler.
+    const auto fidelityFx = runtime.executable.parent_path() / "amd_fidelityfx_vk.dll";
+    if (std::filesystem::is_regular_file(fidelityFx, ec) &&
+        !CopyOne(fidelityFx, staging / "amd_fidelityfx_vk.dll", output / "amd_fidelityfx_vk.dll",
+                 request.incremental && !request.clean, copyError)) {
+        Problem(result, ProblemSeverity::Error, "PACKAGE_RUNTIME_COPY_FAILED",
+                "Could not copy runtime prerequisite", copyError);
+        return fail();
+    }
 #endif
-    const auto layerSource = request.projectRoot / ".hephaestus" / "physics_layers.json";
-    if (std::filesystem::exists(layerSource)) {
+    // Settings read from an older engine's project file are only in memory; that file does not ship.
+    if (!graphics.importedFrom.empty() &&
+        !Hephaestus::SaveGraphicsConfig(content.string(), graphics, graphicsError)) {
+        Problem(result, ProblemSeverity::Error, "PACKAGE_SETTINGS_COPY_FAILED", "Could not write graphics.json",
+                graphicsError);
+        return fail();
+    }
+    for (const char* name : {"physics_layers.json", "graphics.json"}) {
+        const auto source = request.projectRoot / ".hephaestus" / name;
+        if (!std::filesystem::exists(source)) continue;
         std::filesystem::create_directories(content / ".hephaestus", ec);
-        if (!CopyOne(layerSource, content / ".hephaestus" / "physics_layers.json",
-                     previousContent / ".hephaestus" / "physics_layers.json",
+        if (!CopyOne(source, content / ".hephaestus" / name, previousContent / ".hephaestus" / name,
                      request.incremental && !request.clean, copyError)) {
-            Problem(result, ProblemSeverity::Error, "PACKAGE_LAYER_COPY_FAILED",
-                    "Could not copy physics_layers.json", copyError);
+            Problem(result, ProblemSeverity::Error, "PACKAGE_SETTINGS_COPY_FAILED",
+                    std::string("Could not copy ") + name, copyError);
             return fail();
         }
     }
@@ -578,6 +868,8 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
 
     std::vector<Hephaestus::Plugins::StagedPluginMount> stagedMounts;
     std::vector<std::pair<std::filesystem::path, std::string>> languageModules;
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> cookSources{
+        {content / "assets", request.projectRoot / "assets"}};
     const auto pluginContent = Hephaestus::Plugins::CollectEnabledPluginContent(
         request.engineRoot, request.projectRoot);
     for (const auto& plugin : pluginContent) {
@@ -585,6 +877,7 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
         Hephaestus::Plugins::StagedPluginMount mount{plugin.id, {}, {}};
         if (!plugin.sourceRoot.empty()) {
             const auto relative = pluginRelative / "Content";
+            cookSources.emplace_back(content / relative, plugin.sourceRoot);
             if (!CopyTree(plugin.sourceRoot, content / relative, previousContent / relative,
                           "Copying plugin content " + plugin.id, request, result)) {
                 return fail();
@@ -644,6 +937,29 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
             return fail();
         }
     }
+    // Every staged material (project, project .engine and plugin content) is cooked for the project's allowed renderers.
+    {
+        MaterialCookRequest cook;
+        cook.programs = materialPrograms;
+        cook.content = content;
+        cook.sources = cookSources;
+        if (request.incremental && !request.clean) cook.previousContent = previousContent;
+        cook.shaderSourceDirectory = runtime.shadersDirectory / "source";
+        cook.release = request.configuration == BuildConfiguration::Release;
+        cook.isCancelled = request.isCancelled;
+        cook.onProgress = request.onProgress;
+        MaterialCookResult cooked = CookMaterials(cook);
+        result.problems.insert(result.problems.end(), cooked.problems.begin(), cooked.problems.end());
+        result.materialCook = cooked.stats;
+        result.materialCookSummary = cooked.summary;
+        if (cooked.cancelled) {
+            result.cancelled = true;
+            return fail();
+        }
+        if (!cooked.success) {
+            return fail();
+        }
+    }
 
     const std::string startup = request.startupScene;
     if (request.onProgress) {
@@ -695,6 +1011,37 @@ PackageStageResult PackageStager::stage(const BuildRequest& request,
     } else if (!WriteText(content / "ThirdPartyNotices.txt", notices, result)) {
         return fail();
     }
+    // Automatic levels (MeshLod) for every model, made now by the staged game itself so they match what it loads;
+    // players' computers never build them. The project's derived-data cache is reused and filled. Only games whose
+    // quality profiles draw them pay for making and shipping them.
+    const bool meshLevels = request.prepareMeshLevels && Hephaestus::DrawsMeshLevels(graphics);
+    if (meshLevels && request.onProgress) {
+        request.onProgress(0.0F, "Preparing automatic mesh levels");
+    }
+#ifdef __APPLE__
+    const auto cookExecutable = launchPath(staging, product) / "Contents" / "MacOS" / product;
+#else
+    const auto cookExecutable = staging / (product + kExecutableSuffix);
+#endif
+    const auto cookLog = request.outputRoot / (product + "_mesh_levels.log");
+    if (meshLevels && RunStagedGame(cookExecutable, {"--cook-mesh-lods", request.projectRoot.string()}, cookLog) != 0) {
+        Problem(result, ProblemSeverity::Error, "PACKAGE_MESH_LEVELS_FAILED",
+                "Could not prepare automatic mesh levels", "See " + cookLog.generic_string());
+        return fail();
+    }
+    // After the mesh levels: their surface-detail maps are prepared too.
+    if (request.prepareTexture) {
+        PrepareTextures(request, content, result);
+        if (Cancelled(request)) {
+            result.cancelled = true;
+            return fail();
+        }
+    } else {
+        Problem(result, ProblemSeverity::Warning, "PACKAGE_TEXTURES_NOT_PREPARED",
+                "Textures were not prepared for the GPU",
+                "This build tool cannot compress textures; the game decodes them when loading. Package from the editor.");
+    }
+
     if (product != request.productName) {
         Problem(result, ProblemSeverity::Warning, "PACKAGE_PRODUCT_NAME_SANITIZED",
                 "The product name was adjusted for a Windows filename",

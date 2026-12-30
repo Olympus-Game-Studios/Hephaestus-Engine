@@ -1,4 +1,5 @@
 #include "SceneAutomation.h"
+#include "../Assets/AssetTypes.h"
 
 #include "AutomationService.h"
 #include "AutomationToolSupport.h"
@@ -642,8 +643,8 @@ void RegisterSceneAutomation(AutomationService& service)
             std::string error;
             const auto absolute = Content::ResolveAssetPath(assets->GetProjectRoot(), assets->GetAssetRoot(), requested, error);
             if (!absolute) return Failure(ErrorCode::InvalidArguments, error);
-            if (absolute->extension() != ".hpprefab") {
-                return Failure(ErrorCode::InvalidArguments, "Prefab path must end in .hpprefab: " + requested);
+            if (!HasNativeExtension(*absolute, ".heprefab")) {
+                return Failure(ErrorCode::InvalidArguments, "Prefab path must end in .heprefab: " + requested);
             }
             std::error_code ec;
             if (std::filesystem::exists(*absolute, ec)) {

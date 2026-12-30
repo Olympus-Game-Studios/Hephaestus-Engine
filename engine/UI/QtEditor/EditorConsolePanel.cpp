@@ -152,22 +152,46 @@ bool EditorConsolePanel::eventFilter(QObject* watched, QEvent* event)
 
 void EditorConsolePanel::poll()
 {
+    // Per-row view updates cost O(rows) each, so a burst of log lines (scripts logging on Play) is inserted,
+    // trimmed, filtered and scrolled once per poll instead of once per line.
+    QList<QTreeWidgetItem*> items;
     for (;;) {
         const EngineLogSnapshot snapshot = EngineLog::Snapshot(m_cursor, 500);
         if (snapshot.entries.empty()) {
             break;
         }
         for (const EngineLogEntry& entry : snapshot.entries) {
-            append(entry);
+            items.append(makeItem(entry));
         }
         m_cursor = snapshot.nextCursor;
     }
+    if (items.isEmpty()) {
+        return;
+    }
+    const bool atBottom = m_list->verticalScrollBar()->value() == m_list->verticalScrollBar()->maximum();
+    if (items.size() > kMaxRows) {
+        qDeleteAll(items.begin(), items.end() - kMaxRows);
+        items.erase(items.begin(), items.end() - kMaxRows);
+    }
+    m_list->setUpdatesEnabled(false);
+    const int excess = m_list->topLevelItemCount() + int(items.size()) - kMaxRows;
+    for (int i = 0; i < excess; ++i) {
+        delete m_list->takeTopLevelItem(0);
+    }
+    m_list->addTopLevelItems(items);
+    for (QTreeWidgetItem* item : items) {
+        applyFilter(item);
+    }
+    m_list->setUpdatesEnabled(true);
+    updateCounts();
+    if (atBottom) {
+        m_list->scrollToBottom();
+    }
 }
 
-void EditorConsolePanel::append(const EngineLogEntry& entry)
+QTreeWidgetItem* EditorConsolePanel::makeItem(const EngineLogEntry& entry)
 {
     const Severity severity = SeverityOf(entry.level);
-    const bool atBottom = m_list->verticalScrollBar()->value() == m_list->verticalScrollBar()->maximum();
 
     auto* item = new QTreeWidgetItem();
     QString time = QString::fromStdString(entry.timestamp);
@@ -208,15 +232,7 @@ void EditorConsolePanel::append(const EngineLogEntry& entry)
         ++m_errorCount;
         break;
     }
-    m_list->addTopLevelItem(item);
-    applyFilter(item);
-    while (m_list->topLevelItemCount() > kMaxRows) {
-        delete m_list->takeTopLevelItem(0);
-    }
-    updateCounts();
-    if (atBottom) {
-        m_list->scrollToBottom();
-    }
+    return item;
 }
 
 void EditorConsolePanel::applyFilter(QTreeWidgetItem* item) const
@@ -228,7 +244,10 @@ void EditorConsolePanel::applyFilter(QTreeWidgetItem* item) const
     const QString text = m_search->text().trimmed();
     const bool textShown = text.isEmpty() || item->text(2).contains(text, Qt::CaseInsensitive) ||
                            item->text(1).contains(text, Qt::CaseInsensitive);
-    item->setHidden(!(levelShown && textShown));
+    const bool hidden = !(levelShown && textShown);
+    if (item->isHidden() != hidden) {
+        item->setHidden(hidden);
+    }
 }
 
 void EditorConsolePanel::applyFilters()

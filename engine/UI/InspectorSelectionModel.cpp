@@ -1,5 +1,6 @@
 #include "InspectorSelectionModel.h"
 
+#include "../Animation/Timeline.h"
 #include "../Scene/Components.h"
 #include "../Scene/Entity.h"
 #include "../Scene/PrefabComponentIO.h"
@@ -8,6 +9,7 @@
 #include "../Scripting/ScriptComponent.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <unordered_map>
 #include <unordered_set>
@@ -89,9 +91,12 @@ const std::vector<InspectorComponentDesc>& InspectorAddableComponents()
         { "AudioSource", "Audio Source", "Audio", false },
         { "ParticleEmitter", "Particle Emitter", "Rendering", false },
         { "Character", "Character", "Animation", false },
+        { "Timeline", "Timeline", "Animation", false },
+        { "Path", "Path", "Animation", false },
         { "CharacterController", "Character Controller", "Physics", false },
         { "LuaScript", "Lua Script", "Scripting", false },
         { "ScriptComponent", "Script Component", "Scripting", false },
+        { "KeyValues", "Key Values", "Scripting", false },
     };
     return kTypes;
 }
@@ -151,8 +156,17 @@ bool InspectorEntityHasComponent(const entt::registry& reg, entt::entity entity,
     if (type == "AudioSource" || type == "Audio Source") {
         return reg.all_of<AudioSourceComponent>(entity);
     }
+    if (type == "KeyValues" || type == "Key Values") {
+        return reg.all_of<KeyValuesComponent>(entity);
+    }
     if (type == "ParticleEmitter") {
         return reg.all_of<ParticleEmitterComponent>(entity);
+    }
+    if (type == "Timeline") {
+        return reg.all_of<Hephaestus::TimelineComponent>(entity);
+    }
+    if (type == "Path") {
+        return reg.all_of<PathComponent>(entity);
     }
     if (type == "Character") {
         return reg.all_of<CharacterComponent>(entity);
@@ -180,7 +194,7 @@ std::vector<std::string> InspectorComponentsOn(const entt::registry& reg, entt::
     static const char* kInspectable[] = {
         "MeshRenderer", "MeshCollider", "PhysicsShape", "RigidBody",
         "Light", "Camera", "LuaScript", "ScriptComponent", "AudioSource", "Character",
-        "CharacterController", "Environment", "ProbeVolume", "ParticleEmitter"
+        "CharacterController", "Environment", "ProbeVolume", "ParticleEmitter", "KeyValues", "Timeline", "Path"
     };
     std::vector<std::string> out;
     for (const char* type : kInspectable) {
@@ -345,6 +359,8 @@ BatchComponentResult BatchAddComponent(Scene& scene, const std::vector<entt::ent
             !InspectorEntityHasComponent(scene.GetRegistry(), handle, type)) {
             if (type == "AudioSource") {
                 entity.AddComponent<AudioSourceComponent>();
+            } else if (type == "KeyValues") {
+                entity.AddComponent<KeyValuesComponent>();
             } else if (type == "Environment") {
                 entity.AddComponent<EnvironmentComponent>();
             } else if (type == "ProbeVolume") {
@@ -361,9 +377,48 @@ BatchComponentResult BatchAddComponent(Scene& scene, const std::vector<entt::ent
             entity.AddComponent<PhysicsShapeComponent>();
             AutoFitPhysicsShape(scene, entity);
         }
+        RenameDefaultNamedEntity(scene.GetRegistry(), handle, ComponentEntityName(scene.GetRegistry(), handle, type));
         ++result.added;
     }
     return result;
+}
+
+std::string ComponentEntityName(const entt::registry& reg, entt::entity entity, const std::string& type)
+{
+    if (type == "Light" && reg.all_of<LightComponent>(entity)) {
+        switch (reg.get<LightComponent>(entity).type) {
+        case LightType::Directional: return "Directional Light";
+        case LightType::Spot: return "Spot Light";
+        case LightType::Area: return "Area Light";
+        default: return "Point Light";
+        }
+    }
+    if (type == "LuaScript" && reg.all_of<LuaScriptComponent>(entity)) {
+        std::string path = reg.get<LuaScriptComponent>(entity).scriptPath;
+        path = path.substr(path.find_last_of("/\\") + 1);
+        return path.substr(0, path.find_last_of('.'));
+    }
+    if (type == "ScriptComponent" && reg.all_of<ScriptComponent>(entity)) {
+        const auto& names = reg.get<ScriptComponent>(entity).scriptNames;
+        return names.empty() ? std::string() : names.front();
+    }
+    return {};
+}
+
+bool RenameDefaultNamedEntity(entt::registry& reg, entt::entity entity, const std::string& name)
+{
+    if (name.empty() || !reg.valid(entity)) return false;
+    std::string base = reg.all_of<TagComponent>(entity) ? reg.get<TagComponent>(entity).tag : std::string();
+    const size_t suffix = base.rfind(" (");
+    if (suffix != std::string::npos && base.back() == ')' && suffix + 3 < base.size() &&
+        std::all_of(base.begin() + suffix + 2, base.end() - 1, [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        base.resize(suffix);
+    }
+    static const std::unordered_set<std::string> kDefaults = {
+        "", "Entity", "Point Light", "Spot Light", "Directional Light" };
+    if (!kDefaults.count(base) || base == name) return false;
+    reg.emplace_or_replace<TagComponent>(entity, name);
+    return true;
 }
 
 BatchComponentResult BatchRemoveComponent(Scene& scene, const std::vector<entt::entity>& entities,
@@ -390,6 +445,11 @@ BatchComponentResult BatchRemoveComponent(Scene& scene, const std::vector<entt::
         }
         if (type == "AudioSource" && entity.HasComponent<AudioSourceComponent>()) {
             entity.RemoveComponent<AudioSourceComponent>();
+            ++result.added;
+            continue;
+        }
+        if (type == "KeyValues" && entity.HasComponent<KeyValuesComponent>()) {
+            entity.RemoveComponent<KeyValuesComponent>();
             ++result.added;
             continue;
         }

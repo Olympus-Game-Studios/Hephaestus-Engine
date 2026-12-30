@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <vector>
 
-#include "EngineFrameRenderer.h"
+#include "GpuMeshLibrary.h"
 #include "../Assets/SkeletalModelImporter.h"
 #include "../Core/Math.h"
 
@@ -98,7 +98,7 @@ MeshData BuildSphere()
     return sphereMesh;
 }
 
-void AddSkinnedRestFixture(EngineFrameRenderer& renderer)
+void AddSkinnedRestFixture(GpuMeshLibrary& meshes)
 {
     SkeletalImportResult fixture;
     std::vector<Mat4> palette;
@@ -126,7 +126,7 @@ void AddSkinnedRestFixture(EngineFrameRenderer& renderer)
         gpuSub.name = sub.name;
         submeshes.push_back(std::move(gpuSub));
     }
-    renderer.AddSkinnedMesh("Skinned Rest Fixture", verts, part.indices, submeshes, fixture.bounds, palette,
+    meshes.AddSkinnedMesh("Skinned Rest Fixture", verts, part.indices, submeshes, fixture.bounds, palette,
                             std::filesystem::path("builtin://skinned_rest_fixture"), false);
 }
 
@@ -141,12 +141,12 @@ bool BuildBuiltinMesh(const std::string& key, MeshData& outMesh)
     return true;
 }
 
-void AddBuiltinMeshes(EngineFrameRenderer& renderer)
+void AddBuiltinMeshes(GpuMeshLibrary& meshes)
 {
-    renderer.AddStaticMesh("Default Cube", BuildCube(), "builtin://cube", false);
-    renderer.AddStaticMesh("Default Plane", BuildPlane(), "builtin://plane", false);
-    renderer.AddStaticMesh("Default Sphere", BuildSphere(), "builtin://sphere", false);
-    AddSkinnedRestFixture(renderer);
+    meshes.AddStaticMesh("Default Cube", BuildCube(), "builtin://cube", false);
+    meshes.AddStaticMesh("Default Plane", BuildPlane(), "builtin://plane", false);
+    meshes.AddStaticMesh("Default Sphere", BuildSphere(), "builtin://sphere", false);
+    AddSkinnedRestFixture(meshes);
 }
 
 } // namespace Hephaestus

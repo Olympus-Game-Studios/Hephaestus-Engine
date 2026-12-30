@@ -25,7 +25,7 @@ class CharacterControllerSystem;
 }
 
 namespace Hephaestus {
-class EngineFrameRenderer;
+class Renderer;
 }
 
 namespace Hephaestus {
@@ -51,7 +51,7 @@ public:
                        HephaestusUI::UISystem& ui, HephaestusUI::UIContext& uiContext,
                        Physics::JoltPhysicsEngine& physicsEngine, Physics::JoltPhysicsSystem& physics,
                        Physics::CharacterControllerSystem& characterControllers,
-                       Hephaestus::EngineFrameRenderer& frameRenderer, std::string rootDir,
+                       Hephaestus::Renderer& frameRenderer, std::string rootDir,
                        std::string projectName, std::function<void(float)> stepFrame);
     ~PackagedAutomation();
 

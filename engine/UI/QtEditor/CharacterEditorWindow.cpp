@@ -682,7 +682,7 @@ void CharacterEditorWindow::applyPreviewPlayback(float dt) {
 void CharacterEditorWindow::bindPreview(bool forceGpu) {
     if (!m_document) return;
     std::string error;
-    const bool ok = m_document->BindPreview(m_engine ? m_engine->GetFrameRenderer() : nullptr, true,
+    const bool ok = m_document->BindPreview(m_engine && m_engine->GetFrameRenderer() ? &m_engine->GetFrameRenderer()->Meshes() : nullptr, true,
                                             forceGpu, error);
     if (auto* stack = qobject_cast<QStackedLayout*>(m_viewportHost->layout())) {
         stack->setCurrentIndex(m_document->HasMeshSource() && ok ? 0 : 1);

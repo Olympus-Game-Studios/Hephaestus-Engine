@@ -1,0 +1,56 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// AMD FidelityFX Super Resolution 1 (extern/FidelityFX-SDK, ffx_fsr1.h) on the HDR scene (engine/Gfx/FsrUpscaler.cpp).
+// FSR 1 works on perceptual colour, so HDR goes through a reversible tone map (c / (1 + max(c))) around it:
+// mode 0 maps the drawn part of the scene, mode 1 upscales it (EASU), mode 2 sharpens (RCAS) and maps back.
+#define FFX_GPU 1
+#define FFX_GLSL 1
+#define FFX_FSR_EASU_FLOAT 1
+#define FSR_RCAS_F 1
+#include "ffx_core.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D source;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D target;
+
+layout(push_constant) uniform Push {
+    vec4 inSize; // xy = drawn size (top left of the source), zw = source image size
+    vec4 outSize;// xy = output size, z = mode, w = sharpening in stops (0 = most)
+} pc;
+
+FfxFloat32x4 FsrEasuRF(FfxFloat32x2 p) { return textureGather(source, p, 0); }
+FfxFloat32x4 FsrEasuGF(FfxFloat32x2 p) { return textureGather(source, p, 1); }
+FfxFloat32x4 FsrEasuBF(FfxFloat32x2 p) { return textureGather(source, p, 2); }
+FfxFloat32x4 FsrRcasLoadF(FfxInt32x2 p) { return texelFetch(source, clamp(p, ivec2(0), ivec2(pc.outSize.xy) - 1), 0); }
+void FsrRcasInputF(inout FfxFloat32 r, inout FfxFloat32 g, inout FfxFloat32 b) {}
+
+#include "fsr1/ffx_fsr1.h"
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    int mode = int(pc.outSize.z);
+    if (mode == 0) {
+        if (pixel.x >= int(pc.inSize.x) || pixel.y >= int(pc.inSize.y)) return;
+        vec3 c = max(texelFetch(source, pixel, 0).rgb, vec3(0.0));
+        imageStore(target, pixel, vec4(c / (1.0 + max(c.r, max(c.g, c.b))), 1.0));
+        return;
+    }
+    if (pixel.x >= int(pc.outSize.x) || pixel.y >= int(pc.outSize.y)) return;
+    if (mode == 1) {
+        FfxUInt32x4 con0, con1, con2, con3;
+        ffxFsrPopulateEasuConstants(con0, con1, con2, con3, pc.inSize.x, pc.inSize.y, pc.inSize.z, pc.inSize.w, pc.outSize.x,
+                                    pc.outSize.y);
+        FfxFloat32x3 c;
+        ffxFsrEasuFloat(c, FfxUInt32x2(pixel), con0, con1, con2, con3);
+        imageStore(target, pixel, vec4(c, 1.0));
+        return;
+    }
+    // FsrRcasCon's constant (it takes its output by value in GLSL, so it is built here).
+    FfxUInt32x4 con = FfxUInt32x4(floatBitsToUint(exp2(-pc.outSize.w)), 0u, 0u, 0u);
+    FfxFloat32 r, g, b;
+    FsrRcasF(r, g, b, FfxUInt32x2(pixel), con);
+    vec3 c = clamp(vec3(r, g, b), vec3(0.0), vec3(0.999));
+    imageStore(target, pixel, vec4(c / (1.0 - max(c.r, max(c.g, c.b))), 1.0));
+}

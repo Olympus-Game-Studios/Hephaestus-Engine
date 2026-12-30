@@ -9,6 +9,7 @@
 #include "ToolsCommon/PathUtils.h"
 #include "EditorMainWindow.h"
 #include "EditorTheme.h"
+#include "../../Assets/AssetManager.h"
 #include "../../Core/EngineLog.h"
 #include "../../ToolsCommon/VersionInfo.h"
 
@@ -295,6 +296,11 @@ int RunQtEditor(int argc, char** argv)
                << " " << geo.width() << "x" << geo.height();
         Hephaestus::EngineLog::Info(winLog.str());
 
+        if (!startupProjectPath.empty()) {
+            // The renderer is chosen once, before the project opens, from the project's graphics settings.
+            Hephaestus::AssetManager::GetInstance().SetProjectRoot(
+                std::filesystem::path(startupProjectPath).parent_path().string());
+        }
         Hephaestus::EngineLog::Info("Starting engine / Vulkan after window is visible");
         if (!mainWindow.StartEngine()) {
             Hephaestus::EngineLog::Error("StartEngine failed — window is visible, rendering will not start");

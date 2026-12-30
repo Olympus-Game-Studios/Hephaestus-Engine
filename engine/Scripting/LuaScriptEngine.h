@@ -30,8 +30,10 @@ class Entity;
 class PluginScriptHost;
 class Scene;
 namespace Hephaestus {
+struct TimelineComponent;
 class InputSystem;
-class EngineFrameRenderer;
+class Renderer;
+struct GraphicsSession;
 }
 namespace Hephaestus::Navigation {
 class NavMesh;
@@ -41,7 +43,8 @@ struct LuaScriptComponent;
 struct TransformComponent;
 struct TagComponent;
 struct CharacterComponent;
-struct MeshRendererComponent;
+struct RenderMesh;
+using MeshRendererComponent = RenderMesh;
 class AudioEngine;
 
 namespace Hephaestus::HephaestusUI {
@@ -66,6 +69,12 @@ struct CameraBinding {
     std::function<void(const Vec3&)> setRotation;
     std::function<Vec3()> getRotation;
     std::function<void(const Vec3&)> translate;
+    /// The view camera's vertical field of view in degrees, when no Camera entity is active.
+    std::function<void(float)> setFieldOfView;
+    std::function<float()> getFieldOfView;
+    /// The world ray through (u, v) of the view as it is drawn (0 at its top-left corner, 1 at its bottom-right), from
+    /// whichever camera draws it; false when there is no view.
+    std::function<bool(float u, float v, Ray& out)> viewRay;
 };
 
 struct PhysicsRaycastHit {
@@ -264,7 +273,9 @@ public:
     /**
      * Renderer used to upload Character visuals when Scene.instantiate spawns a prefab.
      */
-    void SetFrameRenderer(Hephaestus::EngineFrameRenderer* renderer);
+    void SetFrameRenderer(Hephaestus::Renderer* renderer);
+    /// Graphics options for the player; borrowed, null: the Graphics quality functions have nothing to change.
+    void SetGraphicsSession(Hephaestus::GraphicsSession* session) { m_Graphics = session; }
 
     /**
      * Shutdown and cleanup
@@ -292,6 +303,8 @@ public:
 
     using QuitRequestCallback = std::function<void()>;
     void SetQuitRequestCallback(QuitRequestCallback cb) { m_QuitRequestCallback = std::move(cb); }
+    // Graphics.openSettings(): the packaged game opens its graphics settings screen.
+    void SetOpenGraphicsSettingsCallback(std::function<void()> cb) { m_OpenGraphicsSettingsCallback = std::move(cb); }
 
     // Requests a scene change at the next safe point: the given scene (a project path), or the current one when
     // the path is empty. Returns false when the host refuses.
@@ -359,6 +372,8 @@ public:
     void BeginScriptPass();
     void EndScriptPass(Scene& scene);
     bool IsSceneReloadRequested() const { return m_SceneReloadRequested; }
+    /// Asks the host to load `scenePath` at the next safe point, as Scene.load does; false when one is pending.
+    bool RequestSceneLoad(const std::string& scenePath);
     Entity FindActiveCamera() const;
     bool SetCameraActive(uint32_t entityId, bool active);
     bool EvaluateSocket(uint32_t entityId, const std::string& socketName, bool sceneWorld,
@@ -366,14 +381,14 @@ public:
 
     // Game UI, shared by Lua's UI, display and destroy tables and plugin languages.
     // Screens and widgets are handles; 0 means none.
-    enum class UIWidgetKind : uint32_t { Panel, Text, Button, Image, VerticalBox, HorizontalBox, Grid };
+    enum class UIWidgetKind : uint32_t { Panel, Text, Button, Image, VerticalBox, HorizontalBox, Grid, Path };
     /// One per Lua UI.set* function. Enums are the Lua strings ("topCenter", "fit", ...).
     enum class UIWidgetProperty : uint32_t {
         Position, Size, Visible, Opacity, ZOrder, Text, Image, Spacing, GridColumns, GridSpacing,
         Enabled, Padding, Margin, MinSize, MaxSize, Anchor, HAlignment, VAlignment, BackgroundColor,
         BorderColor, BorderWidth, CornerRadius, TextColor, FontSize, FontBold, FontItalic,
         TextAlignment, TextShadow, TextShadowColor, TextShadowOffset, WordWrap, Focused,
-        ChildAlignment, ImageScaleMode, ImageTint
+        ChildAlignment, ImageScaleMode, ImageTint, FontFamily, LetterSpacing
     };
     bool UIIsAvailable() const;
     uint32_t UICreateSimpleMenu();
@@ -386,6 +401,10 @@ public:
     bool UISetScreenVisible(const std::string& name, bool visible);
     bool UISetScreenActive(const std::string& name, bool active);
     bool UISetViewportSize(float width, float height);
+    /// The UI's size in layout units; false without a UI.
+    bool UIGetLayoutSize(float& width, float& height) const;
+    /// Viewport pixels per UI layout unit; 0 without a UI.
+    float UIGetScale() const;
     size_t UIGetDrawCommandCount() const;
     /// Positions and sizes are Vec2, colours Vec4 (r, g, b, a), padding and
     /// margin a number or Vec4 (top, right, bottom, left), enums strings.
@@ -400,6 +419,13 @@ public:
     bool UIIsButton(uint32_t handle) const;
     bool UISetOnClick(uint32_t handle, std::function<void()> callback);
     bool UISetOnHover(uint32_t handle, std::function<void(bool)> callback);
+    /// A Path widget's outlines (points in its local layout units), triangulated now; false for another widget.
+    bool UISetPathContours(uint32_t handle, std::vector<std::vector<Vec2>> contours);
+    // "union" (the default: no holes), "nonzero" or "evenodd"; false for another name or a widget that isn't a path.
+    bool UISetPathFillRule(uint32_t handle, const std::string& rule);
+    /// UIScreen::SetRenderTarget for a screen handle; false for no screen or a size outside 1 to 4096.
+    bool UISetScreenRenderTarget(uint32_t screenHandle, const std::string& imageId, uint32_t width, uint32_t height,
+                                 bool everyFrame);
     uint32_t UILoadHUI(const std::string& filePath, std::string& outError);
     uint32_t UIGetWidget(uint32_t screenHandle, const std::string& widgetId) const;
     uint32_t UIDisplay(const std::string& filePath, std::string& outError);
@@ -418,7 +444,8 @@ private:
     std::uint32_t m_NavRandomState = 0x2545F491u;
     GLFWwindow* m_Window = nullptr;
     std::filesystem::path m_ProjectRoot;
-    Hephaestus::EngineFrameRenderer* m_FrameRenderer = nullptr;
+    Hephaestus::Renderer* m_FrameRenderer = nullptr;
+    Hephaestus::GraphicsSession* m_Graphics = nullptr;
     CameraBinding m_CameraBinding{};
     PhysicsBinding m_PhysicsBinding{};
     CharacterBinding m_CharacterBinding{};
@@ -426,6 +453,8 @@ private:
     Hephaestus::InputSystem* m_InputSystem = nullptr;
     std::unordered_set<std::string> m_MissingInputNames;
     QuitRequestCallback m_QuitRequestCallback;
+    std::function<void()> m_OpenGraphicsSettingsCallback;
+    static int Lua_Graphics_openSettings(lua_State* L);
     SceneReloadCallback m_SceneReloadCallback;
     AudioEngine* m_AudioEngine = nullptr;
     bool m_Development = false;
@@ -507,6 +536,7 @@ private:
     void RegisterTransformBindings();
     void RegisterMeshBindings();
     void RegisterParticleBindings();
+    void RegisterTimelineBindings();
     void RegisterNavBindings();
     // Builds the navmesh from the current scene on first use after Play starts or Nav.rebuild().
     Hephaestus::Navigation::NavMesh* EnsureNavMesh();
@@ -609,6 +639,19 @@ private:
     static int Lua_Particles_setRate(lua_State* L);
     static int Lua_Particles_isPlaying(lua_State* L);
     static int Lua_Particles_count(lua_State* L);
+    /// The timeline named by a leading string argument (advancing `arg` past it), else the calling entity's.
+    static Hephaestus::TimelineComponent* LuaTimelineArg(lua_State* L, int& arg);
+    static int Lua_Timeline_play(lua_State* L);
+    static int Lua_Timeline_stop(lua_State* L);
+    static int Lua_Timeline_isPlaying(lua_State* L);
+    static int Lua_Timeline_time(lua_State* L);
+    static int Lua_Graphics_setUpscaling(lua_State* L);
+    static int Lua_Graphics_getUpscaling(lua_State* L);
+    static int Lua_Timeline_pause(lua_State* L);
+    static int Lua_Timeline_resume(lua_State* L);
+    static int Lua_Timeline_seek(lua_State* L);
+    static int Lua_Timeline_skip(lua_State* L);
+    static int Lua_Timeline_isCinematicActive(lua_State* L);
 
     static int Lua_Entity_isValid(lua_State* L);
     static int Lua_Entity_getName(lua_State* L);
@@ -641,6 +684,9 @@ private:
 
     static int Lua_Application_quit(lua_State* L);
     static int Lua_Application_isDevelopment(lua_State* L);
+    static int Lua_Graphics_getQuality(lua_State* L);
+    static int Lua_Graphics_setQuality(lua_State* L);
+    static int Lua_Graphics_isRayTracingAvailable(lua_State* L);
 
     static int Lua_Camera_setActive(lua_State* L);
     static int Lua_Camera_isActive(lua_State* L);
@@ -653,6 +699,15 @@ private:
     static int Lua_Graphics_setMaxTextureSize(lua_State* L);
     static int Lua_Graphics_getMaxTextureSize(lua_State* L);
     static int Lua_Graphics_setScopeLens(lua_State* L);
+    static int Lua_Graphics_getRenderer(lua_State* L);
+    static int Lua_Graphics_getRenderers(lua_State* L);
+    static int Lua_Graphics_setRenderer(lua_State* L);
+    static int Lua_Graphics_getQualityProfile(lua_State* L);
+    static int Lua_Graphics_setQualityProfile(lua_State* L);
+    static int Lua_Graphics_getQualitySettings(lua_State* L);
+    static int Lua_Graphics_setQualitySetting(lua_State* L);
+    /// Applies the session's profile live, saves the player's choices and pushes what waits for a restart.
+    int applyGraphicsChoice(lua_State* L);
 
     static int Lua_Physics_isAvailable(lua_State* L);
     static int Lua_Physics_hasBody(lua_State* L);
@@ -728,6 +783,10 @@ private:
     static int Lua_UI_setOnClick(lua_State* L);
     static int Lua_UI_setOnHover(lua_State* L);
     static int Lua_UI_createGrid(lua_State* L);
+    static int Lua_UI_createPath(lua_State* L);
+    static int Lua_UI_setPathContours(lua_State* L);
+    static int Lua_UI_setPathFillRule(lua_State* L);
+    static int Lua_UI_setScreenRenderTarget(lua_State* L);
     static int Lua_UI_setGridColumns(lua_State* L);
     static int Lua_UI_setGridSpacing(lua_State* L);
     static int Lua_UI_setEnabled(lua_State* L);
@@ -743,6 +802,8 @@ private:
     static int Lua_UI_setCornerRadius(lua_State* L);
     static int Lua_UI_setTextColor(lua_State* L);
     static int Lua_UI_setFontSize(lua_State* L);
+    static int Lua_UI_setFontFamily(lua_State* L);
+    static int Lua_UI_setLetterSpacing(lua_State* L);
     static int Lua_UI_setFontBold(lua_State* L);
     static int Lua_UI_setFontItalic(lua_State* L);
     static int Lua_UI_setTextAlignment(lua_State* L);

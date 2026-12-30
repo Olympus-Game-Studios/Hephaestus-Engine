@@ -46,7 +46,8 @@ struct UITextMeasure {
     float inkLeft = 0.0f;
     float inkRight = 0.0f;
 };
-UITextMeasure MeasureHUIText(const std::string& projectRoot, const std::string& text, const UIFontKey& key);
+UITextMeasure MeasureHUIText(const std::string& projectRoot, const std::string& text, const UIFontKey& key,
+                             float letterSpacing = 0.0f);
 
 class IFontAtlasProvider {
 public:
@@ -94,6 +95,11 @@ private:
                        float opacity, float cornerRadius, int zOrder);
 
     void EmitText(const UIDrawTextCommand& command, IFontAtlasProvider& fonts);
+
+    void EmitPath(const UIDrawPathCommand& command);
+
+    /** Continue the current batch, or start a new one when the texture or scissor changes. */
+    void UseBatch(int32_t textureSlot, int zOrder);
 
     UIRect CurrentClip() const;
 

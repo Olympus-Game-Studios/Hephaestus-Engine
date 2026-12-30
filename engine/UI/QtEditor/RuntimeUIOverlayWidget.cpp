@@ -4,10 +4,13 @@
 
 #include "../../Assets/AssetManager.h"
 #include "../HephaestusUI/Rendering/HUIGeometryBuilder.h"
+#include "../HephaestusUI/UIDynamicImages.h"
+#include "../HephaestusUI/UIPath.h"
 
 #include <QFontDatabase>
 #include <QFontMetricsF>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPaintEvent>
 #include <QMouseEvent>
 #include <algorithm>
@@ -215,6 +218,7 @@ void RuntimeUIOverlayWidget::paintEvent(QPaintEvent* event)
             font.setPointSizeF(emPixels * 72.0 / std::max(1, painter.device()->logicalDpiY()));
             font.setBold(drawText.bold);
             font.setItalic(drawText.italic);
+            font.setLetterSpacing(QFont::AbsoluteSpacing, drawText.letterSpacing);
             painter.setFont(font);
 
             QRectF rect = toQRectF(drawText.rect);
@@ -264,6 +268,32 @@ void RuntimeUIOverlayWidget::paintEvent(QPaintEvent* event)
             continue;
         }
 
+        if (const auto* drawPath = std::get_if<Hephaestus::HephaestusUI::UIDrawPathCommand>(&command)) {
+            const auto* geometry = drawPath->geometry.get();
+            if (!geometry) continue;
+            QColor fill = toQColor(drawPath->color);
+            fill.setAlphaF(clamp01(fill.alphaF() * drawPath->opacity));
+            // Under the union rule each contour is its own filled shape (overlaps never cut holes); otherwise the kept
+            // contours are the fill's edges, holes included, which fill even-odd to the same area.
+            const bool holes = geometry->fillRule != Hephaestus::HephaestusUI::UIFillRule::Union;
+            QPainterPath all;
+            all.setFillRule(Qt::OddEvenFill);
+            for (std::size_t c = 0; c < geometry->contourStarts.size(); ++c) {
+                QPolygonF polygon;
+                for (uint32_t k = 0; k < geometry->contourSizes[c]; ++k) {
+                    const auto& p = geometry->points[geometry->contourStarts[c] + k];
+                    polygon << QPointF(drawPath->origin.x + p.x * drawPath->scale, drawPath->origin.y + p.y * drawPath->scale);
+                }
+                QPainterPath path;
+                path.addPolygon(polygon);
+                path.closeSubpath();
+                if (holes) all.addPath(path);
+                else painter.fillPath(path, fill);
+            }
+            if (holes) painter.fillPath(all, fill);
+            continue;
+        }
+
         if (std::holds_alternative<Hephaestus::HephaestusUI::UIPushClipRectCommand>(command)) {
             const auto& pushClip = std::get<Hephaestus::HephaestusUI::UIPushClipRectCommand>(command);
             painter.save();
@@ -291,6 +321,21 @@ const QImage& RuntimeUIOverlayWidget::TintedImage(const std::string& imageId,
     static const QImage none;
     if (imageId.empty()) {
         return none;
+    }
+    // A dynamic image (a playing video): its latest pixels, refreshed as the store's version moves on.
+    if (const uint64_t version = Hephaestus::HephaestusUI::UIDynamicImages::Instance().Version(imageId); version != 0) {
+        uint64_t& shown = m_dynamicVersions[imageId];
+        Hephaestus::HephaestusUI::UIDynamicImages::Image pixels;
+        if (Hephaestus::HephaestusUI::UIDynamicImages::Instance().CopyIfNewer(imageId, shown, pixels)) {
+            QImage frame(pixels.rgba.data(), static_cast<int>(pixels.width), static_cast<int>(pixels.height),
+                         static_cast<int>(pixels.width * 4), QImage::Format_RGBA8888);
+            m_images[imageId] = frame.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            const std::string prefix = imageId + "|";
+            for (auto it = m_tintedImages.begin(); it != m_tintedImages.end();) {
+                it = it->first.rfind(prefix, 0) == 0 ? m_tintedImages.erase(it) : std::next(it);
+            }
+            shown = pixels.version;
+        }
     }
     auto loaded = m_images.find(imageId);
     if (loaded == m_images.end()) {

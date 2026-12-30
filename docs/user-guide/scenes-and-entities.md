@@ -6,7 +6,7 @@ order: 5
 
 # Scenes, entities and components
 
-A **scene** is one level of your game, saved as a `.hpscene` file. A scene is full of **entities**, and an entity is just a named thing with a position. What it actually *does* comes from the **components** you add to it: a Mesh Renderer makes it visible, a Light makes it glow, a Rigid Body makes it fall over, a Lua Script makes it think.
+A **scene** is one level of your game, saved as a `.hescene` file. A scene is full of **entities**, and an entity is just a named thing with a position. What it actually *does* comes from the **components** you add to it: a Mesh Renderer makes it visible, a Light makes it glow, a Rigid Body makes it fall over, a Lua Script makes it think.
 
 That's the whole model. Once it clicks, everything else in the editor is just different ways of adding and tweaking components.
 
@@ -16,7 +16,7 @@ The File menu calls scenes **levels**:
 
 - **New Level** (`Ctrl+N`), **Open Level...** (`Ctrl+O`), **Save Level** (`Ctrl+S`) and **Save Level As...**
 - Keep scenes in `assets/scenes/` so they're easy to find.
-- The scene your game starts in is the **Startup Scene** under **Edit > Settings > Project Settings > Project Info**. New projects set it to `default.hpscene` for you.
+- The scene your game starts in is the **Startup Scene** under **Edit > Settings > Project Settings > Project Info**. New projects set it to `default.hescene` for you.
 
 ### Your first five minutes
 
@@ -164,7 +164,7 @@ Handles snap to the grid, each edit is one undo step and `Esc` cancels a drag. A
 
 ### Dressing walls with a kit
 
-A kit turns a blockout into finished walls made from your own art. It's a `.hpkit` file in your project's `assets` folder that lists prefabs (wall panels, a filler, a corner post, door and window frames) with the width of each. Select a wall or a room and pick the kit in the **Kit** section of its Construction settings: the panels are laid along every wall, corner posts go at the corners and frames go over doors and windows. Each stretch gets the mix of panels that needs the least stretching, and anything the kit can't fill shows as a red box in the editor, so you can tell at a glance where you need another piece. The Kit section says how many pieces were placed, how far they stretched and how many gaps there are.
+A kit turns a blockout into finished walls made from your own art. It's a `.hekit` file in your project's `assets` folder that lists prefabs (wall panels, a filler, a corner post, door and window frames) with the width of each. Select a wall or a room and pick the kit in the **Kit** section of its Construction settings: the panels are laid along every wall, corner posts go at the corners and frames go over doors and windows. Each stretch gets the mix of panels that needs the least stretching, and anything the kit can't fill shows as a red box in the editor, so you can tell at a glance where you need another piece. The Kit section says how many pieces were placed, how far they stretched and how many gaps there are.
 
 The blockout is still there underneath: it gives the level its collision and navmesh, so dressing a room never changes how it plays, and its floor and ceiling stay visible. Move a corner, resize the room or cut a new door and the pieces are laid out again; so are they when you save the kit file. Pick **None** to go back to the blockout. You can also drag a kit from the Assets panel straight onto a wall or room in the viewport.
 
@@ -183,11 +183,11 @@ Kits are plain text, and a kit file looks like this:
   "schema": "HephaestusKit",
   "name": "Stone",
   "pieces": [
-    {"prefab": "assets/Kits/Panel2m.hpprefab", "role": "wall", "width": 2.0, "stretch": 0.08},
-    {"prefab": "assets/Kits/Panel1m.hpprefab", "role": "wall", "width": 1.0, "stretch": 0.08},
-    {"prefab": "assets/Kits/Filler.hpprefab", "role": "filler", "width": 0.5, "stretch": 0.5},
-    {"prefab": "assets/Kits/Corner.hpprefab", "role": "corner", "width": 0.3, "stretch": 0},
-    {"prefab": "assets/Kits/DoorFrame.hpprefab", "role": "door", "width": 1.8, "stretch": 0, "openingMin": 0.9, "openingMax": 1.3}
+    {"prefab": "assets/Kits/Panel2m.heprefab", "role": "wall", "width": 2.0, "stretch": 0.08},
+    {"prefab": "assets/Kits/Panel1m.heprefab", "role": "wall", "width": 1.0, "stretch": 0.08},
+    {"prefab": "assets/Kits/Filler.heprefab", "role": "filler", "width": 0.5, "stretch": 0.5},
+    {"prefab": "assets/Kits/Corner.heprefab", "role": "corner", "width": 0.3, "stretch": 0},
+    {"prefab": "assets/Kits/DoorFrame.heprefab", "role": "door", "width": 1.8, "stretch": 0, "openingMin": 0.9, "openingMax": 1.3}
   ]
 }
 ```

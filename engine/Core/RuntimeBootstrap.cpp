@@ -50,24 +50,6 @@ static LONG WINAPI UnhandledExceptionHandler(EXCEPTION_POINTERS* exceptionInfo);
 static LPTOP_LEVEL_EXCEPTION_FILTER s_PreviousExceptionFilter = nullptr;
 static std::filesystem::path s_CrashDirectory;
 
-static std::filesystem::path ExecutablePath() {
-    std::wstring buffer(MAX_PATH, L'\0');
-    while (true) {
-        DWORD result = GetModuleFileNameW(nullptr, buffer.data(),
-                                          static_cast<DWORD>(buffer.size()));
-        if (result == 0) {
-            return {};
-        }
-        if (result < buffer.size() - 1) {
-            buffer.resize(result);
-            return std::filesystem::path(buffer);
-        }
-        buffer.resize(buffer.size() * 2);
-        if (buffer.size() > 32768) {
-            return {};
-        }
-    }
-}
 #endif
 
 bool Bootstrap::Initialize(const BootstrapConfig& config) {
@@ -501,14 +483,21 @@ void Bootstrap::Log(LogLevel level, InitStage stage, const std::string& message)
     Log(level, "[" + stageStr + "] " + message);
 }
 
+namespace {
+std::chrono::steady_clock::time_point s_StageStart;
+}
+
 void Bootstrap::BeginStage(InitStage stage) {
     s_CurrentStage = stage;
+    s_StageStart = std::chrono::steady_clock::now();
     Log(LogLevel::Info, stage, "Starting...");
 }
 
 void Bootstrap::EndStage(InitStage stage, bool success) {
     if (success) {
-        Log(LogLevel::Info, stage, "Completed successfully");
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_StageStart).count();
+        Log(LogLevel::Info, stage, "Completed successfully in " + std::to_string(ms) + " ms");
     } else {
         Log(LogLevel::Error, stage, "Failed!");
     }

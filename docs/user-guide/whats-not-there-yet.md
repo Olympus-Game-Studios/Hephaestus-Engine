@@ -1,7 +1,7 @@
 ---
 title: What's not there yet
 description: The honest list of features that are missing, unfinished or only partly hooked up.
-order: 20
+order: 21
 ---
 
 # What's not there yet
@@ -16,7 +16,8 @@ Hephaestus is young, and I'd rather you know its gaps up front than discover the
 - **No changing materials from scripts.**
 - **No post processing** like bloom, ambient occlusion, fog or depth of field, and no anti aliasing.
 - **No LODs, instancing or streaming** for very large worlds.
-- **Visual quality tiers and dynamic GI without Probe Volumes** are being built but aren't in this release. [Details](lighting.md#coming-soon-quality-tiers-and-gi-without-volumes).
+- **No dynamic GI without Probe Volumes**, and no ray traced reflections. [Details](lighting.md#quality-profiles-and-renderers).
+- **Switching renderer needs a restart** of the game or the editor. [Details](graphics-settings.md).
 - **Ray traced shadows skip animated characters.**
 
 ## Physics
@@ -39,6 +40,8 @@ Hephaestus is young, and I'd rather you know its gaps up front than discover the
 
 - No text fields, sliders, checkboxes or scrolling lists.
 - No keyboard or gamepad navigation between buttons.
+- Filled shapes (paths) are made from scripts only; the UI Editor and `.hui` files don't have them. Paths have no outline stroke, holes or gradients, and clicks hit the widget's rectangle, not its shape.
+- A screen drawn into an image (for a material or an Image widget) takes no mouse input, is set up from scripts only, and has no mip levels, so it shimmers when seen small and far away. Reading its pixels back or saving it as a PNG briefly waits for the GPU, so it isn't for every frame; Lua can't do either yet.
 
 ## Input
 

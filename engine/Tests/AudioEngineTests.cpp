@@ -161,6 +161,9 @@ bool TestEngine(const fs::path& folder)
     ok &= Check(shot != AudioEngine::InvalidHandle && audio.SetPosition(shot, Vec3(0.0f, 0.0f, 3.0f)) &&
                     audio.SetPitch(shot, 1.2f),
                 "a 3D voice plays and can be moved");
+    ok &= Check(audio.SetPosition(shot, Vec3(0.0f, 0.0f, 3.0f), 2.0f, 50.0f) &&
+                    !audio.SetPosition(AudioEngine::InvalidHandle, Vec3(0.0f, 0.0f, 0.0f), 2.0f, 50.0f),
+                "a voice's 3D range can be set as it is moved");
     ok &= Check(audio.Play("missing.wav") == AudioEngine::InvalidHandle, "a missing file does not play");
 
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
@@ -175,12 +178,32 @@ bool TestEngine(const fs::path& folder)
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     audio.Update();
     ok &= Check(audio.IsPlaying(looped), "a sound looping over a region keeps playing past its length");
+    const float level = audio.GetLevel(looped);
+    ok &= Check(level > 0.2f && level < 0.3f && audio.GetLevel(AudioEngine::InvalidHandle) == 0.0f,
+                "a playing sound's level is the peak of its file there (the tone peaks at 8000 of 32768)");
     ok &= Check(audio.Stop(looped, 0.1f) && audio.GetActiveVoiceCount() == 1,
                 "a faded stop keeps the voice while it fades");
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     audio.Update();
     ok &= Check(!audio.IsPlaying(looped) && audio.GetActiveVoiceCount() == 0,
                 "a faded stop releases the voice once the fade is done");
+
+    // Seeking and the cursor (sequences start sounds mid-way and measure drift against them).
+    AudioEngine::PlayParams offset;
+    offset.loop = true;
+    offset.startOffset = 0.15f;
+    const auto seeking = audio.Play("tone.wav", offset);
+    ok &= Check(audio.Pause(seeking), "a sound pauses");
+    const float started = audio.GetCursorSeconds(seeking);
+    ok &= Check(started >= 0.149f && started < 0.2f, "a start offset starts the sound part way in");
+    ok &= Check(audio.Seek(seeking, 0.05f) && Near(audio.GetCursorSeconds(seeking), 0.05f), "seek moves the cursor");
+    ok &= Check(audio.Seek(seeking, 9.0f) && audio.GetCursorSeconds(seeking) < 0.25f, "seeking past the end clamps");
+    ok &= Check(!audio.Seek(AudioEngine::InvalidHandle, 0.0f) && audio.GetCursorSeconds(AudioEngine::InvalidHandle) < 0.0f,
+                "an unknown sound cannot seek and has no cursor");
+    ok &= Check(audio.Resume(seeking), "a sound resumes");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ok &= Check(audio.GetCursorSeconds(seeking) != -1.0f, "a playing sound reports its cursor");
+    audio.StopAll();
     audio.Shutdown();
     ok &= Check(!audio.IsBackendAvailable() && audio.Play("tone.wav") == AudioEngine::InvalidHandle,
                 "a shut-down engine plays nothing");

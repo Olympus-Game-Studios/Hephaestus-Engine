@@ -45,6 +45,7 @@ void InputSystem::BeginFrame()
     m_QueuedMouseDeltaY = 0.0;
     m_Current.scrollDeltaX = 0.0;
     m_Current.scrollDeltaY = 0.0;
+    m_Current.typedText.clear();
 }
 
 void InputSystem::Reset()
@@ -114,6 +115,35 @@ void InputSystem::QueueActionOverride(const std::string& name, float value)
     if (HasAction(name)) m_QueuedActionOverrides[name] = value;
 }
 
+void InputSystem::AddTypedText(const std::string& utf8)
+{
+    for (const char c : utf8) {
+        const auto byte = static_cast<unsigned char>(c);
+        if (byte >= 0x20 && byte != 0x7f) m_Current.typedText.push_back(c);
+    }
+}
+
+void InputSystem::AddTypedCodepoint(uint32_t cp)
+{
+    if (cp < 0x20 || cp == 0x7f || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return;
+    std::string& out = m_Current.typedText;
+    if (cp < 0x80) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else if (cp < 0x10000) {
+        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else {
+        out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    }
+}
+
 void InputSystem::AddScrollDelta(double x, double y)
 {
     m_Current.scrollDeltaX += x;
@@ -175,27 +205,38 @@ void InputSystem::ClearOverrides()
     ClearAxisOverrides();
 }
 
-bool InputSystem::IsKeyDown(int key) const
+bool InputSystem::IsKeyDownRaw(int key) const
 {
     return InRange(m_Current.keys, key) && m_Current.keys[static_cast<std::size_t>(key)];
 }
 
+bool InputSystem::IsGamepadButtonDownRaw(int button) const
+{
+    return InRange(m_Current.gamepadButtons, button) && m_Current.gamepadButtons[static_cast<std::size_t>(button)];
+}
+
+bool InputSystem::IsKeyDown(int key) const
+{
+    return !m_Suppressed && IsKeyDownRaw(key);
+}
+
 bool InputSystem::IsMouseButtonDown(int button) const
 {
-    return InRange(m_Current.mouseButtons, button) &&
+    return !m_Suppressed && InRange(m_Current.mouseButtons, button) &&
            m_Current.mouseButtons[static_cast<std::size_t>(button)];
 }
 
 double InputSystem::GetMouseX() const { return m_Current.mouseX; }
 double InputSystem::GetMouseY() const { return m_Current.mouseY; }
-double InputSystem::GetMouseDeltaX() const { return m_Current.mouseDeltaX; }
-double InputSystem::GetMouseDeltaY() const { return m_Current.mouseDeltaY; }
-double InputSystem::GetScrollDeltaX() const { return m_Current.scrollDeltaX; }
-double InputSystem::GetScrollDeltaY() const { return m_Current.scrollDeltaY; }
+double InputSystem::GetMouseDeltaX() const { return m_Suppressed ? 0.0 : m_Current.mouseDeltaX; }
+double InputSystem::GetMouseDeltaY() const { return m_Suppressed ? 0.0 : m_Current.mouseDeltaY; }
+double InputSystem::GetScrollDeltaX() const { return m_Suppressed ? 0.0 : m_Current.scrollDeltaX; }
+double InputSystem::GetScrollDeltaY() const { return m_Suppressed ? 0.0 : m_Current.scrollDeltaY; }
 bool InputSystem::IsGamepadConnected() const { return m_Current.gamepadConnected; }
 
 bool InputSystem::IsActionDown(const std::string& name) const
 {
+    if (Blocked(name)) return false;
     if (const auto overrideIt = m_ActionOverrides.find(name);
         overrideIt != m_ActionOverrides.end()) {
         return overrideIt->second >= 0.5f;
@@ -206,6 +247,7 @@ bool InputSystem::IsActionDown(const std::string& name) const
 
 bool InputSystem::IsActionPressed(const std::string& name) const
 {
+    if (Blocked(name)) return false;
     const auto it = m_ActionLookup.find(name);
     if (it == m_ActionLookup.end()) return false;
     const auto& action = m_Map.actions[it->second];
@@ -222,6 +264,7 @@ bool InputSystem::IsActionPressed(const std::string& name) const
 
 bool InputSystem::IsActionReleased(const std::string& name) const
 {
+    if (Blocked(name)) return false;
     const auto it = m_ActionLookup.find(name);
     if (it == m_ActionLookup.end()) return false;
     const auto& action = m_Map.actions[it->second];
@@ -238,6 +281,7 @@ bool InputSystem::IsActionReleased(const std::string& name) const
 
 float InputSystem::GetAxis(const std::string& name) const
 {
+    if (m_Suppressed) return 0.0f;
     if (const auto overrideIt = m_AxisOverrides.find(name);
         overrideIt != m_AxisOverrides.end()) {
         return overrideIt->second;
@@ -376,7 +420,8 @@ bool InputSystem::EvaluateAction(const InputActionDefinition& action,
             if (state.gamepadConnected && InRange(state.gamepadButtons, binding.controlCode) &&
                 state.gamepadButtons[static_cast<std::size_t>(binding.controlCode)]) return true;
             break;
-        default:
+        default: // the mouse wheel, mouse movement and stick axes: down at half a unit, as a notch of the wheel is one
+            if (EvaluateBinding(binding, state) >= 0.5f) return true;
             break;
         }
     }

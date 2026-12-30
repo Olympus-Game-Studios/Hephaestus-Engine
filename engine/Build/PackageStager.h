@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Build/BuildManifest.h"
+#include "Build/MaterialCooker.h"
 #include "Build/RuntimeLocator.h"
 
 namespace Hephaestus::Build {
@@ -13,6 +14,8 @@ struct PackageStageResult {
     std::vector<EditorProblem> problems;
     std::uintmax_t packageBytes = 0;
     std::vector<FileSizeEntry> largestFiles;
+    MaterialCookStats materialCook;
+    std::string materialCookSummary; ///< empty when staging stopped before cooking
 };
 
 class PackageStager {

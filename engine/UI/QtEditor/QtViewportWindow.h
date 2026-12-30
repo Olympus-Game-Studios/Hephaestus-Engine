@@ -9,13 +9,12 @@
  * and only processes input when the viewport has focus or the mouse is inside.
  */
 
-#if HEPHAESTUS_EDITOR_QT_UI
-
 #include <QWindow>
 #include <QPoint>
 #include <QTimer>
 #include <algorithm>
 #include <functional>
+#include <string>
 #include "../../Gfx/NativeSurface.h"
 
 namespace Hephaestus {
@@ -43,6 +42,7 @@ struct InputEvent {
     float x = 0.0f;            // Mouse x position (viewport-local)
     float y = 0.0f;            // Mouse y position (viewport-local)
     float wheelDelta = 0.0f;   // Wheel delta (vertical)
+    std::string text;          // UTF-8 text a key press types
     bool accepted = false;
 };
 
@@ -248,5 +248,3 @@ private:
 
 } // namespace QtEditor
 } // namespace Hephaestus
-
-#endif // HEPHAESTUS_EDITOR_QT_UI

@@ -10,6 +10,8 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include "QtEditorEngine.h"
+#include "../../Scene/SceneLifecycleTrace.h"
+#include <optional>
 #include "../../Scripting/LuaDebugger.h"
 #include "ToolsCommon/PathUtils.h"
 #include "../../Automation/PhysicsHostAdapter.h"
@@ -21,7 +23,9 @@
 #include "../../Gfx/VulkanDevice.h"
 #include "../../Gfx/VulkanSwapchain.h"
 #include "../../Gfx/VulkanPipeline.h"
-#include "../../Gfx/EngineFrameRenderer.h"
+#include "../../Gfx/GpuMeshLibrary.h"
+#include "../../Gfx/VulkanGizmo.h"
+#include "../HephaestusUI/Rendering/HUIOverlay.h"
 #include "../../Gfx/Vertex.h"
 #include "../../Scene/ActiveCameraSync.h"
 #include "../../Scene/Scene.h"
@@ -29,6 +33,7 @@
 #include "../../Scene/Components.h"
 #include "../../Scene/Entity.h"
 #include "../../Scene/PrefabOverrideSystem.h"
+#include "../../Animation/AnimationLibrary.h"
 #include "../../Assets/AssetManager.h"
 #include "../../Construction/ConstructionGeometry.h"
 #include "../../Assets/MeshAsset.h"
@@ -51,6 +56,9 @@
 #include "../HephaestusUI/UISystem.h"
 #include "../HephaestusUI/UIContext.h"
 #include "../HephaestusUI/UIRenderer.h"
+#include "../HephaestusUI/CinematicOverlay.h"
+#include "../../Animation/Timeline.h"
+#include "../../Animation/MotionPaths.h"
 
 #include <QCoreApplication>
 #include <GLFW/glfw3.h>  // Shared physical key/button numbering
@@ -59,6 +67,7 @@
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <iostream>
 #include <vector>
 #include <stdexcept>
@@ -67,6 +76,7 @@
 #include <cmath>
 #include <algorithm>
 #include <cstring>
+#include "../../Assets/TextureBuild.h"
 #include <string>
 #include <unordered_map>
 
@@ -147,6 +157,15 @@ static int QtKeyToGLFW(int qtKey) {
         { 0x5c,       GLFW_KEY_BACKSLASH },
         { 0x5d,       GLFW_KEY_RIGHT_BRACKET },
         { 0x60,       GLFW_KEY_GRAVE_ACCENT },
+        { 0x27,       GLFW_KEY_APOSTROPHE },
+        // Shift turns Qt's key into the symbol (Shift+` is Key_AsciiTilde) where GLFW reports the physical key; map
+        // them back so a key held with Shift is down, and released, as one key (US layout).
+        { 0x7e, GLFW_KEY_GRAVE_ACCENT }, { 0x21, GLFW_KEY_1 }, { 0x40, GLFW_KEY_2 }, { 0x23, GLFW_KEY_3 },
+        { 0x24, GLFW_KEY_4 }, { 0x25, GLFW_KEY_5 }, { 0x5e, GLFW_KEY_6 }, { 0x26, GLFW_KEY_7 }, { 0x2a, GLFW_KEY_8 },
+        { 0x28, GLFW_KEY_9 }, { 0x29, GLFW_KEY_0 }, { 0x5f, GLFW_KEY_MINUS }, { 0x2b, GLFW_KEY_EQUAL },
+        { 0x7b, GLFW_KEY_LEFT_BRACKET }, { 0x7d, GLFW_KEY_RIGHT_BRACKET }, { 0x7c, GLFW_KEY_BACKSLASH },
+        { 0x3a, GLFW_KEY_SEMICOLON }, { 0x22, GLFW_KEY_APOSTROPHE }, { 0x3c, GLFW_KEY_COMMA },
+        { 0x3e, GLFW_KEY_PERIOD }, { 0x3f, GLFW_KEY_SLASH },
     };
 
     auto it = kMap.find(qtKey);
@@ -218,12 +237,12 @@ void QtEditorEngine::ensureConstructionSink()
 {
     Hephaestus::Construction::MeshSink sink;
     sink.upload = [this](size_t existing, const std::string& name, const MeshData& mesh) {
-        return m_frameRenderer ? m_frameRenderer->UploadDynamicMesh(existing, name, mesh)
+        return m_frameRenderer ? m_frameRenderer->Meshes().UploadDynamicMesh(existing, name, mesh)
                                : MeshRendererComponent::InvalidMesh;
     };
     sink.release = [this](size_t handle) {
         if (m_frameRenderer) {
-            m_frameRenderer->ReleaseDynamicMesh(handle);
+            m_frameRenderer->Meshes().ReleaseDynamicMesh(handle);
         }
     };
     sink.loadMesh = [this](MeshRendererComponent& renderer) { loadRendererMesh(renderer); };
@@ -557,10 +576,107 @@ void QtEditorEngine::applyPresentationTarget()
     emit presentationTargetChanged(target);
 }
 
+GraphicsSelection QtEditorEngine::resolveProjectGraphics()
+{
+    m_graphics = {};
+    m_graphics.device = DescribeDevice(*m_device);
+    GraphicsRequest& request = m_graphics.request;
+    request.device = &m_graphics.device;
+    // Preview windows start before anyone gives them the project root.
+    const std::string root = m_projectRoot.empty() ? AssetManager::GetInstance().GetProjectRoot() : m_projectRoot;
+    std::string damage;
+    LoadGraphicsConfig(root, request.config, damage);
+    std::string imported;
+    if (!request.config.importedFrom.empty()) { // read once: from here on graphics.json is the project's choice
+        std::string error;
+        imported = SaveGraphicsConfig(root, request.config, error)
+                       ? "Graphics settings imported from " + request.config.importedFrom + " into " + kGraphicsConfigFile +
+                             ". They draw as before; Project Settings > Graphics changes them."
+                       : "Graphics settings imported from " + request.config.importedFrom + " are used but not saved: " + error;
+    }
+    AddEnvironmentOverrides(request);
+    if (request.profileOverride.empty()) request.profileOverride = m_previewProfile;
+    request.settingOverrides = m_previewOverrides;
+    GraphicsSelection selection = ResolveGraphics(request);
+    if (!selection.renderer) {
+        const std::string error = selection.error;
+        selection = {};
+        selection.renderer = &StandardRendererProfile();
+        selection.requested = request.config.defaultRenderer;
+        selection.fallback = true;
+        selection.profile = request.config.defaultProfile;
+        selection.messages.push_back(error + " The editor uses " + selection.renderer->name +
+                                     " so that the project can be opened.");
+        selection.settings = ResolveQuality(request.config, *selection.renderer, selection.profile,
+                                            {}, selection.messages);
+    }
+    for (const std::string& first : {imported, damage}) {
+        if (!first.empty()) selection.messages.insert(selection.messages.begin(), first);
+    }
+    m_graphics.profile = selection.profile;
+    return selection;
+}
+
+std::vector<std::string> QtEditorEngine::PreviewQualityProfile(const std::string& profile)
+{
+    m_previewProfile = profile;
+    return ReloadGraphicsSettings();
+}
+
+void QtEditorEngine::PreviewGraphicsOverrides(const nlohmann::json& settings)
+{
+    m_previewOverrides.update(settings);
+    if (!m_playModeManager.IsEditor() && m_frameRenderer) {
+        m_playGraphics.request.settingOverrides.update(settings);
+        std::vector<std::string> ignored;
+        ApplyGraphicsChoice(m_playGraphics, *m_frameRenderer, ignored);
+    }
+    ReloadGraphicsSettings();
+}
+
+std::vector<std::string> QtEditorEngine::ReloadGraphicsSettings()
+{
+    if (!m_device || !m_frameRenderer) return {}; // createSwapchain reads them
+    GraphicsSelection selection = resolveProjectGraphics();
+    const RendererProfile& running = m_frameRenderer->Profile();
+    std::vector<std::string> notes;
+    if (selection.renderer->id != running.id) {
+        notes.push_back("This project uses " + selection.renderer->name + ", and the editor is running " + running.name +
+                        ". Restart the editor with the project to switch.");
+        std::vector<std::string> ignored;
+        selection.settings = ResolveQuality(m_graphics.request.config, running, selection.profile,
+                                            {}, ignored);
+    }
+    m_editorQuality = selection.settings;
+    if (m_playModeManager.IsEditor()) m_frameRenderer->SetQuality(m_editorQuality);
+    for (const std::string& key : QualityChangesNeedingRestart(m_frameRenderer->GetQuality(), selection.settings)) {
+        notes.push_back("\"" + std::string(FindQualitySetting(key)->label) + "\" takes effect when the editor restarts.");
+    }
+    selection.messages.insert(selection.messages.end(), notes.begin(), notes.end());
+    for (const std::string& message : selection.messages) EngineLog::Warn(message);
+    return selection.messages;
+}
+
 bool QtEditorEngine::createSwapchain()
 {
     try {
+        GraphicsSelection selection = resolveProjectGraphics();
+        // Every viewport of a session draws with the renderer the first one started with, whatever the project settings
+        // say since, so previews match the level.
+        static const RendererProfile* sessionRenderer = nullptr;
+        if (sessionRenderer && sessionRenderer != selection.renderer) {
+            selection.settings = ResolveQuality(m_graphics.request.config, *sessionRenderer, selection.profile,
+                                                {}, selection.messages);
+            selection.renderer = sessionRenderer;
+        }
+        if (!sessionRenderer) {
+            sessionRenderer = selection.renderer;
+            for (const std::string& message : selection.messages) EngineLog::Warn(message);
+        }
+        EngineLog::Info("Renderer: " + selection.renderer->name + ", quality " + selection.profile);
+        m_editorQuality = selection.settings;
         m_swapchain = std::make_unique<VulkanSwapchain>();
+        PrepareRendererTarget(selection.renderer->id, *m_device, *m_swapchain);
         m_swapchain->InitFromNativeSurface(
             m_device->physicalDevice,
             m_device->device,
@@ -571,12 +687,20 @@ bool QtEditorEngine::createSwapchain()
         );
         
         // Initialize the frame renderer
-        m_frameRenderer = std::make_unique<Hephaestus::EngineFrameRenderer>();
-        if (!m_frameRenderer->Init(m_device.get(), m_swapchain.get(), true)) {
+        m_frameRenderer = Hephaestus::CreateRenderer(selection.renderer->id);
+        Hephaestus::HephaestusUI::AttachHUIOverlay(*m_frameRenderer);
+        if (!m_frameRenderer->Init({m_device.get(), m_swapchain.get(), /*editorOverlays=*/true,
+                                    /*assetChangeChecks=*/true, selection.settings})) {
             throw std::runtime_error("Failed to initialize frame renderer");
         }
-        m_frameRenderer->GetGizmo()->SetSizeMultiplier(m_gizmoSize);
-        
+        if (auto* features = m_frameRenderer->EditorFeatures()) features->GetGizmo()->SetSizeMultiplier(m_gizmoSize);
+        // Static meshes' automatic levels are cached in the project (derived data) as they load, prepared on a worker
+        // so opening a scene or changing a model's Optimise settings never stops the editor.
+        if (!m_projectRoot.empty()) m_frameRenderer->SetDerivedDataRoot(m_projectRoot, true);
+        m_frameRenderer->Meshes().SetBackgroundPreparation(true);
+        // Textures and skies are compressed for the GPU in the background (derived data), as a built game has them.
+        m_frameRenderer->SetPreparers(&Hephaestus::PrepareTexture, &Hephaestus::CompressEnvironmentResources);
+
         // Create a default scene only if one wasn't already loaded
         // (e.g. project startup may load a configured default scene first).
         if (!m_editorContext.HasActiveScene()) {
@@ -797,6 +921,20 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
         outY = y * scaleY;
     };
 
+    auto callViewportDrag = [&](int phase) -> bool {
+        Mat4 viewMatrix;
+        Mat4 projMatrix;
+        Vec3 camPos;
+        if (!viewportDrag || !buildViewProj(viewMatrix, projMatrix, camPos)) return false;
+        float px = event.x;
+        float py = event.y;
+        toPixelCoords(event.x, event.y, px, py);
+        const Ray ray = buildRayFromScreen(px, py, viewMatrix, projMatrix);
+        return viewportDrag(phase, px, py, static_cast<float>(m_swapchain->extent.width),
+                            static_cast<float>(m_swapchain->extent.height), Mat4::Multiply(projMatrix, viewMatrix), ray.origin,
+                            ray.direction);
+    };
+
     auto toUIPoint = [&](float x, float y) -> ::Hephaestus::HephaestusUI::UIVec2 {
         float px = x;
         float py = y;
@@ -816,7 +954,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
         if (m_playModeManager.ShouldSuppressEditorInteraction()) {
             return false;
         }
-        if (!m_frameRenderer || !m_frameRenderer->IsGizmoAvailable()) {
+        if (!GetRendererEditorFeatures() || !GetRendererEditorFeatures()->IsGizmoAvailable()) {
             return false;
         }
         if (!m_editorContext.HasActiveScene()) {
@@ -874,9 +1012,9 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
     };
 
     auto endGizmoDrag = [&]() {
-        if (m_gizmoDragging && m_frameRenderer && m_frameRenderer->IsGizmoAvailable()) {
-            m_frameRenderer->GetGizmo()->EndDrag();
-            m_frameRenderer->GetGizmo()->SetHoveredAxis(-1);
+        if (m_gizmoDragging && GetRendererEditorFeatures() && GetRendererEditorFeatures()->IsGizmoAvailable()) {
+            GetRendererEditorFeatures()->GetGizmo()->EndDrag();
+            GetRendererEditorFeatures()->GetGizmo()->SetHoveredAxis(-1);
         }
         m_gizmoDragging = false;
         m_gizmoActiveAxis = -1;
@@ -974,7 +1112,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                     float py = event.y;
                     toPixelCoords(event.x, event.y, px, py);
                     int hoveredAxis = -1;
-                    if (m_frameRenderer->CheckGizmoHover(px, py, viewMatrix, projMatrix, hoveredAxis)) {
+                    if (GetRendererEditorFeatures()->CheckGizmoHover(px, py, viewMatrix, projMatrix, hoveredAxis)) {
                         Ray gizmoRay = buildRayFromScreen(px, py, viewMatrix, projMatrix);
                         EditorUndoManager::PushSnapshot(
                             &m_editorContext,
@@ -999,7 +1137,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                                 }
                             }
                         }
-                        m_frameRenderer->GetGizmo()->BeginDrag(gizmoRay, hoveredAxis);
+                        GetRendererEditorFeatures()->GetGizmo()->BeginDrag(gizmoRay, hoveredAxis);
                         m_gizmoDragging = true;
                         m_gizmoActiveAxis = hoveredAxis;
                         m_pickPressValid = false; // gizmo owns this click
@@ -1009,6 +1147,15 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                         }
                     }
                 }
+            }
+            if (!m_gizmoDragging && !m_inputState.altDown && m_playModeManager.IsEditor() &&
+                m_editorContext.HasActiveScene() && callViewportDrag(0)) {
+                m_viewportDragOwned = true;
+                m_pickPressValid = false;
+                m_lastMouseX = event.x;
+                m_lastMouseY = event.y;
+                m_hasLastMousePos = true;
+                break;
             }
         }
         
@@ -1043,6 +1190,12 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                 endGizmoDrag();
                 break;
             }
+            if (m_viewportDragOwned) {
+                m_viewportDragOwned = false;
+                if (viewportDrag) viewportDrag(2, 0.0f, 0.0f, 0.0f, 0.0f, Mat4(), Vec3(), Vec3());
+                m_pickPressValid = false;
+                break;
+            }
             if (m_constructionOwnsClick && m_editorContext.HasActiveScene()) {
                 m_constructionOwnsClick = false;
                 Hephaestus::Construction::ToolInput toolInput;
@@ -1067,7 +1220,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
             // Suppress picking during play mode; skip while Alt+orbit is active so release does not clear selection
             if (!m_inputState.rmbDown && !m_playModeManager.ShouldSuppressEditorInteraction() &&
                 !m_cameraController.IsOrbitModeActive() &&
-                m_frameRenderer && m_frameRenderer->IsPickingAvailable() &&
+                GetRendererEditorFeatures() && GetRendererEditorFeatures()->IsPickingAvailable() &&
                 m_pickPressValid) {
                 // Use the press position (not release) for accuracy - avoids jitter drift
                 float px = m_pickPressX;
@@ -1102,7 +1255,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                             m_viewportPickOpening = opening;
                         }
                     }
-                    m_frameRenderer->PickEntityAt(pixX, pixY);
+                    GetRendererEditorFeatures()->PickEntityAt(pixX, pixY);
                 }
             }
             m_pickPressValid = false;
@@ -1163,6 +1316,12 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                 const float rdx = event.x - m_rmbPressX;
                 const float rdy = event.y - m_rmbPressY;
                 if (rdx * rdx + rdy * rdy > 16.0f) m_rmbMoved = true;
+            }
+            if (m_viewportDragOwned) {
+                callViewportDrag(1);
+                m_lastMouseX = event.x;
+                m_lastMouseY = event.y;
+                break;
             }
 
             if (constructionAvailable() && !m_inputState.rmbDown) {
@@ -1261,10 +1420,10 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                                 } else if (m_editorContext.GetGizmoMode() == Hephaestus::GizmoMode::Scale) {
                                     snapIncrement = snap.scaleSnap;
                                 }
-                                m_frameRenderer->GetGizmo()->SetSnapSettings(
+                                GetRendererEditorFeatures()->GetGizmo()->SetSnapSettings(
                                     snap.enableSnap, snapIncrement);
                                 Mat4 newWorldPrimary =
-                                    m_frameRenderer->GetGizmo()->HandleDrag(
+                                    GetRendererEditorFeatures()->GetGizmo()->HandleDrag(
                                         gizmoRay, m_inputState.ctrlDown);
                                 if (m_editorContext.GetGizmoMode() ==
                                         Hephaestus::GizmoMode::Translate &&
@@ -1368,8 +1527,8 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
 
                                 m_editorContext.MarkDirty();
 
-                                m_frameRenderer->GetGizmo()->SetHoveredAxis(m_gizmoActiveAxis);
-                                m_frameRenderer->UpdateGizmoState(
+                                GetRendererEditorFeatures()->GetGizmo()->SetHoveredAxis(m_gizmoActiveAxis);
+                                GetRendererEditorFeatures()->UpdateGizmoState(
                                     static_cast<uint32_t>(selectedEntity),
                                     scene->GetWorldTransform(primaryEntity),
                                     viewMatrix, projMatrix, camPos,
@@ -1393,10 +1552,10 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
                     float py = event.y;
                     toPixelCoords(event.x, event.y, px, py);
                     int hoveredAxis = -1;
-                    m_frameRenderer->CheckGizmoHover(px, py, viewMatrix, projMatrix, hoveredAxis);
+                    GetRendererEditorFeatures()->CheckGizmoHover(px, py, viewMatrix, projMatrix, hoveredAxis);
                 }
-            } else if (m_frameRenderer && m_frameRenderer->IsGizmoAvailable()) {
-                m_frameRenderer->GetGizmo()->SetHoveredAxis(-1);
+            } else if (GetRendererEditorFeatures() && GetRendererEditorFeatures()->IsGizmoAvailable()) {
+                GetRendererEditorFeatures()->GetGizmo()->SetHoveredAxis(-1);
             }
             
             // Notify camera controller if any navigation mode is active
@@ -1438,6 +1597,7 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
     case InputEvent::Type::KeyPress:
         // Update key states
         updateKeyState(event.key, true);
+        if (!m_playModeManager.IsEditor()) m_runtimeTypedText += event.text;
         
         // Update modifiers
         m_inputState.altDown = (event.modifiers & 0x08000000) != 0;
@@ -1498,8 +1658,10 @@ void QtEditorEngine::OnViewportInput(const InputEvent& event)
             break;
         }
 
-        // Escape exits play mode in the editor (releases cursor clip so Stop is reachable).
-        if (event.key == 0x01000000 && !m_playModeManager.IsEditor()) { // Qt::Key_Escape
+        // Escape exits play mode in the editor (releases cursor clip so Stop is reachable). A Play window has its own
+        // close button, so there Escape is the game's (a pause menu) and Shift+Escape stops.
+        if (event.key == 0x01000000 && !m_playModeManager.IsEditor() &&
+            (!IsPresentingToPlayWindow() || m_inputState.shiftDown)) { // Qt::Key_Escape
             if (m_viewport && m_viewport->IsCursorCaptured()) {
                 m_viewport->ReleaseCursor();
             }
@@ -1784,6 +1946,7 @@ void QtEditorEngine::resetInputState()
     m_runtimeMouseDeltaX = 0.0;
     m_runtimeMouseDeltaY = 0.0;
     m_runtimeScrollDeltaY = 0.0;
+    m_runtimeTypedText.clear();
     m_gameplayInput.Reset();
 }
 
@@ -1811,9 +1974,12 @@ void QtEditorEngine::populateGameplayInput()
             m_runtimeMouseY = static_cast<double>(m_viewport->GetVirtualMouseY());
         }
     }
-    m_gameplayInput.SetMousePosition(m_runtimeMouseX, m_runtimeMouseY);
+    // In viewport pixels, as a packaged game reports it: Qt's positions are in device-independent units.
+    const double mouseScale = m_viewport ? static_cast<double>(m_viewport->devicePixelRatio()) : 1.0;
+    m_gameplayInput.SetMousePosition(m_runtimeMouseX * mouseScale, m_runtimeMouseY * mouseScale);
     m_gameplayInput.AddMouseDelta(m_runtimeMouseDeltaX, m_runtimeMouseDeltaY);
     m_gameplayInput.AddScrollDelta(0.0, m_runtimeScrollDeltaY);
+    m_gameplayInput.AddTypedText(m_runtimeTypedText);
 #ifdef _WIN32
     // GLFW's macOS init replaces the NSApp delegate Qt owns, so editor gamepads are Windows only.
     if (!m_gamepadBackendTried) {
@@ -1835,6 +2001,7 @@ void QtEditorEngine::populateGameplayInput()
     m_runtimeMouseDeltaX = 0.0;
     m_runtimeMouseDeltaY = 0.0;
     m_runtimeScrollDeltaY = 0.0;
+    m_runtimeTypedText.clear();
 
     syncViewportCursorCapture();
 }
@@ -1909,7 +2076,7 @@ void QtEditorEngine::FocusOnSelection()
         // Try to get bounds from mesh
         auto* meshRenderer = scene->GetRegistry().try_get<MeshRendererComponent>(selected);
         if (meshRenderer && transform) {
-            AABB bounds = meshRenderer->GetWorldBounds(*transform);
+            AABB bounds = meshRenderer->GetWorldBounds(transform->GetLocalMatrix());
             // Calculate center and radius
             focusX = (bounds.min.x + bounds.max.x) * 0.5f;
             focusY = (bounds.min.y + bounds.max.y) * 0.5f;
@@ -2155,8 +2322,7 @@ void QtEditorEngine::onTick()
             return;
         }
         vkDeviceWaitIdle(m_device->device);
-        m_swapchain->RecreateFromNativeSurface(m_pendingWidth, m_pendingHeight);
-        if (m_frameRenderer) {
+        if (m_swapchain->RecreateFromNativeSurface(m_pendingWidth, m_pendingHeight) && m_frameRenderer) {
             m_frameRenderer->OnResize(m_pendingWidth, m_pendingHeight);
         }
         m_swapchainNeedsRecreation = false;
@@ -2206,8 +2372,28 @@ void QtEditorEngine::onTick()
         ++m_runtimeUIUpdateSerial;
         runtimeUI->renderer->Reset();
         runtimeUI->system->Render(*runtimeUI->renderer);
-    } else if (!isPlayOrPause && runtimeUI && runtimeUI->renderer) {
-        runtimeUI->renderer->Reset();
+        if (m_editorContext.HasActiveScene()) {
+            if (const auto* cinematic = Hephaestus::GetCinematicState(*m_editorContext.GetActiveScene())) {
+                ::Hephaestus::HephaestusUI::DrawCinematicOverlay(*cinematic, *runtimeUI->renderer, runtimeUI->context->GetLayoutSize());
+            }
+        }
+    } else if (!isPlayOrPause) {
+        // Editing: a Sequencer preview of a cinematic shows its letterbox, titles and the safe-area guides.
+        const auto* cinematic = m_editorContext.HasActiveScene() ? Hephaestus::GetCinematicState(*m_editorContext.GetActiveScene()) : nullptr;
+        if (cinematic) {
+            RuntimeUIState& ui = EnsureRuntimeUIState(this);
+            if (!ui.context) {
+                ui.context = std::make_unique<::Hephaestus::HephaestusUI::UIContext>();
+                ui.context->SetReferenceHeight(::Hephaestus::HephaestusUI::kGameUIReferenceHeight);
+            }
+            if (!ui.renderer) ui.renderer = std::make_unique<::Hephaestus::HephaestusUI::UIRenderer>();
+            ui.context->SetViewportSize({static_cast<float>(m_swapchain->extent.width), static_cast<float>(m_swapchain->extent.height)});
+            ui.renderer->Reset();
+            ui.renderer->SetScale(ui.context->GetScale());
+            ::Hephaestus::HephaestusUI::DrawCinematicOverlay(*cinematic, *ui.renderer, ui.context->GetLayoutSize(), true);
+        } else if (runtimeUI && runtimeUI->renderer) {
+            runtimeUI->renderer->Reset();
+        }
     }
 
     Scene* interpolatedScene = nullptr;
@@ -2218,15 +2404,24 @@ void QtEditorEngine::onTick()
     }
 
     // ── Camera update ──────────────────────────────────────────────────────
+    // A playing cinematic owns the view in Play, as in the packaged game, whoever drives the camera otherwise.
+    const bool cinematicView = isPlayOrPause && m_editorContext.HasActiveScene() &&
+                               Hephaestus::GetCinematicCamera(*m_editorContext.GetActiveScene());
     // Only update editor camera when NOT in RuntimeScript mode
-    if (!isPlayOrPause || m_playModeManager.GetCameraMode() == Hephaestus::CameraMode::EditorFly) {
+    if (!isPlayOrPause || (m_playModeManager.GetCameraMode() == Hephaestus::CameraMode::EditorFly && !cinematicView)) {
         m_cameraController.Update(m_inputState, dt);
         m_cameraController.BuildRenderCamera(m_camera);
+    }
+    if (!isPlayOrPause) {
+        m_pilotStill += dt;
+        UpdatePilot();
+    } else if (m_pilotCamera != entt::null) {
+        SetPilotCamera(entt::null); // Play has its own camera, and its scene copy has other handles
     }
 
     // If a script is driving the camera, follow the active CameraComponent after LateUpdate.
     // Editor fly control stays in place until Camera.setActive(true).
-    if (isPlayOrPause && m_playModeManager.GetCameraMode() == Hephaestus::CameraMode::RuntimeScript) {
+    if (isPlayOrPause && (cinematicView || m_playModeManager.GetCameraMode() == Hephaestus::CameraMode::RuntimeScript)) {
         m_playModeManager.SyncRuntimeCameraFromActiveComponent();
         m_playModeManager.ApplyRuntimeCameraToRender(m_camera);
     }
@@ -2291,6 +2486,24 @@ static void AppendProbeVolumeDebugDraw(Scene& scene, std::vector<EditorDebugLine
 }
 
 // A short, faint frustum in front of each camera that shows its editor mesh, at a 16:9 aspect.
+// Paths objects can follow: the curve through their points, and the points themselves.
+static void AppendPathDebugDraw(Scene& scene, std::vector<EditorDebugLine>& lines, std::vector<EditorDebugPoint>& points)
+{
+    const Vec3 curveColour(0.95f, 0.65f, 0.25f), pointColour(1.0f, 0.85f, 0.4f);
+    for (entt::entity handle : scene.GetRegistry().view<PathComponent>()) {
+        Hephaestus::SplinePath path;
+        if (!Hephaestus::BuildPathFromEntity(scene, Entity(handle, &scene), path)) continue;
+        const int samples = std::clamp(static_cast<int>(path.Points().size()) * 24, 24, 2000);
+        Vec3 previous = path.PositionAt(0.0f);
+        for (int i = 1; i <= samples; ++i) {
+            const Vec3 p = path.PositionAt(static_cast<float>(i) / samples);
+            lines.push_back({previous, p, curveColour});
+            previous = p;
+        }
+        for (const Vec3& p : path.Points()) points.push_back({p, pointColour, 0.25f});
+    }
+}
+
 static void AppendCameraFrustumDebugDraw(Scene& scene, std::vector<EditorDebugLine>& lines)
 {
     constexpr float kDepth = 1.2f;
@@ -2308,7 +2521,7 @@ static void AppendCameraFrustumDebugDraw(Scene& scene, std::vector<EditorDebugLi
         const Vec3 forward(frame.m[0], frame.m[1], frame.m[2]);
         const Vec3 up(frame.m[4], frame.m[5], frame.m[6]);
         const Vec3 right(frame.m[8], frame.m[9], frame.m[10]);
-        const float halfHeight = std::tan(camera.fov * 0.5f * 3.14159265f / 180.0f) * kDepth;
+        const float halfHeight = std::tan(camera.EffectiveFov() * 0.5f * 3.14159265f / 180.0f) * kDepth;
         const float halfWidth = halfHeight * kAspect;
         const Vec3 center = vadd(cameraView.position, vscale(forward, kDepth));
         Vec3 corners[4];
@@ -2345,6 +2558,132 @@ static void AppendMeshColliderBoundsDebugDraw(Scene& scene, std::vector<EditorDe
     }
 }
 
+bool QtEditorEngine::MakeCameraEntityView(entt::entity camera, Hephaestus::RenderCamera& out)
+{
+    Scene* scene = m_editorContext.GetActiveScene();
+    Hephaestus::ActiveCameraView view;
+    if (!scene || !scene->GetRegistry().valid(camera) ||
+        !Hephaestus::TryMakeCameraView(*scene, Entity(camera, scene), view)) {
+        return false;
+    }
+    constexpr float kRadToDeg = 180.0f / 3.14159265f;
+    out = {};
+    out.positionX = view.position.x;
+    out.positionY = view.position.y;
+    out.positionZ = view.position.z;
+    out.yawDeg = view.yawRadians * kRadToDeg;
+    out.pitchDeg = view.pitchRadians * kRadToDeg;
+    out.rollDeg = view.rollRadians * kRadToDeg;
+    out.fovDeg = view.fovDegrees;
+    out.nearPlane = view.nearPlane;
+    out.farPlane = view.farPlane;
+    return true;
+}
+
+void QtEditorEngine::SetPilotCamera(entt::entity camera)
+{
+    Hephaestus::RenderCamera view;
+    if (camera != entt::null && !MakeCameraEntityView(camera, view)) camera = entt::null;
+    if (camera == m_pilotCamera) return;
+    if (m_pilotCamera == entt::null) m_pilotSavedFov = m_cameraController.fovDeg;
+    m_pilotCamera = camera;
+    m_pilotFlying = false;
+    if (camera != entt::null) {
+        // Start looking through it: the view jumps to the camera, not the other way round.
+        m_cameraController.orthographic = false;
+        m_cameraController.positionX = view.positionX;
+        m_cameraController.positionY = view.positionY;
+        m_cameraController.positionZ = view.positionZ;
+        m_cameraController.yawDeg = view.yawDeg;
+        m_cameraController.pitchDeg = view.pitchDeg;
+        m_pilotWritten = view;
+    } else {
+        m_cameraController.fovDeg = m_pilotSavedFov;
+    }
+    emit pilotCameraChanged();
+}
+
+void QtEditorEngine::UpdatePilot()
+{
+    if (m_pilotCamera == entt::null) return;
+    Scene* scene = m_editorContext.GetActiveScene();
+    Hephaestus::RenderCamera view;
+    if (!scene || !MakeCameraEntityView(m_pilotCamera, view)) {
+        SetPilotCamera(entt::null);
+        return;
+    }
+    auto& c = m_cameraController;
+    auto differs = [](const Hephaestus::RenderCamera& a, float x, float y, float z, float yaw, float pitch) {
+        constexpr float kMove = 1e-4f, kTurn = 1e-3f;
+        float dyaw = std::fmod(std::fabs(a.yawDeg - yaw), 360.0f);
+        dyaw = std::min(dyaw, 360.0f - dyaw);
+        return std::fabs(a.positionX - x) > kMove || std::fabs(a.positionY - y) > kMove || std::fabs(a.positionZ - z) > kMove ||
+               dyaw > kTurn || std::fabs(a.pitchDeg - pitch) > kTurn;
+    };
+    if (differs(m_pilotWritten, c.positionX, c.positionY, c.positionZ, c.yawDeg, c.pitchDeg)) {
+        // The view was flown: move the camera there, one undo step per flight.
+        if (!m_pilotFlying) EditorUndoManager::PushSnapshot(&m_editorContext, "Pilot camera");
+        m_pilotFlying = true;
+        m_pilotStill = 0.0f;
+        Entity camera(m_pilotCamera, scene);
+        auto& t = camera.GetComponent<TransformComponent>();
+        const Vec3 world(c.positionX, c.positionY, c.positionZ);
+        Entity parent = scene->GetParent(camera);
+        t.position = parent ? Mat4::TransformPoint(Mat4::Invert(scene->GetWorldTransform(parent)), world) : world;
+        // shortcut: the angles are the view's as for an unparented camera (as Record does); a rotated parent turns them.
+        constexpr float kDegToRad = 3.14159265358979f / 180.0f;
+        t.rotation = Vec3(c.pitchDeg * kDegToRad, c.yawDeg * kDegToRad, t.rotation.z);
+        m_editorContext.MarkDirty();
+        MakeCameraEntityView(m_pilotCamera, view);
+    } else if (!differs(m_pilotWritten, view.positionX, view.positionY, view.positionZ, view.yawDeg, view.pitchDeg)) {
+        const bool navigating = c.IsFlyModeActive() || c.IsOrbitModeActive() || c.IsPanModeActive() || c.IsDollyModeActive();
+        if (!navigating && m_pilotStill > 0.3f) m_pilotFlying = false;
+    }
+    // Otherwise something else moved the camera (a sequence, the gizmo, undo): the view follows it.
+    c.positionX = view.positionX;
+    c.positionY = view.positionY;
+    c.positionZ = view.positionZ;
+    c.yawDeg = view.yawDeg;
+    c.pitchDeg = view.pitchDeg;
+    c.fovDeg = view.fovDeg;
+    m_pilotWritten = view;
+    m_camera = view; // its lens, roll and clip planes too
+}
+
+void QtEditorEngine::AppendFramingGuides(std::vector<EditorDebugLine>& lines) const
+{
+    if (m_pilotCamera == entt::null || !m_framingGuides || !m_swapchain || !m_swapchain->extent.height) return;
+    constexpr float kDegToRad = 3.14159265358979f / 180.0f;
+    const Mat4 frame = Hephaestus::MakeCameraViewFrame(Vec3(m_camera.positionX, m_camera.positionY, m_camera.positionZ),
+                                                       m_camera.yawDeg * kDegToRad, m_camera.pitchDeg * kDegToRad,
+                                                       m_camera.rollDeg * kDegToRad);
+    // Drawn on a plane just past the near clip, so they sit over everything in the shot.
+    const float d = std::max(m_camera.nearPlane * 2.0f, 1e-3f);
+    const float halfH = d * std::tan(m_camera.fovDeg * 0.5f * kDegToRad);
+    const float viewAspect = static_cast<float>(m_swapchain->extent.width) / static_cast<float>(m_swapchain->extent.height);
+    float halfW = halfH * viewAspect, frameH = halfH;
+    if (m_framingAspect > 0.0f) {
+        if (m_framingAspect > viewAspect) frameH = halfW / m_framingAspect;
+        else halfW = halfH * m_framingAspect;
+    }
+    auto at = [&](float x, float y) { // x, y in -1..1 of the frame
+        return Mat4::TransformPoint(frame, Vec3(d, y * frameH, x * halfW));
+    };
+    auto rect = [&](float s, const Vec3& colour) {
+        lines.push_back({at(-s, -s), at(s, -s), colour});
+        lines.push_back({at(s, -s), at(s, s), colour});
+        lines.push_back({at(s, s), at(-s, s), colour});
+        lines.push_back({at(-s, s), at(-s, -s), colour});
+    };
+    const Vec3 edge(1.0f, 0.75f, 0.2f), thirds(0.6f, 0.6f, 0.6f), safe(0.35f, 0.6f, 0.9f);
+    if (m_framingAspect > 0.0f) rect(1.0f, edge); // without a letterbox the frame is the view's own edge
+    rect(0.9f, safe);
+    for (float t : {-1.0f / 3.0f, 1.0f / 3.0f}) {
+        lines.push_back({at(t, -1.0f), at(t, 1.0f), thirds});
+        lines.push_back({at(-1.0f, t), at(1.0f, t), thirds});
+    }
+}
+
 void QtEditorEngine::renderFrame()
 {
     static std::string lastSceneName;
@@ -2362,7 +2701,7 @@ void QtEditorEngine::renderFrame()
     std::string sceneName = scene->GetName();
     if (sceneName != lastSceneName) {
         std::cout << "[QtEditorEngine::renderFrame] NEW scene: " << sceneName 
-                  << " meshLibrary.size=" << m_frameRenderer->GetMeshCount() << "\n";
+                  << " meshLibrary.size=" << m_frameRenderer->Meshes().GetMeshCount() << "\n";
         lastSceneName = sceneName;
     }
     
@@ -2379,6 +2718,7 @@ void QtEditorEngine::renderFrame()
     m_renderConfig.renderShadows = viewportSettings.showShadows
         && (m_camera.projectionMode != Hephaestus::ProjectionMode::Orthographic);
     m_renderConfig.renderSkybox = viewportSettings.showSkybox;
+    m_renderConfig.renderGIProbes = viewportSettings.showGIProbes;
     m_renderConfig.renderBillboards = viewportSettings.showLightBillboards && !m_playModeManager.ShouldSuppressEditorInteraction();
 
     // Viewport shading mode (Lit / Unlit / Wireframe)
@@ -2387,9 +2727,15 @@ void QtEditorEngine::renderFrame()
             m_renderConfig.shadingMode = Hephaestus::ViewShadingMode::Unlit;
             break;
         case 2:
-            m_renderConfig.shadingMode = (m_frameRenderer && m_frameRenderer->SupportsWireframe())
+            m_renderConfig.shadingMode = (GetRendererEditorFeatures() && GetRendererEditorFeatures()->SupportsWireframe())
                 ? Hephaestus::ViewShadingMode::Wireframe
                 : Hephaestus::ViewShadingMode::Lit;
+            break;
+        case 3:
+            m_renderConfig.shadingMode = Hephaestus::ViewShadingMode::Levels;
+            break;
+        case 4:
+            m_renderConfig.shadingMode = Hephaestus::ViewShadingMode::LightCost;
             break;
         default:
             m_renderConfig.shadingMode = Hephaestus::ViewShadingMode::Lit;
@@ -2424,6 +2770,12 @@ void QtEditorEngine::renderFrame()
     AppendMeshColliderBoundsDebugDraw(*scene, m_renderConfig.debugLines);
     AppendCameraFrustumDebugDraw(*scene, m_renderConfig.debugLines);
     if (m_playModeManager.IsEditor()) {
+        AppendPathDebugDraw(*scene, m_renderConfig.debugLines, m_renderConfig.debugPoints);
+        m_renderConfig.debugLines.insert(m_renderConfig.debugLines.end(), m_motionTrailLines.begin(), m_motionTrailLines.end());
+        m_renderConfig.debugPoints.insert(m_renderConfig.debugPoints.end(), m_motionTrailPoints.begin(), m_motionTrailPoints.end());
+        AppendFramingGuides(m_renderConfig.debugLines);
+    }
+    if (m_playModeManager.IsEditor()) {
         m_constructionTool.AppendOverlay(*scene, m_construction, m_renderConfig.debugLines, m_renderConfig.debugPoints);
         m_renderConfig.debugLines.insert(m_renderConfig.debugLines.end(), m_heatmapLines.begin(), m_heatmapLines.end());
     }
@@ -2449,7 +2801,8 @@ void QtEditorEngine::renderFrame()
     
     // Update gizmo state for selected entity
     entt::entity selectedEntity = m_editorContext.GetSelectedEntity();
-    if (selectedEntity != entt::null && scene && m_frameRenderer->IsGizmoAvailable()) {
+    Hephaestus::RendererEditorFeatures* editorFeatures = GetRendererEditorFeatures();
+    if (selectedEntity != entt::null && scene && editorFeatures && editorFeatures->IsGizmoAvailable()) {
         Entity entity(selectedEntity, scene);
         if (entity.HasComponent<TransformComponent>()) {
             Mat4 worldTransform = scene->GetWorldTransform(entity);
@@ -2503,7 +2856,7 @@ void QtEditorEngine::renderFrame()
                                                  aspect, cam.nearPlane, cam.farPlane);
             }
             
-            m_frameRenderer->UpdateGizmoState(
+            editorFeatures->UpdateGizmoState(
                 static_cast<uint32_t>(selectedEntity),
                 worldTransform,
                 viewMatrix, projMatrix,
@@ -2512,14 +2865,14 @@ void QtEditorEngine::renderFrame()
                 m_renderConfig.gizmoSpace
             );
         } else {
-            m_frameRenderer->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), 
+            editorFeatures->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), 
                                                Mat4::Identity(), Mat4::Identity(),
                                                Vec3(0,0,0), 0, 0);
         }
     } else {
         // No selection - clear gizmo
-        if (m_frameRenderer->IsGizmoAvailable()) {
-            m_frameRenderer->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), 
+        if (editorFeatures && editorFeatures->IsGizmoAvailable()) {
+            editorFeatures->UpdateGizmoState(UINT32_MAX, Mat4::Identity(), 
                                                Mat4::Identity(), Mat4::Identity(),
                                                Vec3(0,0,0), 0, 0);
         }
@@ -2527,12 +2880,49 @@ void QtEditorEngine::renderFrame()
     
     // A Play window has no Qt overlay, so the game UI is drawn by the renderer, as in a packaged game.
     if (IsPresentingToPlayWindow() && !m_playModeManager.IsEditor()) {
-        m_frameRenderer->SubmitHUICommands(GetRuntimeUIDrawCommands());
+        Hephaestus::HephaestusUI::SubmitHUICommands(*m_frameRenderer, GetRuntimeUIDrawCommands());
+    }
+
+    // The selected camera's view framed in the lower right (always view 0, so its target keeps its size), then the
+    // Camera window's views.
+    if (editorFeatures) {
+        std::vector<RendererEditorFeatures::CameraViewRequest> views(1);
+        const std::vector<entt::entity> selected = m_editorContext.GetSelectedEntities();
+        Hephaestus::RenderCamera camera;
+        if (m_selectedCameraPreview && m_swapchain && m_playModeManager.IsEditor() && !IsPresentingToPlayWindow() &&
+            selected.size() == 1 && selected.front() != m_pilotCamera && MakeCameraEntityView(selected.front(), camera)) {
+            const float dpr = m_viewport ? static_cast<float>(m_viewport->devicePixelRatio()) : 1.0f;
+            const VkExtent2D extent = m_swapchain->extent;
+            const uint32_t width = std::min(static_cast<uint32_t>(extent.width * 0.3f), static_cast<uint32_t>(480 * dpr));
+            const uint32_t height = width * 9 / 16; // the frustum drawn in the viewport is 16:9 too
+            const uint32_t margin = static_cast<uint32_t>(12 * dpr);
+            if (width >= static_cast<uint32_t>(120 * dpr) && height + 2 * margin < extent.height) {
+                auto& preview = views.front();
+                preview.id = static_cast<uint64_t>(selected.front());
+                preview.camera = camera;
+                preview.width = width;
+                preview.height = height;
+                preview.overlay = true;
+                preview.overlayX = static_cast<int32_t>(extent.width - width - margin);
+                preview.overlayY = static_cast<int32_t>(extent.height - height - margin);
+            }
+        }
+        views.insert(views.end(), m_cameraPanelViews.begin(), m_cameraPanelViews.end());
+        editorFeatures->SetCameraViews(std::move(views));
+    }
+
+    // Synchronization point: simulation, animation, physics interpolation and camera updates for this frame are
+    // done, so the render scene takes its copy now and every pass of the frame reads that copy.
+    Scene* activeScene = m_editorContext.GetActiveScene();
+    if (activeScene) {
+        m_renderScene.Synchronize(*activeScene, m_frameRenderer->SceneSyncOptions(/*editorData=*/true));
+    } else {
+        m_renderScene.Reset();
     }
 
     // Render frame using shared renderer
     bool success = m_frameRenderer->RenderFrame(
-        m_editorContext.GetActiveScene(), 
+        activeScene ? &m_renderScene : nullptr,
         m_camera, 
         m_renderConfig,
         deltaTime
@@ -2563,11 +2953,11 @@ void QtEditorEngine::renderFrame()
 
 void QtEditorEngine::tryApplyCompletedViewportPick()
 {
-    if (!m_viewportPickWaitingReadback || !m_frameRenderer) {
+    if (!m_viewportPickWaitingReadback || !GetRendererEditorFeatures()) {
         return;
     }
     uint32_t raw = UINT32_MAX;
-    if (!m_frameRenderer->TakeViewportPickResult(raw)) {
+    if (!GetRendererEditorFeatures()->TakeViewportPickResult(raw)) {
         return;
     }
     entt::entity picked = entt::null;
@@ -2659,7 +3049,7 @@ void QtEditorEngine::createBuiltinMeshes()
         return;
     }
 
-    Hephaestus::AddBuiltinMeshes(*m_frameRenderer);
+    Hephaestus::AddBuiltinMeshes(m_frameRenderer->Meshes());
     m_builtinMeshesCreated = true;
     std::cout << "[QtEditorEngine] Builtin meshes created\n";
 }
@@ -2668,7 +3058,7 @@ void QtEditorEngine::createBuiltinMeshes()
 void QtEditorEngine::loadEditorCameraMesh(const std::filesystem::path& projectRoot)
 {
     constexpr const char* kKey = ".engine/meshes/Camera.glb";
-    if (!m_frameRenderer || m_frameRenderer->GetMeshHandle(kKey) != SIZE_MAX) {
+    if (!m_frameRenderer || m_frameRenderer->Meshes().GetMeshHandle(kKey) != SIZE_MAX) {
         return;
     }
     namespace fs = std::filesystem;
@@ -2685,7 +3075,7 @@ void QtEditorEngine::loadEditorCameraMesh(const std::filesystem::path& projectRo
         }
         const size_t handle = uploadMeshToGPU("Camera", data, path, true);
         if (handle != MeshRendererComponent::InvalidMesh) {
-            m_frameRenderer->AddMeshAlias(kKey, handle);
+            m_frameRenderer->Meshes().AddMeshAlias(kKey, handle);
         }
         return;
     }
@@ -2704,7 +3094,7 @@ size_t QtEditorEngine::uploadMeshToGPU(const std::string& name, const MeshData& 
         return MeshRendererComponent::InvalidMesh;
     }
 
-    size_t handle = m_frameRenderer->AddStaticMesh(name, data, sourcePath, imported);
+    size_t handle = m_frameRenderer->Meshes().AddStaticMesh(name, data, sourcePath, imported);
     std::cout << "[QtEditorEngine] Uploaded mesh '" << name << "' as handle " << handle << "\n";
     return handle;
 }
@@ -2721,7 +3111,9 @@ void QtEditorEngine::SetProjectRoot(const std::string& projectRoot)
     std::cout << "[QtEditorEngine] Asset root set to: " << m_assetRoot << "\n";
 
     loadProjectInputMap();
+    if (m_frameRenderer) m_frameRenderer->SetDerivedDataRoot(m_projectRoot, true);
     PrefabOverrideSystem::SetProjectRoot(std::filesystem::path(m_projectRoot));
+    Hephaestus::AnimationLibrary::SetProjectRoot(std::filesystem::path(m_projectRoot));
 
     // Keep Lua search paths in sync so relative script paths keep resolving.
     if (m_luaScriptEngine) {
@@ -2741,7 +3133,7 @@ void QtEditorEngine::loadProjectInputMap()
     }
 
     namespace fs = std::filesystem;
-    std::string profile = "assets/input/Default.hpinput";
+    std::string profile = "assets/input/Default.heinput";
     const fs::path settingsPath =
         fs::path(m_projectRoot) / ".hephaestus" / "project_settings.json";
     std::ifstream input(settingsPath, std::ios::binary);
@@ -2757,7 +3149,7 @@ void QtEditorEngine::loadProjectInputMap()
         }
     }
     if (profile.empty() || profile == "Default") {
-        profile = "assets/input/Default.hpinput";
+        profile = "assets/input/Default.heinput";
     }
 
     fs::path profilePath(profile);
@@ -2847,13 +3239,11 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
     // loaded from the build output while the asset path is stored as a
     // relative string).
     if (renderer.meshHandle != MeshRendererComponent::InvalidMesh) {
-        MeshGPU* existing = m_frameRenderer->GetMesh(renderer.meshHandle);
+        MeshGPU* existing = m_frameRenderer->Meshes().GetMesh(renderer.meshHandle);
         if (existing) {
             int subCount = existing->submeshes.empty()
                 ? 1 : static_cast<int>(existing->submeshes.size());
             syncMaterialSlots(renderer, subCount);
-            std::cout << "[QtEditorEngine]   -> Keeping existing handle "
-                      << renderer.meshHandle << "\n";
             return;
         }
     }
@@ -2865,28 +3255,26 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
     }
 
     // Check if mesh already in library
-    size_t existingHandle = m_frameRenderer->GetMeshHandle(lookupKey);
+    size_t existingHandle = m_frameRenderer->Meshes().GetMeshHandle(lookupKey);
     if (existingHandle != SIZE_MAX) {
-        MeshGPU* mesh = m_frameRenderer->GetMesh(existingHandle);
+        MeshGPU* mesh = m_frameRenderer->Meshes().GetMesh(existingHandle);
         if (mesh) {
             int subCount = mesh->submeshes.empty() ? 1 : static_cast<int>(mesh->submeshes.size());
             renderer.SetMesh(existingHandle, mesh->bounds, mesh->sourceKey, mesh->imported, subCount);
             syncMaterialSlots(renderer, subCount);
-            std::cout << "[QtEditorEngine]   -> Found in library: handle " << existingHandle << "\n";
             return;
         }
     }
 
     // Handle builtin meshes
     if (renderer.meshAssetPath.rfind("builtin://", 0) == 0) {
-        size_t handle = m_frameRenderer->GetMeshHandle(renderer.meshAssetPath);
+        size_t handle = m_frameRenderer->Meshes().GetMeshHandle(renderer.meshAssetPath);
         if (handle != SIZE_MAX) {
-            MeshGPU* mesh = m_frameRenderer->GetMesh(handle);
+            MeshGPU* mesh = m_frameRenderer->Meshes().GetMesh(handle);
             if (mesh) {
                 int subCount = mesh->submeshes.empty() ? 1 : static_cast<int>(mesh->submeshes.size());
                 renderer.SetMesh(handle, mesh->bounds, mesh->sourceKey, mesh->imported, subCount);
                 syncMaterialSlots(renderer, subCount);
-                std::cout << "[QtEditorEngine]   -> Builtin mesh: handle " << handle << "\n";
             }
         } else {
             std::cerr << "[QtEditorEngine]   -> Unknown builtin: " << renderer.meshAssetPath << "\n";
@@ -2927,7 +3315,7 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
     size_t handle = uploadMeshToGPU(meshName, meshData, meshPath, true);
 
     if (handle != MeshRendererComponent::InvalidMesh) {
-        MeshGPU* mesh = m_frameRenderer->GetMesh(handle);
+        MeshGPU* mesh = m_frameRenderer->Meshes().GetMesh(handle);
         int subCount = mesh ? (mesh->submeshes.empty() ? 1 : static_cast<int>(mesh->submeshes.size())) : 1;
         renderer.SetMesh(handle, meshData.bounds, lookupKey, true, subCount);
         syncMaterialSlots(renderer, subCount);
@@ -2935,7 +3323,7 @@ void QtEditorEngine::loadRendererMesh(MeshRendererComponent& renderer)
         // Register the relative asset path as an alias so that future
         // lookups (e.g. after the next play-mode cycle) find this mesh
         // without hitting disk again.
-        m_frameRenderer->AddMeshAlias(lookupKey, handle);
+        m_frameRenderer->Meshes().AddMeshAlias(lookupKey, handle);
 
         std::cout << "[QtEditorEngine]   -> Uploaded: handle " << handle << "\n";
     }
@@ -2950,9 +3338,9 @@ void QtEditorEngine::ReloadMeshFiles(const std::vector<std::string>& meshAssetPa
     for (const std::string& path : meshAssetPaths) {
         keys.insert(normalizeAssetPath(path));
     }
-    m_frameRenderer->WaitGpuIdle();
+    m_frameRenderer->Meshes().WaitGpuIdle();
     for (const std::string& key : keys) {
-        m_frameRenderer->InvalidateMesh(key);
+        m_frameRenderer->Meshes().InvalidateMesh(key);
     }
     Scene* scene = m_editorContext.GetActiveScene();
     for (auto handle : scene->GetEntitiesWith<MeshRendererComponent>()) {
@@ -2972,6 +3360,11 @@ void QtEditorEngine::RebuildSceneMeshes()
         return;
     }
 
+    Hephaestus::SceneLifecycleTrace trace("registerMeshes", m_editorContext.GetActiveScene()->GetName());
+    const auto rebuildStart = std::chrono::steady_clock::now();
+    const auto msSince = [](std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    };
     // Ensure builtin meshes exist
     createBuiltinMeshes();
 
@@ -3024,7 +3417,10 @@ void QtEditorEngine::RebuildSceneMeshes()
     }
 
     loadEditorCameraMesh(projectRoot);
-    Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot, m_frameRenderer.get());
+    {
+        Hephaestus::SceneLifecycleStage stage("characterBind");
+        Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot, &m_frameRenderer->Meshes());
+    }
 
     // -----------------------------------------------------------------
     // Helper: resolve a mesh asset path (relative key) to an absolute
@@ -3131,6 +3527,7 @@ void QtEditorEngine::RebuildSceneMeshes()
     }
     std::cout << "[QtEditorEngine] Found " << meshEntityCount << " entities with MeshRendererComponent\n";
     
+    const auto registrationStart = std::chrono::steady_clock::now();
     for (auto entityHandle : renderView) {
         Entity entity(entityHandle, scene);
         auto& renderer = entity.GetComponent<MeshRendererComponent>();
@@ -3138,41 +3535,18 @@ void QtEditorEngine::RebuildSceneMeshes()
             continue;
         }
 
-        std::string entityName = entity.HasComponent<TagComponent>()
-                                     ? entity.GetComponent<TagComponent>().tag
-                                     : std::string("Entity");
-
-        std::cout << "[QtEditorEngine] Entity '" << entityName 
-                  << "' meshAssetPath='" << renderer.meshAssetPath << "'\n";
-
+        // No per-entity logging here: std::cout is unit-buffered and tee'd to the log
+        // file, so a line per renderer dominated activation time in large scenes.
         loadRendererMesh(renderer);
     }
 
+    const double registrationMs = msSince(registrationStart);
+    Hephaestus::SceneLifecycleTrace::AddStage("meshRegister", registrationMs);
     std::cout << "[QtEditorEngine] Mesh rebuild complete. Library size: " 
-              << m_frameRenderer->GetMeshCount() << "\n";
+              << m_frameRenderer->Meshes().GetMeshCount() << "\n";
 
-    // Debug: list all meshes in library
-    std::cout << "[QtEditorEngine] === Mesh Library Contents ===\n";
-    for (size_t i = 0; i < m_frameRenderer->GetMeshCount(); i++) {
-        MeshGPU* mesh = m_frameRenderer->GetMesh(i);
-        if (mesh) {
-            std::cout << "  [" << i << "] " << mesh->sourceKey << " - vertices=" << mesh->vertexCount 
-                      << " indices=" << mesh->indexCount << "\n";
-        }
-    }
-
-    // Debug: check what mesh handles entities have
-    std::cout << "[QtEditorEngine] === Entity Mesh Assignments ===\n";
-    auto debugView = scene->GetEntitiesWith<MeshRendererComponent>();
-    for (auto entityHandle : debugView) {
-        Entity entity(entityHandle, scene);
-        auto& renderer = entity.GetComponent<MeshRendererComponent>();
-        std::string entityName = entity.HasComponent<TagComponent>()
-                                     ? entity.GetComponent<TagComponent>().tag
-                                     : std::string("Entity");
-        std::cout << "  " << entityName << " - meshHandle=" << renderer.meshHandle 
-                  << " visible=" << renderer.visible << "\n";
-    }
+    // No per-mesh listing: the library spans every scene opened this session and each unit-buffered log line
+    // flushes, so the listing grew to hundreds of milliseconds per open and Play stop.
 
     // Auto-frame the camera to the scene bounds so the loaded scene is visible.
     bool hasBounds = false;
@@ -3185,7 +3559,7 @@ void QtEditorEngine::RebuildSceneMeshes()
         if (!renderer.visible || !renderer.HasValidMesh()) {
             continue;
         }
-        AABB worldBounds = renderer.GetWorldBounds(transform);
+        AABB worldBounds = renderer.GetWorldBounds(transform.GetLocalMatrix());
         if (!hasBounds) {
             sceneBounds = worldBounds;
             hasBounds = true;
@@ -3238,6 +3612,8 @@ void QtEditorEngine::RebuildSceneMeshes()
         std::cout << "[QtEditorEngine] Framed scene: center(" << center.x << ", "
                   << center.y << ", " << center.z << ") radius=" << radius << "\n";
     }
+    std::cout << "[SceneActivation] Mesh rebuild took " << msSince(rebuildStart) << " ms (mesh resolve/register "
+              << registrationMs << " ms, " << meshEntityCount << " renderers)\n";
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3315,8 +3691,12 @@ void QtEditorEngine::StartPlayMode()
     if (m_playModeManager.IsPlaying() || m_playModeManager.IsPaused()) {
         return;  // already playing
     }
+    if (m_beforePlayCallback) {
+        m_beforePlayCallback();
+    }
 
     Scene* scene = m_editorContext.GetActiveScene();
+    Hephaestus::SceneLifecycleTrace trace("playStart", scene->GetName());
 
     // Resolve project root once and share it across subsystems (physics, Lua, renderer).
     std::filesystem::path projectRootPath;
@@ -3373,6 +3753,7 @@ void QtEditorEngine::StartPlayMode()
     }
 
     if (m_physicsInitialized && m_joltPhysicsEngine) {
+        Hephaestus::SceneLifecycleStage stage("physics");
         Physics::PhysicsLayerConfig layerConfig;
         const Physics::PhysicsLayerLoadResult loaded = Physics::PhysicsLayerConfig::LoadFromFile(
             Physics::PhysicsLayerConfig::ProjectFile(projectRootPath), layerConfig);
@@ -3425,6 +3806,7 @@ void QtEditorEngine::StartPlayMode()
     m_gameplayInput.Reset();
 
     // ── Initialize Lua script engine if not yet created ────────────────────
+    std::optional<Hephaestus::SceneLifecycleStage> scriptSetupStage(std::in_place, "scriptSetup");
     if (!m_luaScriptEngine) {
         m_luaScriptEngine = std::make_unique<LuaScriptEngine>();
         m_luaScriptEngine->SetDevelopment(true);
@@ -3446,12 +3828,25 @@ void QtEditorEngine::StartPlayMode()
     m_luaScriptEngine->SetConfigRoot(projectRootPath.empty() ? std::filesystem::path{}
                                                              : projectRootPath / "Saved" / "Config",
                                      "Editor");
+    m_playGraphics = m_graphics; // options changed during Play end with it
+    m_playGraphics.request.device = &m_playGraphics.device;
+    m_luaScriptEngine->SetGraphicsSession(&m_playGraphics);
     m_luaScriptEngine->SetInputSystem(&m_gameplayInput);
     if (!m_pluginScriptHost) {
         m_pluginScriptHost = std::make_unique<PluginScriptHost>();
     }
     m_pluginScriptHost->SetLuaEngine(m_luaScriptEngine.get());
     m_pluginScriptHost->SetInputSystem(&m_gameplayInput);
+    m_pluginScriptHost->SetMeshSink(PluginScriptHost::MeshSink{
+        [this](size_t handle, const std::string& name, const MeshData& mesh) {
+            return m_frameRenderer ? m_frameRenderer->Meshes().UploadDynamicMesh(handle, name, mesh)
+                                   : MeshRendererComponent::InvalidMesh;
+        },
+        [this](size_t handle) {
+            if (m_frameRenderer) {
+                m_frameRenderer->Meshes().ReleaseDynamicMesh(handle);
+            }
+        }});
     m_luaScriptEngine->SetPluginScriptHost(m_pluginScriptHost.get());
     populateGameplayInput();
 
@@ -3505,6 +3900,13 @@ void QtEditorEngine::StartPlayMode()
         cam.posY += delta.y;
         cam.posZ += delta.z;
     };
+    camBinding.setFieldOfView = [this](float degrees) { m_playModeManager.GetRuntimeCamera().fov = degrees; };
+    camBinding.getFieldOfView = [this]() { return m_playModeManager.GetRuntimeCamera().fov; };
+    camBinding.viewRay = [this](float u, float v, Ray& out) {
+        if (!m_swapchain || m_swapchain->extent.width == 0 || m_swapchain->extent.height == 0) return false;
+        out = m_camera.ViewRay(static_cast<float>(m_swapchain->extent.width) / static_cast<float>(m_swapchain->extent.height), u, v);
+        return true;
+    };
     m_luaScriptEngine->SetCameraBinding(std::move(camBinding));
     m_luaScriptEngine->SetUIBindings(runtimeUI.system.get(), runtimeUI.context.get(), runtimeUI.renderer.get());
 
@@ -3546,6 +3948,7 @@ void QtEditorEngine::StartPlayMode()
         std::cout << msg << std::endl;
     });
 
+    scriptSetupStage.reset();
     // Prefab JSON edits are otherwise stuck in LoadAsset cache from the last Play.
     PrefabOverrideSystem::InvalidateAssetCache();
 
@@ -3578,6 +3981,9 @@ void QtEditorEngine::StopPlayMode()
         m_playModeManager.RequestStop();
         return;
     }
+    Hephaestus::SceneLifecycleTrace trace("playStop",
+        m_editorContext.HasActiveScene() ? m_editorContext.GetActiveScene()->GetName() : std::string());
+    std::optional<Hephaestus::SceneLifecycleStage> physicsStage(std::in_place, "physics");
 
     if (m_joltPhysicsSystem && m_joltPhysicsEngine && m_joltPhysicsEngine->GetPhysicsSystem()) {
         Hephaestus::EngineLog::Write(
@@ -3597,11 +4003,18 @@ void QtEditorEngine::StopPlayMode()
         m_joltPhysicsEngine->EndPlayWorld();
     }
 
+    physicsStage.reset();
+    // Cinematics give back the view and input before the scene is put back.
+    if (m_editorContext.HasActiveScene()) Hephaestus::Timeline::ReleaseAll(*m_editorContext.GetActiveScene(), m_audioEngine.get());
+    m_gameplayInput.SetGameplaySuppressed(false);
     m_playModeManager.StopPlayMode();
+    // The scene was rebuilt from the edit snapshot: render records and their history start over.
+    m_renderScene.Reset();
     LuaDebugger::Instance().StopFinished();
     if (m_frameRenderer) {
-        // Play's texture quality setting and scope are the game's; the editor shows textures at full size.
-        m_frameRenderer->SetMaxMaterialTextureSize(0);
+        // Play's graphics options and scope are the game's; the editor returns to the project's settings.
+        m_frameRenderer->SetQuality(m_editorQuality);
+        m_frameRenderer->SetMaxMaterialTextureSize(m_editorQuality.maxTextureSize);
         m_frameRenderer->SetScopeLens({});
     }
     m_editorContext.SyncSelectionFromScene();
@@ -3653,6 +4066,7 @@ void QtEditorEngine::StopPlayMode()
     // Rebuild scene meshes since the scene was restored from snapshot
     RebuildSceneMeshes();
 
+    Hephaestus::SceneLifecycleStage notifyStage("editorNotify");
     emit playStateChanged(false, false);
     std::cout << "[QtEditorEngine] Play Mode stopped\n";
 }
@@ -3766,7 +4180,8 @@ bool QtEditorEngine::reloadRuntimeScene(const std::string& scenePath, std::strin
         projectRoot = fs::path(sourcePath).parent_path();
     }
     loadEditorCameraMesh(projectRoot);
-    Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot, m_frameRenderer.get());
+    Hephaestus::CharacterRuntime::BindScene(*scene, projectRoot,
+                                            m_frameRenderer ? &m_frameRenderer->Meshes() : nullptr);
     m_editorContext.RequestRebuildSceneVisuals();
     if (physicsActive() && m_joltPhysicsSystem && m_playPhysicsEnabled) {
         try {
@@ -3807,6 +4222,7 @@ void QtEditorEngine::simulateGameplayFrame(float dt)
     Hephaestus::SimulationStepContext step;
     step.scene = scene;
     step.audio = m_audioEngine.get();
+    step.input = &m_gameplayInput;
     step.physics = physicsActive() && m_playPhysicsEnabled ? m_joltPhysicsSystem.get() : nullptr;
     step.lua = m_luaScriptEngine.get();
     step.pluginScripts = m_pluginScriptHost.get();
@@ -3834,8 +4250,8 @@ void QtEditorEngine::handlePlayPhysicsError(const std::exception& e)
 void QtEditorEngine::SetGizmoSize(float size)
 {
     m_gizmoSize = size;
-    if (m_frameRenderer) {
-        m_frameRenderer->GetGizmo()->SetSizeMultiplier(size);
+    if (Hephaestus::RendererEditorFeatures* features = GetRendererEditorFeatures()) {
+        features->GetGizmo()->SetSizeMultiplier(size);
     }
 }
 

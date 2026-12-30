@@ -14,9 +14,11 @@
 #include "Scene/PrefabAsset.h"
 #include "Scene/PrefabOverrideSystem.h"
 #include "Scene/PrefabSerializer.h"
+#include "Render/Renderer.h"
 #include "Scene/Scene.h"
 #include "Scripting/LuaScriptComponent.h"
 #include "Scripting/LuaScriptEngine.h"
+#include "UI/HephaestusUI/UICanvas.h"
 #include "UI/HephaestusUI/UIContext.h"
 #include "UI/HephaestusUI/UISystem.h"
 #include "UI/HephaestusUI/UIRenderer.h"
@@ -26,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -39,13 +42,13 @@ using Hephaestus::SkeletonBuilder;
 
 namespace Hephaestus {
 
-bool CharacterRuntime::UploadVisual(Entity, const std::filesystem::path&, EngineFrameRenderer*,
+bool CharacterRuntime::UploadVisual(Entity, const std::filesystem::path&, GpuMeshLibrary*,
                                     std::string& outError, bool) {
     outError.clear();
     return true;
 }
 
-bool CharacterRuntime::BindScene(Scene&, const std::filesystem::path&, EngineFrameRenderer*) {
+bool CharacterRuntime::BindScene(Scene&, const std::filesystem::path&, GpuMeshLibrary*) {
     return true;
 }
 
@@ -405,8 +408,8 @@ end
     ok &= Check(acceptedRequests == 1 && engine.ExecuteString("assert(_G.reloadAccepted == true)"),
                 "Scene.reload accepts a gameplay-originated deferred request");
     ok &= Check(requestedScene.empty(), "Scene.reload asks for the current scene");
-    ok &= Check(engine.ExecuteString("assert(Scene.load('assets/scenes/Other.hpscene') == true)") &&
-                    requestedScene == "assets/scenes/Other.hpscene" && acceptedRequests == 2,
+    ok &= Check(engine.ExecuteString("assert(Scene.load('assets/scenes/Other.hescene') == true)") &&
+                    requestedScene == "assets/scenes/Other.hescene" && acceptedRequests == 2,
                 "Scene.load asks the host for the named scene");
 
     ok &= Check(engine.ExecuteString("Time.setScale(0.25); assert(Time.getScale() == 0.25)") &&
@@ -434,6 +437,58 @@ assert(Storage.save("bad", { f = print }) == false)
 )lua") && std::filesystem::exists(storage / "settings.json") && !std::filesystem::exists(storage.parent_path() / "escape.json"),
                     "Storage saves and loads tables per name and refuses unsafe names and values");
         std::filesystem::remove_all(storage, ec);
+    }
+
+    {
+        // Graphics options: applied to the running renderer, saved for the next start, restart-only changes named.
+        const std::filesystem::path saved = std::filesystem::temp_directory_path() / "hephaestus_lua_graphics_tests";
+        std::error_code ec;
+        std::filesystem::remove_all(saved, ec);
+        const std::unique_ptr<Hephaestus::Renderer> renderer = Hephaestus::CreateRenderer("standard.performance");
+        Hephaestus::GraphicsSession session;
+        session.request.config.defaultRenderer = "standard.performance";
+        session.request.config.allowedRenderers = {"standard.fidelity", "standard.performance"};
+        session.profile = "high";
+        session.userPath = (saved / "graphics.json").string();
+        engine.SetFrameRenderer(renderer.get());
+        engine.SetGraphicsSession(&session);
+        ok &= Check(engine.ExecuteString(R"lua(
+assert(Graphics.getRenderer() == "standard.performance" and #Graphics.getRenderers() == 2)
+assert(#Graphics.setQualityProfile("low") == 0 and Graphics.getQualityProfile() == "low")
+assert(Graphics.getQualitySettings().bloom == false)
+assert(#Graphics.setQualitySetting("renderScale", 0.75) == 0 and Graphics.getQualityProfile() == "custom")
+local q = Graphics.getQualitySettings()
+assert(q.renderScale == 0.75 and q.bloom == false and q.localLights == 8)
+local wait = Graphics.setRenderer("standard")
+assert(#wait == 1 and wait[1] == "renderer" and Graphics.getRenderer() == "standard.performance")
+assert(not pcall(Graphics.setRenderer, "spectra.realtime"))
+assert(not pcall(Graphics.setQualityProfile, "epic"))
+assert(Graphics.getQuality() == "Custom" and not pcall(Graphics.setQuality, "Epic") and not pcall(Graphics.setQuality, "Custom"))
+Graphics.setQuality(" medium ")
+assert(Graphics.getQuality() == "Medium" and Graphics.getQualityProfile() == "medium")
+assert(Graphics.isRayTracingAvailable() == false)
+Graphics.setQualityProfile("custom")
+assert(not pcall(Graphics.setQualitySetting, "bloom", 1))
+)lua"), "Graphics quality options work from scripts");
+        std::string error;
+        const Hephaestus::UserGraphicsSettings read = Hephaestus::LoadUserGraphicsSettings(session.userPath, error);
+        ok &= Check(read.renderer == "standard.fidelity" && read.profile == "custom" && read.custom["renderScale"] == 0.75,
+                    "the player's graphics choices are saved");
+        ok &= Check(!read.custom.contains("rayTracing"), "a setting this renderer lacks is not saved as the player's choice");
+        engine.SetGraphicsSession(nullptr);
+        engine.SetFrameRenderer(nullptr);
+        std::filesystem::remove_all(saved, ec);
+        const std::size_t screens = uiSystem.GetScreens().size();
+        const uint32_t probe = engine.UICreateScreen("DestroyProbe");
+        const uint32_t panel = engine.UICreateWidget(engine.UIGetRoot(probe), LuaScriptEngine::UIWidgetKind::Panel, "");
+        const bool destroyed = engine.UIDestroy(probe);
+        const uint32_t again = engine.UICreateScreen("DestroyProbe");
+        ok &= Check(panel != 0 && destroyed && engine.UIGetRoot(again) != 0 &&
+                        engine.UICreateWidget(panel, LuaScriptEngine::UIWidgetKind::Panel, "") == 0 &&
+                        uiSystem.FindScreenByName("DestroyProbe")->GetRootCanvas()->GetChildren().empty() &&
+                        uiSystem.GetScreens().size() == screens + 1,
+                    "UIDestroy drops a screen made in code, so its name makes a new, empty one");
+        engine.UIDestroy(again);
     }
 
     engine.OnSimulationStopped();
@@ -493,7 +548,7 @@ bool TestInstantiateWithParent(const fs::path& root) {
         Entity part = source.CreateEntity("SpawnedPart");
         PrefabAsset asset;
         std::string error;
-        const fs::path prefabPath = root / "assets" / "prefabs" / "Part.hpprefab";
+        const fs::path prefabPath = root / "assets" / "prefabs" / "Part.heprefab";
         fs::create_directories(prefabPath.parent_path());
         ok &= Check(PrefabOverrideSystem::CaptureHierarchy(source, part, asset), "capture part prefab");
         ok &= Check(PrefabSerializer::Serialize(asset, prefabPath, error), "save part prefab: " + error);
@@ -504,8 +559,8 @@ function onUpdate(dt)
     if _G.spawned then
         return
     end
-    _G.spawned = Scene.instantiate("assets/prefabs/Part.hpprefab", { parent = this, position = { x = 1, y = 2, z = 3 } })
-    _G.badParent = pcall(Scene.instantiate, "assets/prefabs/Part.hpprefab", { parent = 5 })
+    _G.spawned = Scene.instantiate("assets/prefabs/Part.heprefab", { parent = this, position = { x = 1, y = 2, z = 3 } })
+    _G.badParent = pcall(Scene.instantiate, "assets/prefabs/Part.heprefab", { parent = 5 })
 end
 )"), "write SpawnChild script");
     Scene scene("InstantiateParent");

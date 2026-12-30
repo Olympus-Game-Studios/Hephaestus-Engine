@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../Core/Math.h"
+#include "../Gfx/CameraFrame.h"
 
 #include <entt/entt.hpp>
 #include <optional>
@@ -46,15 +47,22 @@ struct ActiveCameraView {
 
 bool TryMakeCameraView(Scene& scene, Entity camera, ActiveCameraView& out);
 
-/// World matrix of the rendered view: columns are forward (+X), up (+Y) and right (+Z) at the view position.
-/// Identity for yaw 0 and pitch 0, so camera-relative offsets read as (forward, up, right).
-Mat4 MakeCameraViewFrame(const Vec3& position, float yawRadians, float pitchRadians, float rollRadians = 0.0f);
+/// A cinematic's hold on the view: while set, the view comes from `camera`, moved from `from`'s view by `weight`
+/// (1 is all `camera`) during a blend. Gameplay cameras are not changed, so clearing it gives the view back as it was.
+struct CinematicCameraOverride {
+    entt::entity owner = entt::null; ///< the sequence's director
+    entt::entity camera = entt::null;
+    entt::entity from = entt::null;
+    float weight = 1.0f;
+};
 
-/// World-space transform that makes geometry drawn with a perspective projection at worldFovDegrees appear as
-/// if projected at viewModelFovDegrees (both vertical). Identity when viewModelFovDegrees is 0 or equal.
-Mat4 MakeViewModelFovAdjust(const Mat4& view, float worldFovDegrees, float viewModelFovDegrees);
+void SetCinematicCamera(Scene& scene, const CinematicCameraOverride& value);
+/// Clears the override when `owner` set it (null clears any).
+void ClearCinematicCamera(Scene& scene, entt::entity owner = entt::null);
+const CinematicCameraOverride* GetCinematicCamera(Scene& scene);
 
-/// First CameraComponent with isActive, otherwise the first with isPrimary.
+/// The cinematic camera while one holds the view, else the first CameraComponent with isActive, otherwise the
+/// first with isPrimary.
 std::optional<ActiveCameraView> TryReadActiveCameraView(Scene& scene);
 
 bool WriteActiveCameraLocalPosition(Scene& scene, const Vec3& localPosition);

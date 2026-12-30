@@ -64,8 +64,8 @@ public:
              "Written by Install FPS Input Defaults.", "", SettingScope::Project});
         ok &= context.Settings().Register(
             {"inputProfile", "Input profile",
-             "Optional project input map path. Empty uses assets/input/Default.hpinput.",
-             "assets/input/Default.hpinput", SettingScope::Project});
+             "Optional project input map path. Empty uses assets/input/Default.heinput.",
+             "assets/input/Default.heinput", SettingScope::Project});
         if (ILevelAnalysisService* analysis = context.LevelAnalysis()) {
             LevelCheckDescriptor spawns;
             spawns.id = "fps.spawns";
@@ -104,16 +104,16 @@ private:
         const std::filesystem::path projectRoot(self->m_context->Project().ProjectRoot());
         const std::filesystem::path pluginRoot(self->m_context->Project().PluginRoot());
         const char* profileSetting = self->m_context->Settings().Get("inputProfile");
-        std::filesystem::path profilePath = projectRoot / "assets" / "input" / "Default.hpinput";
+        std::filesystem::path profilePath = projectRoot / "assets" / "input" / "Default.heinput";
         if (profileSetting && profileSetting[0] != '\0') {
             const std::filesystem::path configured(profileSetting);
             profilePath = configured.is_absolute() ? configured : projectRoot / configured;
         }
 
         const std::filesystem::path fragmentPath =
-            pluginRoot / "Content" / "Input" / "FPSDefaults.hpinput";
+            pluginRoot / "Content" / "Input" / "FPSDefaults.heinput";
         const std::filesystem::path starterPath =
-            pluginRoot / "Content" / "Input" / "FPSStarter.hpinput";
+            pluginRoot / "Content" / "Input" / "FPSStarter.heinput";
 
         std::string error;
         std::string destText;

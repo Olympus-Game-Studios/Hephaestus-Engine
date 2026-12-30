@@ -449,7 +449,10 @@ void EnvironmentInspector::pickPostFilter()
 
 void EnvironmentInspector::browseHDRI()
 {
-    auto chosen = AssetPickerDialog::Choose(AssetType::Texture, this, m_hdriPathEdit->text());
+    // HDRIs: Radiance .hdr and OpenEXR .exr shown to start with; the toggles show other image formats too.
+    auto chosen = AssetPickerDialog::Choose(AssetType::Texture, this, m_hdriPathEdit->text(),
+                                            {QStringLiteral(".hdr"), QStringLiteral(".exr")},
+                                            QStringLiteral("EnvironmentHdriFormats"));
     if (!chosen.has_value()) return;
     m_hdriPathEdit->setText(chosen.value());
     applyToComponent();
@@ -459,7 +462,7 @@ void EnvironmentInspector::browseHDRI()
 void EnvironmentInspector::reloadHDRI()
 {
     // Clearing and re-setting the path forces the renderer to reload the texture
-    // (EngineFrameRenderer detects path changes and calls m_skybox.LoadHDRI())
+    // (EngineFrameRenderer detects path changes and derives the sky, reflections and irradiance again)
     if (!m_ctx || !m_ctx->HasActiveScene()) return;
 
     auto& reg = m_ctx->GetActiveScene()->GetRegistry();

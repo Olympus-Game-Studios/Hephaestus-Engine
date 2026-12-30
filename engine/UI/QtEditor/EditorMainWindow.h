@@ -11,6 +11,7 @@
 #if HEPHAESTUS_EDITOR_QT_UI
 
 #include <QMainWindow>
+#include "../../Assets/AssetAutoImport.h"
 #include <QDockWidget>
 #include <QTreeWidget>
 #include <QDropEvent>
@@ -41,6 +42,7 @@
 #include "../../PluginAPI/PluginFirstParty.h"
 #include <memory>
 #include <optional>
+#include <thread>
 #include <atomic>
 #include <filesystem>
 #include <unordered_set>
@@ -53,6 +55,7 @@
 #include "../../ToolsCommon/EngineSettingsManager.h"
 #include "../../ToolsCommon/ProjectSettingsManager.h"
 #include "../../UI/InspectorSelectionModel.h"
+#include "../../Render/GraphicsSettings.h"
 
 class EditorAssetPipeline;
 
@@ -142,7 +145,7 @@ class EditorMainWindow : public QMainWindow
 
 public:
     /** Editor 2.0 workspace modes; each keeps its own saved dock layout. */
-    enum class EditorMode { Default, Artist, Programmer };
+    enum class EditorMode { Default, Artist, Programmer, Animation };
 
     explicit EditorMainWindow(
         QWidget* parent = nullptr,
@@ -199,6 +202,8 @@ private:
     bool initializeEngine();
     void setupEditorCallbacks();
     void setupViewportRenderingToggles();
+    void setPilotCamera(bool on);
+    void updateFramingGuides();
     void registerComponentInspectors();
 
     // Outliner management
@@ -326,7 +331,15 @@ private:
     void refreshAssetBrowser();
     bool promptSaveDirtyScene();  // Returns true if OK to proceed, false if cancelled
     bool openProjectFile(const QString& filepath);
+    void rebuildOutdatedMaterialPrograms();
+    /// Offers the one-time upgrade of an older project's file names; true when it ran (the project is reloaded).
+    bool offerProjectUpgrade(const std::filesystem::path& projectRoot);
     void pollAssetReimports();
+    void pollAutoImport();
+    /// The Inspector card of a native mesh or texture asset selected in the asset browser (replaced on the next selection).
+    void showAssetInspector(const QString& relativePath);
+    void removeAssetInspector();
+    QWidget* m_assetCard = nullptr;
 
     void setupRecoveryTimers();
     void startRecoverySessionTimers();
@@ -337,6 +350,7 @@ private:
     void writeRecoverySnapshot();
     int autosaveIntervalSeconds() const;
     void applyPlayPhysicsSetting();
+    void applyGraphicsSettings(const char* previewProfile = ""); // "": the project's default
     void loadEditorViewState();
     void saveEditorViewState();
     void hideSelectedInEditor();
@@ -362,6 +376,10 @@ private:
     QDockWidget* m_codeEditorDock = nullptr;
     QDockWidget* m_searchDock = nullptr;
     QDockWidget* m_debuggerDock = nullptr;
+    QDockWidget* m_sequencerDock = nullptr;
+    class SequencerPanel* m_sequencerPanel = nullptr;
+    QDockWidget* m_cameraDock = nullptr;
+    class CameraPanel* m_cameraPanel = nullptr;
     ProjectSearchPanel* m_searchPanel = nullptr;
     DebuggerPanel* m_debuggerPanel = nullptr;
     QList<QShortcut*> m_debuggerShortcuts;
@@ -434,6 +452,7 @@ private:
     LightInspector* m_lightInspector = nullptr;
     EnvironmentInspector* m_environmentInspector = nullptr;
     std::vector<ComponentInspector*> m_componentInspectors;
+    class AnimatablePropertiesCard* m_animatableCard = nullptr;
 
     // Header/controls
     QLabel*      m_entityIconLabel  = nullptr;
@@ -478,13 +497,23 @@ private:
     QFrame* m_overlayBottomLeft = nullptr;
     QComboBox* m_viewPerspectiveCombo = nullptr;
     QToolButton* m_viewModeBtn = nullptr;
+    QToolButton* m_qualityBtn = nullptr;
+    QList<QAction*> m_qualityActions;  // one per quality profile, its id as data
+    void updateQualityButton(); // shows the profile in effect
+    void refreshUpscaleMenu();
+    std::pair<RendererQualitySettings, RendererQualitySettings> m_compared; // Compare With Original: before and during
+    QVector<QAction*> m_upscaleModeActions;
+    QVector<QAction*> m_upscalerActions;
     QAction* m_viewModeLitAction = nullptr;
     QAction* m_viewModeUnlitAction = nullptr;
     QAction* m_viewModeWireframeAction = nullptr;
     QToolButton* m_viewGridBtn = nullptr;
     QToolButton* m_viewStatsBtn = nullptr;
+    QToolButton* m_pilotBtn = nullptr;
+    bool m_pilotGuides = true;
     QLabel* m_overlayFpsLabel = nullptr;
     QLabel* m_overlayDrawCallsLabel = nullptr;
+    QLabel* m_overlayGpuLabel = nullptr;
     QLabel* m_overlayRamLabel = nullptr;
     QLabel* m_overlaySceneLabel = nullptr;
 
@@ -531,6 +560,8 @@ private:
     QMenu* m_recentProjectsMenu = nullptr;
     std::unique_ptr<ProjectContext> m_projectContext;
     std::unique_ptr<EditorAssetPipeline> m_assetPipeline;
+    std::unique_ptr<Hephaestus::AssetAutoImport> m_autoImport; // models and images dropped into assets/ (upgraded projects)
+    qint64 m_lastAutoImportPoll = 0;
     QTimer* m_assetReimportTimer = nullptr;
 
     Tools::EngineSettingsManager m_engineSettingsManager;
@@ -538,6 +569,7 @@ private:
 
     // Crash recovery / autosave
     RecoveryStore m_recoveryStore;
+    std::jthread m_materialProgramThread; // rebuildOutdatedMaterialPrograms; asked to stop and joined on destruction
     EditorNotificationService* m_notifications = nullptr;
     QTimer* m_recoveryHeartbeatTimer = nullptr;
     QTimer* m_autosaveTimer = nullptr;

@@ -77,7 +77,7 @@ public:
                          std::string& outError);
 
     /**
-     * Assign the first owned mesh.glb / mesh.fbx to an empty .hpcharacter (New Character).
+     * Assign the first owned mesh.glb / mesh.fbx to an empty .hecharacter (New Character).
      * Preserves the existing controller script path.
      */
     static bool AssignCharacterSource(const std::filesystem::path& projectRoot,
@@ -87,7 +87,7 @@ public:
 
     /**
      * Copy a GLB into the character owned-source folder and append selected clip
-     * metadata to `asset`. Does not write the .hpcharacter file.
+     * metadata to `asset`. Does not write the .hecharacter file.
      * `choice.name` is the authored clip id and display name; empty keeps the source take name.
      */
     static bool ImportAnimationClips(const std::filesystem::path& projectRoot,

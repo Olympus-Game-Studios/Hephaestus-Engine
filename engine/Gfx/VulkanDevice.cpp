@@ -1,8 +1,18 @@
 ﻿#define VMA_IMPLEMENTATION
 #include "VulkanDevice.h"
 #include "vk_mem_alloc.h"
+#include "AppConfig.h"
+#include "Core/AppPaths.h"
+#include "Core/ApplicationIdentity.h"
+#include "MaterialTextureSlots.h"
+#include "RenderProfiling.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -34,6 +44,7 @@ void VulkanDevice::Init(GLFWwindow *window, VkInstance inInstance) {
   createLogicalDevice();
   createCommandPool();
   createAllocator();
+  createPipelineCache();
 
   std::cout << "Vulkan device initialized.\n";
 }
@@ -72,6 +83,7 @@ void VulkanDevice::InitWithoutSurface(VkInstance inInstance) {
   createLogicalDevice();
   createCommandPool();
   createAllocator();
+  createPipelineCache();
 
   std::cout << "Vulkan device initialized (without surface).\n";
 }
@@ -166,6 +178,13 @@ void VulkanDevice::Cleanup() {
   // Destroy surface before device
   DestroySurface();
   
+  if (pipelineCache) {
+    savePipelineCache();
+    Hephaestus::SetDefaultPipelineCache(device, VK_NULL_HANDLE);
+    vkDestroyPipelineCache(device, pipelineCache, nullptr);
+    pipelineCache = VK_NULL_HANDLE;
+  }
+
   // Destroy allocator (uses device)
   if (allocator) {
     vmaDestroyAllocator(allocator);
@@ -205,7 +224,21 @@ void VulkanDevice::pickPhysicalDevice() {
               << VK_VERSION_PATCH(props.apiVersion) << "\n";
   }
 
+  // The first discrete GPU, or else the first of all: laptops often list the integrated one first.
   physicalDevice = devices[0];
+  for (VkPhysicalDevice candidate : devices) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(candidate, &props);
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+      physicalDevice = candidate;
+      break;
+    }
+  }
+  // HEPHAESTUS_GPU=<index> runs on another GPU of the machine (testing capability detection and fallbacks).
+  if (const char* pick = std::getenv("HEPHAESTUS_GPU"); pick && pick[0] >= '0' && pick[0] <= '9') {
+    const uint32_t index = static_cast<uint32_t>(std::atoi(pick));
+    if (index < count) physicalDevice = devices[index];
+  }
   VkPhysicalDeviceProperties selected{};
   vkGetPhysicalDeviceProperties(physicalDevice, &selected);
   std::cout << "[VulkanDevice] Selected GPU: " << selected.deviceName << "\n";
@@ -269,6 +302,11 @@ void VulkanDevice::createLogicalDevice() {
   if (m_fillModeNonSolid) {
     features.fillModeNonSolid = VK_TRUE;
   }
+  // 16-bit shader arithmetic where the GPU has it: AMD's FSR 3.1 runtime picks its fp16 shaders from what the
+  // device reports, so the device must also enable them.
+  features.shaderInt16 = supportedFeatures.shaderInt16;
+  // Block-compressed textures where the GPU samples them; prepared textures fall back to uncompressed otherwise.
+  features.textureCompressionBC = supportedFeatures.textureCompressionBC;
   // Optional hardware ray queries for probe GI: needs Vulkan 1.2 buffer device addresses plus the KHR extensions.
   VkPhysicalDeviceProperties deviceProps{};
   vkGetPhysicalDeviceProperties(physicalDevice, &deviceProps);
@@ -300,18 +338,53 @@ void VulkanDevice::createLogicalDevice() {
     m_rayQuery = vulkan12.bufferDeviceAddress && accelFeatures.accelerationStructure && rayQueryFeatures.rayQuery;
   }
 
+  // Lets a ray-tracing GPU run the path every other GPU takes (testing the fallbacks).
+  if (const char* off = std::getenv("HEPHAESTUS_DISABLE_RAY_TRACING"); off && off[0] != '\0' && off[0] != '0') {
+    m_rayQuery = false;
+  }
+
   VkPhysicalDeviceRayQueryFeaturesKHR enableRayQuery{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
   enableRayQuery.rayQuery = VK_TRUE;
   VkPhysicalDeviceAccelerationStructureFeaturesKHR enableAccel{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   enableAccel.accelerationStructure = VK_TRUE;
   enableAccel.pNext = &enableRayQuery;
+  VkPhysicalDeviceVulkan12Features supported12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  if (deviceProps.apiVersion >= VK_API_VERSION_1_2) {
+    VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    query.pNext = &supported12;
+    vkGetPhysicalDeviceFeatures2(physicalDevice, &query);
+  }
   VkPhysicalDeviceVulkan12Features enable12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-  enable12.bufferDeviceAddress = VK_TRUE;
-  enable12.pNext = &enableAccel;
+  enable12.bufferDeviceAddress = m_rayQuery ? VK_TRUE : VK_FALSE;
+  enable12.shaderFloat16 = supported12.shaderFloat16;
+  enable12.pNext = m_rayQuery ? &enableAccel : nullptr;
   VkPhysicalDeviceFeatures2 enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   enable.features = features;
   enable.pNext = &enable12;
+
+  // The material texture array is above what some drivers allow for ordinary descriptor sets (200 images or 64
+  // samplers for each shader stage). Sets from update-after-bind pools have limits of their own, which are far higher.
+  constexpr uint32_t kSampledImages = kMaxMaterialTextureSlots + 16; // and the shadow maps, sky, probes
+  const VkPhysicalDeviceLimits& limits = deviceProps.limits;
+  if (std::min({limits.maxPerStageDescriptorSampledImages, limits.maxPerStageDescriptorSamplers,
+                limits.maxDescriptorSetSampledImages, limits.maxDescriptorSetSamplers,
+                limits.maxPerStageResources}) < kSampledImages) {
+    VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    if (deviceProps.apiVersion >= VK_API_VERSION_1_2) {
+      VkPhysicalDeviceProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+      query.pNext = &p12;
+      vkGetPhysicalDeviceProperties2(physicalDevice, &query);
+    }
+    textureSetsUpdateAfterBind =
+        std::min({p12.maxPerStageDescriptorUpdateAfterBindSampledImages, p12.maxPerStageDescriptorUpdateAfterBindSamplers,
+                  p12.maxDescriptorSetUpdateAfterBindSampledImages, p12.maxDescriptorSetUpdateAfterBindSamplers,
+                  p12.maxPerStageUpdateAfterBindResources}) >= kSampledImages;
+    std::cerr << "[VulkanDevice] The driver allows " << limits.maxPerStageDescriptorSampledImages << " images and "
+              << limits.maxPerStageDescriptorSamplers << " samplers for each shader stage, "
+              << (textureSetsUpdateAfterBind ? "so material textures use update-after-bind sets\n"
+                                             : "which is too few for the renderer: materials may be drawn wrong\n");
+  }
 
   VkDeviceCreateInfo ci{};
   ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -322,6 +395,8 @@ void VulkanDevice::createLogicalDevice() {
     deviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
     deviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
     ci.pNext = &enable;
+  } else if (deviceProps.apiVersion >= VK_API_VERSION_1_2) {
+    ci.pNext = &enable;
   } else {
     ci.pEnabledFeatures = &features;
   }
@@ -330,6 +405,8 @@ void VulkanDevice::createLogicalDevice() {
 
   if (vkCreateDevice(physicalDevice, &ci, nullptr, &device) != VK_SUCCESS)
     throw std::runtime_error("Failed to create logical device");
+  enabledExtensions.assign(deviceExtensions.begin(), deviceExtensions.end());
+  enabledFeatures = features;
 
   if (m_rayQuery) {
     m_rayTracing.createAccelerationStructure = reinterpret_cast<PFN_vkCreateAccelerationStructureKHR>(
@@ -342,6 +419,11 @@ void VulkanDevice::createLogicalDevice() {
         vkGetDeviceProcAddr(device, "vkCmdBuildAccelerationStructuresKHR"));
     m_rayTracing.getAccelerationStructureAddress = reinterpret_cast<PFN_vkGetAccelerationStructureDeviceAddressKHR>(
         vkGetDeviceProcAddr(device, "vkGetAccelerationStructureDeviceAddressKHR"));
+    m_rayTracing.cmdCopyAccelerationStructure = reinterpret_cast<PFN_vkCmdCopyAccelerationStructureKHR>(
+        vkGetDeviceProcAddr(device, "vkCmdCopyAccelerationStructureKHR"));
+    m_rayTracing.cmdWriteAccelerationStructuresProperties =
+        reinterpret_cast<PFN_vkCmdWriteAccelerationStructuresPropertiesKHR>(
+            vkGetDeviceProcAddr(device, "vkCmdWriteAccelerationStructuresPropertiesKHR"));
     std::cout << "[VulkanDevice] Hardware ray queries enabled\n";
   }
 
@@ -349,11 +431,36 @@ void VulkanDevice::createLogicalDevice() {
   vkGetDeviceQueue(device, presentFamily, 0, &presentQueue);
 }
 
+std::string VulkanDevice::DescribeCapabilities() const {
+  if (!physicalDevice) return "no GPU";
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(physicalDevice, &props);
+  VkPhysicalDeviceMemoryProperties memory{};
+  vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
+  uint64_t deviceLocal = 0;
+  for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
+    if (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) deviceLocal += memory.memoryHeaps[heap].size;
+  }
+  std::string text = props.deviceName;
+  text += ", driver 0x";
+  char driver[16];
+  std::snprintf(driver, sizeof(driver), "%08X", props.driverVersion);
+  text += driver;
+  text += ", Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
+          std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) + "." +
+          std::to_string(VK_API_VERSION_PATCH(props.apiVersion));
+  text += m_rayQuery ? ", ray queries" : ", no ray queries";
+  text += ", " + std::to_string(deviceLocal / (1024ull * 1024ull)) + " MB device-local";
+  return text;
+}
+
 void VulkanDevice::createAllocator() {
   VmaAllocatorCreateInfo allocatorInfo{};
   allocatorInfo.physicalDevice = physicalDevice;
   allocatorInfo.device = device;
   allocatorInfo.instance = instance;
+  // VMA grows its blocks up to this size. Its default of 256 MB leaves up to half of a small scene's memory unused.
+  allocatorInfo.preferredLargeHeapBlockSize = VkDeviceSize(64) << 20;
   if (m_rayQuery) {
     allocatorInfo.flags |= VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
     allocatorInfo.vulkanApiVersion = VK_API_VERSION_1_2;
@@ -371,4 +478,99 @@ void VulkanDevice::createCommandPool() {
 
   if (vkCreateCommandPool(device, &pool, nullptr, &commandPool) != VK_SUCCESS)
     throw std::runtime_error("Failed to create command pool");
+}
+
+namespace {
+Hephaestus::PipelineCacheDevice CacheDevice(const VkPhysicalDeviceProperties& props)
+{
+  Hephaestus::PipelineCacheDevice device{props.vendorID, props.deviceID};
+  std::memcpy(device.uuid.data(), props.pipelineCacheUUID, device.uuid.size());
+  return device;
+}
+
+// HEPHAESTUS_PIPELINE_CACHE_DIR keeps test runs away from the user's own caches. An application with an identity of its
+// own (SetApplicationIdentity) keeps its caches in its own cache directory, the engine and its games in one folder.
+std::filesystem::path PipelineCachePath(const VkPhysicalDeviceProperties& props)
+{
+  std::filesystem::path directory;
+  if (const char* named = std::getenv("HEPHAESTUS_PIPELINE_CACHE_DIR"); named && *named) {
+    directory = std::filesystem::u8path(named);
+  } else if (const auto& own = Hephaestus::CurrentApplicationIdentity().cacheDirectory;
+             !own.empty() && own != Hephaestus::DefaultApplicationIdentity().cacheDirectory) {
+    directory = own;
+  } else if (const std::filesystem::path root = Hephaestus::UserDataFor(HEPHAESTUS_ORGANIZATION); !root.empty()) {
+    directory = root / "PipelineCache";
+  } else {
+    return {};
+  }
+  return directory / Hephaestus::PipelineCacheFileName(CacheDevice(props), Hephaestus::ExecutablePath().stem());
+}
+
+uint64_t PipelineCacheBudget()
+{
+  const char* megabytes = std::getenv("HEPHAESTUS_PIPELINE_CACHE_MB");
+  const long value = megabytes ? std::strtol(megabytes, nullptr, 10) : 0;
+  return value > 0 ? static_cast<uint64_t>(value) << 20 : Hephaestus::kDefaultPipelineCacheBudget;
+}
+} // namespace
+
+void VulkanDevice::createPipelineCache() {
+  const char* toggle = std::getenv("HEPHAESTUS_PIPELINE_CACHE");
+  const bool persistent = !(toggle && std::strcmp(toggle, "0") == 0);
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(physicalDevice, &props);
+  // Creation feedback (core in 1.3; the instance asks for 1.3) reports application pipeline cache hits and misses.
+  Hephaestus::Costs().pipelineFeedback = props.apiVersion >= VK_API_VERSION_1_3;
+
+  Hephaestus::PipelineCacheData& loaded = m_loadedPipelineCache;
+  loaded = {{}, "disabled"};
+  if (persistent) {
+    const std::filesystem::path path = PipelineCachePath(props);
+    if (path.empty()) loaded.reason = "no per-user data folder";
+    else loaded = Hephaestus::ReadPipelineCacheFile(path, CacheDevice(props), PipelineCacheBudget());
+  }
+
+  VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+  info.initialDataSize = loaded.data.size();
+  info.pInitialData = loaded.data.empty() ? nullptr : loaded.data.data();
+  if (vkCreatePipelineCache(device, &info, nullptr, &pipelineCache) != VK_SUCCESS && !loaded.data.empty()) {
+    // The driver rejected data that passed our checks; start empty rather than fail.
+    info.initialDataSize = 0;
+    info.pInitialData = nullptr;
+    loaded = {{}, "driver rejected cache data"};
+    if (vkCreatePipelineCache(device, &info, nullptr, &pipelineCache) != VK_SUCCESS) pipelineCache = VK_NULL_HANDLE;
+  }
+  std::vector<char>().swap(loaded.data); // the driver has its own copy
+  if (!pipelineCache) {
+    pipelineCacheStatus = "unavailable";
+    return;
+  }
+  pipelineCacheStatus = !persistent ? "disabled" : loaded.size == 0 ? "empty: " + loaded.reason
+                                                               : "loaded " + std::to_string(loaded.size) + " bytes";
+  if (!persistent) {
+    // HEPHAESTUS_PIPELINE_CACHE=0 measures cold pipeline creation: no shared cache at all.
+    vkDestroyPipelineCache(device, pipelineCache, nullptr);
+    pipelineCache = VK_NULL_HANDLE;
+    return;
+  }
+  Hephaestus::SetDefaultPipelineCache(device, pipelineCache);
+  std::cout << "[VulkanDevice] Pipeline cache " << pipelineCacheStatus << "\n";
+}
+
+void VulkanDevice::savePipelineCache() {
+  VkPhysicalDeviceProperties props{};
+  vkGetPhysicalDeviceProperties(physicalDevice, &props);
+  const std::filesystem::path path = PipelineCachePath(props);
+  size_t size = 0;
+  if (path.empty() || vkGetPipelineCacheData(device, pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0) return;
+  std::vector<char> data(size);
+  if (vkGetPipelineCacheData(device, pipelineCache, &size, data.data()) != VK_SUCCESS) return;
+  data.resize(size);
+
+  std::string error;
+  if (!Hephaestus::WritePipelineCacheFile(path, data, m_loadedPipelineCache, error)) {
+    std::cerr << "[VulkanDevice] Pipeline cache: " << error << "\n";
+  }
+  // A driver update or an uninstalled game leaves its file behind.
+  Hephaestus::RemoveStalePipelineCaches(path.parent_path(), std::chrono::hours(24 * 90));
 }

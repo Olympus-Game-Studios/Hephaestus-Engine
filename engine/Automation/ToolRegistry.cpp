@@ -3,6 +3,7 @@
 #include "Core/PlayModeManager.h"
 
 #include <cctype>
+#include <mutex>
 
 namespace Hephaestus::Automation {
 namespace {

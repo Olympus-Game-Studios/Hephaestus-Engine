@@ -33,7 +33,7 @@ public:
     void SetValues(const QHash<QString, QVariant>& values);
     void ResetCategoryToDefaults(const QString& categoryId);
 
-    /** Workspace mode the editor opens this project in ("default", "artist" or "programmer"); empty when unset. */
+    /** Workspace mode the editor opens this project in ("default", "artist", "programmer" or "animation"); empty when unset. */
     QString EditorMode() const;
     bool SetEditorMode(const QString& mode) const;
 

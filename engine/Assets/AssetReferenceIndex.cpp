@@ -1,4 +1,5 @@
 #include "AssetReferenceIndex.h"
+#include "AssetTypes.h"
 
 #include <algorithm>
 #include <cctype>
@@ -19,7 +20,7 @@ std::string ToLowerCopy(std::string value) {
 }
 
 std::string ExtensionLower(const std::filesystem::path& path) {
-    return ToLowerCopy(path.extension().string());
+    return CanonicalNativeExtension(path); // legacy native extensions index as their canonical ones
 }
 
 bool StartsWithInsensitive(const std::string& value, const std::string& prefix) {
@@ -36,9 +37,9 @@ bool StartsWithInsensitive(const std::string& value, const std::string& prefix) 
 }
 
 bool IsIndexableExtension(const std::string& ext) {
-    return ext == ".hpscene" || ext == ".hpprefab" || ext == ".hematerial" ||
-           ext == ".hui" || ext == ".hpcharacter" || ext == ".heproject" || ext == ".json" || ext == ".hpmesh" ||
-           ext == ".hpkit";
+    return ext == ".hescene" || ext == ".heprefab" || ext == ".hematerial" ||
+           ext == ".hui" || ext == ".hecharacter" || ext == ".heproject" || ext == ".json" || ext == ".hpmesh" ||
+           ext == ".hekit" || ext == ".heanim" || ext == ".hesequence";
 }
 
 bool LooksLikeAssetPath(const std::string& value) {
@@ -78,7 +79,7 @@ AssetReferenceFieldKind FieldKindFromKey(const std::string& key) {
     }
     if (key == "albedoTexturePath" || key == "normalTexturePath" ||
         key == "roughnessTexturePath" || key == "metallicTexturePath" ||
-        key == "aoTexturePath") {
+        key == "aoTexturePath" || key == "lightmapTexturePath" || key == "emissiveTexturePath") {
         return AssetReferenceFieldKind::TexturePath;
     }
     if (key == "scriptPath") {
@@ -93,6 +94,9 @@ AssetReferenceFieldKind FieldKindFromKey(const std::string& key) {
     }
     if (key == "kit") {
         return AssetReferenceFieldKind::KitPath;
+    }
+    if (key == "animationPath" || key == "clipAsset") {
+        return AssetReferenceFieldKind::AnimationPath;
     }
     if (key == "prefabPath" || key == "blueprintPath" || key == "prefab") {
         return AssetReferenceFieldKind::PrefabPath;
@@ -130,16 +134,16 @@ bool IsKnownPathKey(const std::string& key) {
 
 bool AllowKeyForExtension(const std::string& ext, const std::string& key) {
     if (key == "source" || key == "material" || key == "sharedRig") {
-        return ext == ".hpcharacter";
+        return ext == ".hecharacter";
     }
     if (key == "prefab") {
-        return ext == ".hpkit";
+        return ext == ".hekit";
     }
     if (key == "kit") {
-        return ext == ".hpscene" || ext == ".hpprefab";
+        return ext == ".hescene" || ext == ".heprefab";
     }
     if (key == "characterPath") {
-        return ext == ".hpscene" || ext == ".hpprefab";
+        return ext == ".hescene" || ext == ".heprefab";
     }
 
     const AssetReferenceFieldKind kind = FieldKindFromKey(key);
@@ -147,7 +151,7 @@ bool AllowKeyForExtension(const std::string& ext, const std::string& key) {
         return false;
     }
 
-    if (ext == ".hpscene") {
+    if (ext == ".hescene") {
         return kind == AssetReferenceFieldKind::MeshSource ||
                kind == AssetReferenceFieldKind::AppliedMaterialPath ||
                kind == AssetReferenceFieldKind::TexturePath ||
@@ -155,9 +159,13 @@ bool AllowKeyForExtension(const std::string& ext, const std::string& key) {
                kind == AssetReferenceFieldKind::ClipPath ||
                kind == AssetReferenceFieldKind::HdriPath ||
                kind == AssetReferenceFieldKind::PrefabPath ||
-               kind == AssetReferenceFieldKind::CharacterPath;
+               kind == AssetReferenceFieldKind::CharacterPath ||
+               kind == AssetReferenceFieldKind::AnimationPath;
     }
-    if (ext == ".hpprefab") {
+    if (ext == ".heanim" || ext == ".hesequence") {
+        return kind == AssetReferenceFieldKind::AnimationPath;
+    }
+    if (ext == ".heprefab") {
         return kind == AssetReferenceFieldKind::MeshSource ||
                kind == AssetReferenceFieldKind::AppliedMaterialPath ||
                kind == AssetReferenceFieldKind::TexturePath ||
@@ -166,9 +174,10 @@ bool AllowKeyForExtension(const std::string& ext, const std::string& key) {
                kind == AssetReferenceFieldKind::HdriPath ||
                kind == AssetReferenceFieldKind::PrefabPath ||
                kind == AssetReferenceFieldKind::ResourcePath ||
-               kind == AssetReferenceFieldKind::CharacterPath;
+               kind == AssetReferenceFieldKind::CharacterPath ||
+               kind == AssetReferenceFieldKind::AnimationPath;
     }
-    if (ext == ".hpcharacter") {
+    if (ext == ".hecharacter") {
         return kind == AssetReferenceFieldKind::MeshSource ||
                kind == AssetReferenceFieldKind::AppliedMaterialPath ||
                kind == AssetReferenceFieldKind::ScriptPath ||
@@ -192,6 +201,17 @@ bool AllowKeyForExtension(const std::string& ext, const std::string& key) {
                kind == AssetReferenceFieldKind::DefaultInputProfile;
     }
     return false;
+}
+
+/// Arrays of asset paths: a mesh's materials, and the textures ("frames") of a material layer.
+AssetReferenceFieldKind PathArrayKind(const std::string& ext, const std::string& key, const std::string& parentKey) {
+    if (key == "appliedMaterialPaths" && AllowKeyForExtension(ext, key)) {
+        return AssetReferenceFieldKind::AppliedMaterialPath;
+    }
+    if (key == "frames" && parentKey == "layers" && (ext == ".hescene" || ext == ".heprefab" || ext == ".hematerial")) {
+        return AssetReferenceFieldKind::TexturePath;
+    }
+    return AssetReferenceFieldKind::Unknown;
 }
 
 std::string JoinLocation(const std::string& parent, const std::string& child) {
@@ -289,12 +309,12 @@ void WalkCollect(CollectContext& ctx, const json& node, const std::string& locat
                         EmitReference(ctx, AssetReferenceFieldKind::NestedAssetPath, childLoc, value, true);
                     }
                 }
-            } else if (child.is_array() && key == "appliedMaterialPaths" &&
-                       AllowKeyForExtension(ctx.extension, key)) {
+            } else if (const AssetReferenceFieldKind kind = PathArrayKind(ctx.extension, key, parentKey);
+                       child.is_array() && kind != AssetReferenceFieldKind::Unknown) {
                 for (size_t i = 0; i < child.size(); ++i) {
                     if (child[i].is_string()) {
                         const std::string idxLoc = childLoc + "/" + std::to_string(i);
-                        EmitReference(ctx, AssetReferenceFieldKind::AppliedMaterialPath, idxLoc,
+                        EmitReference(ctx, kind, idxLoc,
                                       child[i].get_ref<const std::string&>(), false);
                     }
                 }
@@ -357,8 +377,8 @@ int WalkRewrite(json& node,
                     count += RewriteStringIfMatch(value, oldPath, newPath);
                     child = value;
                 }
-            } else if (child.is_array() && key == "appliedMaterialPaths" &&
-                       AllowKeyForExtension(extension, key)) {
+            } else if (child.is_array() &&
+                       PathArrayKind(extension, key, parentKey) != AssetReferenceFieldKind::Unknown) {
                 for (auto& entry : child) {
                     if (entry.is_string()) {
                         std::string value = entry.get<std::string>();
@@ -391,6 +411,8 @@ void CollectFallbackSceneKeys(CollectContext& ctx, const std::string& text) {
         "roughnessTexturePath",
         "metallicTexturePath",
         "aoTexturePath",
+        "lightmapTexturePath",
+        "emissiveTexturePath",
         "scriptPath",
         "clipPath",
         "hdriPath",
@@ -402,7 +424,7 @@ void CollectFallbackSceneKeys(CollectContext& ctx, const std::string& text) {
     };
 
     for (const char* key : kKeys) {
-        if (!AllowKeyForExtension(".hpscene", key)) {
+        if (!AllowKeyForExtension(".hescene", key)) {
             continue;
         }
         const std::string needle = std::string("\"") + key + "\"";
@@ -501,7 +523,7 @@ std::vector<AssetReference> CollectReferencesFromText(const std::filesystem::pat
     ctx.projectRoot = &projectRoot;
     ctx.documentKey = documentKey;
     ctx.extension = ext;
-    ctx.allowAdvisoryNested = (ext == ".hpprefab");
+    ctx.allowAdvisoryNested = (ext == ".heprefab");
     ctx.out = &refs;
 
     json root;
@@ -512,7 +534,7 @@ std::vector<AssetReference> CollectReferencesFromText(const std::filesystem::pat
         if (diagnostics) {
             diagnostics->push_back("Malformed JSON in " + documentKey + ": " + ex.what());
         }
-        if (ext == ".hpscene") {
+        if (ext == ".hescene") {
             CollectFallbackSceneKeys(ctx, text);
             if (diagnostics) {
                 diagnostics->push_back("Used string-search fallback for scene " + documentKey);
@@ -561,6 +583,8 @@ const char* ToString(AssetReferenceFieldKind kind) {
         return "NestedAssetPath";
     case AssetReferenceFieldKind::KitPath:
         return "KitPath";
+    case AssetReferenceFieldKind::AnimationPath:
+        return "AnimationPath";
     case AssetReferenceFieldKind::Unknown:
     default:
         return "Unknown";
@@ -732,8 +756,8 @@ void AssetReferenceIndex::ScanProject(const std::filesystem::path& projectRoot) 
             }
             const auto& path = it->path();
             const std::string ext = ExtensionLower(path);
-            if (ext == ".hpscene" || ext == ".hpprefab" || ext == ".hematerial" ||
-                ext == ".hui" || ext == ".hpcharacter" || ext == ".hpmesh" || ext == ".hpkit") {
+            if (ext == ".hescene" || ext == ".heprefab" || ext == ".hematerial" ||
+                ext == ".hui" || ext == ".hecharacter" || ext == ".hpmesh" || ext == ".hekit" || ext == ".heanim" || ext == ".hesequence") {
                 scanDocumentUnlocked(path);
             }
         }
@@ -796,7 +820,7 @@ bool AssetReferenceIndex::RewritePathInDocument(const std::filesystem::path& doc
     const std::string ext = ExtensionLower(documentPath);
     const std::string portableNew = AssetPathPolicy::ToPortableKey(projectRoot, newPath);
     const std::string replacement = portableNew.empty() ? newPath : portableNew;
-    const bool allowAdvisory = (ext == ".hpprefab");
+    const bool allowAdvisory = (ext == ".heprefab");
 
     json root;
     try {
@@ -813,7 +837,7 @@ bool AssetReferenceIndex::RewritePathInDocument(const std::filesystem::path& doc
         }
         return true;
     } catch (const json::exception& ex) {
-        if (ext != ".hpscene") {
+        if (ext != ".hescene") {
             if (errorOut) {
                 *errorOut = std::string("Malformed JSON: ") + ex.what();
             }

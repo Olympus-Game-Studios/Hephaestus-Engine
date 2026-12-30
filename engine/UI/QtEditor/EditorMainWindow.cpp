@@ -20,6 +20,9 @@
 #include "CharacterEditorWindow.h"
 #include "PrefabInstanceBar.h"
 #include "LightInspector.h"
+#include "MaterialInspector.h"
+#include "KeyDiamond.h"
+#include "AnimatablePropertiesCard.h"
 #include "EnvironmentInspector.h"
 #include "ProbeVolumeInspector.h"
 #include "ConstructionShapeInspector.h"
@@ -33,6 +36,11 @@
 #include "PhysicsInspectors.h"
 #include "CameraInspector.h"
 #include "AudioSourceInspector.h"
+#include "KeyValuesInspector.h"
+#include "TimelineInspector.h"
+#include "PathInspector.h"
+#include "SequencerPanel.h"
+#include "CameraPanel.h"
 #include "ParticleEmitterInspector.h"
 #include "CharacterInspector.h"
 #include "CharacterControllerInspector.h"
@@ -62,7 +70,9 @@
 #include "../../Core/EditorContext.h"
 #include "../../Core/EngineLog.h"
 #include "../../Core/ProjectContext.h"
+#include "../../Scene/SceneSync.h"
 #include "../../Scene/SceneSerializer.h"
+#include "../../Scene/SceneLifecycleTrace.h"
 #include "../../Scene/PrefabSerializer.h"
 #include "../../Scene/PrefabInstantiator.h"
 #include "../../Scene/PrefabOverrideSystem.h"
@@ -74,20 +84,28 @@
 #include "../../ToolsCommon/ProjectCreationService.h"
 #include "../../Assets/AssetManager.h"
 #include "../../Assets/AssetTypes.h"
+#include "../../Assets/ProjectUpgrade.h"
+#include "NativeAssetInspector.h"
+#include "../../Assets/MeshLod.h"
 #include "../../Assets/EditorAssetPipeline.h"
 #include "../../Assets/ModelImporter.h"
 #include "../../Assets/MeshAsset.h"
 #include "../../Scene/Scene.h"
 #include "../../Scene/Components.h"
+#include "../../Animation/Timeline.h"
 #include "../../Scene/Entity.h"
 #include "../../Scene/SceneAuthoring.h"
 #include "../../Gfx/VulkanSwapchain.h"
+#include "../../Gfx/GpuMeshLibrary.h"
+#include "../../Gfx/FrameStatsJson.h"
 #include "../../Scripting/ScriptComponent.h"
 #include "../../Scripting/LuaScriptComponent.h"
 #include "../../Scripting/ScriptLanguageRegistry.h"
 #include "../../UI/InspectorSelectionModel.h"
 #include "../../UI/ComponentClipboard.h"
 #include "../../Assets/AssetPathPolicy.h"
+#include "../../Build/MaterialCooker.h"
+#include "../MaterialEditor/MaterialShaderCompiler.h"
 #include "../../Assets/AssetReferenceIndex.h"
 #include "../../Assets/CharacterRuntime.h"
 #include "../../Build/BuildService.h"
@@ -97,6 +115,7 @@
 #include "../../Automation/EditorAutomation.h"
 #include "../../Automation/ViewportAutomation.h"
 #include "../../Automation/AssetAutomation.h"
+#include "../../Automation/AnimationAutomation.h"
 #include "../../Automation/CharacterAutomation.h"
 #include "../../Automation/MaterialAutomation.h"
 #include "../../Automation/SceneAutomation.h"
@@ -204,11 +223,39 @@
 #endif
 
 #include <QTreeWidgetItemIterator>
+#include "../../Assets/TextureBuild.h"
 
 namespace Hephaestus {
 namespace QtEditor {
 
 namespace {
+
+ProbeBakeGeometry ProbeBakeGeometryOf(RendererEditorFeatures& renderer, Scene& scene)
+{
+    SceneSync records;
+    records.Synchronize(scene);
+    return renderer.CollectProbeBakeGeometry(records);
+}
+
+/// What ships of imported sources: Leave Out Imported Sources, and the Runtime Files that always ship (project-relative
+/// files or folders ending in /, separated by ; or new lines).
+void ApplySourceSettings(Build::BuildRequest& request, const Tools::ProjectSettingsManager& settings)
+{
+    request.leaveOutImportedSources = settings.Value(QStringLiteral("project.build.leaveOutImportedSources")).toBool();
+    request.runtimeFiles.clear();
+    for (const QString& entry : settings.Value(QStringLiteral("project.build.runtimeFiles"))
+                                    .toString()
+                                    .split(QRegularExpression(QStringLiteral("[;\\n]")), Qt::SkipEmptyParts)) {
+        request.runtimeFiles.push_back(entry.trimmed().toStdString());
+    }
+}
+
+/// Packages carry their textures block-compressed, prepared here with the project's derived data.
+auto PackagedTexturePreparer(const std::filesystem::path& projectRoot)
+{
+    return [projectRoot](const std::filesystem::path& source, const std::string& usage, const std::filesystem::path& staged,
+                         std::string& error) { return CookPackagedTexture(source, usage, projectRoot, staged, error); };
+}
 
 /// Returns process resident memory (working set) in megabytes, or -1.0 on failure.
 double getProcessMemoryMB()
@@ -358,9 +405,9 @@ public:
 
 // Bump when the default dock layout changes so older saved layouts are not restored over it.
 constexpr int kDockLayoutVersion = 6;
-constexpr int kEditorModeCount = 3;
+constexpr int kEditorModeCount = 4;
 // Also the project file's "editorMode" values, which the launcher writes for new projects.
-constexpr const char* kEditorModeNames[kEditorModeCount] = { "default", "artist", "programmer" };
+constexpr const char* kEditorModeNames[kEditorModeCount] = { "default", "artist", "programmer", "animation" };
 
 QString ModeStateKey(EditorMainWindow::EditorMode mode)
 {
@@ -408,7 +455,7 @@ EditorMainWindow::EditorMainWindow(QWidget* parent,
 
     // Set window properties
     setWindowTitle("Hephaestus Engine Editor (Qt)");
-    resize(1280, 720);
+    resize(screen()->availableSize() * 0.8);
 
     // Setup UI components (Vulkan is started after show() via StartEngine)
     setupMenuBar();
@@ -498,6 +545,8 @@ EditorMainWindow::EditorMainWindow(QWidget* parent,
         const QByteArray geometry = settings.value(QStringLiteral("mainWindow/geometry")).toByteArray();
         if (!geometry.isEmpty()) {
             restoreGeometry(geometry);
+        } else if (screen()->availableSize().width() < 1600) {
+            setWindowState(Qt::WindowMaximized); // the panels need nearly all of a small screen
         }
         const int savedMode = settings.value(QStringLiteral("mainWindow/mode"), 0).toInt();
         m_mode = savedMode >= 0 && savedMode < kEditorModeCount ? static_cast<EditorMode>(savedMode) : EditorMode::Default;
@@ -523,12 +572,16 @@ EditorMainWindow::~EditorMainWindow()
     if (m_assetReimportTimer) {
         m_assetReimportTimer->stop();
     }
+    m_autoImport.reset();
     if (m_assetPipeline) {
         m_assetPipeline->Shutdown();
     }
     if (m_pluginSystem) {
         m_pluginSystem->UnloadAll();
     }
+    // It gives the scene back as it was before its preview, so it goes while the scene still exists.
+    delete m_sequencerPanel;
+    m_sequencerPanel = nullptr;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -707,13 +760,18 @@ public:
 
     Automation::Json GetViewportState() const override
     {
-        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
-        auto* swapchain = renderer ? renderer->GetSwapchain() : nullptr;
+        const VulkanSwapchain* swapchain = m_owner->m_engine ? m_owner->m_engine->GetSwapchain() : nullptr;
         const bool available = m_owner->m_engine && m_owner->m_engine->IsReadyToRender() &&
             m_owner->m_viewportWindow && m_owner->m_viewportWindow->IsReadyForRendering() &&
             swapchain && swapchain->extent.width && swapchain->extent.height;
         return {{"available", available}, {"width", available ? swapchain->extent.width : 0u},
                 {"height", available ? swapchain->extent.height : 0u}};
+    }
+
+    Automation::Json GetRenderStats() const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? Automation::Json(FrameStatsJson(*renderer)) : Automation::Json::object();
     }
 
     Automation::Json GetViewportCamera() const override
@@ -738,7 +796,23 @@ public:
         if (values.contains("yawDeg")) cam->yawDeg = values["yawDeg"].get<float>();
         if (values.contains("pitchDeg")) cam->pitchDeg = values["pitchDeg"].get<float>();
         if (values.contains("fovDeg")) cam->fovDeg = values["fovDeg"].get<float>();
+        if (values.contains("projection")) cam->orthographic = values["projection"] == "orthographic";
+        if (values.contains("orthoHalfExtent")) cam->orthoHalfExtent = values["orthoHalfExtent"].get<float>();
         m_owner->m_viewportWindow->requestUpdate();
+        return true;
+    }
+
+    bool PilotCamera(entt::entity camera, std::string& outError) override
+    {
+        EditorContext* ctx = Context();
+        if (!ctx || !m_owner->m_engine) { outError = "Viewport camera is unavailable"; return false; }
+        if (camera != entt::null) {
+            Scene* scene = ctx->GetActiveScene();
+            if (!scene || !scene->GetRegistry().all_of<CameraComponent>(camera)) { outError = "Not a camera"; return false; }
+            ctx->SelectEntity(camera); // Auto Key keys the selection
+        }
+        m_owner->updateFramingGuides();
+        m_owner->m_engine->SetPilotCamera(camera);
         return true;
     }
 
@@ -789,11 +863,86 @@ public:
         return m_owner->m_engine->GetFrameRenderer()->RequestFrameCapture(outError);
     }
 
+    Automation::Json GetRendererDiagnostics(bool detailed) const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? renderer->DescribeState(detailed) : Automation::Json{{"available", false}};
+    }
+    std::uint64_t RenderedFrameCount() const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? renderer->RenderedFrameCount() : 0;
+    }
+    Automation::Json GetRendererProfile(std::uint64_t firstFrame, std::uint64_t frameCount) const override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        return renderer ? renderer->SummarizeProfile(firstFrame, frameCount)
+                        : Automation::Json{{"available", false}};
+    }
+    bool SetRendererVisibilityMode(std::string_view mode, std::string& outError) override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        if (!renderer) {
+            outError = "RendererUnavailable: no initialized renderer";
+            return false;
+        }
+        Hephaestus::VisibilityMode parsed;
+        if (!Hephaestus::ParseVisibilityMode(std::string(mode).c_str(), parsed)) {
+            outError = "mode must be off, linear or spatial";
+            return false;
+        }
+        Hephaestus::RendererOptimizations optimizations = renderer->GetOptimizations();
+        optimizations.visibility = parsed;
+        renderer->SetOptimizations(optimizations);
+        return true;
+    }
+    bool SetRendererInstancing(bool enabled, std::string& outError) override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        if (!renderer) {
+            outError = "RendererUnavailable: no initialized renderer";
+            return false;
+        }
+        Hephaestus::RendererOptimizations optimizations = renderer->GetOptimizations();
+        optimizations.instancing = enabled;
+        renderer->SetOptimizations(optimizations);
+        return true;
+    }
+    bool SetRendererMaterialCache(bool enabled, std::string& outError) override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        if (!renderer) {
+            outError = "RendererUnavailable: no initialized renderer";
+            return false;
+        }
+        Hephaestus::RendererOptimizations optimizations = renderer->GetOptimizations();
+        optimizations.materialCache = enabled;
+        renderer->SetOptimizations(optimizations);
+        return true;
+    }
+    bool SetRendererShadowCulling(std::string_view mode, std::string& outError) override
+    {
+        auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
+        if (!renderer) {
+            outError = "RendererUnavailable: no initialized renderer";
+            return false;
+        }
+        Hephaestus::VisibilityMode parsed;
+        if (!Hephaestus::ParseVisibilityMode(std::string(mode).c_str(), parsed)) {
+            outError = "mode must be off, linear or spatial";
+            return false;
+        }
+        Hephaestus::RendererOptimizations optimizations = renderer->GetOptimizations();
+        optimizations.shadowCulling = parsed;
+        renderer->SetOptimizations(optimizations);
+        return true;
+    }
+
     bool PollViewportCapture(ViewportPixels& pixels, std::string& outError) override
     {
         auto* renderer = m_owner->m_engine ? m_owner->m_engine->GetFrameRenderer() : nullptr;
         if (!renderer) { outError = "ViewportUnavailable"; return true; }
-        EngineFrameRenderer::FrameCapture frame;
+        Hephaestus::RendererFrameCapture frame;
         if (!renderer->PollFrameCapture(frame, outError)) return false;
         pixels.width = frame.width;
         pixels.height = frame.height;
@@ -852,6 +1001,10 @@ public:
             return false;
         }
         m_owner->m_engine->StartPlayMode();
+        if (!m_owner->m_engine->IsPlaying()) {
+            outError = "Play Mode did not start";
+            return false;
+        }
         return true;
     }
 
@@ -1126,6 +1279,8 @@ public:
         build.enableRuntimeAutomation = request.enableRuntimeAutomation;
         build.validateFirst = true;
         build.engineVersion = Tools::VersionInfo::EngineVersion().toStdString();
+        build.prepareTexture = PackagedTexturePreparer(build.projectRoot);
+        if (m_owner->m_projectSettingsManager) ApplySourceSettings(build, *m_owner->m_projectSettingsManager);
 
         {
             std::lock_guard<std::mutex> lock(m_buildMutex);
@@ -1300,11 +1455,14 @@ void EditorMainWindow::SetupAutomation()
     Automation::RegisterAssetAutomation(*m_automationService);
     Automation::RegisterMaterialAutomation(*m_automationService);
     Automation::RegisterCharacterAutomation(*m_automationService);
+    Automation::RegisterAnimationAutomation(*m_automationService);
     Automation::RegisterScriptAutomation(*m_automationService);
     Automation::RegisterUIAutomation(*m_automationService);
     Automation::RegisterPhysicsAutomation(*m_automationService);
     Automation::RegisterConstructionAutomation(*m_automationService);
     Automation::RegisterRuntimeCapture(*m_automationService);
+    Automation::RegisterRendererDiagnostics(*m_automationService);
+    Automation::RegisterRenderStats(*m_automationService);
     Automation::RegisterBuildAutomation(*m_automationService);
     Automation::RegisterTestAutomation(*m_automationService);
     m_firstPartyContext = std::make_unique<FirstPartyContext>(this);
@@ -1834,14 +1992,18 @@ void EditorMainWindow::setupTopToolbar()
             { EditorMode::Default, "layout", QT_TR_NOOP("Default"), QT_TR_NOOP("Hierarchy, viewport, Inspector, Content Browser and Console") },
             { EditorMode::Artist, "paint", QT_TR_NOOP("Artist"), QT_TR_NOOP("Viewport first, tools on a rail, large thumbnails") },
             { EditorMode::Programmer, "code", QT_TR_NOOP("Programmer"), QT_TR_NOOP("Project files, viewport, Inspector, Console and build output") },
+            { EditorMode::Animation, "keyframe", QT_TR_NOOP("Animation"), QT_TR_NOOP("Viewport, Hierarchy and Inspector over a full-width Sequencer") },
         };
+        // With its labels the header needs 1510 pixels, more than a laptop at 150% has.
+        // shortcut: decided once from the screen the editor starts on, follow the window if people report a cramped header
+        const bool iconsOnly = screen()->availableSize().width() < 1600;
         for (const auto& entry : modes) {
             auto* button = new QToolButton(modeSwitch);
             button->setObjectName(QStringLiteral("ModeButton"));
             button->setIcon(Theme::Icon(QString::fromLatin1(entry.icon)));
             button->setText(tr(entry.label));
-            button->setToolTip(tr(entry.tip));
-            button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            button->setToolTip(iconsOnly ? tr(entry.label) + QStringLiteral(": ") + tr(entry.tip) : tr(entry.tip));
+            button->setToolButtonStyle(iconsOnly ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
             button->setCheckable(true);
             button->setFocusPolicy(Qt::NoFocus);
             m_modeButtons->addButton(button, static_cast<int>(entry.mode));
@@ -2190,6 +2352,16 @@ void EditorMainWindow::setupTopToolbar()
     }
 
     m_topToolbar->addSeparator()->setObjectName(QStringLiteral("PluginToolbarSlot"));
+}
+
+// The widest and tallest panels scroll in a small dock. Without this the whole window could not be smaller than they are.
+static QScrollArea* ScrollWhenSmall(QWidget* panel)
+{
+    auto* area = new QScrollArea(panel->parentWidget());
+    area->setFrameShape(QFrame::NoFrame);
+    area->setWidgetResizable(true);
+    area->setWidget(panel);
+    return area;
 }
 
 void EditorMainWindow::setupDockWidgets()
@@ -2691,9 +2863,31 @@ void EditorMainWindow::setupDockWidgets()
     // Position (large range)
     QWidget* posRow = createVec3Row(m_posX, m_posY, m_posZ, -100000.0, 100000.0, 0.1, 3, 0.0);
     transformLayout->addRow(tr("Position"), posRow);
+    auto selectedEntity = [this]() {
+        auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr;
+        return ctx ? ctx->GetSelectedEntity() : entt::null;
+    };
+    AttachKeyDiamond(posRow, selectedEntity, "Transform.position");
+    {
+        // One diamond for position, rotation and scale together.
+        auto* keyAll = new QWidget();
+        auto* keyAllLayout = new QHBoxLayout(keyAll);
+        keyAllLayout->setContentsMargins(0, 0, 0, 0);
+        keyAllLayout->setSpacing(6);
+        auto* diamond = new KeyDiamond(selectedEntity, std::vector<std::string>{"Transform.position", "Transform.rotation", "Transform.scale"},
+                                       keyAll);
+        auto* text = new QLabel(tr("Position, rotation and scale together"), keyAll);
+        text->setObjectName(QStringLiteral("HintLabel"));
+        keyAllLayout->addWidget(diamond);
+        keyAllLayout->addWidget(text, 1);
+        keyAll->setToolTip(tr("Key the whole transform at the Sequencer's playhead (the K shortcut does the same)"));
+        transformLayout->insertRow(0, tr("Keys"), keyAll);
+    }
     
     // Rotation (degrees)
-    QWidget* rotRow = createVec3Row(m_rotX, m_rotY, m_rotZ, -360.0, 360.0, 1.0, 2, 0.0);
+    // Wide range: a Spin rotation keys whole turns (720 is two).
+    QWidget* rotRow = createVec3Row(m_rotX, m_rotY, m_rotZ, -36000.0, 36000.0, 1.0, 2, 0.0);
+    AttachKeyDiamond(rotRow, selectedEntity, "Transform.rotation");
     m_rotX->setSuffix(QString::fromUtf8("\xC2\xB0"));
     m_rotY->setSuffix(QString::fromUtf8("\xC2\xB0"));
     m_rotZ->setSuffix(QString::fromUtf8("\xC2\xB0"));
@@ -2707,6 +2901,7 @@ void EditorMainWindow::setupDockWidgets()
     uniformScaleBtn->setProperty("quiet", true);
     QWidget* scaleRow = createVec3Row(m_scaleX, m_scaleY, m_scaleZ, 0.001, 10000.0, 0.1, 3, 1.0, uniformScaleBtn);
     transformLayout->addRow(tr("Scale"), scaleRow);
+    AttachKeyDiamond(scaleRow, selectedEntity, "Transform.scale");
 
     auto bindUniformScale = [this](QDoubleSpinBox* x, QDoubleSpinBox* y, QDoubleSpinBox* z,
                                    QToolButton* uniformScaleBtn) {
@@ -2844,6 +3039,7 @@ void EditorMainWindow::setupDockWidgets()
     m_characterEditorManager = std::make_unique<CharacterEditorManager>(this, this);
 
     // Connect asset browser to actions
+    connect(m_assetBrowser, &AssetBrowserWidget::selectionChanged, this, &EditorMainWindow::showAssetInspector);
     connect(m_assetBrowser, &AssetBrowserWidget::assetOpenRequested,
             this, [this](const QString& relativePath) {
                 m_assetActions->Open(relativePath);
@@ -2888,7 +3084,7 @@ void EditorMainWindow::setupDockWidgets()
 
                 // Check if mesh is already in the library, or load it
                 std::string normalizedKey = meshPath.lexically_normal().generic_string();
-                size_t meshHandle = frameRenderer->GetMeshHandle(normalizedKey);
+                size_t meshHandle = frameRenderer->Meshes().GetMeshHandle(normalizedKey);
 
                 if (meshHandle == SIZE_MAX) {
                     // Try loading the mesh
@@ -2917,7 +3113,7 @@ void EditorMainWindow::setupDockWidgets()
                     std::string relativeKey = std::filesystem::path(relativePath.toStdString())
                                                   .lexically_normal().generic_string();
                     if (relativeKey != normalizedKey) {
-                        frameRenderer->AddMeshAlias(relativeKey, meshHandle);
+                        frameRenderer->Meshes().AddMeshAlias(relativeKey, meshHandle);
                     }
                     // Also register the project-root-relative key
                     std::string projectRelKey = relativeKey;
@@ -2925,7 +3121,7 @@ void EditorMainWindow::setupDockWidgets()
                         projectRelKey = "assets/" + projectRelKey;
                     }
                     if (projectRelKey != normalizedKey && projectRelKey != relativeKey) {
-                        frameRenderer->AddMeshAlias(projectRelKey, meshHandle);
+                        frameRenderer->Meshes().AddMeshAlias(projectRelKey, meshHandle);
                     }
                 }
 
@@ -2952,7 +3148,7 @@ void EditorMainWindow::setupDockWidgets()
                 }
 
                 // Configure MeshRenderer
-                MeshGPU* meshGPU = frameRenderer->GetMesh(meshHandle);
+                MeshGPU* meshGPU = frameRenderer->Meshes().GetMesh(meshHandle);
                 int subCount = (meshGPU && !meshGPU->submeshes.empty())
                     ? static_cast<int>(meshGPU->submeshes.size()) : 1;
                 AABB bounds = meshGPU ? meshGPU->bounds : AABB{};
@@ -3133,10 +3329,104 @@ void EditorMainWindow::setupDockWidgets()
         m_searchPanel->FocusSearch();
     });
 
+    m_sequencerDock = new QDockWidget(tr("Sequencer"), this);
+    m_sequencerDock->setObjectName("SequencerDock");
+    m_sequencerPanel = new SequencerPanel(
+        [this]() { return m_engine ? m_engine->GetEditorContext() : nullptr; },
+        [this]() { return m_engine && (m_engine->IsPlaying() || m_engine->IsPaused()); },
+        m_sequencerDock);
+    m_sequencerPanel->onComponentsChanged = [this]() {
+        QMetaObject::invokeMethod(this, [this]() {
+            refreshDetailsPanel();
+            rebuildOutliner();
+        }, Qt::QueuedConnection);
+    };
+    m_sequencerPanel->onSelectEntity = [this](entt::entity entity) {
+        if (auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr) {
+            ctx->SelectEntity(entity);
+            refreshDetailsPanel();
+        }
+    };
+    if (SequencerDocument* doc = m_sequencerPanel->Document()) {
+        connect(doc, &SequencerDocument::opened, this, &EditorMainWindow::updateFramingGuides);
+        // Sequencer edits push undo steps without an editor mutation: enable Undo (Ctrl+Z) for them.
+        connect(doc, &SequencerDocument::assetChanged, this, &EditorMainWindow::updateUndoRedoActions);
+        connect(doc, &SequencerDocument::assetChanged, this, &EditorMainWindow::updateFramingGuides);
+        // Recording a camera move flies the recorded camera with the viewport camera.
+        doc->viewportCamera = [this](Vec3& position, float& yaw, float& pitch) {
+            if (!m_engine || !m_engine->GetCameraController()) return false;
+            const auto* camera = m_engine->GetCameraController();
+            position = Vec3(camera->positionX, camera->positionY, camera->positionZ);
+            yaw = camera->yawDeg;
+            pitch = camera->pitchDeg;
+            return true;
+        };
+        // The selected object's motion trail: a line through every frame, a tick per frame and a dot at each key.
+        connect(doc, &SequencerDocument::trailChanged, this, [this, doc]() {
+            if (!m_engine) return;
+            std::vector<Vec3> positions;
+            std::vector<bool> keyed;
+            doc->MotionTrail(positions, keyed);
+            std::vector<EditorDebugLine> lines;
+            std::vector<EditorDebugPoint> points;
+            const Vec3 line(0.45f, 0.75f, 1.0f), tick(0.7f, 0.85f, 1.0f), key(1.0f, 0.6f, 0.15f);
+            for (size_t i = 0; i < positions.size(); ++i) {
+                if (i > 0) lines.push_back({positions[i - 1], positions[i], line});
+                points.push_back({positions[i], keyed[i] ? key : tick, keyed[i] ? 0.3f : 0.08f});
+            }
+            if (doc->TrailDragging()) points.push_back({doc->TrailDragPosition(), Vec3(1.0f, 0.95f, 0.3f), 0.4f});
+            m_engine->SetMotionTrail(std::move(lines), std::move(points));
+        });
+
+    }
+    m_sequencerPanel->chooseAssetFile = [this](const QString& title, const QString& filter, bool save) -> QString {
+        if (!m_projectContext) return {};
+        const QString root = QString::fromStdString(m_projectContext->GetProjectRootDir());
+        const QString start = root + QStringLiteral("/assets");
+        const QString file = save ? QFileDialog::getSaveFileName(this, title, start, filter)
+                                  : QFileDialog::getOpenFileName(this, title, start, filter);
+        if (file.isEmpty()) return {};
+        const std::string portable = AssetPathPolicy::ToPortableKey(m_projectContext->GetProjectRootDir(), file.toStdString());
+        if (portable.rfind("assets/", 0) != 0) {
+            QMessageBox::warning(this, title, tr("Animation assets must be inside the project's assets folder."));
+            return {};
+        }
+        return QString::fromStdString(portable);
+    };
+    {
+        // Scrubbing and keying change values on the scene: show them in the Inspector, at most every 50 ms.
+        auto* refresh = new QTimer(this);
+        refresh->setSingleShot(true);
+        refresh->setInterval(50);
+        connect(refresh, &QTimer::timeout, this, [this]() {
+            for (ComponentInspector* inspector : m_componentInspectors) inspector->Refresh();
+            if (m_animatableCard) m_animatableCard->Refresh();
+            syncTransformFieldsFromScene();
+        });
+        SequencerDocument* doc = m_sequencerPanel->Document();
+        doc->audio = [this]() { return m_engine ? m_engine->GetAudioEngine() : nullptr; };
+        connect(doc, &SequencerDocument::timeChanged, refresh, qOverload<>(&QTimer::start));
+        connect(doc, &SequencerDocument::assetChanged, refresh, qOverload<>(&QTimer::start));
+        connect(doc, &SequencerDocument::stateChanged, refresh, qOverload<>(&QTimer::start));
+    }
+    m_sequencerDock->setWidget(ScrollWhenSmall(m_sequencerPanel));
+    InstallDockTitleBar(m_sequencerDock);
+    addDockWidget(Qt::BottomDockWidgetArea, m_sequencerDock);
+    tabifyDockWidget(m_assetBrowserDock, m_sequencerDock);
+    m_assetBrowserDock->raise();
+
+    m_cameraDock = new QDockWidget(tr("Cameras"), this);
+    m_cameraDock->setObjectName("CameraDock");
+    m_cameraPanel = new CameraPanel([this]() { return m_engine.get(); }, m_cameraDock);
+    m_cameraDock->setWidget(m_cameraPanel);
+    InstallDockTitleBar(m_cameraDock);
+    addDockWidget(Qt::RightDockWidgetArea, m_cameraDock);
+    m_cameraDock->hide();
+
     m_debuggerDock = new QDockWidget(tr("Debugger"), this);
     m_debuggerDock->setObjectName("DebuggerDock");
     m_debuggerPanel = new DebuggerPanel(m_debuggerDock);
-    m_debuggerDock->setWidget(m_debuggerPanel);
+    m_debuggerDock->setWidget(ScrollWhenSmall(m_debuggerPanel));
     InstallDockTitleBar(m_debuggerDock);
     addDockWidget(Qt::BottomDockWidgetArea, m_debuggerDock);
     m_debuggerDock->hide();
@@ -3192,6 +3482,8 @@ void EditorMainWindow::setupDockWidgets()
         viewMenu->addAction(m_codeEditorDock->toggleViewAction());
         viewMenu->addAction(m_searchDock->toggleViewAction());
         viewMenu->addAction(m_debuggerDock->toggleViewAction());
+        viewMenu->addAction(m_sequencerDock->toggleViewAction());
+        viewMenu->addAction(m_cameraDock->toggleViewAction());
         
         // Viewport rendering toggles are added after engine initialization
         // (see setupViewportRenderingToggles called from initializeEngine)
@@ -3351,6 +3643,10 @@ void EditorMainWindow::setupCentralWidget()
         m_viewModeLitAction = shadingMenu->addAction(tr("Lit"));
         m_viewModeUnlitAction = shadingMenu->addAction(tr("Unlit"));
         m_viewModeWireframeAction = shadingMenu->addAction(tr("Wireframe"));
+        QAction* levelsAction = shadingMenu->addAction(tr("Simpler Versions"));
+        levelsAction->setCheckable(true);
+        levelsAction->setToolTip(tr("Colours each model by the version drawn: grey is the original, green to red the "
+                                    "simpler ones; a blue tint means it draws with surface detail."));
         m_viewModeLitAction->setCheckable(true);
         m_viewModeUnlitAction->setCheckable(true);
         m_viewModeWireframeAction->setCheckable(true);
@@ -3360,6 +3656,17 @@ void EditorMainWindow::setupCentralWidget()
         shadingGroup->addAction(m_viewModeLitAction);
         shadingGroup->addAction(m_viewModeUnlitAction);
         shadingGroup->addAction(m_viewModeWireframeAction);
+        shadingGroup->addAction(levelsAction);
+        QAction* lightCostAction = shadingMenu->addAction(tr("Light Cost"));
+        lightCostAction->setCheckable(true);
+        lightCostAction->setToolTip(tr("Colours each surface by how many lights reach it: blue few, green and yellow "
+                                       "more, red 16 or more. Shrink ranges where it runs red."));
+        shadingGroup->addAction(lightCostAction);
+        connect(lightCostAction, &QAction::triggered, this, [this]() {
+            m_viewModeBtn->setText(tr("Light Cost"));
+            if (auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr) ctx->GetViewportSettings().shadingMode = 4;
+            statusBar()->showMessage(tr("Shading: Light Cost"), 2000);
+        });
         m_viewModeBtn->setMenu(shadingMenu);
 
         auto applyShadingMode = [this](int mode, const QString& label) {
@@ -3379,7 +3686,96 @@ void EditorMainWindow::setupCentralWidget()
         connect(m_viewModeWireframeAction, &QAction::triggered, this, [applyShadingMode]() {
             applyShadingMode(2, QObject::tr("Wireframe"));
         });
+        connect(levelsAction, &QAction::triggered, this, [applyShadingMode]() {
+            applyShadingMode(3, QObject::tr("Simpler Versions"));
+        });
     }
+
+    m_qualityBtn = new QToolButton(m_viewportToolbar);
+    m_qualityBtn->setAutoRaise(true);
+    m_qualityBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_qualityBtn->setPopupMode(QToolButton::InstantPopup);
+    m_qualityBtn->setToolTip(tr("Quality profile previewed in the viewport for this session. The project's default and "
+                                "what each profile turns on are in Project Settings > Graphics."));
+    {
+        auto* qualityMenu = new QMenu(m_qualityBtn);
+        auto* qualityGroup = new QActionGroup(qualityMenu);
+        qualityGroup->setExclusive(true);
+        for (const char* profile : kQualityProfiles) {
+            QString label = QString::fromLatin1(profile);
+            label[0] = label[0].toUpper();
+            QAction* action = qualityMenu->addAction(label);
+            action->setCheckable(true);
+            action->setData(QString::fromLatin1(profile));
+            qualityGroup->addAction(action);
+            m_qualityActions.push_back(action);
+            connect(action, &QAction::triggered, this, [this, profile]() { applyGraphicsSettings(profile); });
+        }
+        // How Play draws: the scene at a lower resolution and which upscaler builds the full picture. The editing
+        // viewport always draws at full size (its gizmos and picking need it).
+        qualityMenu->addSeparator();
+        QMenu* resolutionMenu = qualityMenu->addMenu(tr("Resolution in Play"));
+        auto* resolutionGroup = new QActionGroup(resolutionMenu);
+        const char* modeLabels[] = {"Native", "Native + anti-aliasing", "Quality (67%)", "Balanced (58%)",
+                                    "Performance (50%)", "Dynamic"};
+        for (int m = 0; m < 6; ++m) { // as UpscalingModes()
+            QAction* action = resolutionMenu->addAction(tr(modeLabels[m]));
+            action->setCheckable(true);
+            resolutionGroup->addAction(action);
+            m_upscaleModeActions.push_back(action);
+            connect(action, &QAction::triggered, this, [this, m]() {
+                nlohmann::json settings = nlohmann::json::object();
+                SetUpscalingMode(settings, UpscalingModes()[static_cast<size_t>(m)]);
+                if (m_engine) m_engine->PreviewGraphicsOverrides(settings);
+                refreshUpscaleMenu();
+            });
+        }
+        QMenu* upscalerMenu = qualityMenu->addMenu(tr("Upscaler in Play"));
+        auto* upscalerGroup = new QActionGroup(upscalerMenu);
+        const char* upscalerLabels[] = {"Hephaestus", "AMD FSR 1", "AMD FSR 3.1"};
+        for (int u = 0; u < 3; ++u) {
+            QAction* action = upscalerMenu->addAction(tr(upscalerLabels[u]));
+            action->setCheckable(true);
+            upscalerGroup->addAction(action);
+            m_upscalerActions.push_back(action);
+            connect(action, &QAction::triggered, this, [this, u]() {
+                if (m_engine) m_engine->PreviewGraphicsOverrides({{"upscaler", u}});
+                refreshUpscaleMenu();
+            });
+        }
+        // A/B comparison: hold the reference (the original geometry; native resolution in Play) while the action is
+        // on, and flip back and forth with the \ key to see what optimisation and upscaling change.
+        qualityMenu->addSeparator();
+        QAction* compareAction = qualityMenu->addAction(tr("Compare With Original"));
+        compareAction->setCheckable(true);
+        compareAction->setShortcut(QKeySequence(Qt::Key_Backslash));
+        compareAction->setShortcutContext(Qt::WindowShortcut);
+        addAction(compareAction);
+        compareAction->setToolTip(tr("Shows every model at its original geometry and, in Play, the scene at native "
+                                     "resolution. Toggle it (\\) to compare with the optimised picture."));
+        connect(compareAction, &QAction::toggled, this, [this](bool on) {
+            auto* renderer = m_engine ? m_engine->GetFrameRenderer() : nullptr;
+            if (!renderer) return;
+            if (on) {
+                RendererQualitySettings original = renderer->GetQuality();
+                original.meshDetailError = 0.0;
+                original.renderScale = 1.0;
+                original.dynamicResolution = false;
+                m_compared = {renderer->GetQuality(), original};
+                renderer->SetQuality(original);
+                statusBar()->showMessage(tr("Comparing: original geometry, native resolution"));
+            } else {
+                // Settings changed meanwhile (another profile, Play stopped) stay as they are.
+                if (renderer->GetQuality() == m_compared.second) renderer->SetQuality(m_compared.first);
+                statusBar()->showMessage(tr("Comparing: optimised"), 2000);
+            }
+            refreshUpscaleMenu();
+        });
+        connect(qualityMenu, &QMenu::aboutToShow, this, [this]() { refreshUpscaleMenu(); });
+        m_qualityBtn->setMenu(qualityMenu);
+    }
+    tbLayout->addWidget(m_qualityBtn);
+    updateQualityButton();
 
     auto makeSep = [this]() {
         auto* sep = new QFrame(m_viewportToolbar);
@@ -3430,8 +3826,30 @@ void EditorMainWindow::setupCentralWidget()
         connect(action, &QAction::toggled, overlay, &QToolButton::setChecked);
         connect(overlay, &QToolButton::toggled, action, &QAction::setChecked);
     }
+    QAction* cameraPreview = showMenu->addAction(tr("Selected camera preview"));
+    cameraPreview->setCheckable(true);
+    cameraPreview->setChecked(true);
+    connect(cameraPreview, &QAction::toggled, this, [this](bool enabled) {
+        if (m_engine) m_engine->SetSelectedCameraPreviewEnabled(enabled);
+    });
     showBtn->setMenu(showMenu);
     tbLayout->addWidget(showBtn);
+
+    m_pilotBtn = new QToolButton(m_viewportToolbar);
+    m_pilotBtn->setObjectName(QStringLiteral("StripDropdown"));
+    m_pilotBtn->setText(tr("Pilot"));
+    m_pilotBtn->setCheckable(true);
+    m_pilotBtn->setToolTip(tr("Look through the selected camera and move it by flying the view, with its framing guides. "
+                              "With Auto Key on in the Sequencer, each move becomes a key."));
+    connect(m_pilotBtn, &QToolButton::toggled, this, [this](bool on) { setPilotCamera(on); });
+    QAction* guides = showMenu->addAction(tr("Framing guides while piloting"));
+    guides->setCheckable(true);
+    guides->setChecked(true);
+    connect(guides, &QAction::toggled, this, [this](bool on) {
+        m_pilotGuides = on;
+        updateFramingGuides();
+    });
+    tbLayout->addWidget(m_pilotBtn);
 
     auto* cameraIcon = new QLabel(m_viewportToolbar);
     cameraIcon->setPixmap(Theme::Icon(QStringLiteral("camera"), Theme::IconTone::Muted).pixmap(QSize(16, 16), devicePixelRatioF()));
@@ -3522,10 +3940,12 @@ void EditorMainWindow::setupCentralWidget()
 
         m_overlayFpsLabel       = new QLabel(tr("FPS 0.0"), statsFrame);
         m_overlayDrawCallsLabel = new QLabel(tr("Draw 0"),  statsFrame);
+        m_overlayGpuLabel       = new QLabel(tr("GPU --"),  statsFrame);
         m_overlayRamLabel       = new QLabel(tr("RAM --"),  statsFrame);
         m_overlaySceneLabel     = new QLabel(tr("Entities 0 | Meshes 0 | Lights 0 | Tris 0"), statsFrame);
         statsLayout->addWidget(m_overlayFpsLabel);
         statsLayout->addWidget(m_overlayDrawCallsLabel);
+        statsLayout->addWidget(m_overlayGpuLabel);
         statsLayout->addWidget(m_overlayRamLabel);
         statsLayout->addWidget(m_overlaySceneLabel);
         oLayout->addWidget(statsFrame);
@@ -3644,12 +4064,35 @@ void EditorMainWindow::updateSystemUsage()
     m_statusCpu->setText(cpu >= 0.0 ? tr("CPU %1%").arg(cpu, 0, 'f', 1) : tr("CPU --"));
     const double gpu = m_systemUsage->GpuPercent();
     m_statusGpu->setText(gpu >= 0.0 ? tr("GPU %1%").arg(gpu, 0, 'f', 0) : tr("GPU --"));
+    // Models whose simpler versions and surface detail are being prepared in the background.
+    const size_t optimising = m_engine && m_engine->GetFrameRenderer() ? m_engine->GetFrameRenderer()->Meshes().PendingPreparations() : 0;
+    static size_t lastOptimising = 0;
+    if (optimising < lastOptimising) {
+        for (ComponentInspector* inspector : m_componentInspectors) inspector->Refresh(); // show what finished
+    }
+    lastOptimising = optimising;
+    if (optimising > 0) {
+        statusBar()->showMessage(tr("Optimising %n model(s) in the background", nullptr, static_cast<int>(optimising)), 1500);
+    }
 }
 
 bool EditorMainWindow::initializeEngine()
 {
     EngineLog::Info("initializeEngine: creating QtEditorEngine");
     m_engine = std::make_unique<QtEditorEngine>(this);
+    if (SequencerDocument* doc = m_sequencerPanel ? m_sequencerPanel->Document() : nullptr) {
+        // Key dots on the motion trail can be dragged in the viewport to reshape the path (position keys).
+        m_engine->viewportDrag = [doc](int phase, float x, float y, float width, float height, const Mat4& viewProj,
+                                       const Vec3& rayOrigin, const Vec3& rayDirection) {
+            if (phase == 0) return doc->BeginTrailDrag(viewProj, x, y, width, height, rayDirection);
+            if (phase == 1) doc->DragTrailKey(rayOrigin, rayDirection);
+            else doc->EndTrailDrag(true);
+            return true;
+        };
+    }
+    m_engine->SetBeforePlayCallback([this]() {
+        if (m_sequencerPanel) m_sequencerPanel->EndPreview();
+    });
     if (auto* context = m_engine->GetEditorContext()) {
         const bool snapDefault = m_engineSettingsManager.Value(
             QStringLiteral("engine.editor.gridSnappingDefault")).toBool();
@@ -3696,6 +4139,7 @@ bool EditorMainWindow::initializeEngine()
             this, &EditorMainWindow::onPresentationTargetChanged);
     connect(m_engine.get(), &QtEditorEngine::playStateChanged,
             this, [this](bool playing, bool paused) {
+        if (m_automationBackend) m_automationBackend->UpdatePlayState(m_engine->GetPlayState());
         if (m_debuggerPanel && !LuaDebugger::Instance().IsPaused()) m_debuggerPanel->ShowRunning(playing);
         if (m_playAction)  m_playAction->setChecked(playing);
         if (m_pauseAction) {
@@ -3713,8 +4157,8 @@ bool EditorMainWindow::initializeEngine()
         }
         if (m_runtimeUIOverlay) {
             const auto& runtimeUICommands = m_engine->GetRuntimeUIDrawCommands();
-            const bool showUI = (playing || paused) && !runtimeUICommands.empty() &&
-                                !m_engine->IsPresentingToPlayWindow();
+            // While editing, only a cinematic preview draws here (letterbox, titles, guides).
+            const bool showUI = !runtimeUICommands.empty() && !m_engine->IsPresentingToPlayWindow();
             m_runtimeUIOverlay->setVisible(showUI);
             m_runtimeUIOverlay->SetMouseEventsEnabled(
                 showUI && m_engine->IsRuntimeUICursorMode());
@@ -3753,10 +4197,12 @@ void EditorMainWindow::setupEditorCallbacks()
 
     // When scene changes, rebuild outliner
     ctx->SetSceneChangedCallback([this]() {
-        rebuildOutliner();
         clearDetailsPanel();
         updateWindowTitle();
+        // Hidden/locked state first, so the outliner is built once with it (it used to be built twice per open).
         loadEditorViewState();
+        Hephaestus::SceneLifecycleStage stage("outliner");
+        rebuildOutliner();
     });
 
     // When selection changes, refresh details
@@ -3781,8 +4227,7 @@ void EditorMainWindow::setupEditorCallbacks()
             this, [this]() {
                 rebuildOutliner();
                 refreshDetailsPanel();
-            },
-            Qt::UniqueConnection);
+            });
     connect(m_engine.get(), &QtEditorEngine::deleteSelectionRequested,
             this, &EditorMainWindow::deleteSelectedEntities,
             Qt::UniqueConnection);
@@ -3820,18 +4265,55 @@ void EditorMainWindow::setupEditorCallbacks()
                     m_measureReadout->setText(summary);
                     m_measureReadout->setVisible(!summary.isEmpty());
                 }
-            },
-            Qt::UniqueConnection);
+            });
     connect(m_engine.get(), &QtEditorEngine::viewportContextMenuRequested,
             this, &EditorMainWindow::showViewportContextMenu,
             Qt::UniqueConnection);
+    connect(m_engine.get(), &QtEditorEngine::pilotCameraChanged, this, [this]() {
+        const bool piloting = m_engine && m_engine->PilotCamera() != entt::null;
+        if (m_pilotBtn) {
+            const QSignalBlocker block(m_pilotBtn);
+            m_pilotBtn->setChecked(piloting);
+        }
+        statusBar()->showMessage(piloting ? tr("Piloting the camera: fly the view to move it; press Pilot again to stop.")
+                                          : tr("Stopped piloting"), 3000);
+    });
     connect(m_engine.get(), &QtEditorEngine::cameraSpeedChanged,
             this, [this](float speed) {
                 statusBar()->showMessage(
                     tr("Viewport camera speed: %1").arg(speed, 0, 'f', 2),
                     1500);
-            },
-            Qt::UniqueConnection);
+            });
+}
+
+void EditorMainWindow::setPilotCamera(bool on)
+{
+    if (!m_engine) return;
+    entt::entity camera = entt::null;
+    if (on) {
+        EditorContext* ctx = m_engine->GetEditorContext();
+        Scene* scene = ctx && ctx->HasActiveScene() ? ctx->GetActiveScene() : nullptr;
+        const auto selected = ctx ? ctx->GetSelectedEntities() : std::vector<entt::entity>{};
+        if (scene && selected.size() == 1 && scene->GetRegistry().all_of<CameraComponent>(selected.front())) {
+            camera = selected.front();
+        } else {
+            statusBar()->showMessage(tr("Select one camera to pilot."), 3000);
+        }
+    }
+    updateFramingGuides();
+    m_engine->SetPilotCamera(camera);
+    if (on && camera == entt::null && m_pilotBtn) {
+        const QSignalBlocker block(m_pilotBtn);
+        m_pilotBtn->setChecked(false);
+    }
+}
+
+void EditorMainWindow::updateFramingGuides()
+{
+    if (!m_engine) return;
+    // The open sequence's letterbox is the frame the shot is composed in.
+    const SequencerDocument* doc = m_sequencerPanel ? m_sequencerPanel->Document() : nullptr;
+    m_engine->SetFramingGuides(m_pilotGuides, doc && doc->IsOpen() ? doc->Asset().letterbox : 0.0f);
 }
 
 void EditorMainWindow::setupViewportRenderingToggles()
@@ -3871,6 +4353,7 @@ void EditorMainWindow::setupViewportRenderingToggles()
     addToggle(tr("Selection Outline"), vs.showSelectionOutline);
     addToggle(tr("Skybox"), vs.showSkybox);
     addToggle(tr("Light Billboards"), vs.showLightBillboards);
+    addToggle(tr("GI Probes"), vs.showGIProbes);
     QAction* statsAction = viewportMenu->addAction(tr("Statistics"));
     statsAction->setCheckable(true);
     statsAction->setChecked(m_viewStatsBtn && m_viewStatsBtn->isChecked());
@@ -3900,8 +4383,8 @@ void EditorMainWindow::onViewportReady()
 
         // Gate Wireframe shading on device/pipeline capability
         if (m_viewModeWireframeAction) {
-            const bool wireOk = m_engine->GetFrameRenderer()
-                && m_engine->GetFrameRenderer()->SupportsWireframe();
+            const bool wireOk = m_engine->GetRendererEditorFeatures()
+                && m_engine->GetRendererEditorFeatures()->SupportsWireframe();
             m_viewModeWireframeAction->setEnabled(wireOk);
             if (!wireOk) {
                 m_viewModeWireframeAction->setToolTip(tr("Wireframe requires GPU fillModeNonSolid support"));
@@ -3951,6 +4434,7 @@ void EditorMainWindow::onFrameRendered(float dt)
 {
     m_lastDt = dt;
     m_frameCount++;
+    if (m_cameraPanel) m_cameraPanel->OnFrameRendered();
 
     if (m_runtimeUIOverlay && m_engine) {
         if (m_viewportContainer) {
@@ -3959,13 +4443,12 @@ void EditorMainWindow::onFrameRendered(float dt)
                 QRect(globalTopLeft, m_viewportContainer->size()));
         }
         const auto& runtimeUICommands = m_engine->GetRuntimeUIDrawCommands();
-        const bool showRuntimeUI = (m_engine->IsPlaying() || m_engine->IsPaused()) &&
-                                   !runtimeUICommands.empty() && !m_engine->IsPresentingToPlayWindow();
+        const bool showRuntimeUI = !runtimeUICommands.empty() && !m_engine->IsPresentingToPlayWindow();
         m_runtimeUIOverlay->setVisible(showRuntimeUI);
         // Only route mouse to the overlay in UI cursor mode (menus). Game/FPS
         // cursor capture must keep events on the viewport.
         m_runtimeUIOverlay->SetMouseEventsEnabled(
-            showRuntimeUI && m_engine->IsRuntimeUICursorMode());
+            showRuntimeUI && (m_engine->IsPlaying() || m_engine->IsPaused()) && m_engine->IsRuntimeUICursorMode());
         m_runtimeUIOverlay->SetDrawCommands(runtimeUICommands);
         if (showRuntimeUI) {
             m_runtimeUIOverlay->raise();
@@ -3998,8 +4481,15 @@ void EditorMainWindow::onFrameRendered(float dt)
     // Update FPS display every 30 frames
     if (m_frameCount % 30 == 0) {
         float fps = (dt > 0.0f) ? (1.0f / dt) : 0.0f;
+        auto* frameRenderer = m_engine ? m_engine->GetFrameRenderer() : nullptr;
+        const FrameSample* gpuSample =
+            frameRenderer ? frameRenderer->LatestGpuSample() : nullptr;
         if (m_statusFps) {
-            m_statusFps->setText(QStringLiteral("%1 fps \u00B7 %2 ms").arg(fps, 0, 'f', 0).arg(dt * 1000.0f, 0, 'f', 1));
+            QString text = QStringLiteral("%1 fps \u00B7 %2 ms").arg(fps, 0, 'f', 0).arg(dt * 1000.0f, 0, 'f', 1);
+            if (gpuSample && gpuSample->gpuFrameMs >= 0.0f) {
+                text += QStringLiteral(" \u00B7 GPU %1 ms").arg(gpuSample->gpuFrameMs, 0, 'f', 2);
+            }
+            m_statusFps->setText(text);
         }
         if (m_overlayBottomLeft && m_overlayBottomLeft->isVisible()) {
             if (m_overlayFpsLabel) {
@@ -4007,11 +4497,8 @@ void EditorMainWindow::onFrameRendered(float dt)
             }
         }
 
-        int drawCalls = 0;
-        if (m_engine) {
-            if (auto* renderer = m_engine->GetFrameRenderer())
-                drawCalls = renderer->GetLastFrameStats().drawCalls;
-        }
+        // Every draw the frame recorded: shadows, picking, post-processing and overlays as well as meshes.
+        const uint32_t drawCalls = frameRenderer ? frameRenderer->GetLastFrameStats().sample.draws : 0;
 
         const double ramMB = getProcessMemoryMB();
         const QString ramUsage = (ramMB >= 0.0)
@@ -4028,7 +4515,7 @@ void EditorMainWindow::onFrameRendered(float dt)
                 uint64_t triangles = 0;
                 for (entt::entity handle : ctx->GetSelectedEntities()) {
                     if (!renderer || !registry.valid(handle) || !registry.all_of<MeshRendererComponent>(handle)) continue;
-                    if (const MeshGPU* mesh = renderer->GetMesh(registry.get<MeshRendererComponent>(handle).meshHandle)) {
+                    if (const MeshGPU* mesh = renderer->Meshes().GetMesh(registry.get<MeshRendererComponent>(handle).meshHandle)) {
                         triangles += mesh->indexCount / 3;
                     }
                 }
@@ -4047,7 +4534,50 @@ void EditorMainWindow::onFrameRendered(float dt)
             }
         }
         if (m_overlayBottomLeft && m_overlayBottomLeft->isVisible()) {
-            if (m_overlayDrawCallsLabel) m_overlayDrawCallsLabel->setText(QString("Draw %1").arg(drawCalls));
+            if (m_overlayDrawCallsLabel) {
+                QString text = QString("Draw %1").arg(drawCalls);
+                // Main-view frustum culling: objects that passed out of those the main pass could draw.
+                if (frameRenderer) {
+                    const FrameSample& sample = frameRenderer->GetLastFrameStats().sample;
+                    if (sample.visibilityEligible > 0) {
+                        text += QString(" \u00B7 Visible %1/%2")
+                                    .arg(sample.visibilityEligible - sample.visibilityCulled)
+                                    .arg(sample.visibilityEligible);
+                    }
+                    // Automatic instancing: instances the main pass drew in how many draws.
+                    if (sample.mainInstances > sample.mainBatches) {
+                        text += QString(" \u00B7 Instances %1 in %2").arg(sample.mainInstances).arg(sample.mainBatches);
+                    }
+                    // Shadow caster culling: caster records the shadow views kept out of those they could have drawn.
+                    if (sample.shadowEligibleRecords > 0) {
+                        text += QString(" \u00B7 Shadow casters %1/%2")
+                                    .arg(sample.shadowKeptRecords)
+                                    .arg(sample.shadowEligibleRecords);
+                    }
+                    // Material pipelines built after the scene was prepared (edits, spawns) or while drawing: each
+                    // cost the frame it appeared in.
+                    if (const uint64_t late = sample.pipelinesLateTotal + sample.pipelinesDrawTimeTotal) {
+                        text += QString(" \u00B7 Late pipelines %1").arg(late);
+                    }
+                }
+                m_overlayDrawCallsLabel->setText(text);
+            }
+            updateQualityButton(); // Lua and the first viewport change it too
+            if (m_overlayGpuLabel) {
+                QString tip;
+                if (gpuSample && gpuSample->gpuFrameMs >= 0.0f) {
+                    m_overlayGpuLabel->setText(QString("GPU %1 ms").arg(gpuSample->gpuFrameMs, 0, 'f', 2));
+                    for (size_t pass = 0; pass < kGpuPassCount; ++pass) {
+                        if (gpuSample->gpuPassMs[pass] < 0.0f) continue;
+                        if (!tip.isEmpty()) tip += QLatin1Char('\n');
+                        tip += QString("%1 %2 ms").arg(QString::fromLatin1(GpuPassName(static_cast<GpuPass>(pass))))
+                                   .arg(gpuSample->gpuPassMs[pass], 0, 'f', 2);
+                    }
+                } else {
+                    m_overlayGpuLabel->setText(tr("GPU --"));
+                }
+                m_overlayGpuLabel->setToolTip(tip);
+            }
             if (m_overlayRamLabel) m_overlayRamLabel->setText(ramUsage);
             if (m_overlaySceneLabel && m_engine) {
                 auto* ctx = m_engine->GetEditorContext();
@@ -4061,7 +4591,7 @@ void EditorMainWindow::onFrameRendered(float dt)
                     for (entt::entity entity : meshes) {
                         const auto& meshComponent =
                             registry.get<MeshRendererComponent>(entity);
-                        if (const MeshGPU* mesh = renderer->GetMesh(
+                        if (const MeshGPU* mesh = renderer->Meshes().GetMesh(
                                 meshComponent.meshHandle)) {
                             triangles += mesh->indexCount / 3;
                         }
@@ -4575,6 +5105,14 @@ void EditorMainWindow::onOutlinerContextMenu(const QPoint& pos)
         });
     }
 
+    if (entity != entt::null && !isFolder && !isEnv && m_sequencerPanel) {
+        QMenu* quick = menu.addMenu(tr("Quick Animate"));
+        m_sequencerPanel->PopulateQuickAnimateMenu(quick, entity);
+        connect(quick, &QMenu::triggered, this, [this]() {
+            m_sequencerDock->show();
+            m_sequencerDock->raise();
+        });
+    }
     if (m_pluginHost) m_pluginHost->PopulateContextMenu("sceneHierarchy", menu);
     menu.exec(m_outlinerTree->viewport()->mapToGlobal(pos));
 }
@@ -4720,22 +5258,31 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
 {
     const QList<QDockWidget*> editorDocks = { m_outlinerDock, m_detailsDock, m_assetBrowserDock,
                                               m_consoleDock, m_buildOutputDock, m_addActorsDock,
-                                              m_codeEditorDock, m_searchDock, m_debuggerDock };
+                                              m_codeEditorDock, m_searchDock, m_debuggerDock,
+                                              m_sequencerDock, m_cameraDock };
     for (QDockWidget* dock : editorDocks) {
         dock->setFloating(false);
         removeDockWidget(dock);
     }
+    // Cameras opens under Details in Animation mode, for framing shots; elsewhere it stays docked but closed.
+    addDockWidget(Qt::RightDockWidgetArea, m_cameraDock);
+    m_cameraDock->setVisible(mode == EditorMode::Animation);
     auto place = [this](QDockWidget* dock, Qt::DockWidgetArea area) {
         addDockWidget(area, dock);
         dock->show();
     };
-    // Default and Artist: Content Browser, Console, Output, Search, Debugger as one tab group.
-    auto placeBottomTabs = [this, &place]() {
-        for (QDockWidget* dock : { m_assetBrowserDock, m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
-            place(dock, Qt::BottomDockWidgetArea);
-        }
-        for (QDockWidget* dock : { m_consoleDock, m_buildOutputDock, m_searchDock, m_debuggerDock }) {
-            tabifyDockWidget(m_assetBrowserDock, dock);
+    // Tabbed before it is shown: docks shown side by side would widen the window for good.
+    auto placeTab = [this](QDockWidget* group, QDockWidget* dock) {
+        addDockWidget(Qt::BottomDockWidgetArea, dock);
+        tabifyDockWidget(group, dock);
+        dock->show();
+    };
+    // Default, Artist and Animation: Content Browser, Sequencer, Console, Output, Search, Debugger as one tab group.
+    auto placeBottomTabs = [this, &place, &placeTab]() {
+        place(m_assetBrowserDock, Qt::BottomDockWidgetArea);
+        for (QDockWidget* dock : { m_sequencerDock, m_consoleDock, m_buildOutputDock, m_searchDock,
+                                   m_debuggerDock }) {
+            placeTab(m_assetBrowserDock, dock);
         }
         m_assetBrowserDock->raise();
     };
@@ -4760,6 +5307,10 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         case EditorMode::Programmer:
             resizeDocks({ m_assetBrowserDock, m_codeEditorDock, m_detailsDock }, { 280, 760, 340 }, Qt::Horizontal);
             resizeDocks({ m_consoleDock }, { 300 }, Qt::Vertical);
+            break;
+        case EditorMode::Animation:
+            resizeDocks({ m_outlinerDock, m_detailsDock }, { 260, 340 }, Qt::Horizontal);
+            resizeDocks({ m_sequencerDock }, { 360 }, Qt::Vertical);
             break;
         }
     });
@@ -4788,13 +5339,22 @@ void EditorMainWindow::arrangeModeLayout(EditorMode mode)
         m_assetBrowserDock->raise();
         place(m_detailsDock, Qt::RightDockWidgetArea);
         place(m_consoleDock, Qt::BottomDockWidgetArea);
-        place(m_buildOutputDock, Qt::BottomDockWidgetArea);
-        place(m_searchDock, Qt::BottomDockWidgetArea);
-        place(m_debuggerDock, Qt::BottomDockWidgetArea);
-        tabifyDockWidget(m_consoleDock, m_buildOutputDock);
-        tabifyDockWidget(m_consoleDock, m_searchDock);
-        tabifyDockWidget(m_consoleDock, m_debuggerDock);
+        placeTab(m_consoleDock, m_buildOutputDock);
+        placeTab(m_consoleDock, m_searchDock);
+        placeTab(m_consoleDock, m_debuggerDock);
         m_consoleDock->raise();
+        addDockWidget(Qt::BottomDockWidgetArea, m_sequencerDock);
+        tabifyDockWidget(m_consoleDock, m_sequencerDock);
+        m_sequencerDock->hide();
+        break;
+    case EditorMode::Animation:
+        // The Sequencer spans the bottom under the viewport, with the other bottom panels a tab away.
+        place(m_outlinerDock, Qt::LeftDockWidgetArea);
+        place(m_detailsDock, Qt::RightDockWidgetArea);
+        splitDockWidget(m_detailsDock, m_cameraDock, Qt::Vertical);
+        placeBottomTabs();
+        m_sequencerDock->raise();
+        placeHiddenCodeDock(Qt::LeftDockWidgetArea);
         break;
     }
 }
@@ -5099,6 +5659,11 @@ void EditorMainWindow::clearDetailsPanel()
         delete card;
     }
     m_componentInspectors.clear();
+    if (m_animatableCard) {
+        m_detailsLayout->removeWidget(m_animatableCard);
+        delete m_animatableCard;
+        m_animatableCard = nullptr;
+    }
 
     blockDetailSignals(false);
     m_updatingDetails = false;
@@ -5120,6 +5685,9 @@ void EditorMainWindow::refreshDetailsPanel()
     Scene* scene = ctx->GetActiveScene();
     auto& registry = scene->GetRegistry();
     InspectorSelectionModel model = resolveInspectorSelection();
+    if (m_sequencerPanel) {
+        m_sequencerPanel->SetSelection(model.Empty() ? entt::null : model.primary);
+    }
 
     if (model.pinnedMissing) {
         m_updatingDetails = true;
@@ -5144,6 +5712,11 @@ void EditorMainWindow::refreshDetailsPanel()
             delete card;
         }
         m_componentInspectors.clear();
+    if (m_animatableCard) {
+        m_detailsLayout->removeWidget(m_animatableCard);
+        delete m_animatableCard;
+        m_animatableCard = nullptr;
+    }
         if (m_lightInspector) {
             m_detailsLayout->removeWidget(m_lightInspector);
             delete m_lightInspector;
@@ -5475,7 +6048,6 @@ void EditorMainWindow::loadEditorViewState()
     m_editorViewState.Load(m_editorViewStatePath);
     ctx->SetEditorStateIds(m_editorViewState.hiddenEntities,
                            m_editorViewState.lockedEntities);
-    rebuildOutliner();
 }
 
 void EditorMainWindow::saveEditorViewState()
@@ -5781,6 +6353,14 @@ void EditorMainWindow::showViewportContextMenu(float x, float y)
         context->MarkDirty();
         rebuildOutliner();
     });
+    if (hasSelection && m_sequencerPanel) {
+        QMenu* quick = menu.addMenu(tr("Quick Animate"));
+        m_sequencerPanel->PopulateQuickAnimateMenu(quick, ctx->GetSelectedEntity());
+        connect(quick, &QMenu::triggered, this, [this]() {
+            m_sequencerDock->show();
+            m_sequencerDock->raise();
+        });
+    }
     if (m_pluginHost) m_pluginHost->PopulateContextMenu("viewport", menu);
     menu.exec(QCursor::pos());
 }
@@ -6047,7 +6627,7 @@ void EditorMainWindow::onOpenLevel()
     
     QString filepath = QFileDialog::getOpenFileName(this, tr("Open Level"),
         QString::fromStdString("assets/scenes"),
-        tr("Scene Files (*.hpscene *.hescene);;All Files (*)"));
+        tr("Scene Files (%1);;All Files (*)").arg(QString::fromStdString(NativeFilePatterns(".hescene"))));
     
     if (filepath.isEmpty()) return;
     
@@ -6097,14 +6677,14 @@ void EditorMainWindow::onSaveLevelAs()
     if (!ctx || !ctx->HasActiveScene()) return;
     
     QString filepath = QFileDialog::getSaveFileName(this, tr("Save Level As"),
-        QString::fromStdString("assets/scenes/" + ctx->GetActiveScene()->GetName() + ".hpscene"),
-        tr("Scene Files (*.hpscene);;All Files (*)"));
+        QString::fromStdString("assets/scenes/" + ctx->GetActiveScene()->GetName() + ".hescene"),
+        tr("Scene Files (*.hescene);;All Files (*)"));
     
     if (filepath.isEmpty()) return;
     
-    // Ensure .hpscene extension
-    if (!filepath.endsWith(".hpscene", Qt::CaseInsensitive)) {
-        filepath += ".hpscene";
+    // Ensure a scene extension (new scenes use the canonical one)
+    if (!HasNativeExtension(filepath.toStdString(), ".hescene")) {
+        filepath += ".hescene";
     }
     
     if (ctx->SaveSceneAs(filepath.toStdString())) {
@@ -6261,6 +6841,7 @@ void EditorMainWindow::onCloseProject()
     if (m_assetReimportTimer) {
         m_assetReimportTimer->stop();
     }
+    m_autoImport.reset();
     if (m_assetPipeline) {
         m_assetPipeline->Shutdown();
     }
@@ -6308,6 +6889,84 @@ void EditorMainWindow::onOpenRecentProject()
     openProjectFile(projectPath);
 }
 
+// Material programs written by an older engine or another engine branch are compiled again in the background; the
+// renderer picks up each file as it is replaced, and says what it draws meanwhile.
+void EditorMainWindow::rebuildOutdatedMaterialPrograms()
+{
+    auto outdated = Hephaestus::Build::FindOutdatedMaterialPrograms(m_projectContext->GetProjectRootDir());
+    if (outdated.empty()) return;
+    std::cout << "[Materials] Compiling " << outdated.size()
+              << " material programs again: another engine version wrote them\n";
+    m_materialProgramThread = std::jthread([outdated = std::move(outdated)](std::stop_token stop) {
+        const std::filesystem::path shaders = MaterialEditor::FindMaterialShaderSourceDirectory();
+        size_t rebuilt = 0;
+        for (const auto& material : outdated) {
+            if (stop.stop_requested()) return;
+            std::string error;
+            if (Hephaestus::Build::RebuildMaterialProgram(material, shaders, error)) {
+                ++rebuilt;
+            } else {
+                std::cerr << "[Materials] Could not compile " << material.material.generic_string()
+                          << " again, so it is not drawn as authored: " << error << "\n";
+            }
+        }
+        std::cout << "[Materials] Compiled " << rebuilt << " of " << outdated.size() << " material programs again\n";
+    });
+}
+
+bool EditorMainWindow::offerProjectUpgrade(const std::filesystem::path& projectRoot)
+{
+    if (Hephaestus::ProjectNativeFormatVersion(projectRoot) >= Hephaestus::kNativeFormatVersion) {
+        return false;
+    }
+    const Hephaestus::ProjectUpgradePlan plan = Hephaestus::PlanProjectUpgrade(projectRoot);
+    if (!plan.Needed()) {
+        Hephaestus::UpgradeProject(projectRoot); // nothing to rename: only marks the project
+        return false;
+    }
+    const auto count = [this](size_t n, const char* one, const char* many) {
+        return n == 1 ? tr(one) : tr(many).arg(static_cast<qulonglong>(n));
+    };
+    QString details = tr("This project uses the older file names (.hpscene, .hpprefab and so on). Upgrading renames %1 to "
+                         "the current names and updates the paths to them in %2. Nothing else in your files changes, and a "
+                         "backup is kept in .hephaestus/transactions so any failure puts everything back.")
+                          .arg(count(plan.renames.size(), "1 file", "%1 files"),
+                               count(plan.documentsToRewrite.size(), "1 file", "%1 files"));
+    if (!plan.conflicts.empty()) {
+        details += tr("\n\n%1 can't be renamed because a file with the new name already exists. They are left as they "
+                      "are, and you'll be asked again until they're resolved.")
+                       .arg(count(plan.conflicts.size(), "1 file", "%1 files"));
+    }
+    if (!plan.unreadable.empty()) {
+        details += tr("\n\n%1 couldn't be read (for example, a path that is too long), so the project won't be marked "
+                      "as upgraded: %2")
+                       .arg(count(plan.unreadable.size(), "1 folder", "%1 folders"),
+                            QString::fromStdString(plan.unreadable.front()));
+    }
+    if (!plan.notes.empty()) {
+        details += tr("\n\n%1 in code or tools still name old files. They keep working, and .hephaestus/upgrade.json "
+                      "lists them so you can update them.")
+                       .arg(count(plan.notes.size(), "1 line", "%1 lines"));
+    }
+    QMessageBox box(QMessageBox::Question, tr("Upgrade Project Files"), details, QMessageBox::NoButton, this);
+    QPushButton* upgrade = box.addButton(tr("Upgrade"), QMessageBox::AcceptRole);
+    box.addButton(tr("Not Now"), QMessageBox::RejectRole);
+    box.setDefaultButton(upgrade);
+    box.exec();
+    if (box.clickedButton() != upgrade) {
+        return false;
+    }
+    const Hephaestus::ProjectUpgradeResult result = Hephaestus::UpgradeProject(projectRoot);
+    if (!result.success) {
+        QMessageBox::warning(this, tr("Upgrade Project Files"),
+            tr("The upgrade stopped and every file was put back as it was:\n%1").arg(QString::fromStdString(result.error)));
+        return false;
+    }
+    statusBar()->showMessage(result.complete ? tr("Project files upgraded") : tr("Project files upgraded, with some left to resolve"),
+                             8000);
+    return true;
+}
+
 bool EditorMainWindow::openProjectFile(const QString& filepath)
 {
     if (filepath.isEmpty()) {
@@ -6324,6 +6983,11 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
     if (!m_projectContext->LoadProject(filepath.toStdString(), error)) {
         QMessageBox::critical(this, tr("Open Project Failed"),
             tr("Failed to open project:\n%1").arg(QString::fromStdString(error)));
+        return false;
+    }
+    if (offerProjectUpgrade(m_projectContext->GetProjectRootDir()) && !m_projectContext->LoadProject(filepath.toStdString(), error)) {
+        QMessageBox::critical(this, tr("Open Project Failed"),
+            tr("Failed to open the upgraded project:\n%1").arg(QString::fromStdString(error)));
         return false;
     }
 
@@ -6353,9 +7017,12 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
             }
         }
     }
-
     if (m_assetPipeline) {
         m_assetPipeline->Initialize(m_projectContext->GetProjectRootDir());
+    }
+    m_autoImport.reset();
+    if (Hephaestus::ProjectNativeFormatVersion(m_projectContext->GetProjectRootDir()) >= Hephaestus::kNativeFormatVersion) {
+        m_autoImport = std::make_unique<Hephaestus::AssetAutoImport>(m_projectContext->GetProjectRootDir());
     }
     if (m_assetReimportTimer) {
         m_assetReimportTimer->start();
@@ -6377,6 +7044,7 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
                                  m_projectContext->GetProjectRootDir());
         m_pluginSystem->LoadEnabled();
     }
+    rebuildOutdatedMaterialPrograms();
 
     updateWindowTitle();
     refreshAssetBrowser();
@@ -6394,6 +7062,7 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
         // scene file path.  This is critical when opening projects that
         // were created on another device.
         m_engine->SetProjectRoot(m_projectContext->GetProjectRootDir());
+        applyGraphicsSettings();
 
         auto* ctx = m_engine->GetEditorContext();
         if (ctx) {
@@ -6464,12 +7133,54 @@ bool EditorMainWindow::openProjectFile(const QString& filepath)
     return true;
 }
 
+void EditorMainWindow::pollAutoImport()
+{
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (!m_autoImport || now - m_lastAutoImportPoll < 1000) {
+        return;
+    }
+    m_lastAutoImportPoll = now;
+    if (m_pluginHost) {
+        m_autoImport->SetExtraImporters(m_pluginHost->AutoImporters());
+    }
+    const auto events = m_autoImport->Poll();
+    if (events.empty()) {
+        return;
+    }
+    int imported = 0, failed = 0;
+    bool meshChanged = false;
+    QString last;
+    for (const auto& event : events) {
+        last = QString::fromStdString(event.source.filename().string());
+        if (!event.success) {
+            ++failed;
+            statusBar()->showMessage(tr("Could not import %1: %2").arg(last, QString::fromStdString(event.message)), 8000);
+            continue;
+        }
+        ++imported;
+        meshChanged |= event.reimport && HasNativeExtension(event.asset, ".hemesh");
+    }
+    if (imported > 0) {
+        if (failed == 0) {
+            statusBar()->showMessage(imported == 1 ? tr("Imported %1").arg(last) : tr("Imported %1 files").arg(imported), 5000);
+        }
+        AssetManager::GetInstance().Refresh();
+        if (m_assetBrowser) {
+            m_assetBrowser->Refresh();
+        }
+        if (meshChanged && m_engine) {
+            m_engine->RebuildSceneMeshes();
+        }
+    }
+}
+
 void EditorMainWindow::pollAssetReimports()
 {
     if (!m_assetPipeline || !m_assetPipeline->IsInitialized()) {
         return;
     }
 
+    pollAutoImport();
     const auto completed = m_assetPipeline->DrainCompleted();
     if (completed.empty()) {
         return;
@@ -6911,7 +7622,7 @@ void EditorMainWindow::setupProjectCallbacks()
                                                                  characterAbs.generic_string());
                 Hephaestus::CharacterRuntime::Invalidate(portable);
                 if (auto* renderer = m_engine->GetFrameRenderer()) {
-                    Hephaestus::CharacterRuntime::InvalidateGpuMeshes(renderer, portable);
+                    Hephaestus::CharacterRuntime::InvalidateGpuMeshes(&renderer->Meshes(), portable);
                 }
                 rebuildSceneVisuals();
                 refreshDetailsPanel();
@@ -7025,6 +7736,22 @@ void EditorMainWindow::onDuplicateEntity()
     }
 }
 
+void EditorMainWindow::applyGraphicsSettings(const char* previewProfile)
+{
+    if (!m_engine) return;
+    const std::vector<std::string> notes = m_engine->PreviewQualityProfile(previewProfile);
+    updateQualityButton();
+    if (notes.empty()) return;
+    QStringList lines;
+    for (const std::string& note : notes) lines.push_back(QString::fromStdString(note));
+    // Not modal: opening a project continues behind it.
+    auto* box = new QMessageBox(QMessageBox::Information, tr("Graphics Settings"), lines.join(QStringLiteral("\n\n")),
+                                QMessageBox::Ok, this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setModal(false);
+    box->show();
+}
+
 void EditorMainWindow::onOpenSettings()
 {
     const bool hasProject = m_projectContext && m_projectContext->HasProject();
@@ -7048,9 +7775,13 @@ void EditorMainWindow::onOpenSettings()
                 m_projectSettingsManager->Load();
             }
             applyPlayPhysicsSetting();
+            applyGraphicsSettings();
         });
     }
 
+    m_settingsWindow->SetGraphicsState(
+        m_engine && m_engine->GetFrameRenderer() ? m_engine->GetFrameRenderer()->Profile().id : std::string(),
+        m_engine ? m_engine->GetGraphicsDevice() : Hephaestus::DeviceProfile{});
     m_settingsWindow->ConfigureContext(Hephaestus::EngineContext::Editor, hasProject, projectRoot);
     m_settingsWindow->show();
     m_settingsWindow->raise();
@@ -7118,13 +7849,13 @@ void EditorMainWindow::onBuildProject()
         projectPath = engineRoot.absolutePath();
     }
 
-    // Scan for .hpscene files in project and engine asset directories
+    // Scan for scene files in project and engine asset directories
     QStringList sceneFiles;
     auto scanDir = [&](const QString& rootDir) {
         QDir scenesDir(rootDir + "/assets/scenes");
         if (!scenesDir.exists()) return;
-        for (const QFileInfo& fi : scenesDir.entryInfoList({"*.hpscene"}, QDir::Files)) {
-            // Store as relative path: assets/scenes/Name.hpscene
+        for (const QFileInfo& fi : scenesDir.entryInfoList(QString::fromStdString(NativeFilePatterns(".hescene")).split(QLatin1Char(' ')), QDir::Files)) {
+            // Store as relative path: assets/scenes/Name.hescene
             QString rel = "assets/scenes/" + fi.fileName();
             if (!sceneFiles.contains(rel))
                 sceneFiles.append(rel);
@@ -7459,7 +8190,7 @@ void EditorMainWindow::startBuild(Build::BuildAction requestedAction,
 
     QStringList sceneFiles;
     QDirIterator sceneIterator(QDir(projectRoot).filePath(QStringLiteral("assets/scenes")),
-                               {QStringLiteral("*.hpscene")}, QDir::Files,
+                               QString::fromStdString(NativeFilePatterns(".hescene")).split(QLatin1Char(' ')), QDir::Files,
                                QDirIterator::Subdirectories);
     while (sceneIterator.hasNext()) {
         sceneIterator.next();
@@ -7473,7 +8204,7 @@ void EditorMainWindow::startBuild(Build::BuildAction requestedAction,
     QString version = QStringLiteral("0.1.0");
     QString company;
     QString applicationIcon;
-    QString inputProfile = QStringLiteral("assets/input/Default.hpinput");
+    QString inputProfile = QStringLiteral("assets/input/Default.heinput");
     if (m_projectSettingsManager) {
         startupScene =
             m_projectSettingsManager->Value(QStringLiteral("project.info.defaultScene")).toString();
@@ -7603,8 +8334,10 @@ void EditorMainWindow::startBuild(Build::BuildAction requestedAction,
     request.version = version.toStdString();
     request.company = company.toStdString();
     request.engineVersion = Tools::VersionInfo::EngineVersion().toStdString();
+    request.prepareTexture = PackagedTexturePreparer(request.projectRoot);
     request.startupScene = selected.startScene.toStdString();
     request.inputProfile = inputProfile.toStdString();
+    if (m_projectSettingsManager) ApplySourceSettings(request, *m_projectSettingsManager);
     request.configuration = selected.configuration;
     request.action = selected.action;
     request.validateFirst = selected.validateFirst;
@@ -7881,6 +8614,14 @@ void EditorMainWindow::registerComponentInspectors()
         });
 
     // ── Light (order 8) ─────────────────────────────────────────────────
+    reg.Register("Material", 11,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<MaterialComponent>(e);
+        },
+        [](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            return new MaterialInspector(ctx, e, parent);
+        });
+
     reg.Register("Light", 8,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<LightComponent>(e);
@@ -7923,6 +8664,14 @@ void EditorMainWindow::registerComponentInspectors()
             return new AudioSourceInspector(ctx, e, parent);
         });
 
+    reg.Register("KeyValues", 43,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<KeyValuesComponent>(e);
+        },
+        [](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            return new KeyValuesInspector(ctx, e, parent);
+        });
+
     reg.Register("ParticleEmitter", 44,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<ParticleEmitterComponent>(e);
@@ -7932,6 +8681,24 @@ void EditorMainWindow::registerComponentInspectors()
         });
 
     // ── Camera (order 50) ───────────────────────────────────────────────
+    reg.Register("Timeline", 45,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<Hephaestus::TimelineComponent>(e);
+        },
+        [](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            return new TimelineInspector(ctx, e, parent);
+        });
+
+    reg.Register("Path", 46,
+        [](const entt::registry& r, entt::entity e) {
+            return r.all_of<PathComponent>(e);
+        },
+        [this](EditorContext* ctx, entt::entity e, QWidget* parent) -> ComponentInspector* {
+            auto* inspector = new PathInspector(ctx, e, parent);
+            connect(inspector, &PathInspector::pointsChanged, this, [this]() { rebuildOutliner(); });
+            return inspector;
+        });
+
     reg.Register("Camera", 50,
         [](const entt::registry& r, entt::entity e) {
             return r.all_of<CameraComponent>(e);
@@ -7945,9 +8712,40 @@ void EditorMainWindow::registerComponentInspectors()
  * Rebuild all component inspectors for the currently viewed selection.
  * One widget tree for the shared-component intersection.
  */
+void EditorMainWindow::removeAssetInspector()
+{
+    if (!m_assetCard) return;
+    m_detailsLayout->removeWidget(m_assetCard);
+    m_assetCard->deleteLater();
+    m_assetCard = nullptr;
+}
+
+void EditorMainWindow::showAssetInspector(const QString& relativePath)
+{
+    removeAssetInspector();
+    if (relativePath.isEmpty() || !m_projectContext || !m_detailsLayout) return;
+    const std::filesystem::path root = m_projectContext->GetProjectRootDir();
+    const std::filesystem::path asset =
+        std::filesystem::path(AssetManager::GetInstance().GetAssetRoot()) / relativePath.toStdWString();
+    if (!NativeAssetInspector::IsNativeAsset(asset)) return;
+    auto* card = new NativeAssetInspector(root, asset, m_detailsLayout->parentWidget());
+    connect(card, &NativeAssetInspector::reimportRequested, this, [this](const QString& source) {
+        if (m_autoImport) {
+            m_autoImport->Request(std::filesystem::path(source.toStdWString()));
+            statusBar()->showMessage(tr("Reimporting %1").arg(QFileInfo(source).fileName()), 4000);
+        }
+    });
+    connect(card, &NativeAssetInspector::settingsChanged, this, [this](const QString&) {
+        statusBar()->showMessage(tr("Saved. Applies to every use, the next time the asset loads."), 4000);
+    });
+    m_detailsLayout->insertWidget(0, card);
+    m_assetCard = card;
+}
+
 void EditorMainWindow::rebuildComponentInspectors()
 {
     if (!m_engine) return;
+    removeAssetInspector();
     auto* ctx = m_engine->GetEditorContext();
     if (!ctx || !ctx->HasActiveScene()) return;
 
@@ -7978,6 +8776,11 @@ void EditorMainWindow::rebuildComponentInspectors()
         delete card;
     }
     m_componentInspectors.clear();
+    if (m_animatableCard) {
+        m_detailsLayout->removeWidget(m_animatableCard);
+        delete m_animatableCard;
+        m_animatableCard = nullptr;
+    }
 
     int stretchIndex = m_detailsLayout->count();
     for (int i = 0; i < m_detailsLayout->count(); ++i) {
@@ -8003,19 +8806,44 @@ void EditorMainWindow::rebuildComponentInspectors()
                 [this](const QString& typeName) { copyInspectorComponent(typeName.toStdString()); });
         connect(insp, &ComponentInspector::pasteValuesRequested, this,
                 [this](const QString& typeName) { pasteInspectorComponentValues(typeName.toStdString()); });
+        connect(insp, &ComponentInspector::entitiesRenamed, this, [this, targets]() {
+            auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr;
+            if (!ctx || !ctx->HasActiveScene()) return;
+            auto& reg = ctx->GetActiveScene()->GetRegistry();
+            for (entt::entity entity : targets) {
+                if (!reg.valid(entity) || !reg.all_of<TagComponent>(entity)) continue;
+                if (QTreeWidgetItem* row = findOutlinerItemForEntity(entity)) {
+                    row->setText(0, QString::fromStdString(reg.get<TagComponent>(entity).tag));
+                }
+            }
+            if (targets.size() == 1 && reg.valid(targets.front()) && reg.all_of<TagComponent>(targets.front())) {
+                QSignalBlocker block(m_nameEdit);
+                m_nameEdit->setText(QString::fromStdString(reg.get<TagComponent>(targets.front()).tag));
+            }
+        });
         connect(insp, &ComponentInspector::resetComponentRequested, this,
                 [this](const QString& typeName) { resetInspectorComponent(typeName.toStdString()); });
+        if (auto* timeline = qobject_cast<TimelineInspector*>(insp)) {
+            connect(timeline, &TimelineInspector::openSequencerRequested, this, [this, entity = model.primary]() {
+                m_sequencerDock->show();
+                m_sequencerDock->raise();
+                m_sequencerPanel->SetSelection(entity);
+            });
+        }
+        if (auto* meshInspector = qobject_cast<MeshRendererInspector*>(insp)) {
+            meshInspector->SetMeshLibrary(m_engine && m_engine->GetFrameRenderer() ? &m_engine->GetFrameRenderer()->Meshes() : nullptr);
+        }
         if (auto* probeVolume = qobject_cast<ProbeVolumeInspector*>(insp)) {
             connect(probeVolume, &ProbeVolumeInspector::bakeRequested, this, &EditorMainWindow::bakeSelectedProbeVolumes);
-            if (m_engine && m_engine->GetFrameRenderer()) {
+            if (m_engine && m_engine->GetRendererEditorFeatures()) {
                 probeVolume->SetHardwareRayTracingAvailable(
-                    m_engine->GetFrameRenderer()->ProbeHardwareRayTracingAvailable());
+                    m_engine->GetRendererEditorFeatures()->ProbeHardwareRayTracingAvailable());
             }
             probeVolume->SetGeometrySignatureProvider([this]() -> uint64_t {
                 auto* ctx = m_engine ? m_engine->GetEditorContext() : nullptr;
-                if (!ctx || !ctx->HasActiveScene() || !m_engine->GetFrameRenderer()) return 0;
+                if (!ctx || !ctx->HasActiveScene() || !m_engine->GetRendererEditorFeatures()) return 0;
                 return ProbeBakeGeometrySignature(
-                    m_engine->GetFrameRenderer()->CollectProbeBakeGeometry(*ctx->GetActiveScene()));
+                    ProbeBakeGeometryOf(*m_engine->GetRendererEditorFeatures(), *ctx->GetActiveScene()));
             });
         }
 
@@ -8042,6 +8870,23 @@ void EditorMainWindow::rebuildComponentInspectors()
         }
         ++stretchIndex;
         m_componentInspectors.push_back(insp);
+    }
+
+    // Keying comes from the animatable property registry: rows that show a registered property get a key diamond,
+    // and the properties no card shows (plugin and game-module ones included) are listed in one more card.
+    std::set<std::string> keyable = DiamondProperties(m_detailsLayout->parentWidget());
+    for (ComponentInspector* insp : m_componentInspectors) {
+        const auto attached = AttachRegistryDiamonds(insp, insp->TypeName(), [insp]() { return insp->GetEntity(); });
+        keyable.insert(attached.begin(), attached.end());
+    }
+    if (m_environmentInspector) {
+        const entt::entity env = model.primary;
+        const auto attached = AttachRegistryDiamonds(m_environmentInspector, "Environment", [env]() { return env; });
+        keyable.insert(attached.begin(), attached.end());
+    }
+    if (model.Count() == 1) {
+        m_animatableCard = new AnimatablePropertiesCard(ctx, model.primary, keyable, m_detailsLayout->parentWidget());
+        m_detailsLayout->insertWidget(stretchIndex, m_animatableCard);
     }
 }
 
@@ -8098,7 +8943,8 @@ void EditorMainWindow::showAddComponentMenu()
     auto* popup = new AddComponentPopup(this);
     popup->setAttribute(Qt::WA_DeleteOnClose);
     connect(popup, &AddComponentPopup::componentChosen, this, &EditorMainWindow::applyBatchAddComponent);
-    popup->Present(m_addComponentBtn->mapToGlobal(QPoint(0, m_addComponentBtn->height())), items);
+    popup->Present(m_addComponentBtn->mapToGlobal(QPoint(0, m_addComponentBtn->height())), items,
+                   m_addComponentBtn->mapToGlobal(QPoint(0, 0)).y());
 }
 
 InspectorSelectionModel EditorMainWindow::resolveInspectorSelection()
@@ -8213,6 +9059,9 @@ void EditorMainWindow::resetInspectorComponent(const std::string& type)
         if (type == "AudioSource" && entity.HasComponent<AudioSourceComponent>()) {
             entity.RemoveComponent<AudioSourceComponent>();
         }
+        if (type == "KeyValues" && entity.HasComponent<KeyValuesComponent>()) {
+            entity.RemoveComponent<KeyValuesComponent>();
+        }
         if (type == "Environment" && entity.HasComponent<EnvironmentComponent>()) {
             entity.RemoveComponent<EnvironmentComponent>();
         }
@@ -8259,7 +9108,7 @@ void EditorMainWindow::bakeSelectedProbeVolumes()
 
 void EditorMainWindow::bakeProbeVolumes(const std::vector<entt::entity>& volumes)
 {
-    if (!m_engine || !m_engine->GetFrameRenderer()) return;
+    if (!m_engine || !m_engine->GetRendererEditorFeatures()) return;
     auto* ctx = m_engine->GetEditorContext();
     if (!ctx || !ctx->HasActiveScene()) return;
     if (ctx->GetScenePath().empty() || !m_projectContext || !m_projectContext->HasProject()) {
@@ -8275,7 +9124,7 @@ void EditorMainWindow::bakeProbeVolumes(const std::vector<entt::entity>& volumes
     const fs::path scenePath(ctx->GetScenePath());
     QApplication::setOverrideCursor(Qt::WaitCursor);
     const auto started = std::chrono::steady_clock::now();
-    const ProbeBakeGeometry geometry = m_engine->GetFrameRenderer()->CollectProbeBakeGeometry(*scene);
+    const ProbeBakeGeometry geometry = ProbeBakeGeometryOf(*m_engine->GetRendererEditorFeatures(), *scene);
     EditorUndoManager::PushSnapshot(ctx, "Bake Probes");
     size_t probes = 0, moved = 0;
     QString failure;
@@ -8383,6 +9232,9 @@ void EditorMainWindow::handleDragDrop(const QString& assetPath, const QString& t
             reg.emplace<LuaScriptComponent>(entity, assetPath.toStdString());
         } else {
             reg.get<LuaScriptComponent>(entity).scriptPath = assetPath.toStdString();
+        }
+        if (RenameDefaultNamedEntity(reg, entity, ComponentEntityName(reg, entity, "LuaScript"))) {
+            rebuildOutliner();
         }
         ctx->MarkDirty();
         refreshDetailsPanel();
@@ -8495,7 +9347,7 @@ bool EditorMainWindow::eventFilter(QObject* watched, QEvent* event)
                     return true;
                 }
                 if (ExtractInspectorAssetDrop(de->mimeData(), materialDrop) &&
-                    materialDrop.portablePath.endsWith(QStringLiteral(".hpkit"), Qt::CaseInsensitive)) {
+                    HasNativeExtension(materialDrop.portablePath.toStdString(), ".hekit")) {
                     de->acceptProposedAction();
                     handleViewportKitDrop(materialDrop.portablePath, dropPos);
                     return true;
@@ -8809,12 +9661,12 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
         namespace fs = std::filesystem;
         const std::string assetPath = entry.assetPath.toStdString();
         if (assetPath.rfind("builtin://", 0) == 0) {
-            size_t meshHandle = frameRenderer->GetMeshHandle(assetPath);
+            size_t meshHandle = frameRenderer->Meshes().GetMeshHandle(assetPath);
             if (meshHandle == SIZE_MAX) {
                 statusBar()->showMessage(tr("Builtin mesh not loaded: %1").arg(entry.assetPath), 3000);
                 return;
             }
-            MeshGPU* meshGPU = frameRenderer->GetMesh(meshHandle);
+            MeshGPU* meshGPU = frameRenderer->Meshes().GetMesh(meshHandle);
             int subCount = (meshGPU && !meshGPU->submeshes.empty())
                 ? static_cast<int>(meshGPU->submeshes.size()) : 1;
             AABB bounds = meshGPU ? meshGPU->bounds : AABB{};
@@ -8864,14 +9716,14 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
         std::cout << "[SpawnDrop] resolved meshPath: " << meshPath << "\n"; std::cout.flush();
 
         std::string normalizedKey = meshPath.lexically_normal().generic_string();
-        size_t meshHandle = frameRenderer->GetMeshHandle(normalizedKey);
+        size_t meshHandle = frameRenderer->Meshes().GetMeshHandle(normalizedKey);
         std::cout << "[SpawnDrop] lookup normalizedKey='" << normalizedKey << "' -> handle=" << meshHandle << "\n"; std::cout.flush();
 
         // Also try the relative asset path as a lookup key (alias)
         if (meshHandle == SIZE_MAX) {
             std::string relativeKey = fs::path(entry.assetPath.toStdString())
                                          .lexically_normal().generic_string();
-            meshHandle = frameRenderer->GetMeshHandle(relativeKey);
+            meshHandle = frameRenderer->Meshes().GetMeshHandle(relativeKey);
             std::cout << "[SpawnDrop] lookup relativeKey='" << relativeKey << "' -> handle=" << meshHandle << "\n"; std::cout.flush();
         }
 
@@ -8897,7 +9749,7 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
         }
 
         std::cout << "[SpawnDrop] Final meshHandle=" << meshHandle
-                  << " librarySize=" << frameRenderer->GetMeshCount() << "\n"; std::cout.flush();
+                  << " librarySize=" << frameRenderer->Meshes().GetMeshCount() << "\n"; std::cout.flush();
 
         // Register the portable relative asset path as an alias so that
         // RebuildSceneMeshes can find this mesh after scene reload / play-mode exit.
@@ -8905,7 +9757,7 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
             std::string relativeKey = std::filesystem::path(entry.assetPath.toStdString())
                                           .lexically_normal().generic_string();
             if (relativeKey != normalizedKey) {
-                frameRenderer->AddMeshAlias(relativeKey, meshHandle);
+                frameRenderer->Meshes().AddMeshAlias(relativeKey, meshHandle);
             }
         }
 
@@ -8914,7 +9766,7 @@ void EditorMainWindow::handleViewportSpawnDrop(const QByteArray& spawnPayload, c
         if (!created) { std::cout << "[SpawnDrop] ABORT: CreateEntity failed\n"; break; }
 
         std::cout << "[SpawnDrop] Getting MeshGPU for handle " << meshHandle << "...\n"; std::cout.flush();
-        MeshGPU* meshGPU = frameRenderer->GetMesh(meshHandle);
+        MeshGPU* meshGPU = frameRenderer->Meshes().GetMesh(meshHandle);
         std::cout << "[SpawnDrop] meshGPU=" << (void*)meshGPU << "\n"; std::cout.flush();
         int subCount = (meshGPU && !meshGPU->submeshes.empty())
             ? static_cast<int>(meshGPU->submeshes.size()) : 1;
@@ -9345,11 +10197,11 @@ void EditorMainWindow::createPrefabFromSelection(entt::entity entity)
     QString defaultName = QString::fromStdString(
         ent.HasComponent<TagComponent>() ? ent.GetComponent<TagComponent>().tag : "NewPrefab");
     QString filePath = QFileDialog::getSaveFileName(this,
-        tr("Save Prefab As"), defaultName + ".hpprefab",
-        tr("Prefab Files (*.hpprefab)"));
+        tr("Save Prefab As"), defaultName + ".heprefab",
+        tr("Prefab Files (%1)").arg(QString::fromStdString(NativeFilePatterns(".heprefab"))));
     if (filePath.isEmpty()) return;
-    if (!filePath.endsWith(".hpprefab", Qt::CaseInsensitive)) {
-        filePath += ".hpprefab";
+    if (!HasNativeExtension(filePath.toStdString(), ".heprefab")) {
+        filePath += ".heprefab";
     }
 
     EditorUndoManager::PushSnapshot(ctx, "Create prefab from selection");
@@ -9453,6 +10305,39 @@ bool EditorMainWindow::runPrefabApply(entt::entity entity, const std::string& co
     refreshDetailsPanel();
     statusBar()->showMessage(tr("Applied changes to prefab"), 3000);
     return true;
+}
+
+void EditorMainWindow::updateQualityButton()
+{
+    if (!m_qualityBtn) return;
+    const QString profile = m_engine ? QString::fromStdString(m_engine->QualityProfile()) : QString();
+    m_qualityBtn->setText(tr("Quality"));
+    for (QAction* action : m_qualityActions) {
+        const bool current = action->data().toString() == profile;
+        action->setChecked(current);
+        if (current) m_qualityBtn->setText(action->text());
+    }
+}
+
+void EditorMainWindow::refreshUpscaleMenu()
+{
+    auto* renderer = m_engine ? m_engine->GetFrameRenderer() : nullptr;
+    if (!renderer) return;
+    const RendererQualitySettings& settings = renderer->GetQuality();
+    const UpscalingMode* mode = UpscalingModeOf(settings);
+    for (int m = 0; m < m_upscaleModeActions.size(); ++m) {
+        m_upscaleModeActions.at(m)->setChecked(mode == &UpscalingModes()[static_cast<size_t>(m)]);
+    }
+    const bool fsr3 = renderer->GetUpscalingStatus().fsr3Available;
+    for (int u = 0; u < m_upscalerActions.size(); ++u) {
+        QAction* action = m_upscalerActions.at(u);
+        // An upscaler this machine cannot run stays listed, greyed, with the reason.
+        const bool available = static_cast<Upscaler>(u) != Upscaler::Fsr3 || fsr3;
+        action->setEnabled(available);
+        action->setToolTip(available ? QString()
+                                     : tr("Not available on this machine; Play uses the Hephaestus upscaler instead."));
+        action->setChecked(settings.upscaler == static_cast<Upscaler>(u));
+    }
 }
 
 } // namespace QtEditor

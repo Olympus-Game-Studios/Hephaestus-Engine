@@ -2,6 +2,7 @@
 // export the way the launcher does: one JSON document over a local TCP connection. Checks the pack is imported
 // through AssetIntake and that a status reply goes back to the launcher's listening port.
 
+#include "IsolatedQtTest.h"
 #include "Assets/AssetIntake.h"
 #include "PluginAPI/PluginAPI.h"
 
@@ -123,6 +124,7 @@ int main(int argc, char** argv) {
         std::cerr << "Usage: FabLauncherBridgeTests <repo_root> <HephaestusFab library>\n";
         return 2;
     }
+    RequireIsolatedUserData();
     QApplication app(argc, argv);
     const fs::path repo = argv[1];
     const fs::path scratch = repo / "build" / "fab_launcher_bridge_test_out";

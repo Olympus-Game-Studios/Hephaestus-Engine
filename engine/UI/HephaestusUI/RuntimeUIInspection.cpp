@@ -7,6 +7,7 @@
 #include "UIHorizontalBox.h"
 #include "UIImage.h"
 #include "UIPanel.h"
+#include "UIPath.h"
 #include "UIScreen.h"
 #include "UISystem.h"
 #include "UIText.h"
@@ -27,6 +28,7 @@ std::string ElementType(const UIElement& element)
     if (dynamic_cast<const UIVerticalBox*>(&element)) return "VerticalBox";
     if (dynamic_cast<const UIHorizontalBox*>(&element)) return "HorizontalBox";
     if (dynamic_cast<const UIGridLayout*>(&element)) return "Grid";
+    if (dynamic_cast<const UIPath*>(&element)) return "Path";
     if (dynamic_cast<const UICanvas*>(&element)) return "Canvas";
     if (dynamic_cast<const UIPanel*>(&element)) return "Panel";
     return "Element";
