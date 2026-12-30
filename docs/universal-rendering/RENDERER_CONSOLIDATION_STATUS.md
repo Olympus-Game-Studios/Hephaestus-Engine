@@ -1132,7 +1132,7 @@ It builds and runs on the consolidated engine with [50 added and 41 removed line
 | Modeler's tests | 2 of 2, Release and Debug |
 | Vulkan and synchronisation validation: 10 scenes in both renderers, two projects in the editor, their packages, Modeler | No messages |
 | Two older projects, opened as they are and upgraded | Open, play and package. Packages of both kinds draw the same (at most 2 of 255) |
-| Personal pipeline cache and settings | Not touched: tests used their own folders |
+| Personal pipeline cache | Unchanged. Packaged test games had written their own cache files beside it, because a packaged game does not follow `HEPHAESTUS_USER_DATA_ROOT`; they were removed. Such runs also need `HEPHAESTUS_PIPELINE_CACHE_DIR` |
 
 ## Frame time
 
