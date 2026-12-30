@@ -16,6 +16,7 @@
 #include "Render/Renderer.h"
 
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -40,6 +41,9 @@ struct Object {
     size_t mesh = 0;
     Vec3 position;
     Vec3 color;
+    MaterialBlendMode blend = MaterialBlendMode::Opaque;
+    float glow = 0.0f;
+    std::string glowMap;
 };
 struct Document {
     uint64_t generation = 1;
@@ -74,6 +78,11 @@ struct View {
             const Object& object = document.objects[i];
             meshes[i].SetMesh(object.mesh, renderer.Meshes().GetMesh(object.mesh)->bounds);
             materials[i].albedo = object.color;
+            materials[i].blendMode = object.blend;
+            materials[i].emissive = Vec3(object.glow, object.glow * 0.5f, 0);
+            materials[i].emissiveStrength = 1.0f;
+            materials[i].useEmissiveTexture = !object.glowMap.empty();
+            materials[i].emissiveTexturePath = object.glowMap;
             FrameMesh mesh;
             mesh.id = object.id;
             mesh.mesh = &meshes[i];
@@ -125,6 +134,17 @@ struct View {
         return {};
     }
 };
+
+/// A 4x4 image of one grey.
+std::string GreyImage(const char* name, unsigned char grey)
+{
+    const std::filesystem::path path = std::filesystem::current_path() / name;
+    std::ofstream file(path, std::ios::binary);
+    const unsigned char header[18] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 4, 0, 24, 0}; // TGA
+    file.write(reinterpret_cast<const char*>(header), sizeof(header));
+    file << std::string(4 * 4 * 3, static_cast<char>(grey));
+    return path.string();
+}
 
 MeshData Quad(float height)
 {
@@ -196,6 +216,32 @@ void RunChecks(Renderer& renderer)
     Check(described.scene.ChangedObjects().size() == 1 && described.scene.Stats().contentChanged == 1, "a recoloured one is one record");
     const std::vector<uint8_t> recoloured = described.Picture(document);
     Check(!recoloured.empty() && recoloured != moved, "and the picture follows");
+
+    // Cut out with nothing to cut away: another surface pipeline, the same picture. Both are there from the start.
+    for (const MaterialBlendMode blend : {MaterialBlendMode::Masked, MaterialBlendMode::Opaque}) {
+        for (Object& object : document.objects) object.blend = blend;
+        described.Frame(document);
+        Check(described.scene.ChangedObjects().size() == document.objects.size(), "a material changes its kind");
+        Check(described.Picture(document) == recoloured, "and both surface pipelines draw the same picture");
+    }
+
+    // A glow map scales the glow: white leaves it, black takes it away.
+    const auto settlesTo = [&](const std::vector<uint8_t>& picture) {
+        for (int i = 0; i < 40; ++i) { // the image loads in the background
+            if (described.Picture(document) == picture) return true;
+        }
+        return false;
+    };
+    document.objects[1].glow = 0.4f;
+    const std::vector<uint8_t> glowing = described.Picture(document);
+    Check(!glowing.empty() && glowing != recoloured, "a glowing material is brighter");
+    document.objects[1].glowMap = GreyImage("standalone-host-black.tga", 0);
+    Check(settlesTo(recoloured), "a black glow map takes the glow away");
+    document.objects[1].glowMap = GreyImage("standalone-host-white.tga", 255);
+    Check(settlesTo(glowing), "a white one leaves it as it is");
+    document.objects[1].glow = 0.0f;
+    document.objects[1].glowMap.clear();
+    Check(settlesTo(recoloured), "and without glow the first picture is back");
 
     const MeshData edited = Quad(2.0f);
     renderer.Meshes().UploadDynamicMesh(dynamic, "edited", edited);

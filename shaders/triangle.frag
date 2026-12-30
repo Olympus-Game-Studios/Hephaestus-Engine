@@ -622,6 +622,12 @@ vec3 bakedDynamicLight() {
     return sum;
 }
 
+// The glow map. Read where the glow is added: kept across the ray queries it costs the driver 9 MB of scratch memory.
+vec3 glow(Surface surface) {
+    if (COMMON_SURFACE || material.emissiveTextureIndex == 0u) return surface.emissive;
+    return surface.emissive * texture(materialTextures[material.emissiveTextureIndex % MAX_TEXTURE_SLOTS], surface.texCoord, ubo.mipBias).rgb;
+}
+
 // Surfaces the scene's lights do not shade: texture layers, baked lightmaps, additive and multiply blending, and the
 // unlit view. Lights that add to baked light still brighten the first two.
 vec4 unlitColor(vec3 albedo, vec3 emissive, float opacity) {
@@ -725,7 +731,7 @@ void main() {
     // One test for everything without dynamic lighting: testing for each kind here cost lit materials up to 6% of their
     // GPU time.
     if (!COMMON_SURFACE && ((material.textureChannels & 0x100u) != 0u || ubo.shadingMode > 0.5)) {
-        outColor = unlitColor(albedo, surface.emissive, opacity);
+        outColor = unlitColor(albedo, glow(surface), opacity);
         return;
     }
 
@@ -874,7 +880,7 @@ void main() {
     }
     
     // Add emissive
-    color += surface.emissive;
+    color += glow(surface);
 
     outColor = vec4(color, opacity);
 }
