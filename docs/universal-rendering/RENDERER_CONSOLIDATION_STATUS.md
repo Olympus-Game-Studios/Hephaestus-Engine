@@ -13,7 +13,8 @@ Updated 2026-12-31. Companion to the [integration design](RENDERER_CONSOLIDATION
 | C6 Merge to 754fa92 | Done: 902d536, improvements up to 2d68168. See [C6](#c6) |
 | C7 Merge to cfc083a | Done: 5b09af7, improvements up to 7f0da39. See [C7](#c7) |
 | C8 Foundation, Modeler, surface variant | Done: 9a63f2d to 73bb0fd. See [C8](#c8) |
-| C9 Final validation | Done: ca429e3 to 1a1a958, and the documents. Results are in the [final report](RENDERER_CONSOLIDATION_REPORT.md). Stopped for final review |
+| C9 Final validation | Done: ca429e3 to 1a1a958, and the documents. Results are in the [final report](RENDERER_CONSOLIDATION_REPORT.md) |
+| Closeout | Done but for CI, which starts with the pull request: memory over time, dynamic resolution, projects, damaged textures. Sections 20 to 25 of the report. Stopped for the approval of the merge |
 
 ## Approved decisions
 

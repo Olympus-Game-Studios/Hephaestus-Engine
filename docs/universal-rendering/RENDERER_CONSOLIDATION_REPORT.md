@@ -1,9 +1,9 @@
 # Renderer Consolidation: final report
 
-31 December 2026. Result of milestone C9 and the end of the [Renderer Consolidation](RENDERER_CONSOLIDATION_PLAN.md). The course of the work is in the [status document](RENDERER_CONSOLIDATION_STATUS.md).
+31 December 2026. Result of milestone C9, its closeout, and the end of the [Renderer Consolidation](RENDERER_CONSOLIDATION_PLAN.md). The course of the work is in the [status document](RENDERER_CONSOLIDATION_STATUS.md).
 
 - **Universal** is 19839aa (`feature/universal-rendering`), **Foundations** is 971d813 (`fix/no-qt-lottie`). Both are contained in `integration/renderer-consolidation`.
-- C8 is d44ac90 and is pushed. The C9 commits are local.
+- C9 (ca429e3 to 80e1e37) and the closeout after it are pushed. Nothing is merged into main.
 - Everything was measured on one computer: Windows 11, i9-13900KF, 64 GB, RTX 4090 with driver 621.47. **No other graphics card has run this code.** A Linux build was tested in a container with a software driver.
 
 ## Contents
@@ -27,13 +27,19 @@
 17. [Technical debt](#17-technical-debt)
 18. [Volumetrics](#18-volumetrics)
 19. [Not checked](#19-not-checked)
+20. [Closeout: CI](#20-closeout-ci)
+21. [Closeout: memory over time](#21-closeout-memory-over-time)
+22. [Closeout: dynamic resolution](#22-closeout-dynamic-resolution)
+23. [Closeout: project validation](#23-closeout-project-validation)
+24. [Closeout: damaged compressed textures](#24-closeout-damaged-compressed-textures)
+25. [Recommendation and tasks after the merge](#25-recommendation-and-tasks-after-the-merge)
 
 ## 1. Readiness
 
 | Purpose | Ready? | Why, and what is missing |
 |---|---|---|
 | **Continued engine development** | **Yes** | Both histories are one engine, all tests pass, and the performance limits are met but for the listed exceptions |
-| **Merging into main** | **Yes, after CI has passed** | main has no commits of its own since the branches split, so there are no conflicts. CI has never run on this branch, because it runs only for main and pull requests |
+| **Merging into main** | **Yes, after CI has passed** | main has no commits of its own since the branches split, so there are no conflicts. CI has not run on this branch yet, see [CI](#20-closeout-ci) |
 | **Internal game production** | **Yes, on Windows with NVIDIA cards** | Old projects open and package. Teams with other cards should first run the [validation package](#10-hardware) |
 | **External developer testing** | **Not yet** | Needs one passing run each of the validation package on AMD, on Intel and on a card with 8 GB or less |
 | **Public release** | **No** | As above, and in addition: Linux on a real graphics card and macOS tested or declared unsupported, a processor without AVX2 refused with a message, and a person's judgement of the pictures in real game content |
@@ -51,7 +57,7 @@
 | abeda60 | Linux builds again and finds the built-in meshes |
 | b0ebafe | Textures compressed at the same time come out right |
 | 1a1a958 | Validation package for other computers |
-| this commit | This report, the volumetrics plan revised |
+| 80e1e37 | This report, the volumetrics plan revised |
 
 **Checking on other systems and for a long time found eight faults.** All but the glow map read are older than the consolidation. Seven are fixed:
 
@@ -65,9 +71,11 @@
 | **Laptops would use the integrated GPU** when it is listed first | Slow without a message | By reading; there is no such computer here |
 | **Layered surfaces read a glow map they do not show** | 0.001 to 0.003 ms | Measured |
 
-The eighth is not fixed: GPU memory grows when the editor window is resized, see [open defects](#12-open-defects).
+The eighth, GPU memory growing when a window is resized, turned out to be a counter of Windows and not memory, see [memory over time](#21-closeout-memory-over-time).
 
-**Games packaged before b0ebafe should be packaged again.** The texture cache of a project renews itself.
+**Games packaged before b0ebafe should be packaged again,** see [damaged compressed textures](#24-closeout-damaged-compressed-textures).
+
+**The closeout fixed one more fault:** upgrading a project on Linux left paths with backslashes unchanged.
 
 ## 3. Features
 
@@ -272,7 +280,7 @@ That is about 18 ns for each object and layer. **Use material files for layered 
 
 Every one of these runs had the Vulkan validation layer loaded, except the graph comparison in the editor, and it reported nothing. The one known message is FSR 3.1's, see [hardware](#10-hardware). C8 compared the pictures with Universal and Foundations, and the differences explained there still hold, because C9 is identical to C8.
 
-Nobody has judged real game content yet, only test scenes.
+Nobody has judged real game content yet, only test scenes and the projects in [project validation](#23-closeout-project-validation).
 
 ## 9. Stability
 
@@ -296,7 +304,7 @@ Release builds. The packaged game changed its scene about every four seconds, an
 | Handles, GDI and user objects | 904, 16, 30 | 906, 16, 30 |
 
 - **GPU memory and descriptors do not grow.** All pools have a fixed size, and running out would have been an error.
-- **Main memory still rises slowly:** after the first 20 minutes by about 1 MB each minute, which is 14 scene loads. It is not explained. It would matter to a game that changes scenes for many hours.
+- **Main memory rose slowly,** by about 1 MB each minute after the first 20 minutes. This is explained and is not a leak, see [memory over time](#21-closeout-memory-over-time).
 - **Frame spikes:** in the 20-minute runs every frame over 100 ms belongs to a scene load, most of them of the scene with 5,000 objects and inline layers. No spike came from drawing, a changed setting or a pipeline. One frame took 2.7 s, when the GI pipelines were compiled for the first time on this computer. The 60-minute run cannot say anything about spikes: builds ran beside it.
 - **The first two 20-minute runs never used FSR,** because of a mistake in my test script. It was corrected for the 60-minute run and the third 20-minute run.
 - The editor's memory levels off at 900 MB since the undo fix.
@@ -310,7 +318,7 @@ Release builds. The packaged game changed its scene about every four seconds, an
 | AMD on Windows | **Not tested.** Foundations' author ran FSR on an AMD integrated GPU before the merge |
 | Intel on Windows | **Not tested** |
 | Cards with 8 GB or less | **Not tested.** The largest measured use was 759 MB, in the long run with windows up to 3,278 pixels wide at Ultra with GI; see [memory](#6-memory) |
-| Linux, software driver | **Tested in part:** Ubuntu 24.04, GCC 13, Mesa llvmpipe, without the editor. It builds, 127 of 129 tests pass, among them all picture tests, and a Release package draws three scenes in both renderers with a clean validation layer. Its pictures differ from Windows by at most 0.07 of 255 on average |
+| Linux, software driver | **Tested in part:** Ubuntu 24.04, GCC 13, Mesa llvmpipe, without the editor. It builds, all 129 tests pass (one, which compares times, only when nothing else runs beside it), among them all picture tests, and a Release package draws three scenes in both renderers with a clean validation layer. Its pictures differ from Windows by at most 0.07 of 255 on average |
 | Linux, real graphics card, and the editor on Linux | **Not tested** |
 | macOS | **Not tested.** The preset exists and nobody has built it since the merge |
 
@@ -350,26 +358,26 @@ This computer has one graphics card and no integrated GPU, and no Mac is availab
 
 | Defect | Effect | Origin |
 |---|---|---|
-| **GPU memory grows when a window with a Vulkan view inside it is resized** | About 0.5 MB for each step of the size in the editor and Modeler, 0.1 MB in a game window. It returns when the program ends | Before the merge: the original Modeler with the original Foundations engine does it too |
 | Glow maps are not saved for materials set on the entity itself, not reachable through automation, and not imported from glTF | The feature works for material files only | Foundations |
 | Child lights use their local position | A light parented to a moving object stays behind | Both |
 | Environment and ProbeVolume components are left out of prefabs | They have to be added again | Both |
 | FSR 3.1 writes to an image declared with the wrong format | None seen on this card, undefined in principle. Inside AMD's library | Foundations |
-| Upgrading a project on Linux leaves paths with backslashes unchanged | A project made on Windows should be upgraded there. Its test fails on Linux | Foundations |
 | 5,000 objects with layers written into the scene take 0.25 s to load | A visible pause at scene changes; material files avoid it | Foundations |
 
-**On the first:** the engine's own allocations stay the same to the byte, no Vulkan object is left at the end, and the validation layer reports nothing. Extra swapchains that never presented do not add to it, and neither do the present mode, the image usage, passing the old swapchain, a new surface, or waiting before the change. A run that replaced the swapchain 20,000 times reached 3.8 GB, so it has no limit. **The likely cause is the driver or Windows, which was not proven.** Next: see whether it happens on AMD or Intel, and send NVIDIA a small program. If it matters earlier, the viewport could wait with the new size until the mouse button is released.
+Two entries of the first version are gone: the growing GPU memory was not a defect of the engine, and the upgrade on Linux is fixed.
 
 ## 13. Performance exceptions
 
-No threshold was changed. The figures come from the repeated runs. "Approved" would need your decision, so all of these are **proposed**, except that C8 was approved with the first three listed.
+**Provisionally accepted** on 31 December 2026, on condition that they stay documented here with threshold, absolute cost, cause and justification. The thresholds were not changed and still apply to later work. The figures come from the repeated runs.
 
-| # | Exception | Relative | Absolute | Why it should stay |
-|---|---|---|---|---|
-| 1 | Render CPU alone, without synchronisation | Up to +10% (Transparent), Static +6.5 to +8%, Materials +3.5%, Mixed +3 to +5%, Outdoor +2 to +3% | 0.004 to 0.017 ms | Work moved here from synchronisation, which became faster. Both together are at most +3.6%, 0.007 ms. Two series of the same build differ by 6 to 9% |
-| 2 | Frame time of layered scenes (Mix, Complex) | +3 to +11%, slowest 1% up to +14% | 0.02 to 0.08 ms with 5,000 materials | They draw something Universal does not. Without layers the same number of materials takes no longer. Files instead of inline materials avoid most of it |
-| 3 | Main pass of Mixed 5,000 in Performance at 1080p | +9.5% in 8 rounds, +5% before | 0.002 ms of 0.024 ms | The steps of the GPU clock are half as large as the difference. The whole GPU frame is +0.3%. At 4K no main pass measured is above +0.4% |
-| 4 | Slowest 1% at 4K: Lighting in Fidelity, Outdoor in Performance | +7.5%, +5.1% | 0.064 ms, 0.059 ms | New in C9. Lighting's median is 6% faster, so the distance grows while the frame does not get slower than 0.92 ms. The cause was not found. At 1080p both are within the limit |
+The original thresholds, against Universal: GPU frame, frame time, main pass and render CPU +3%, slowest 1% of frames and GPU memory +5%.
+
+| # | Exception | Threshold | Relative | Absolute | Cause and justification |
+|---|---|---|---|---|---|
+| 1 | Render CPU alone, without synchronisation | +3% | Up to +10% (Transparent), Static +6.5 to +8%, Materials +3.5%, Mixed +3 to +5%, Outdoor +2 to +3% | 0.004 to 0.017 ms | Work moved here from synchronisation, which became faster. Both together are at most +3.6%, 0.007 ms. Two series of the same build differ by 6 to 9% |
+| 2 | Frame time of layered scenes (Mix, Complex) | +3%, slowest 1% +5% | +3 to +11%, slowest 1% up to +14% | 0.02 to 0.08 ms with 5,000 materials | They draw something Universal does not. Without layers the same number of materials takes no longer. Files instead of inline materials avoid most of it |
+| 3 | Main pass of Mixed 5,000 in Performance at 1080p | +3% | +9.5% in 8 rounds, +5% before | 0.002 ms of 0.024 ms | The steps of the GPU clock are half as large as the difference. The whole GPU frame is +0.3%. At 4K no main pass measured is above +0.4% |
+| 4 | Slowest 1% at 4K: Lighting in Fidelity, Outdoor in Performance | +5% | +7.5%, +5.1% | 0.064 ms, 0.059 ms | New in C9. Lighting's median is 6% faster, so the distance grows while the frame does not get slower than 0.92 ms. **The cause was not found.** At 1080p both are within the limit |
 
 **The two variations asked about are not regressions:**
 
@@ -382,10 +390,26 @@ Outdoor was +4.6% in a series of 3 rounds and is +0.8% and +0.3% with 8. Series 
 
 The original repository was not changed. [MODELER_C8.md](MODELER_C8.md) has every number. To move Modeler to this engine:
 
-1. Merge this branch, or publish it where Modeler's submodule can reach it.
-2. In Modeler, from e81dfb8: `git apply <engine>/docs/universal-rendering/modeler-c8.patch`. It changes six files under `src/`.
-3. Point the engine submodule at the merged commit and build. `HephaestusFoundation` and `HephaestusQtViewport` are the only libraries it links.
-4. Run its two tests. Then look at one real document, with *View > Ray-Traced Lighting* off and on.
+1. After the merge, note the merge commit on main. A pin on this branch would be lost if the branch is deleted.
+2. In Modeler, on a new branch from e81dfb8 with nothing uncommitted:
+
+   ```text
+   git submodule update --init external/Hephaestus-Engine
+   git -C external/Hephaestus-Engine fetch origin
+   git -C external/Hephaestus-Engine checkout <merge commit>
+   git apply external/Hephaestus-Engine/docs/universal-rendering/modeler-c8.patch
+   cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DHEPHAESTUS_QT_ROOT=C:/Qt
+   cmake --build build --config Release
+   ctest --test-dir build -C Release
+   ```
+
+3. Look at one real document, with *View > Ray-Traced Lighting* off and on.
+4. Commit the submodule and the six files under `src/` **together**: neither builds without the other.
+5. `HephaestusFoundation` and `HephaestusQtViewport` stay the only engine libraries it links. Its README says that the pinned engine lacks them; that paragraph can go.
+
+**To go back,** revert that commit. The submodule returns to 158129bf, which is what e81dfb8 pins. The comparisons here used 971d813, seven commits later on the same line.
+
+The patch was checked again on 31 December 2026: it applies to a fresh clone of e81dfb8 without changes.
 
 **Decision implemented:** ray-traced lighting is off while modelling, and the menu entry turns on what the original drew with. At equal settings the consolidated engine needs 6 to 49% less CPU and 9 to 67% less GPU time, except for a mesh of 16,000 faces, which is equal. Of the GPU memory, the architecture saves 156 MB with 25 objects (387 to 232 MB) and turning the light off another 122 MB. The final engine was built into the isolated copy again: its 2 tests and all 49 checks of its real window pass.
 
@@ -404,10 +428,10 @@ The original repository was not changed. [MODELER_C8.md](MODELER_C8.md) has ever
 
 ## 16. Merging and rolling back
 
-**Before:** CI runs only for main and pull requests. Its configuration without Qt was built and tested on this computer instead: 130 of 130 tests pass. The configuration with Qt passes 135 of 135 in Release and in Debug. CI uses Visual Studio on windows-2022 and Qt 6.10.2, so its first run can still find something.
+**Before:** CI runs only for main and pull requests. Its configuration without Qt was built and tested on this computer instead: 130 of 130 tests pass, also in a fresh clone without a Vulkan driver. The configuration with Qt passes 135 of 135 in Release and in Debug. CI uses Visual Studio on windows-2022 and Qt 6.10.2, so its first run can still find something.
 
-1. Push the C9 commits to `integration/renderer-consolidation`.
-2. Open a pull request to main. CI then runs for the first time: both jobs, on machines without a GPU, where picture tests skip themselves.
+1. The commits are on `origin/integration/renderer-consolidation`.
+2. Open a pull request to main. CI then runs for the first time, see [CI](#20-closeout-ci).
 3. Merge with a merge commit (`--no-ff`), not a squash. The stages stay searchable, and the whole can be taken back with one command. main is an ancestor, so there is nothing to resolve.
 4. Tag main before and after (for example `pre-consolidation`, `renderer-consolidation-1.0`).
 5. Move Modeler, then merge Unreal Bridge on its own.
@@ -420,7 +444,7 @@ The original repository was not changed. [MODELER_C8.md](MODELER_C8.md) has ever
 | Before other work lands on main | `git revert -m 1 <merge>`, or a new branch from the tag |
 | Later | Fix forward. If one stage is at fault, `git bisect` over the stage commits finds it; the stages are listed in the status document |
 | Projects already upgraded | Restore the backup in `.hephaestus/transactions/`, or the project's own commit from before |
-| Modeler | Put the submodule back to 971d813 and reverse the patch |
+| Modeler | Revert its commit with the submodule and the patch, see [Modeler](#14-modeler) |
 
 A revert of the merge also means that merging the same branch again later needs a revert of that revert.
 
@@ -430,7 +454,6 @@ A revert of the merge also means that merging the same branch again later needs 
 - The sun shadow atlas is allocated when the sun is ray traced and the map is not needed (67 to 268 MB).
 - Inline materials are compared by value every frame. A change counter on the component would make it free; it is not needed below several thousand layered objects.
 - An edited mesh is uploaded whole.
-- Dynamic resolution has never been seen to change the resolution. This card draws the heaviest scene at 4K Ultra in 1.3 ms, and the highest target allows 2.8 ms. A slower card will test it.
 - Renderer diagnostics and material graphs are part of Foundation (0.5 MB of a host's program).
 - The validation script has not been run on Linux or macOS.
 
@@ -451,6 +474,156 @@ Room in memory: Fidelity at 4K uses 352 to 392 MB, 49 to 82 MB less than Univers
 
 - Any graphics card but this one, Linux beyond what the table in [hardware](#10-hardware) says, and macOS.
 - A person working in the editor or Modeler for hours. The long editor run used automation.
-- Real game content: all scenes are test scenes.
+- A real game: no game project was on this computer, on the network share or in the repository's branches. See [project validation](#23-closeout-project-validation).
 - Sound, input devices and networking under load.
 - Why four textured layers cost 0.013 ms more than in C7 in Standard Performance.
+
+## 20. Closeout: CI
+
+**CI has not run on this branch yet.** The commits are pushed, but the pull request needs a GitHub login that this computer did not have. CI starts by itself when the pull request is opened. **The merge waits for it.**
+
+**What the configuration covers.** `.github/workflows/ci.yml` has two jobs on windows-2022, for main and for pull requests to it:
+
+| Job | Builds | Tests |
+|---|---|---|
+| Runtime and tests (no Qt) | Release without the editor, Visual Studio 2022. Checks that the game does not need Qt | All of this configuration |
+| Editor and tests (Qt) | The preset `windows-release` with Qt 6.10.2 | All of this configuration, editor tests included |
+
+- **Four tests skip themselves there** because the machines have no GPU: StandaloneHost, TemporalMotion, RenderRegression and UIRenderTarget. CI therefore says nothing about pictures. They were run on this computer and on Linux with a software driver.
+- **Debug, Linux and packaging are not in CI.** Debug and Linux were tested by hand.
+- **Main itself is red:** its last runs, on 18 November 2026, failed in both jobs in the step *Test*. The last success was on 7 November. That is older than this branch.
+
+**The same configurations on this computer**
+
+| | Result |
+|---|---|
+| No Qt, fresh clone, no Vulkan driver, as in CI | 130 of 130, with 4 skipped |
+| With Qt, no Vulkan driver | 135 of 135, with 4 skipped |
+| With Qt, with the graphics card, after the closeout | 135 of 135 in Release and in Debug, none skipped |
+| Linux, GCC 13, Mesa llvmpipe | 129 of 129, see below |
+
+**The two failures on Linux:**
+
+| Test | Cause | Solution |
+|---|---|---|
+| ProjectUpgrade | **A fault in the engine.** Paths written on Windows (`assets\models\Crate.obj`) were not recognised | Fixed in `ProjectUpgrade.cpp` |
+| AppPaths | The test expected the Windows folder | On other systems it now expects exactly the folder the engine uses there. The Windows check is unchanged |
+
+**Four tests measure time and failed at times when others ran beside them:** FrameSync once on Linux, AnimationEditing and SequencerUi in Debug on Windows. SceneLoadScaling works the same way. They pass alone, and CTest now runs them alone. Their limits are unchanged. CI runs one test at a time anyway, but its machines are slower than this one, so these are the first to look at if CI fails.
+
+## 21. Closeout: memory over time
+
+### Main memory
+
+The packaged game was measured on its own in each condition, then with a counter in every allocation.
+
+| Condition | Length | Private memory |
+|---|---|---|
+| Scene standing still | 39 min | 486 MB, flat |
+| The same with the benchmark recorder | 39 min | +6 MB |
+| 2,122 scene loads, nothing else | 39 min | 795 to 790 MB |
+| Settings changed, nothing else | 39 min | No growth |
+| 554 scene loads and changed settings together | 39 min | 973 to 1,077 MB, then back to 1,000 and 889 MB by itself |
+| About 2,600 scene loads and changed settings, as fast as possible, more than three times those of the long C9 run | 37 min | 967 to 1,012 MB in the first half, 985 MB at the end. Working set constant at 432 MB from the tenth minute |
+
+| Counted in every allocation | Scene loads | Loads and settings |
+|---|---|---|
+| Living blocks after each round | 37,580, always the same | 54,042, always the same |
+| Their size | 32.33 MB, always the same | 37.2 to 37.9 MB |
+| Reserved by the Windows heap | 320 to 375 MB | |
+
+**No leak.** The rise in the long C9 run had two causes:
+
+1. **The measurement.** The benchmark recorder keeps 8 bytes for every frame, and the run had 4.5 million frames. Only games started with a benchmark option do this.
+2. **The Windows heap** keeps freed memory for later and returns it at its own time. The engine's living memory does not change.
+
+The 0.7 MB in the last column are lists with a fixed limit: visibility stamps (views times objects) and the log's last lines. Textures, GPU allocations and handles stay constant. Nothing needed fixing, so no regression test was added.
+
+### GPU memory when resizing
+
+**It was not memory.** Only one figure rises: *Dedicated Usage* in Windows' process counters, which Task Manager shows. Everything else stays:
+
+| Resized 1,000 times | Dedicated Usage | Committed | The engine's own allocations |
+|---|---|---|---|
+| Packaged game, two sizes | 173 to 207 MB | 243.1 MB, constant | 106.273 MB, constant |
+| Packaged game, always another size | 173 to 212 MB | 243.1 MB, constant | 106.273 MB, constant |
+| Editor, two sizes | 144 to 257 MB | 212.5 to 228.6 MB, then constant | 81.654 MB, constant |
+| Editor, always another size | 145 to 242 MB | the same | 81.654 MB, constant |
+| Modeler, two sizes | 175 to 312 MB | 241.8 to 243.8 MB, then constant | 95.819 MB, constant |
+| Modeler, always another size | 175 to 268 MB | the same | 95.819 MB, constant |
+
+The editor's step of 16 MB is one block of the allocator, taken once.
+
+**The evidence that it comes from outside the engine:** a program of its own with only Win32 and Vulkan, without any engine code, does the same. After about 20,000 swapchains Dedicated Usage showed 1,789 MB. At the same time the process had 110 MB committed, DXGI reported a constant 68.3 MB, and the whole card, asked through NVIDIA's own interface, stayed between 2.2 and 2.6 GB. The figure remained after the device was destroyed and nothing was committed. The same program with Direct3D 11 does not show it.
+
+So each replaced Vulkan swapchain adds to this counter without occupying memory. Whether Windows or NVIDIA's driver counts wrongly is **not known**, nor whether other cards do it. The audit of swapchain, images, views, descriptors, temporal targets and delayed destruction found nothing that remains. **Use Committed or the engine's own figure to judge memory after resizing.**
+
+## 22. Closeout: dynamic resolution
+
+A Release package at 1440p with a limit of 7.5 ms for each frame. Between seconds 5 and 14 a scene of 120 transparent layers over the whole picture was switched on.
+
+| Checked | Result |
+|---|---|
+| Reduction | From 1.0 to 0.76 to 0.80 within one second |
+| Stability under load | Standing still 0.72 to 0.80, with 4 changes in 6 seconds. With a moving camera down to 0.56 |
+| Frame time | 95% of frames need 7.0 to 7.5 ms on the GPU |
+| Recovery | Full size within 0.13 s after the load ends |
+| Limit | A target that cannot be reached stops at the set minimum, 0.5 |
+| Upscalers and renderers | Engine, FSR 1 and FSR 3.1, in both renderers |
+| Memory | Constant. The targets keep their full size and only the part drawn into changes, so nothing is allocated |
+| History and motion vectors | With a moving camera at least 49.6 dB against native resolution, the same as the fixed Quality and Performance modes. A change of scale causes no larger step between two pictures than a fixed scale has. The one frame in which the load is switched has 37 dB, with fixed scales too |
+| Validation | Only FSR 3.1's known message |
+
+FSR 1 has one small visible step when it switches on (0.29 of 255 on average), because it does nothing at full size. Dynamic resolution was tested with an artificial load on a fast card. A slow card remains to be tested.
+
+## 23. Closeout: project validation
+
+**No real game project was available:** none is on this computer or the network share, and the branches of the repository hold only engine code. Two projects in the format of main were therefore put together in separate folders from main's own test project and content. No original was changed.
+
+| Project | Content | Editor | Packages |
+|---|---|---|---|
+| First-person game | The FPS plugin with its test level: walking, jumping, shooting, reloading, changing weapons, looking | Upgraded, played, stopped, saved. No script error, clean validation | Release in Fidelity, in Performance and with Quality upscaling, and Development. All ran and ended normally, no warning, clean validation |
+| Technology scenes | An HDR environment with reflections, a scene with many materials, a character imported from FBX with four animations | Upgraded, imported, played, saved. Clean validation | Both renderers, clean validation. The pictures were looked at and are right |
+
+Large scenes and thousands of materials are covered by the benchmark scenes in [performance](#5-performance) and [stability](#9-stability).
+
+- **Older projects allow only Standard Fidelity.** Asking such a package for Performance ends with a message, by design. Tick it in *Project Settings > Graphics*.
+- **Validation stops a Release package when references are missing.** Main's test project has some, partly on purpose. These files were left out of the copy.
+- These packages were made with the command-line tool, which cannot compress textures and says so. Compressed packages were tested with the other scenes.
+- **What this does not show:** a finished game of someone else, with its own plugins and content.
+
+## 24. Closeout: damaged compressed textures
+
+**The defect.** AMD's BC7 encoder fills shared tables when it is first used, but marks them ready before they are. If a program compressed several textures at the same moment, the first ones were made with incomplete tables and got a few wrong 4 x 4 blocks, up to 75 of 255 off, most visible in flat areas. They differed each time. The editor compresses in the background, several at once, keeps the results in the project's cache, and packaging copies them from there.
+
+| | |
+|---|---|
+| **Affected** | Editors built from 535e056 (2 December 2026) up to, not including, b0ebafe (31 December 2026), and the packages and project caches they made. That is the Foundations line: `feature/rendering-foundations`, `feature/game-modules`, `feature/ui-vector-paths`, `fix/no-qt-lottie`, and this branch before b0ebafe |
+| **Not affected** | main and everything released from it: it has no texture compression. Packages from the command-line tool, which does not compress. Source images and `.hetexture` assets, which are kept without loss |
+| **Formats** | BC7 only: colour, packed masks and object-space normals. BC4, BC5 and BC6H (grey masks, normal maps, HDR and skies) do not use these tables |
+
+**Recovery**
+
+1. Open the project in an editor with the fix. Nothing has to be deleted. The version of the encoder is part of the name of each cached texture and was raised from 1 to 2, so old ones are never read again and every texture is compressed anew.
+2. Package again and replace **the whole folder** of the game. The compressed copies are the `*.hctex` files, or `*.htex` in packages from early December.
+3. To free the space of the old cache, `.hephaestus/ddc/texture` in the project may be deleted.
+
+**A package cannot repair itself.** Games read the compressed files as they are, and a wrong block is still a valid block. No released game was replaced or published again; which ones are affected follows from the engine commit they were built with.
+
+**The test** (`TextureBuild`) packages 16 textures at the same time through the function the editor's packaging uses, reads the packaged files and compares them with one compressed alone and with the pixels of the source image. The test picture is reproduced exactly by a correct encoder, so the limit is 0. Without the fix 11 to 14 of the 16 are wrong in each of five runs, with it none, on Windows and Linux. It also checks that a texture cached by version 1 is not found.
+
+## 25. Recommendation and tasks after the merge
+
+**Merge into main as soon as both CI jobs pass,** with a merge commit. Nothing found in the closeout speaks against it: the two growing memory figures are explained and are not leaks, dynamic resolution works, projects from main open, play and package, and the performance exceptions are provisionally accepted.
+
+**This does not make the engine ready for a public release.** It has run on one graphics card.
+
+**After the merge**
+
+1. Tag main, then move Modeler with the steps in [Modeler](#14-modeler).
+2. Merge Unreal Bridge on its own.
+3. **Before a public release:** the validation package on AMD, on Intel, on a card with 8 GB or less, and on Linux with a real card. It stays at `D:/OlympusGames/build/consolidation/hephaestus-gpu-validation.zip`, with [instructions](../../tools/gpu_validation/README.md). A finished game should be tried too.
+4. Package again what was built with an affected editor and published.
+5. Add a Linux build and a job with a software Vulkan driver to CI. Both Linux faults and the picture tests would have been covered by it.
+6. Close the [open defects](#12-open-defects): glow maps first, then child lights.
+7. Volumetrics, V0, after your approval of the revised plan.
