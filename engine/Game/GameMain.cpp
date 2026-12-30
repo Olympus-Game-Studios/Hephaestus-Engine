@@ -327,7 +327,8 @@ static fs::path GameUserData() {
     return Hephaestus::UserDataFor(g_Config.projectName.empty() ? std::string("HephaestusGame") : g_Config.projectName);
 }
 
-// Test runs keep saves, settings and logs out of the player's real folder. A shipped game never reads this.
+// Test runs keep saves, settings, caches and logs out of the player's real folder. A shipped game never reads the
+// variable; tests of one pass --user-data.
 static const char* TestUserDataRoot() {
 #if !HEPHAESTUS_RUNTIME_AUTOMATION
     std::error_code ec;
@@ -497,6 +498,8 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             if (i + 1 < argc) {
                 config.quality = argv[++i];
             }
+        } else if (arg == "--user-data") {
+            ++i; // applied at the start of main
         } else if (arg == "--help") {
             std::cout << "Hephaestus Game Runtime\n";
             std::cout << "Usage: " << argv[0] << " [options]\n";
@@ -509,6 +512,7 @@ static bool ParseCommandLine(int argc, char* argv[], GameConfig& config) {
             std::cout << "  --title, -t <title>    Window title\n";
             std::cout << "  --renderer <id>        Renderer for this run (standard.fidelity, standard.performance)\n";
             std::cout << "  --quality <profile>    Quality profile for this run (low, medium, high, ultra, custom)\n";
+            std::cout << "  --user-data <dir>      Keep saves, settings, caches and logs in <dir> instead of the player's folder\n";
             std::cout << "  --no-vsync             Present as fast as possible\n";
             std::cout << "  --benchmark <csv>      Record every frame to <csv>, then quit and write <csv>.summary.txt\n";
             std::cout << "  --benchmark-seconds <s>      Game time to record (default 30)\n";
@@ -731,6 +735,18 @@ static int CookMeshLods(const fs::path& contentRoot, const fs::path& sharedProje
 int main(int argc, char* argv[]) {
     if (const char* testRoot = TestUserDataRoot()) {
         Hephaestus::SetUserDataRootOverride(testRoot);
+    }
+    // Before the log is opened, so not with the other arguments.
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--user-data") != 0) continue;
+        std::error_code failed;
+        const fs::path root = i + 1 < argc ? fs::absolute(argv[i + 1], failed) : fs::path();
+        if (!failed && !root.empty()) fs::create_directories(root, failed);
+        if (failed || root.empty()) {
+            std::cerr << "--user-data needs a folder that can be written to\n";
+            return 77; // never the player's own folder instead
+        }
+        Hephaestus::SetUserDataRootOverride(root);
     }
     // ── Bootstrap ─────────────────────────────────
     BootstrapConfig bootstrapConfig;

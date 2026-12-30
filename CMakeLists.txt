@@ -3297,6 +3297,12 @@ foreach(HEPHAESTUS_TARGET IN LISTS HEPHAESTUS_DIRECTORY_TARGETS)
             RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/Release/tests"
             RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/Debug/tests"
         )
+        # A test started by hand stays out of the developer's own folders too. AppPathsTests tests exactly that.
+        get_target_property(HEPHAESTUS_TEST_LIBRARIES ${HEPHAESTUS_TARGET} LINK_LIBRARIES)
+        if(HEPHAESTUS_TEST_LIBRARIES MATCHES "Hephaestus(Foundation|Runtime|EditorCore|AutomationCore|McpCore)" AND
+           NOT HEPHAESTUS_TARGET STREQUAL "AppPathsTests")
+            target_sources(${HEPHAESTUS_TARGET} PRIVATE engine/Tests/TestIsolation.cpp)
+        endif()
     endif()
 endforeach()
 unset(HEPHAESTUS_DIRECTORY_TARGETS)
