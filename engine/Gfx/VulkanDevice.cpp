@@ -223,7 +223,16 @@ void VulkanDevice::pickPhysicalDevice() {
               << VK_VERSION_PATCH(props.apiVersion) << "\n";
   }
 
+  // The first discrete GPU, or else the first of all: laptops often list the integrated one first.
   physicalDevice = devices[0];
+  for (VkPhysicalDevice candidate : devices) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(candidate, &props);
+    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+      physicalDevice = candidate;
+      break;
+    }
+  }
   // HEPHAESTUS_GPU=<index> runs on another GPU of the machine (testing capability detection and fallbacks).
   if (const char* pick = std::getenv("HEPHAESTUS_GPU"); pick && pick[0] >= '0' && pick[0] <= '9') {
     const uint32_t index = static_cast<uint32_t>(std::atoi(pick));

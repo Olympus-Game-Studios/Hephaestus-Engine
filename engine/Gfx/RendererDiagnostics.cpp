@@ -315,7 +315,7 @@ Json DescribeDeviceCapabilities(const VulkanDevice& device, bool includeExtensio
                                {"driverVersion", DriverVersionString(p.vendorID, p.driverVersion)},
                                {"selected", adapters[i] == device.physicalDevice}});
     }
-    report["selectionPolicy"] = "first enumerated adapter";
+    report["selectionPolicy"] = "first discrete adapter, else the first; HEPHAESTUS_GPU picks another";
     report["adapters"] = std::move(adapterList);
 
     const VkPhysicalDevice pd = device.physicalDevice;
