@@ -7804,7 +7804,7 @@ void EngineFrameRenderer::recordMainPass(VkCommandBuffer cmd, uint32_t imageInde
     }
 
     // Render directional light direction gizmos (editor only)
-    if (config.isEditorMode && !config.isPlaying) {
+    if (config.isEditorMode && config.renderBillboards && !config.isPlaying) {
         recordLightGizmos(cmd, imageIndex, scene, config);
     }
 

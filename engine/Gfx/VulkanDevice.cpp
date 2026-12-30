@@ -3,6 +3,7 @@
 #include "vk_mem_alloc.h"
 #include "AppConfig.h"
 #include "Core/AppPaths.h"
+#include "Core/ApplicationIdentity.h"
 #include "RenderProfiling.h"
 #include <algorithm>
 #include <chrono>
@@ -454,12 +455,16 @@ Hephaestus::PipelineCacheDevice CacheDevice(const VkPhysicalDeviceProperties& pr
   return device;
 }
 
-// HEPHAESTUS_PIPELINE_CACHE_DIR keeps test runs away from the user's own caches.
+// HEPHAESTUS_PIPELINE_CACHE_DIR keeps test runs away from the user's own caches. An application with an identity of its
+// own (SetApplicationIdentity) keeps its caches in its own cache directory, the engine and its games in one folder.
 std::filesystem::path PipelineCachePath(const VkPhysicalDeviceProperties& props)
 {
   std::filesystem::path directory;
   if (const char* named = std::getenv("HEPHAESTUS_PIPELINE_CACHE_DIR"); named && *named) {
     directory = std::filesystem::u8path(named);
+  } else if (const auto& own = Hephaestus::CurrentApplicationIdentity().cacheDirectory;
+             !own.empty() && own != Hephaestus::DefaultApplicationIdentity().cacheDirectory) {
+    directory = own;
   } else if (const std::filesystem::path root = Hephaestus::UserDataFor(HEPHAESTUS_ORGANIZATION); !root.empty()) {
     directory = root / "PipelineCache";
   } else {

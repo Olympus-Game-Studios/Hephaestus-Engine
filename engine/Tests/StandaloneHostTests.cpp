@@ -5,6 +5,7 @@
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
 
+#include "Core/ApplicationIdentity.h"
 #include "Assets/MeshAsset.h"
 #include "Gfx/BuiltinMeshes.h"
 #include "Gfx/GpuMeshLibrary.h"
@@ -14,6 +15,7 @@
 #include "Render/FrameSync.h"
 #include "Render/Renderer.h"
 
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -227,6 +229,19 @@ void RunChecks(Renderer& renderer)
 
 int main()
 {
+    // An application of its own keeps its pipeline cache in its own folder. CTest turns the cache off, so on again.
+#ifdef _WIN32
+    _putenv_s("HEPHAESTUS_PIPELINE_CACHE", "1");
+#else
+    setenv("HEPHAESTUS_PIPELINE_CACHE", "1", 1);
+#endif
+    const std::filesystem::path cache = std::filesystem::current_path() / "standalone-host-cache";
+    std::filesystem::remove_all(cache);
+    ApplicationIdentity identity;
+    identity.name = "Standalone Host";
+    identity.cacheDirectory = cache;
+    SetApplicationIdentity(identity);
+
     if (!glfwInit()) return kSkip;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
@@ -270,7 +285,12 @@ int main()
             renderer->Shutdown();
             target.Cleanup();
         }
-        if (!skipped) device.Cleanup();
+        if (!skipped) {
+            device.Cleanup();
+            Check(std::filesystem::exists(cache) && !std::filesystem::is_empty(cache),
+                  "the pipeline cache is in the application's cache folder");
+            std::filesystem::remove_all(cache);
+        }
     }
     vkDestroyInstance(instance, nullptr);
     glfwDestroyWindow(window);

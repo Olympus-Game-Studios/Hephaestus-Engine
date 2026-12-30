@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- 2026-12-30: An application that names itself (`SetApplicationIdentity`) keeps its pipeline cache in its own cache folder instead of the engine's. The sun's direction gizmo in an editor view follows "show icons" (`FrameRenderConfig::renderBillboards`), as the other light icons do.
 - 2026-12-30: Applications without the game runtime draw with the shared renderers through `SyncFrameScene` (`Render/FrameSync.h`): they describe a `FrameScene` each frame, and only what changed reaches the GPU. Such an application links `HephaestusFoundation` alone. Frame profiles report `resourceUploadBytes`, the geometry and texture bytes uploaded.
 - 2026-12-29: Background loading of meshes, textures and skies, prepared textures and derived skies work in both renderers. New graphics settings `skySize` and `reflectionSize` set how large a sky and its reflections are; they follow the visual quality. The textures of material graphs are now compressed in packages made by the editor too, and a normal map used in a material graph keeps all three of its channels.
 - 2026-12-29: Isolated test runs. `HEPHAESTUS_USER_DATA_ROOT` keeps an editor or launcher run away from the user's own files and registry settings, and the program refuses to start (exit code 77) when that cannot be done. The new `TemporalMotion` test renders camera and object movement and fails when temporal accumulation gets worse.

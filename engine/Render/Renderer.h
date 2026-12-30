@@ -355,7 +355,7 @@ public:
     virtual RendererOptimizations GetOptimizations() const = 0;
     virtual void SetOptimizations(const RendererOptimizations& optimizations) = 0;
 
-    /// Editor composition, or null when this renderer provides none.
+    /// Editor composition, once Init was told to provide it (editorOverlays); null before, and when this renderer has none.
     virtual RendererEditorFeatures* EditorFeatures() { return nullptr; }
 };
 
