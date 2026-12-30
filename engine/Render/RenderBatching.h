@@ -171,6 +171,13 @@ private:
         }
     };
     FlatIndexMap<uint64_t, HandleHash> m_handleRank; ///< buffer handle -> first use in the grouped items
+    struct Lane { ///< the groups of one layer and pipeline
+        uint32_t layer = 0;
+        uint64_t pipeline = 0;
+        uint32_t next = 0; ///< how many, then where its next one goes in m_groupOrder
+        bool Holds(const DrawBatchKey& key) const { return key.pipeline == pipeline && key.layer == layer; }
+    };
+    std::vector<Lane> m_lanes;
     std::vector<uint32_t> m_groupCounts;
     std::vector<uint32_t> m_groupOrder;
     std::vector<uint32_t> m_groupCursor;

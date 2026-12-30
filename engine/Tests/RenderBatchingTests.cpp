@@ -405,6 +405,28 @@ void TestRandomizedScenes()
     }
 }
 
+/// Few and many pipelines over several layers, shared and unique materials: the order never depends on how it is found.
+void TestManyPipelines()
+{
+    std::mt19937 rng(7);
+    DrawBatcher batcher;
+    for (int pipelines : {1, 2, 3, 8, 9, 40}) {
+        for (int layers : {1, 3}) {
+            std::vector<DrawItem> items;
+            for (int i = 0; i < 600; ++i) {
+                DrawItem item{Key(i % 3 ? i : i % 50, 1 + i % 5), static_cast<uint32_t>(i)};
+                item.key.pipeline = 1000 + rng() % pipelines;
+                item.key.layer = rng() % layers;
+                items.push_back(item);
+            }
+            std::vector<uint32_t> stream;
+            std::vector<DrawBatch> batches;
+            batcher.Build(items, true, stream, batches);
+            CHECK(Expand(batches, stream) == Reference(items));
+        }
+    }
+}
+
 void Bench()
 {
     std::cout << "items, distinct keys, build ms (instanced), build ms (off)\n";
@@ -439,6 +461,7 @@ int main()
     TestOrderIndependentOfNumbering();
     TestCompatibility();
     TestOffMatchesOnAndReference();
+    TestManyPipelines();
     TestRowTracking();
     TestRandomizedScenes();
     if (const char* bench = std::getenv("HEPHAESTUS_BATCHING_BENCH"); bench && std::string(bench) == "1") Bench();

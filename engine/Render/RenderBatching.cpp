@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <tuple>
+#include <utility>
 
 namespace Hephaestus {
 
@@ -121,10 +122,37 @@ void DrawBatcher::Group(const std::vector<DrawItem>& items, DrawMaterialOrder* o
         key.indexBuffer = handleRank(key.indexBuffer);
     }
 
+    // Within one layer and pipeline, first-use order usually is key order already. Groups are therefore dealt out by
+    // those two first, which leaves nothing to sort where materials of a few pipelines alternate.
     m_groupOrder.resize(m_groupKeys.size());
-    for (uint32_t g = 0; g < m_groupOrder.size(); ++g) m_groupOrder[g] = g;
-    std::sort(m_groupOrder.begin(), m_groupOrder.end(),
-              [this](uint32_t a, uint32_t b) { return m_sortKeys[a] < m_sortKeys[b]; });
+    constexpr size_t kMaxLanes = 8; // with more, finding a group's lane would cost more than sorting
+    m_lanes.clear();
+    for (const DrawBatchKey& key : m_sortKeys) {
+        const auto lane = std::find_if(m_lanes.begin(), m_lanes.end(), [&](const Lane& l) { return l.Holds(key); });
+        if (lane != m_lanes.end()) {
+            ++lane->next;
+        } else {
+            m_lanes.push_back({key.layer, key.pipeline, 1});
+            if (m_lanes.size() > kMaxLanes) break;
+        }
+    }
+    if (m_lanes.size() <= kMaxLanes) {
+        std::sort(m_lanes.begin(), m_lanes.end(), [](const Lane& a, const Lane& b) {
+            return std::tie(a.layer, a.pipeline) < std::tie(b.layer, b.pipeline);
+        });
+        uint32_t first = 0;
+        for (Lane& lane : m_lanes) lane.next = std::exchange(first, first + lane.next);
+        for (uint32_t g = 0; g < m_groupOrder.size(); ++g) {
+            const auto lane = std::find_if(m_lanes.begin(), m_lanes.end(), [&](const Lane& l) { return l.Holds(m_sortKeys[g]); });
+            m_groupOrder[lane->next++] = g;
+        }
+    } else {
+        for (uint32_t g = 0; g < m_groupOrder.size(); ++g) m_groupOrder[g] = g;
+    }
+    const auto before = [this](uint32_t a, uint32_t b) { return m_sortKeys[a] < m_sortKeys[b]; };
+    if (!std::is_sorted(m_groupOrder.begin(), m_groupOrder.end(), before)) {
+        std::sort(m_groupOrder.begin(), m_groupOrder.end(), before);
+    }
 }
 
 DrawBatchStats DrawBatcher::Emit(const std::vector<DrawItem>& items, const RenderVisibilitySet* visible,
