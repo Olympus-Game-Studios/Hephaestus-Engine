@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- 2026-12-31: `tools/gpu_validation` makes a folder that checks both renderers on another computer: pictures, Vulkan validation, every quality profile, upscalers, speed and memory. It writes one zip with the results.
 - 2026-12-31: On a computer with several GPUs the engine picks the first discrete one instead of the first one listed, which on laptops is often the integrated GPU. `HEPHAESTUS_GPU=<index>` still picks another.
 - 2026-12-30: `--user-data <dir>` for packaged games keeps saves, settings, caches and logs of one run in `<dir>`, for tests of a finished package. The game ends with exit code 77 when the folder cannot be used. Engine tests started by hand no longer write into the developer's own folders.
 - 2026-12-30: An application that names itself (`SetApplicationIdentity`) keeps its pipeline cache in its own cache folder instead of the engine's. The sun's direction gizmo in an editor view follows "show icons" (`FrameRenderConfig::renderBillboards`), as the other light icons do.
