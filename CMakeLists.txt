@@ -1868,6 +1868,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(FrameSyncTests PRIVATE HephaestusRuntime)
     target_include_directories(FrameSyncTests PRIVATE engine extern extern/entt/single_include)
     add_test(NAME FrameSync COMMAND FrameSyncTests)
+    set_tests_properties(FrameSync SceneLoadScaling PROPERTIES RUN_SERIAL ON) # they compare times
 
     # Foundation alone, on purpose: what an application without the game runtime links.
     add_executable(StandaloneHostTests engine/Tests/StandaloneHostTests.cpp)
@@ -2618,6 +2619,7 @@ if(HEPHAESTUS_BUILD_COMPAT_TESTS)
     target_link_libraries(AnimationEditingTests PRIVATE HephaestusRuntime)
     target_include_directories(AnimationEditingTests PRIVATE engine extern extern/entt/single_include)
     add_test(NAME AnimationEditing COMMAND AnimationEditingTests)
+    set_tests_properties(AnimationEditing PROPERTIES RUN_SERIAL ON) # it has time limits
     target_compile_definitions(AnimationEditingTests PRIVATE HEPHAESTUS_TIMING_BUDGETS=$<NOT:$<CONFIG:Debug>>)
 
     add_executable(ProbeCascadeTests
@@ -3268,7 +3270,7 @@ if(HEPHAESTUS_BUILD_QT_TESTS AND HEPHAESTUS_USE_QT AND Qt6_FOUND)
         target_link_libraries(SequencerUiTests PRIVATE Qt6::Test Qt6::Widgets HephaestusEditorCore)
         target_include_directories(SequencerUiTests PRIVATE engine extern extern/entt/single_include)
         add_test(NAME SequencerUi COMMAND SequencerUiTests)
-        set_tests_properties(SequencerUi PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(SequencerUi PROPERTIES RUN_SERIAL ON ENVIRONMENT_MODIFICATION # it has time limits
             "PATH=path_list_prepend:${CMAKE_BINARY_DIR}/$<CONFIG>;PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_PLATFORM=set:offscreen")
         # Qt's own bin folder first so Qt finds its plugins; offscreen so no window or error dialog can appear.
         set_tests_properties(EditorQtSmoke PROPERTIES ENVIRONMENT_MODIFICATION
