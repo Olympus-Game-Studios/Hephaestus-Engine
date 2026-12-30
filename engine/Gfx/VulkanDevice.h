@@ -25,6 +25,8 @@ public:
     /** What createLogicalDevice actually enabled, for diagnostics (supported features are queried separately). */
     std::vector<std::string> enabledExtensions;
     VkPhysicalDeviceFeatures enabledFeatures{};
+    /// Descriptor sets with the material texture array need update-after-bind pools: the driver allows fewer textures otherwise.
+    bool textureSetsUpdateAfterBind = false;
 
     /** Persistent pipeline cache, loaded at init and saved by Cleanup(); every pipeline creation uses it. */
     VkPipelineCache pipelineCache{};

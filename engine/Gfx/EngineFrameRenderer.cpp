@@ -1704,7 +1704,8 @@ bool EngineFrameRenderer::createPipeline()
                                  extendedLightingWanted() ? VK_TRUE : VK_FALSE};
         const bool enableWireframe = m_device && m_device->SupportsFillModeNonSolid();
         m_pipeline->Init(m_device->device, m_swapchain->renderPass, m_swapchain->extent, enableWireframe,
-                         {m_probeGI.EmptySetLayout(), m_probeGI.SetLayout()}, surfaceFragmentShader());
+                         {m_probeGI.EmptySetLayout(), m_probeGI.SetLayout()}, surfaceFragmentShader(),
+                         m_device->textureSetsUpdateAfterBind);
         return true;
     } catch (const std::exception& e) {
         std::cerr << "[EngineFrameRenderer] Pipeline creation failed: " << e.what() << "\n";
@@ -3563,6 +3564,7 @@ bool EngineFrameRenderer::createDescriptorSets()
     poolInfo.poolSizeCount = 5;
     poolInfo.pPoolSizes = poolSizes;
     poolInfo.maxSets = static_cast<uint32_t>(imageCount);
+    if (m_device->textureSetsUpdateAfterBind) poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     
     if (vkCreateDescriptorPool(m_device->device, &poolInfo, nullptr, &m_descriptorPool) != VK_SUCCESS) {
         return false;
@@ -10858,6 +10860,7 @@ bool EngineFrameRenderer::createCameraViewDescriptorSets(CameraViewTarget& view,
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, imageCount * 5}};
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = imageCount * 2;
+    if (m_device->textureSetsUpdateAfterBind) poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     poolInfo.poolSizeCount = static_cast<uint32_t>(std::size(sizes));
     poolInfo.pPoolSizes = sizes;
     if (vkCreateDescriptorPool(m_device->device, &poolInfo, nullptr, &view.descriptorPool) != VK_SUCCESS) return false;

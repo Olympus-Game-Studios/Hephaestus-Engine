@@ -379,6 +379,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - 2026-08-28: Prefab Editor Inspector is no longer read-only labels; it hosts the same component inspectors as the Scene Editor against the preview entity and syncs edits back into the `PrefabAsset`.
 
 ### Fixed
+- 2026-12-31: Graphics drivers that allow fewer textures for each shader than the material texture array has (200 images or 64 samplers on some, 16 samplers on others) are used within their limits, through update-after-bind descriptor pools. The engine went past those limits before, which Vulkan does not define.
 - 2026-12-31: Opening another scene ends the undo history of the previous one. It was kept in memory for the rest of the session (24 MB per edited and saved scene in a test with large scenes), and a new scene could receive the old one's undo steps, so that Undo replaced its contents.
 - 2026-12-30: The editor opens inside the screen when there is no saved window layout. It could open far wider than the screen, with the Inspector out of reach.
 - 2026-12-30: The editor could crash on exit, because the Sequencer used its scene after it was gone.

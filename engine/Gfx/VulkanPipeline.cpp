@@ -31,7 +31,8 @@ VkShaderModule VulkanPipeline::createShaderModule(const std::vector<char>& code)
 }
 
 void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool enableWireframe,
-                          const std::vector<VkDescriptorSetLayout>& extraSetLayouts, const std::string& fragmentShader)
+                          const std::vector<VkDescriptorSetLayout>& extraSetLayouts, const std::string& fragmentShader,
+                          bool updateAfterBindSets)
 {
     device = dev;
     renderPass = rp;
@@ -124,6 +125,7 @@ void VulkanPipeline::Init(VkDevice dev, VkRenderPass rp, VkExtent2D ext, bool en
     }
 
     VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    if (updateAfterBindSets) setInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     setInfo.bindingCount = 13;
     setInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(device, &setInfo, nullptr, &descriptorSetLayout) != VK_SUCCESS)

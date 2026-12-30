@@ -4,6 +4,7 @@
 #include "AppConfig.h"
 #include "Core/AppPaths.h"
 #include "Core/ApplicationIdentity.h"
+#include "MaterialTextureSlots.h"
 #include "RenderProfiling.h"
 #include <algorithm>
 #include <chrono>
@@ -361,6 +362,29 @@ void VulkanDevice::createLogicalDevice() {
   VkPhysicalDeviceFeatures2 enable{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   enable.features = features;
   enable.pNext = &enable12;
+
+  // The material texture array is above what some drivers allow for ordinary descriptor sets (200 images or 64
+  // samplers for each shader stage). Sets from update-after-bind pools have limits of their own, which are far higher.
+  constexpr uint32_t kSampledImages = kMaxMaterialTextureSlots + 16; // and the shadow maps, sky, probes
+  const VkPhysicalDeviceLimits& limits = deviceProps.limits;
+  if (std::min({limits.maxPerStageDescriptorSampledImages, limits.maxPerStageDescriptorSamplers,
+                limits.maxDescriptorSetSampledImages, limits.maxDescriptorSetSamplers,
+                limits.maxPerStageResources}) < kSampledImages) {
+    VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+    if (deviceProps.apiVersion >= VK_API_VERSION_1_2) {
+      VkPhysicalDeviceProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+      query.pNext = &p12;
+      vkGetPhysicalDeviceProperties2(physicalDevice, &query);
+    }
+    textureSetsUpdateAfterBind =
+        std::min({p12.maxPerStageDescriptorUpdateAfterBindSampledImages, p12.maxPerStageDescriptorUpdateAfterBindSamplers,
+                  p12.maxDescriptorSetUpdateAfterBindSampledImages, p12.maxDescriptorSetUpdateAfterBindSamplers,
+                  p12.maxPerStageUpdateAfterBindResources}) >= kSampledImages;
+    std::cerr << "[VulkanDevice] The driver allows " << limits.maxPerStageDescriptorSampledImages << " images and "
+              << limits.maxPerStageDescriptorSamplers << " samplers for each shader stage, "
+              << (textureSetsUpdateAfterBind ? "so material textures use update-after-bind sets\n"
+                                             : "which is too few for the renderer: materials may be drawn wrong\n");
+  }
 
   VkDeviceCreateInfo ci{};
   ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
